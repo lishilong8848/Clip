@@ -8,7 +8,8 @@ const source=await readFile(new URL('../src/workspace-v2/NoticeWorkspace.vue',im
 const script=source.split('<script setup lang="ts">')[1].split('</script>')[0];
 const parsed=ts.createSourceFile('notice.ts',script,ts.ScriptTarget.ES2022,true);
 const save=parsed.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='saveDraft');
-assert.ok(save);
+const fields=parsed.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='draftFields');
+assert.ok(save&&fields);
 const writes=[];
 const scopeWarning='旧草稿已保留，可继续办理当前通告';
 const context=vm.createContext({
@@ -22,7 +23,7 @@ const context=vm.createContext({
     return {draft:{version:9,client_revision:body.client_revision,fields:body.fields}};
   },
 });
-const compiled=ts.transpileModule(save.getText(parsed),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+const compiled=ts.transpileModule(fields.getText(parsed)+'\n'+save.getText(parsed),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
 vm.runInContext(compiled,context);
 assert.equal(await vm.runInContext('saveDraft()',context),true,context.detailError.value);
 assert.equal(writes[0].client_revision,15);

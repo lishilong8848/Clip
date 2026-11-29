@@ -563,6 +563,24 @@ class PortalRuntime:
             return copy.deepcopy(draft)
 
     @classmethod
+    def persist_workbench_notice_submission(cls, job, retired, *, owner, target, version, fields):
+        request = job["request"]
+        if not owner or canonical_target_record_id(request) != target or request["action"] not in {"update", "end"}:
+            raise PortalConflictError("通告目标已变化，请重新打开原通告核对后提交。")
+        now = time.time()
+        draft = {
+            "scope": request["scope"], "work_type": request["work_type"],
+            "target_record_id": target, "action": request["action"],
+            "fields": cls._normalize_workbench_notice_draft_fields(fields),
+            "updated_at": now, "expires_at": now + WORKBENCH_NOTICE_DRAFT_TTL_SECONDS,
+        }
+        key = cls._workbench_draft_key(owner, request["work_type"], target)
+        with cls._workbench_draft_lock:
+            cls.state_store.put_workbench_notice_submission(
+                job, retired, key, draft, version, WORKBENCH_NOTICE_DRAFT_MAX_PER_USER,
+            )
+
+    @classmethod
     def delete_workbench_notice_draft(
         cls,
         *,
@@ -570,6 +588,7 @@ class PortalRuntime:
         work_type: str,
         target_record_id: str,
         expected_version: int = 0,
+        expected_submission_job_id: str = "",
     ) -> dict:
         open_id = str(open_id or "").strip()
         work_type = str(work_type or "").strip()
@@ -582,6 +601,8 @@ class PortalRuntime:
             if not isinstance(current, dict):
                 return {"deleted": False, "newer": False}
             if expected_version and int(current.get("version") or 0) != int(expected_version):
+                return {"deleted": False, "newer": True, "version": int(current.get("version") or 0)}
+            if expected_submission_job_id and current.get("submission_job_id") != expected_submission_job_id:
                 return {"deleted": False, "newer": True, "version": int(current.get("version") or 0)}
             cls.state_store.delete_document(WORKBENCH_NOTICE_DRAFT_NAMESPACE, key)
             return {"deleted": True, "newer": False}
@@ -5706,16 +5727,21 @@ class PortalRuntime:
                     or (session.get("user") or {}).get("en_name")
                     or ""
                 )
-                job_id, should_start = self.service.create_action_job(payload)
-                from .notice_actions import bind_notice_job
+                from .notice_actions import bind_notice_job, workbench_draft_admission
+                admission = workbench_draft_admission(PortalRuntime, session, payload)
+                job_id, should_start = self.service.create_action_job(payload, **admission)
                 try:
                     bind_notice_job(PortalRuntime, job_id)
                 except (OSError, sqlite3.Error):
                     if not ((self.service.get_job(job_id) or {}).get('request') or {}).get('_admin_impersonation_id'):
                         raise
-                if should_start:
+                job = self.service.get_job(job_id) or {}
+                if should_start or (admission and job.get("phase") in {"accepted", "queued", "event_waiting"}):
                     PortalRuntime.clear_payload_cache()
-                    PortalRuntime.enqueue_initial_message_or_upload_job(job_id)
+                    if admission:
+                        PortalRuntime.enqueue_action_job(job_id, if_missing=True)
+                    else:
+                        PortalRuntime.enqueue_initial_message_or_upload_job(job_id)
                 job = self.service.get_job(job_id) or {}
                 return self._send_json(
                     202,
@@ -5724,6 +5750,7 @@ class PortalRuntime:
                         "data": {
                             "job_id": job_id,
                             "accepted_at": job.get("accepted_at") or 0,
+                            "draft_version": (job.get('request') or {}).get('draft_version') or 0,
                             "supersedes_job_ids": job.get("supersedes_job_ids") or [],
                             "initial_phase": job.get("phase") or "accepted",
                         },
@@ -5732,6 +5759,8 @@ class PortalRuntime:
             except PortalConfirmationRequiredError as exc:
                 return self._send_json(exc.status_code, {"ok": False, "error": str(exc),
                     "error_code": exc.error_code, "details": exc.details})
+            except PortalConflictError as exc:
+                return self._send_json(409, {"ok": False, "error": str(exc)})
             except (PortalError, ValueError, json.JSONDecodeError) as exc:
                 return self._send_json(403, {"ok": False, "error": str(exc)})
         if parsed.path in {"/api/change-target-candidates", "/api/notice-target-candidates"}:
@@ -7708,7 +7737,7 @@ class PortalRuntime:
                 cls.action_worker_thread = None
 
     @classmethod
-    def enqueue_action_job(cls, job_id: str) -> None:
+    def enqueue_action_job(cls, job_id: str, *, if_missing=False) -> None:
         from .notice_actions import bind_notice_job
         from .account_impersonation import CURRENT_IMPERSONATION
         if CURRENT_IMPERSONATION.get():
@@ -7720,10 +7749,13 @@ class PortalRuntime:
         job_id = str(job_id or "").strip()
         if not job_id:
             return
-        try:
-            cls.state_store.upsert_runtime_queue_item("qt_action", job_id)
-        except Exception:
-            pass
+        if if_missing:
+            cls.state_store.queue_accepted_notice_if_missing(job_id)
+        else:
+            try:
+                cls.state_store.upsert_runtime_queue_item("qt_action", job_id)
+            except Exception:
+                pass
         with cls.action_queue_lock:
             cls._update_queue_positions_locked()
         cls.ensure_action_worker()
@@ -9347,7 +9379,7 @@ class PortalRuntime:
             )
 
     @classmethod
-    def _validate_message_first_notice(cls, prepared):
+    def _validate_message_first_notice(cls, prepared, *, archive_record=None):
         """Read-only delivery checks before any channel receives a notice."""
         if external_real_write_guard().get('mock_external'):
             return
@@ -9358,9 +9390,11 @@ class PortalRuntime:
         record_id = str(prepared.get('target_record_id') or prepared.get('record_id') or '')
         if not record_id or is_local_record_id(record_id):
             raise PortalError('缺少已核实的目标通告，未投递消息。')
-        ok, record = query_record_by_id(record_id, notice_type)
-        if not ok or not isinstance(record, dict):
-            raise PortalError(f'目标通告暂未核实，未投递消息：{record}')
+        record = archive_record
+        if record is None:
+            ok, record = query_record_by_id(record_id, notice_type)
+            if not ok or not isinstance(record, dict):
+                raise PortalError(f'目标通告暂未核实，未投递消息：{record}')
         expected = cls._expected_remote_record_version(prepared)
         current = str(record.get('record_version') or '')
         if expected and current and expected != current:
@@ -9371,7 +9405,7 @@ class PortalRuntime:
                 key: cls._remote_compare_value(value) for key, value in fields.items()}})
         if lifecycle.get('finished'):
             raise PortalError('目标通告已结束，请刷新后核对，未投递消息。')
-        if action == 'end':
+        if action == 'end' and archive_record is None:
             _, site_tokens, _ = cls._existing_tokens_for_notice_type(notice_type, fields)
             if (cls._end_site_photo_required(notice_type)
                     and not cls._has_cumulative_site_photo_for_notice(prepared, notice_type) and not site_tokens):
@@ -9386,7 +9420,7 @@ class PortalRuntime:
                     raise PortalError(error)
 
     @classmethod
-    def _stage_message_first_notice(cls, job_id, prepared, operation):
+    def _stage_message_first_notice(cls, job_id, prepared, operation, *, archive_record=None, start_verified=False):
         job = cls.service.get_job(job_id) or {}
         request = job.get('request') or {}
         if (not request.get('_web_action_request') or prepared.get('work_type') == WORK_TYPE_EVENT
@@ -9404,11 +9438,11 @@ class PortalRuntime:
             if not cls.auth_manager.scope_allowed(session, request.get('scope') or 'ALL'):
                 raise PortalError('当前楼栋权限已变化，未投递通告。')
         if cls._hold_for_active_event(job_id):
-            return
+            return False
         if prepared.get('action') not in {'start', 'update', 'end'}:
             raise PortalError('通告操作状态无效，未投递消息。')
-        if not job.get('message_first'):
-            cls._validate_message_first_notice(prepared)
+        if not job.get('message_first') and not start_verified:
+            cls._validate_message_first_notice(prepared, archive_record=archive_record)
         prepared = cls.service._synchronize_prepared_notice_text(prepared)
         operation_id = operation['operation_id']
         cls._stage_notice_robot_delivery(operation_id, prepared['notice_type'],
@@ -9545,13 +9579,20 @@ class PortalRuntime:
                     if blocked and operation:
                         cls._mark_notice_remote_operation(operation_id, status=operation['status'],
                             result={'robot_delivery_state': 'blocked_permission', 'last_robot_error': str(exc)})
+                        if operation_id.startswith('notice_action:'):
+                            cls.service.set_notice_followup(operation_id.removeprefix('notice_action:'),
+                                'feishu_group', 'blocked_permission', '飞书群消息权限待核验。')
                     continue
                 marked = cls.state_store.mark_outbox_event(task["id"], "pending", error=str(exc), max_attempts=8) or {}
+                state = "failed" if marked.get("status") == "failed" else "pending"
                 if operation:
                     cls._mark_notice_remote_operation(
                         operation_id, status=None,
-                        result={"last_robot_error": str(exc), "robot_delivery_state": "failed" if marked.get("status") == "failed" else "pending"},
+                        result={"last_robot_error": str(exc), "robot_delivery_state": state},
                     )
+                if state == "failed" and operation_id.startswith('notice_action:'):
+                    cls.service.set_notice_followup(operation_id.removeprefix('notice_action:'),
+                        'feishu_group', state, '飞书群消息发送失败，请核验。')
                 log_warning(f"通告写入不受影响，群消息后台发送失败: {operation_id}: {exc}")
             finally:
                 cls.state_store.release_notice_operation_lock(key, owner)
@@ -11023,7 +11064,9 @@ class PortalRuntime:
         return ""
 
     @classmethod
-    def _existing_target_for_prepared_start(cls, prepared: dict, notice_type: str) -> str:
+    def _existing_target_for_prepared_start(
+        cls, prepared: dict, notice_type: str, *, verified_records: dict | None = None,
+    ) -> str:
         prepared = normalize_notice_identity_payload(dict(prepared or {}), action="start")
         work_type = str(prepared.get("work_type") or "").strip()
         if not work_type:
@@ -11096,6 +11139,8 @@ class PortalRuntime:
                     or cls.service._semantic_notice_building_key(prepared)
                     != cls.service._semantic_notice_building_key(target)):
                 raise PortalError(START_TARGET_VALIDATION_ERRORS[1])
+            if verified_records is not None:
+                verified_records[target_record_id] = query_result
             return target_record_id
         try:
             ok_query, query_result = query_record_by_id(
@@ -12615,7 +12660,7 @@ class PortalRuntime:
 
     @classmethod
     def _execute_backend_prepared_upload(
-        cls, prepared: dict
+        cls, prepared: dict, *, on_target_verified=None
     ) -> tuple[bool, str, str]:
         prepared = prepared if isinstance(prepared, dict) else {}
         notice_type = str(prepared.get("notice_type") or "").strip()
@@ -12652,21 +12697,32 @@ class PortalRuntime:
         work_order_label = cls._work_order_label(prepared)
         if action == "start":
             replacement = str(prepared.get("replacement_create_operation_id") or "")
+            verified_records = {}
             if prepared.get("_remote_operation_id"):
                 cls._mark_notice_remote_operation(prepared["_remote_operation_id"],
                     status="executing", result={"start_validation_failed": False})
             try:
-                existing_target = "" if replacement else cls._existing_target_for_prepared_start(prepared, notice_type)
+                if replacement:
+                    existing_target = ""
+                elif on_target_verified is not None:
+                    existing_target = cls._existing_target_for_prepared_start(
+                        prepared, notice_type, verified_records=verified_records,
+                    )
+                else:
+                    existing_target = cls._existing_target_for_prepared_start(prepared, notice_type)
             except PortalError as exc:
                 if prepared.get("_remote_operation_id") and str(exc) in START_TARGET_VALIDATION_ERRORS:
                     cls._mark_notice_remote_operation(prepared["_remote_operation_id"],
                         status="executing", result={"start_validation_failed": True})
                 raise
+            if on_target_verified is not None and on_target_verified(None) is False:
+                return False, "等待事件结束后继续办理", existing_target
             if existing_target:
                 if cls._has_extra_images_payload(prepared):
-                    ok_existing_images, existing_image_record = query_record_by_id(
-                        existing_target, notice_type
-                    )
+                    existing_image_record = verified_records.get(existing_target)
+                    ok_existing_images = existing_image_record is not None
+                    if not ok_existing_images:
+                        ok_existing_images, existing_image_record = query_record_by_id(existing_target, notice_type)
                     if not ok_existing_images or not isinstance(
                         existing_image_record, dict
                     ):
@@ -13047,7 +13103,7 @@ class PortalRuntime:
         if not record_id:
             return False, "缺少目标多维 record_id。", ""
         ok_query, query_result = query_record_by_id(record_id, notice_type)
-        if (not ok_query and notice_type != "事件通告"
+        if (not ok_query and notice_type != "事件通告" and on_target_verified is None
                 and cls._remote_record_not_found(query_result)):
             rebound_record_id, rebound_error = cls._rebind_missing_target_record(
                 prepared,
@@ -13126,6 +13182,8 @@ class PortalRuntime:
                 )
         if notice_type == NOTICE_TYPE_REPAIR and not external_real_write_guard()["mock_external"]:
             cls.service.verify_repair_notice_before_write(prepared, record_id, action=action)
+        if on_target_verified is not None and on_target_verified(query_result) is False:
+            return False, "等待事件结束后继续办理", record_id
         checkpoint_id = cls._create_backend_undo_checkpoint(
             "end" if action == "end" else "update",
             {
@@ -16957,7 +17015,22 @@ class PortalRuntime:
                     remote_intent_at=time.time(),
                     prepared=prepared,
                 )
-                cls._stage_message_first_notice(job_id, prepared, operation)
+                verified_target_id = canonical_target_record_id(prepared)
+                action = prepared.get('action')
+                bound_start = (
+                    action == 'start' and not prepared.get('replacement_create_operation_id')
+                    and (verified_target_id or canonical_source_record_id(prepared) or prepared.get('active_item_id'))
+                )
+                share_target_read = (
+                    operation.get('created') and queued_request.get('_web_action_request')
+                    and queued_request.get('execution_origin') != 'qt_local'
+                    and prepared.get('work_type') != WORK_TYPE_EVENT
+                    and (bound_start or (
+                        action in {'update', 'end'} and verified_target_id and not is_local_record_id(verified_target_id)
+                    ))
+                )
+                if not share_target_read:
+                    cls._stage_message_first_notice(job_id, prepared, operation)
                 operation_status = str(operation.get("status") or "")
                 operation_target_id = str(
                     operation.get("target_record_id")
@@ -17067,14 +17140,20 @@ class PortalRuntime:
                                 from .notice_actions import check_notice_job_impersonation
                                 check_notice_job_impersonation(cls, job_id)
                                 prepared["_remote_operation_id"] = remote_operation_id
-                                ok, result_message, remote_record_id = (
-                                    cls._execute_backend_prepared_upload(prepared)
-                                )
+                                if share_target_read:
+                                    # Stage delivery after the same locked target read used by archive.
+                                    ok, result_message, remote_record_id = cls._execute_backend_prepared_upload(
+                                        prepared, on_target_verified=lambda record: cls._stage_message_first_notice(
+                                            job_id, prepared, operation, archive_record=record, start_verified=bool(bound_start)))
+                                else:
+                                    ok, result_message, remote_record_id = cls._execute_backend_prepared_upload(prepared)
                             finally:
                                 cls._release_event_operation_lock(
                                     operation_lock_key,
                                     operation_lock_owner,
                                 )
+                        if share_target_read and (cls.service.get_job(job_id) or {}).get('phase') == 'event_waiting':
+                            return
                         if ok:
                             cls._mark_notice_remote_operation(
                                 remote_operation_id,
@@ -17767,13 +17846,15 @@ class PortalRuntime:
                     finalize_lock_key,
                     finalize_lock_owner,
                 )
-            if action == "update" and int(prepared.get("draft_version") or 0) > 0:
+            if action == "update" and current_job.get("workbench_draft_saved"):
                 try:
+                    grant_id = queued_request.get("_admin_impersonation_id")
                     cls.delete_workbench_notice_draft(
-                        open_id=str(prepared.get("_auth_open_id") or ""),
-                        work_type=str(prepared.get("work_type") or ""),
-                        target_record_id=resolved_remote_record_id,
-                        expected_version=int(prepared.get("draft_version") or 0),
+                        open_id=f"impersonation:{grant_id}" if grant_id else str(queued_request.get("_auth_open_id") or ""),
+                        work_type=str(queued_request.get("work_type") or ""),
+                        target_record_id=canonical_target_record_id(queued_request) or resolved_remote_record_id,
+                        expected_version=int(queued_request["draft_version"]),
+                        expected_submission_job_id=job_id,
                     )
                 except Exception as exc:
                     log_warning(f"更新通告草稿清理失败: job_id={job_id}, error={exc}")

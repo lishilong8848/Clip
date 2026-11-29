@@ -121,7 +121,7 @@ async function checkPairing() {
   let session, opening, saved, fixtureSignature;
   const failures = [];
   const server = createServer(async (req,res) => {
-    const pathname = new URL(req.url,'http://localhost').pathname;
+      const {pathname,searchParams} = new URL(req.url,'http://localhost');
     const ok = data => { res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:true,data})); };
     try {
       if (pathname==='/') {
@@ -135,10 +135,24 @@ async function checkPairing() {
       if (req.method==='GET') {
         if (pathname===api) return ok({month:'2026-11',followups:[],templates:[],can_manage_templates:true,inventory_error:''});
         if (pathname===workspace) return ok({assets,templates,sessions:session?[{id:'signed',kind:'self',status:'archived',item_count:1}]:[]});
-        if (pathname===workspace+'/history') return ok({history_cursor:null,sessions:session?[{
-          id:'signed',kind:'self',status:'archived',history_items:[{id:assets[0].id,scope:'D',asset_name:assets[0].name,
-            model:assets[0].model,archive_status:'archived'}],
-        }]:[]});
+        if (pathname===workspace+'/history') {
+          if (searchParams.get('q')==='旧档 Z-09') {
+            assert.equal(searchParams.get('kind'),'self');
+            assert.equal(searchParams.get('profession'),'电气');
+            assert.equal(searchParams.get('status'),'archived');
+            const older=searchParams.has('before');
+            if(older) assert.equal(searchParams.get('id'),'old-first');
+            return ok({history_cursor:older?null:{before:'2026-09-19T08:00:00',id:'old-first'},sessions:[{
+              id:older?'old-second':'old-first',kind:'self',status:'archived',
+              history_items:[{id:older?'recOlder':'recOld',scope:'D',asset_name:older?'第二条旧档':'第一条旧档',
+                model:'Z-09',profession:'电气',archive_status:'archived',record_status:'archived'}],
+            }]});
+          }
+          return ok({history_cursor:null,sessions:session?[{
+            id:'signed',kind:'self',status:'archived',history_items:[{id:assets[0].id,scope:'D',asset_name:assets[0].name,
+              model:assets[0].model,archive_status:'archived'}],
+          }]:[]});
+        }
         if (pathname===workspace+'/signed' && session) {
           const item=session.items[0];
           return ok({...session,id:'signed',status:'archived',can_edit:false,items:[{...item,can_edit:false,reviewer:'隔离审核员',
@@ -304,6 +318,16 @@ async function checkPairing() {
     }
     await button('← 返回工具选择').click();
     await button('办理记录').click();
+    await page.getByRole('group',{name:'办理类型'}).getByRole('button',{name:'维护自检'}).click();
+    await page.getByLabel('筛选记录专业').selectOption('电气');
+    await page.getByLabel('办理状态').selectOption('archived');
+    const recordSearch=page.getByLabel('搜索办理记录');
+    await recordSearch.fill('旧档 Z-09');
+    await page.getByText('第一条旧档',{exact:true}).waitFor();
+    await button('加载更早记录').click();
+    await page.getByText('第二条旧档',{exact:true}).waitFor();
+    assert.equal(await page.locator('.td-record').count(),2);
+    await recordSearch.fill('');
     await button('打开办理').click();
     await paper.waitFor();
     const signCell=page.locator('.paper-cell[data-address="E4"]');
@@ -324,7 +348,7 @@ async function checkPairing() {
     await page.getByRole('region',{name:'表格预览',exact:true}).screenshot({path:join(output,'归档封面勾选.png')});
     assert.deepEqual(failures,[]);
     await writeFile(join(output,'模板核验.json'),JSON.stringify({asset_ids:opening.asset_ids,saved},null,2));
-    console.log('PASS 两组工具逐台填写、原表坐标与合并、标题和图片、完成情况双向切换及只读签名核对。',output);
+    console.log('PASS 两组工具填写、原表坐标、只读签名、历史筛选请求与游标翻页。',output);
   } finally {try{await browser?.close();}finally{await new Promise(resolve=>server.close(resolve));}}
 }
 

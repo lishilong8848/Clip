@@ -2210,7 +2210,8 @@ def _ensure_mcp_frontend_assets() -> None:
     log("前端源码或资源有更新，正在构建完整新旧版前端资源。")
     build_env = dict(os.environ)
     build_env.pop("CLIPFLOW_WORKSPACE_BUILD_DIR", None)
-    subprocess.run([npm, "run", "build"], cwd=frontend, env=build_env, check=True, timeout=300)
+    # A cold build compiles both frontend generations in one command.
+    subprocess.run([npm, "run", "build"], cwd=frontend, env=build_env, check=True, timeout=900)
 
 
 def _cleanup_vue_dist_assets() -> None:

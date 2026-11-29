@@ -12,7 +12,7 @@ import WorkbenchQuestionReview from './WorkbenchQuestionReview.vue';
 import type { Role, ScopeOption } from './recipes';
 import type { WorkItem } from './sources';
 import type { CalendarItem, SealStatus } from './WorkbenchDailyLayout.vue';
-import { noticeTileLabel, taskTileKey, taskTilePriority, taskTileStyle } from './taskTiles';
+import { noticeTileLabel, statusTone, taskStatus, taskTileKey, taskTilePriority, taskTileStyle } from './taskTiles';
 
 const props=defineProps<{user:Dict;scope:string;scopeLabel:string;scopes:ScopeOption[];role:Role;clock:number;tasks:WorkItem[];
   planState?:'loading'|'ok'|'stale'|'down'|'deny';sealStatus?:SealStatus;seals:CalendarItem[];partial:boolean;learningRevision:number;
@@ -62,6 +62,10 @@ function urgency(item:WorkItem){
   if(due===undefined)return 4;
   return due<=props.clock?0:beijingDate(due)===today.value?1:beijingDate(due)===tomorrow.value?2:3;
 }
+function needsAttention(item:WorkItem){
+  const due=deadline(item);
+  return !!item.urgentEvent||(item.kind!=='pre_shift'&&due!==undefined&&due<=props.clock+2*3600000);
+}
 function matchesPeriod(item:WorkItem){
   const from=startAt(item), end=deadline(item);
   if(planned(item)){
@@ -74,7 +78,7 @@ function matchesPeriod(item:WorkItem){
   return (from??end!)<range.value.end&&(end??from!)>=range.value.start;
 }
 function sortRows(a:WorkItem,b:WorkItem){
-  return urgency(a)-urgency(b)||(deadline(a)??Infinity)-(deadline(b)??Infinity)
+  return Number(needsAttention(b))-Number(needsAttention(a))||urgency(a)-urgency(b)||(deadline(a)??Infinity)-(deadline(b)??Infinity)
     ||Number(!!b.urgentEvent)-Number(!!a.urgentEvent)||a.title.localeCompare(b.title,'zh-CN');
 }
 function timing(item:WorkItem){
@@ -162,11 +166,9 @@ const periodModules=computed(()=>visibleCards.value.flatMap(card=>{
   return modules;
 }).sort((a,b)=>a.priority-b.priority));
 const incomplete=computed(()=>props.partial||['loading','stale','down'].includes(props.planState||''));
-const rowMeta=(item:WorkItem)=>[
-  (item.referencedScopes?.length?[...new Set(item.referencedScopes)].sort().map(scopeName).join('、'):scopeName(item.scope)),
-  item.urgentEvent,
-  item.status,
-].filter(Boolean).join(' · ');
+const rowScope=(item:WorkItem)=>item.referencedScopes?.length
+  ?[...new Set(item.referencedScopes)].sort().map(scopeName).join('、'):scopeName(item.scope);
+const rowMeta=(item:WorkItem)=>[rowScope(item),item.urgentEvent,taskStatus(item)].filter(Boolean).join(' · ');
 const expanded=ref<Partial<Record<string,boolean>>>({});
 const plannedOpen=ref(false);
 watch([period,filter],()=>{expanded.value={};plannedOpen.value=filter.value==='planned';});
@@ -269,20 +271,22 @@ watch([()=>props.scope,period,today,canReadTeam,canReadPersonalLearning,canSeePe
         <header v-if="block.rows.length||block.seals.length" class="card-head">
           <component :is="block.icon" :size="21" aria-hidden="true"/>
           <h3 v-if="block.kind!=='planned'" :title="block.title">{{ block.title }}</h3>
-          <button v-else type="button" class="period-fold" :aria-expanded="plannedOpen" :aria-controls="'period-'+block.key" @click="plannedOpen=!plannedOpen">
+          <button v-else type="button" class="period-fold" data-wb-state="planned" :aria-expanded="plannedOpen" :aria-controls="'period-'+block.key" @click="plannedOpen=!plannedOpen">
             {{ block.title }} <ChevronDown :size="14" aria-hidden="true"/>
           </button>
-          <small class="scope-tag">{{ block.scopeTitle }}<template v-if="block.notice"> · 进行中</template></small>
+          <small class="scope-tag">{{ block.scopeTitle }}<template v-if="block.notice"> · <span data-wb-state="running">进行中</span></template></small>
           <span class="row-count">{{ block.rows.length+block.seals.length }}</span>
         </header>
 
         <section v-if="block.rows.length" v-show="block.kind!=='planned'||plannedOpen" :id="'period-'+block.key" class="period-group">
           <ul class="period-entries">
             <li v-for="item in (expanded[block.key]?block.rows:block.rows.slice(0,2))" :key="item.key">
-              <button type="button" class="period-entry" :data-tone="urgency(item)===0?'late':urgency(item)<3?'soon':undefined"
-                :aria-label="action(item)+' '+item.title" :title="[item.title, rowMeta(item), timing(item)].filter(Boolean).join('\n')" @click="$emit('task',item)">
-                <strong class="period-title">{{ item.title }}</strong>
-                <small class="period-meta">{{ rowMeta(item) }}</small>
+              <button type="button" class="period-entry" :data-urgent="needsAttention(item)" :data-tone="urgency(item)===0?'late':urgency(item)<3?'soon':undefined"
+                :aria-label="[needsAttention(item)?'紧急':'',action(item),item.title,taskStatus(item)].filter(Boolean).join(' ')"
+                :title="[item.title, rowMeta(item), timing(item)].filter(Boolean).join('\n')" @click="$emit('task',item)">
+                <span class="period-title">{{ item.title }}</span>
+                <small class="period-meta"><span class="entry-scope">{{ rowScope(item) }}</span>
+                  <span class="entry-status" :data-wb-state="statusTone(taskStatus(item))">{{ taskStatus(item) }}</span></small>
                 <small v-if="timing(item)" class="period-time">{{ timing(item) }}</small><ChevronRight :size="13" aria-hidden="true"/>
               </button>
             </li>
@@ -295,8 +299,8 @@ watch([()=>props.scope,period,today,canReadTeam,canReadPersonalLearning,canSeePe
         <div v-else-if="block.seals.length" class="seal-list" aria-label="周期内封网">
           <details v-for="item in block.seals" :key="item.title+'-'+item.start">
           <summary class="seal-row">
-            <strong class="period-title" :title="item.title">{{ item.title }}</strong>
-            <small class="seal-state">{{ todoTimestamp(item.start)!<=clock?'封网中':'待生效' }}</small>
+            <span class="period-title" :title="item.title">{{ item.title }}</span>
+            <small class="seal-state" :data-wb-state="todoTimestamp(item.start)!<=clock?'running':'planned'">{{ todoTimestamp(item.start)!<=clock?'封网中':'待生效' }}</small>
           </summary>
           <small class="seal-details">{{ timeText(todoTimestamp(item.start)!) }} 至 {{ timeText(todoTimestamp(item.end)!) }}</small>
           <small class="seal-details">{{ [item.source,...(item.scopes||[]).map(scopeName),...(item.notes||[])].filter(Boolean).join(' · ') || '适用范围 '+scopeLabel }}</small>
@@ -327,16 +331,16 @@ watch([()=>props.scope,period,today,canReadTeam,canReadPersonalLearning,canSeePe
             <BookOpenCheck :size="16" aria-hidden="true"/><span>{{ block.title }}</span><small class="scope-tag" aria-hidden="true">{{ block.scopeTitle }}</small><ChevronRight :size="15" aria-hidden="true"/>
           </button>
           <div class="learning-kpis"><span>已答 <b>{{ personal.done }} / {{ personal.total }}</b> 题</span>
-            <span>{{ personal.total>Number(personal.done)?'待完成':'已完成' }}</span></div>
+            <span :data-wb-state="personal.total>Number(personal.done)?'planned':'done'">{{ personal.total>Number(personal.done)?'待完成':'已完成' }}</span></div>
           <meter :value="Math.min(personal.done||0,personal.total)" :max="personal.total" aria-label="当班题单进度"/>
         </div>
 
         <div v-else-if="block.kind==='inspection'" class="personal-duty">
-          <button v-if="inspectionTask" type="button" class="personal-duty-row" @click="$emit('task',inspectionTask)">
-            <ListChecks :size="16" aria-hidden="true"/><strong class="period-title" :title="inspectionTask.title">{{ inspectionTask.title }}</strong><small class="scope-tag" aria-hidden="true">个人</small><ChevronRight :size="13" aria-hidden="true"/>
+          <button v-if="inspectionTask" type="button" class="personal-duty-row" :data-urgent="needsAttention(inspectionTask)" @click="$emit('task',inspectionTask)">
+            <ListChecks :size="16" aria-hidden="true"/><span class="period-title" :title="inspectionTask.title">{{ inspectionTask.title }}</span><small class="scope-tag" aria-hidden="true">个人</small><ChevronRight :size="13" aria-hidden="true"/>
           </button>
           <div v-else-if="inspectionState&&inspectionState!=='deny'" class="personal-duty-row" role="status">
-            <ListChecks :size="16" aria-hidden="true"/><strong>日常巡检</strong>
+            <ListChecks :size="16" aria-hidden="true"/><span>日常巡检</span>
             <small>{{ inspectionState==='loading'?'读取中…':inspectionState==='ok'?'暂无待巡检':'待核对' }}</small>
             <button v-if="inspectionState==='stale'||inspectionState==='down'" type="button" @click="$emit('retryInspection')">重试</button>
           </div>
@@ -365,29 +369,30 @@ watch([()=>props.scope,period,today,canReadTeam,canReadPersonalLearning,canSeePe
 .status-filters button,.row-count{font-variant-numeric:tabular-nums;white-space:nowrap}
 .status-filters button b{margin-inline-start:3px;font-size:.82rem}
 .status-filters button[data-filter=late][data-has-items=true]{color:var(--cf-danger,#a43c31)}
-.status-filters button[data-filter=soon][data-has-items=true]{color:var(--cf-warning,#8a4d11)}
+.status-filters button:is([data-filter=soon],[data-filter=planned]){color:var(--cf-warning,#8a4d11)}
+.status-filters button:is([data-filter=running],[data-filter=seal]){color:var(--v2-blue)}
 .period-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,248px),1fr));gap:8px;align-items:start}
 .period-grid[data-view=table]{grid-template-columns:minmax(0,1fr)}
 .period-card{min-width:0;display:grid;gap:6px;padding:9px;border:1px solid color-mix(in srgb,var(--tile-accent) 26%,var(--desk-line));border-radius:10px;
   background:var(--tile-tint);box-shadow:var(--soft-raised);container:period-card / inline-size}
 .period-fold{display:flex;align-items:center;gap:5px;min-height:24px;padding:0;border:0;
-  background:transparent;color:inherit;text-align:start;cursor:pointer;font:inherit;font-weight:650}
+  background:transparent;color:var(--wb-state-ink,inherit);text-align:start;cursor:pointer;font:inherit;font-weight:400}
 .period-fold[aria-expanded=false] svg{transform:rotate(-90deg)}
 .period-tools h2{font-size:var(--cf-font-section)}
 .card-head{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;gap:6px;min-height:30px;font-size:var(--cf-font-section);color:var(--tile-accent)}
-.card-head h3{margin:0;font-size:inherit;font-weight:650}
+.card-head h3{margin:0;font-size:inherit;font-weight:400}
 .period-muted,.learning-summary small{color:var(--desk-muted);font-size:var(--cf-font-meta)}
 .scope-tag{display:inline-flex;align-items:center;padding:2px 5px;border-radius:4px;background:var(--desk-paper);
   color:var(--desk-muted);font-size:var(--cf-font-meta);line-height:1.35;white-space:nowrap}
-.row-count{min-width:1em;text-align:end;font-size:20px;font-weight:700}
+.row-count{min-width:1em;text-align:end;font-size:20px;font-weight:400}
 .learning-summary{min-width:0;display:grid;gap:4px;font-size:var(--cf-font-body)}
 .learning-summary meter{width:100%;height:9px;accent-color:var(--desk-green)}
 .learning-summary meter::-webkit-meter-optimum-value{background:var(--desk-green)}
 .learning-kpis{color:var(--desk-muted);font-size:.76rem}
-.learning-kpis b{font-variant-numeric:tabular-nums;color:var(--desk-green)}
+.learning-kpis b{font-variant-numeric:tabular-nums;color:var(--desk-green);font-weight:400}
 .learning-kpis [data-warn=true],.learning-kpis [data-warn=true] b{color:var(--cf-warning,#8a4d11)}
 .learning-summary .learning-open{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-items:center;gap:6px;width:100%;min-height:27px;
-  border:0;border-radius:6px;background:transparent;color:var(--tile-accent);padding:0;text-align:start;font:inherit;font-weight:650}
+  border:0;border-radius:6px;background:transparent;color:var(--tile-accent);padding:0;text-align:start;font:inherit;font-weight:400}
 .learning-summary .learning-open:hover{background:var(--desk-paper)}
 .seal-row{cursor:pointer}
 .seal-details{display:block;padding:2px 8px 8px;overflow-wrap:anywhere}
@@ -408,18 +413,30 @@ button.personal-duty-row{cursor:pointer}
 .period-entry:focus-visible{outline-offset:-2px}
 .period-title,.card-head h3,.learning-open span,.period-meta,.period-time{
   min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.period-title{font-weight:550}
-.period-meta,.period-time,.seal-row small{font-size:var(--cf-font-meta);color:var(--desk-muted);line-height:1.35}
-.period-meta{max-width:6.5em}
+.period-title{font-weight:400}
+.period-meta,.period-time{color:var(--desk-muted)}
+.period-meta,.period-time,.seal-state{font-size:var(--cf-font-meta);line-height:1.35}
+.period-meta{display:flex;align-items:center;gap:4px}
+.entry-scope,.entry-status{overflow:hidden;text-overflow:ellipsis}
+.entry-scope{max-width:4em}
+.entry-status{flex:none;max-width:6.5em}
 .period-time{display:none}
 .period-entry svg{grid-column:-2;color:var(--tile-accent)}
-.period-entry[data-tone=late]{border-inline-start:3px solid var(--cf-danger,#a43c31)}
-.period-entry[data-tone=soon]{border-inline-start:3px solid var(--cf-warning,#8a4d11)}
-.period-entry[data-tone=late] .period-time{color:var(--cf-danger,#a43c31);font-weight:700}
-.period-entry[data-tone=soon] .period-time{color:var(--cf-warning,#8a4d11);font-weight:700}
+.period-entry[data-tone=late] .period-time{color:var(--cf-danger,#a43c31)}
+.period-entry[data-tone=soon] .period-time{color:var(--cf-warning,#8a4d11)}
+.period-card [data-urgent=true]{position:relative;isolation:isolate;box-shadow:inset 0 0 0 1px var(--cf-danger,#a43c31)}
+.period-card [data-urgent=true] .period-title{font-weight:700;color:var(--cf-danger,#a43c31)}
+/* 只让红色底层呼吸，文字保持清晰，整行仍可点击。 */
+.period-card [data-urgent=true]::before{
+  content:'';position:absolute;inset:0;z-index:-1;border-radius:inherit;pointer-events:none;
+  background:color-mix(in srgb,var(--cf-danger,#a43c31) 22%,transparent);
+  animation:period-urgent-breath 2.4s ease-in-out infinite;
+}
+@keyframes period-urgent-breath{0%,100%{opacity:.28}50%{opacity:1}}
+@media(prefers-reduced-motion:reduce){.period-card [data-urgent=true]::before{animation:none;opacity:.55}}
 .period-expand{justify-self:end;min-height:27px;padding:2px 6px;border:0;color:var(--v2-blue)}
 .seal-row{grid-template-columns:minmax(0,1fr) auto}
-.seal-row .seal-state{color:var(--v2-blue);white-space:nowrap}
+.seal-row .seal-state{white-space:nowrap}
 .period-empty{padding:10px 12px;border:1px solid var(--desk-line);border-radius:8px;color:var(--desk-muted);font-size:.8rem}
 @container period-card (min-width:400px){
   .period-entry{grid-template-columns:minmax(0,1fr) auto auto auto}
@@ -427,7 +444,6 @@ button.personal-duty-row{cursor:pointer}
 }
 @container period-card (min-width:560px){
   .period-grid[data-view=table] .period-entry{grid-template-columns:minmax(0,1fr) minmax(0,.38fr) minmax(0,.3fr) auto}
-  .period-grid[data-view=table] .period-meta{display:block}
 }
 @media(pointer:coarse){.period-tools button,.status-filters button,.period-entry,.period-expand,.period-fold,.personal-duty-row{min-height:44px}}
 </style>

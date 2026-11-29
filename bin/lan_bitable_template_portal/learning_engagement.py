@@ -2,6 +2,7 @@
 import datetime as dt
 import json
 import re
+import time
 from collections import defaultdict
 from contextlib import closing
 from fractions import Fraction
@@ -12,6 +13,7 @@ from .learning_reminders import duty_recipients, reminder_card, shift_learners, 
 
 WEEKLY_CHAT_ID = 'oc_3bc648b9b761f24a65366a9b04b32eb2'
 WEEKLY_SUPERVISOR_SCOPES = tuple('ABCDE')
+NEAR_DEADLINE = dt.timedelta(minutes=30)
 
 
 def mark_started(service, paper, conn):
@@ -75,8 +77,18 @@ def supervisors(service):
     return result
 
 
+def one_short(progress):
+    return (progress and progress['status'] == '答题中'
+            and progress['assigned'] - progress['answered'] == 1)
+
+
+def deadline_key(day, shift, person_id):
+    return f'deadline:{day}:{shift}:{person_id}'
+
+
 def repeated_reminders(service, current):
     from .learning_completion import daily_progress
+    from .learning_onboarding import daily_eligibility, directory_for_learning
     from .learning_personal import candidates
     from .learning_schedule import windows
 
@@ -86,6 +98,7 @@ def repeated_reminders(service, current):
     if not service._shift_roster_reader:
         return contexts, {current.date().isoformat(), (current.date() - dt.timedelta(days=1)).isoformat()}
     times = shift_times(service.settings())
+    entry_directory = None
     for date in (current.date() - dt.timedelta(days=1), current.date()):
         day = date.isoformat()
         publication = service._get('publication', service._publication_key(day))
@@ -105,7 +118,8 @@ def repeated_reminders(service, current):
                 start += dt.timedelta(days=1)
             start = max(start, beginning, published)
             period = int((current - start).total_seconds() // 7200)
-            if period < 1 or current >= end:
+            near_deadline = end - NEAR_DEADLINE <= current < end
+            if not start <= current < end or (period < 1 and not near_deadline):
                 continue
             learners = shift_learners(service, day, shift, current=current)
             if learners is None:
@@ -113,6 +127,8 @@ def repeated_reminders(service, current):
                 continue
             due = start + dt.timedelta(hours=2 * period)
             expires = min(due + dt.timedelta(hours=2), end)
+            if near_deadline and entry_directory is None:
+                entry_directory = directory_for_learning(service)
             with service.transaction() as conn:
                 progress = daily_progress(service, day, current, conn)
                 reserves = [service._get('reserve', rid, conn) for rid in publication.get('reserve_ids', [])]
@@ -121,7 +137,8 @@ def repeated_reminders(service, current):
                     if (person.get('scopes') != [duty['scope']]
                             or str(person.get('name') or '').strip() != duty['name']):
                         continue
-                    if progress.get((person['id'], duty['scope'], shift), {}).get('status') == '已完成':
+                    task = progress.get((person['id'], duty['scope'], shift), {})
+                    if task.get('status') == '已完成':
                         continue
                     papers = [p for p in service._documents('paper', person_id=person['id'], start=day, end=day, conn=conn)
                               if p.get('mode') != 'practice']
@@ -139,6 +156,17 @@ def repeated_reminders(service, current):
                     assignment = f"unfinished:{day}:{shift}:{duty['scope']}:{person['id']}"
                     context = {'paper': paper, 'person_id': person['id'], 'open_id': duty['open_id']}
                     contexts[assignment] = context
+                    if near_deadline and one_short(task) and daily_eligibility(duty, day, entry_directory)[0] == 'eligible':
+                        identity = deadline_key(day, shift, person['id'])
+                        if not service._get('engagement', identity, conn):
+                            service._put('engagement', identity, {'id': identity, 'kind': 'shift_timeout',
+                                'near_deadline': True, 'assignment': assignment, 'person_id': person['id'],
+                                'open_id': duty['open_id'], 'paper_id': paper['id'] if paper else '',
+                                'scope': duty['scope'], 'date': day, 'shift': shift, 'status': 'pending',
+                                'due_at': (end - NEAR_DEADLINE).timestamp(), 'expires_at': end.timestamp()}, conn)
+                        continue
+                    if period < 1:
+                        continue
                     identity = assignment + ':' + str(int(due.timestamp()))
                     previous = service._get('engagement', identity, conn)
                     if previous and previous['status'] != 'skipped_onboarding':
@@ -376,17 +404,26 @@ def summary_card(job, url):
 
 
 def make_card(job, url, paper=None, record=None, progress=None):
-    if job['kind'] == 'shift_timeout' and progress:
+    if job['kind'] == 'shift_timeout':
+        practice_url = url + '/learning?view=practice&date=' + quote(job['date'], safe='') + '&shift=' + quote(job['shift'], safe='')
+    if job.get('near_deadline'):
+        deadline = dt.datetime.fromtimestamp(job['expires_at'], core.TZ)
+        message = (f"{job['date']} · {job['scope']}楼{job['shift']}班\n"
+                   f"本班已答{progress['answered']}/{progress['assigned']}题，只差1题。"
+                   f"请在{deadline:%m-%d %H:%M}（北京时间）前继续答题。")
+        card = reminder_card(message, url + '/learning?view=practice&tab=today', button='继续答题')
+        title = '学练临期提醒'
+    elif job['kind'] == 'shift_timeout' and progress:
         remaining = max(0, progress['assigned'] - progress['answered'])
         message = (f"{job['date']} · {job['scope']}楼{job['shift']}班\n"
                    + (f"本班已答{progress['answered']}/{progress['assigned']}题，还有{remaining}题未提交。" if progress['answered'] else
                       f"每日题单已发布，尚未开始作答，还有{remaining}题未提交。")
                    + '统计包含每日题单和当班自主练习的有效首答，请完成本班学练。')
-        card = reminder_card(message, url + '/learning?view=practice&date=' + quote(job['date'], safe='') + '&shift=' + quote(job['shift'], safe=''))
+        card = reminder_card(message, practice_url)
         title = '学练待完成提醒'
     elif job['kind'] == 'shift_timeout' and not paper:
         message = f"{job['date']} · {job['scope']}楼{job['shift']}班\n每日题单已发布，尚未开始作答，请完成本班学练。"
-        card = reminder_card(message, url + '/learning?view=practice&date=' + quote(job['date'], safe='') + '&shift=' + quote(job['shift'], safe=''))
+        card = reminder_card(message, practice_url)
         title = '学练待完成提醒'
     elif job['kind'] in {'timeout', 'shift_timeout'}:
         remaining = sum(bool(not q.get('invalid') and (not (record or {}).get('entries', {}).get(q['id'], {}).get('attempt')
@@ -428,7 +465,71 @@ def make_card(job, url, paper=None, record=None, progress=None):
     return card
 
 
+def deadline_conflict(service, job, current, conn):
+    """Choose one personal shift reminder in the final window under the outbox lock."""
+    from .learning_schedule import windows
+
+    if job['kind'] == 'timeout':
+        paper = service._get('paper', job['paper_id'], conn) or {}
+        if paper.get('mode') != 'practice':
+            return ''
+        date = current.date()
+        for day, shift in ((date.isoformat(), '白'), ((date - dt.timedelta(days=1)).isoformat(), '夜')):
+            end = windows(day, shift)[1]
+            if end - NEAR_DEADLINE <= current < end:
+                deadline = service._get('engagement', deadline_key(day, shift, job['person_id']), conn) or {}
+                if deadline.get('scope') == paper['scope']:
+                    if deadline['status'] == 'pending':
+                        return 'wait'
+                    if deadline.get('attempted_at') or deadline.get('sent_to'):
+                        return 'skipped_deadline'
+        return ''
+
+    end = windows(job['date'], job['shift'])[1].timestamp()
+    start = end - NEAR_DEADLINE.total_seconds()
+    if not start <= current.timestamp() < min(end, job['expires_at']):
+        return ''
+    if not job.get('near_deadline'):
+        deadline = service._get('engagement', deadline_key(job['date'], job['shift'], job['person_id']), conn) or {}
+        if deadline.get('status') == 'pending':
+            return 'wait'
+        return 'skipped_deadline' if deadline.get('attempted_at') or deadline.get('sent_to') else ''
+
+    peers = []
+    for peer in service._documents('engagement', person_id=job['person_id'], conn=conn):
+        if (peer['id'] != job['id'] and peer.get('kind') == 'shift_timeout'
+                and peer.get('date') == job['date'] and peer.get('shift') == job['shift']):
+            peers.append(peer)
+        elif peer.get('kind') == 'timeout':
+            paper = service._get('paper', peer['paper_id'], conn) or {}
+            if paper.get('mode') == 'practice' and paper.get('scope') == job['scope']:
+                peers.append(peer)
+    if any(peer.get('sending_until', 0) > current.timestamp() for peer in peers):
+        return 'wait'
+    peers.extend(filter(None, (
+        service._get('engagement', 'timeout:' + job['paper_id'], conn),
+        service._get('notification', f"shift:{job['date']}:{job['shift']}:{job['open_id']}", conn),
+    )))
+    for peer in peers:
+        if start <= peer.get('attempted_at', 0) < end:
+            return 'skipped_overlap'
+        if peer.get('status') == 'sent' or peer.get('sent_to'):
+            sent = peer.get('sent_at')
+            if sent:
+                try:
+                    moment = dt.datetime.fromisoformat(sent)
+                    sent_at = (moment if moment.tzinfo else moment.replace(tzinfo=core.TZ)).timestamp()
+                except (TypeError, ValueError):
+                    return 'skipped_overlap'
+            else:
+                sent_at = peer.get('due_at', 0) - 300
+            if start <= sent_at < end:
+                return 'skipped_delivered'
+    return ''
+
+
 def send_due(service, current):
+    started = time.monotonic()
     current = current.astimezone(core.TZ) if current.tzinfo else current.replace(tzinfo=core.TZ)
     from . import learning_daily_report
     try:
@@ -441,12 +542,13 @@ def send_due(service, current):
     if settings['weekly_report_enabled']:
         enqueue_weekly(service, current, duties)
     with closing(service._connect()) as conn:
-        jobs = [json.loads(row[0]) for row in conn.execute("SELECT payload FROM documents WHERE kind='engagement' AND COALESCE(json_extract(payload,'$.kind'),'')<>'daily_report' AND json_extract(payload,'$.status')='pending' AND json_extract(payload,'$.due_at')<=? ORDER BY json_extract(payload,'$.due_at'),key LIMIT 10", (current.timestamp(),))]
+        jobs = [json.loads(row[0]) for row in conn.execute("SELECT payload FROM documents WHERE kind='engagement' AND COALESCE(json_extract(payload,'$.kind'),'')<>'daily_report' AND json_extract(payload,'$.status')='pending' AND json_extract(payload,'$.due_at')<=? ORDER BY COALESCE(json_extract(payload,'$.near_deadline'),0) DESC,json_extract(payload,'$.due_at'),key LIMIT 10", (current.timestamp(),))]
     if not jobs:
         return
     people = service._all('person')
     people_by_id = {person['id']: person for person in people}
     from .learning_onboarding import daily_eligibility, directory_for_learning
+    from .learning_schedule import current_daily_duty
     entry_directory = directory_for_learning(service)
     url = service.portal_url()
     targets = recipients(people) if url else {}
@@ -460,15 +562,22 @@ def send_due(service, current):
     for job in jobs:
         if service._stop.is_set():
             break
-        if job['kind'] == 'shift_timeout':
-            if not service._restored:
+        if job['kind'] in {'shift_timeout', 'timeout'}:
+            if job['kind'] == 'shift_timeout' and not service._restored:
                 continue
             with service.transaction() as conn:
+                claimed_at = current + dt.timedelta(seconds=time.monotonic() - started)
                 job = service._get('engagement', job['id'], conn)
-                if job['status'] != 'pending' or job['due_at'] > current.timestamp() or job.get('sending_until', 0) > current.timestamp():
+                if job['status'] != 'pending' or job['due_at'] > current.timestamp() or job.get('sending_until', 0) > claimed_at.timestamp():
+                    continue
+                conflict = deadline_conflict(service, job, claimed_at, conn)
+                if conflict:
+                    if conflict != 'wait':
+                        job['status'] = conflict
+                        service._put('engagement', job['id'], job, conn)
                     continue
                 # The durable lease also serializes schedulers in separate service instances.
-                job['sending_until'] = current.timestamp() + 60
+                job['sending_until'] = claimed_at.timestamp() + 60
                 service._put('engagement', job['id'], job, conn)
         enabled = service.settings()['timeout_reminder_enabled' if job['kind'] in {'timeout', 'shift_timeout'} else 'weekly_report_enabled']
         paper = service._get('paper', job.get('paper_id', ''))
@@ -480,10 +589,10 @@ def send_due(service, current):
             paper = context.get('paper') or paper
             paper = service._get('paper', paper['id']) if paper else None
             record = service._get('record', paper['id']) or {} if paper else {}
-            if job['date'] not in progress_by_date:
-                from .learning_completion import daily_progress
+            from .learning_completion import daily_progress
+            if not job.get('near_deadline') and job['date'] not in progress_by_date:
                 progress_by_date[job['date']] = daily_progress(service, job['date'], current)
-            progress = progress_by_date[job['date']].get((job.get('person_id'), job.get('scope'), job.get('shift')))
+            progress = progress_by_date.get(job['date'], {}).get((job['person_id'], job['scope'], job['shift']))
             completed = progress and progress.get('status') == '已完成'
         if not enabled:
             job['status'] = 'cancelled'
@@ -527,6 +636,24 @@ def send_due(service, current):
                     '本地人员岗位目录暂未就绪' if duties is None else '未找到唯一的个人飞书身份')
                 service._last_error = job['error'] + '，提醒已保留等待重试。'
             else:
+                if job.get('near_deadline'):
+                    checked_at = current + dt.timedelta(seconds=time.monotonic() - started)
+                    if checked_at.timestamp() >= job['expires_at']:
+                        job['status'] = 'expired'
+                    elif daily_eligibility({'open_id': job['open_id']}, job['date'], directory_for_learning(service))[0] != 'eligible':
+                        job['status'] = 'skipped_onboarding'
+                    else:
+                        # The answer page uses this same selector before opening the first unanswered question.
+                        duty = current_daily_duty(service, person, checked_at) or {}
+                        if any(duty.get(field) != job[field] for field in ('date', 'shift', 'scope')):
+                            job['status'] = 'skipped_roster'
+                        else:
+                            checked_at = current + dt.timedelta(seconds=time.monotonic() - started)
+                            progress = daily_progress(service, job['date'], checked_at).get((job['person_id'], job['scope'], job['shift']))
+                            if not one_short(progress):
+                                job['status'] = 'skipped_progress'
+                    if job['status'] != 'pending':
+                        recipients_for_job = []
                 card = None
                 sent_to = job.setdefault('sent_to', [])
                 errors = []
@@ -543,6 +670,14 @@ def send_due(service, current):
                         else:
                             if card is None:
                                 card = make_card(job, url, paper, record, progress)
+                            if job['kind'] in {'shift_timeout', 'timeout'}:
+                                attempted_at = current + dt.timedelta(seconds=time.monotonic() - started)
+                                if attempted_at.timestamp() >= job.get('expires_at', float('inf')):
+                                    job['status'] = 'expired'
+                                    break
+                                job['attempted_at'] = attempted_at.timestamp()
+                                with service.transaction() as conn:
+                                    service._put('engagement', job['id'], job, conn)
                             result = service._send(target, card, identity)
                         ok = result[0] if isinstance(result, tuple) else bool(result)
                         if not ok:
@@ -558,12 +693,13 @@ def send_due(service, current):
                         # Persist each receipt before sending to another supervisor.
                         with service.transaction() as conn:
                             service._put('engagement', job['id'], job, conn)
-                complete = all(target in sent_to for target in recipients_for_job)
-                job['error'] = '' if complete else '；'.join(dict.fromkeys(errors))[:800] or '飞书发送失败，等待重试。'
-                if not complete:
-                    service._last_error = job['error']
-                if complete:
-                    job.update(status='sent', sent_at=current.isoformat(timespec='seconds'))
+                if job['status'] == 'pending':
+                    complete = all(target in sent_to for target in recipients_for_job)
+                    job['error'] = '' if complete else '；'.join(dict.fromkeys(errors))[:800] or '飞书发送失败，等待重试。'
+                    if not complete:
+                        service._last_error = job['error']
+                    if complete:
+                        job.update(status='sent', sent_at=current.isoformat(timespec='seconds'))
         with service.transaction() as conn:
             job.pop('sending_until', None)
             service._put('engagement', job['id'], job, conn)

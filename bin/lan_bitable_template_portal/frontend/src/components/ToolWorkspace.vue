@@ -80,19 +80,22 @@
     <section v-else-if="!session" class="workspace-panel records-panel" aria-labelledby="tool-records-title">
       <header class="panel-heading">
         <div class="workspace-actions">
-          <NButton size="small" :disabled="!!busy && busy !== 'records'" @click="closeRecords">返回选择</NButton>
+          <NButton size="small" :disabled="!!busy" @click="closeRecords">返回选择</NButton>
           <h3 id="tool-records-title" tabindex="-1">办理记录</h3>
         </div>
         <div class="workspace-actions">
+          <NInput v-model:value="recordQuery" size="small" clearable :maxlength="200" placeholder="工具、型号、楼栋或办理人" :input-props="{ 'aria-label': '搜索办理记录' }" />
+          <NSelect v-model:value="recordKind" :options="recordKindOptions" aria-label="筛选办理类型" size="small" style="min-width:115px" />
           <NSelect v-model:value="recordProfession" :options="recordProfessionOptions" aria-label="筛选记录专业" size="small" style="min-width:115px" />
+          <NSelect v-model:value="recordState" :options="recordStateOptions" aria-label="筛选办理状态" size="small" style="min-width:145px" />
           <NButton v-if="recordAsset" size="small" :disabled="!!busy" @click="showRecords()">查看全部</NButton>
-          <NButton size="small" :disabled="!!busy" :loading="busy === 'records'" @click="reloadRecords">刷新记录</NButton>
+          <NButton size="small" :disabled="!!busy" :loading="recordsLoading" @click="reloadRecords">刷新记录</NButton>
         </div>
       </header>
       <slot name="followups" />
       <h4 v-if="recordsOnly" class="record-section-title">维护与送检</h4>
       <p v-if="recordAsset" class="workspace-muted">{{ recordAsset.name }} · {{ scopeLabel(recordAsset.scope) }}</p>
-      <NSpin :show="busy === 'records'">
+      <NSpin :show="recordsLoading">
         <div v-if="visibleRecordSessions.length" class="record-list">
           <article v-for="batch in visibleRecordSessions" :key="batch.id" class="record-batch">
             <div class="record-heading">
@@ -117,9 +120,9 @@
             </ul>
           </article>
         </div>
-        <NEmpty v-else-if="busy !== 'records'" :description="recordsOnly ? '暂无维护或送检记录' : '暂无办理记录'" />
+        <NEmpty v-else-if="!recordsLoading" :description="hasRecordFilters ? '没有匹配的办理记录' : '暂无办理记录'" />
       </NSpin>
-      <NButton v-if="recordCursor" size="small" :disabled="!!busy" @click="loadRecords(true)">加载更早的记录</NButton>
+      <NButton v-if="recordCursor" size="small" :disabled="!!busy || recordsLoading" @click="loadRecords(true)">加载更早的记录</NButton>
     </section>
     <section v-else class="workspace-panel editor-panel" aria-labelledby="tool-editor-title">
         <header class="panel-heading">
@@ -394,6 +397,7 @@ type Item = Review & { id: string; asset_id: string; asset: Asset; template?: La
   can_release?: boolean; can_withdraw?: boolean; can_reassign?: boolean; result_notice?: string;
   review_note?: string; review_status?: string; binding_error?: string; binding_pending?: boolean; order_status?: string; completion?: string; reviewer_id?: string; reviewer_name?: string };
 type HistoryItem = { id: string; order_id?: string; asset_name: string; scope: string; profession?: string; order_status?: string; archive_status?: string;
+  record_status?: string; owner_name?: string;
   binding_pending?: boolean; binding_error?: string; result_label?: string; tool_status_label?: string;
   location?: string; model?: string; deletion_pending?: boolean; deletion_error?: string; result_notice?: string;
   order_revision?: number; can_release?: boolean; can_delete?: boolean };
@@ -467,20 +471,39 @@ let openOperation: { key: string; id: string } | undefined;
 let strokeId: number | undefined;
 const recordsOpen = ref(!!props.recordsOnly);
 const recordAsset = ref<Asset>();
+const recordQuery = ref('');
+const recordKind = ref('');
+const recordState = ref('');
 const recordProfession = ref(defaultProfessionView(professionUser?.value));
+const recordsLoading = ref(false);
+let recordsDebounce: ReturnType<typeof setTimeout>;
 const recordSessions = shallowRef<Summary[]>([]);
-const scopedRecordSessions = computed(() => {
+const recordProfessions = shallowRef<string[]>([]);
+const recordBuilding = computed(() => props.recordsOnly && props.scope && !['ALL', 'CAMPUS'].includes(props.scope) ? props.scope : '');
+const hasRecordFilters = computed(() => !!(recordQuery.value.trim() || recordKind.value || recordState.value || recordProfession.value));
+const recordRequest = computed(() => new URLSearchParams(Object.entries({
+  q: recordQuery.value.trim(), kind: recordKind.value, status: recordState.value, profession: recordProfession.value,
+  asset_id: recordAsset.value?.id || '', scope: recordBuilding.value,
+}).filter(([, value]) => value)).toString());
+const visibleRecordSessions = computed(() => {
   const followups = new Set(props.followupOrderIds || []);
-  const building = props.scope && !['ALL', 'CAMPUS'].includes(props.scope) ? props.scope : '';
+  const building = recordBuilding.value;
   if (!props.recordsOnly) return recordSessions.value;
   return recordSessions.value.map(batch => ({ ...batch, history_items: (batch.history_items || []).filter(tool =>
     !followups.has(tool.order_id || '') && (!building || tool.scope === building)),
   })).filter(batch => batch.history_items.length);
 });
-const recordProfessionOptions = computed(() => professionChoices(professionUser?.value,toolProfessionOptions(scopedRecordSessions.value.flatMap(batch => batch.history_items || [])).slice(1).map(o=>o.value)));
-const visibleRecordSessions = computed(() => !recordProfession.value ? scopedRecordSessions.value :
-  scopedRecordSessions.value.map(batch => ({ ...batch, history_items: (batch.history_items || []).filter(tool =>
-    professionMatches(recordProfession.value,tool.profession,professionUser?.value)) })).filter(batch => batch.history_items.length));
+const recordProfessionOptions = computed(() => professionChoices(professionUser?.value, [
+  '电气', '暖通', '弱电', '消防', '未填写', ...toolProfessionOptions(board.value?.assets || []).slice(1).map(o => o.value),
+  ...recordProfessions.value,
+]));
+const recordKindOptions = [{ value: '', label: '全部类型' }, { value: 'self', label: '维护自检' }, { value: 'external', label: '送检' }];
+const recordStatusLabels: Record<string, string> = {
+  opening: '模板关联待核对', draft: '草稿', pending: '待填写', review_pending: '待审核', archive_pending: '待归档',
+  verifying: '正在核对归档结果', retrying: '归档失败，待重试', archived: '已归档', cancelled: '已取消',
+};
+const recordStateOptions = [{value: '', label: '全部状态'},
+  ...Object.entries(recordStatusLabels).map(([value, label]) => ({value, label}))];
 const recordCursor = shallowRef<HistoryPage['history_cursor']>();
 const scrapPhotoLimit = 3;
 const scrapPhotoMaxBytes = 1024 * 1024;
@@ -578,6 +601,7 @@ function archiveStatus(status?: string) {
     review_pending: '待审核', cancelled: '已取消', pending: '待处理' } as Record<string, string>)[status || ''] || '待处理';
 }
 function recordStatus(tool: HistoryItem) {
+  if (tool.record_status && recordStatusLabels[tool.record_status]) return recordStatusLabels[tool.record_status];
   if (tool.order_status === 'pending') return tool.binding_pending || tool.binding_error ? '模板关联待核对' : '待填写';
   if (tool.order_status === 'submitted' && tool.archive_status === 'pending') return '待归档';
   return archiveStatus(tool.archive_status || tool.order_status);
@@ -902,14 +926,16 @@ async function fetchRecords(more = false, preservePages = false) {
   recordsRead?.abort();
   const controller = new AbortController();
   recordsRead = controller;
-  const query = new URLSearchParams(cursor || {});
-  if (recordAsset.value) query.set('asset_id', recordAsset.value.id);
+  const filter = recordRequest.value;
+  const query = new URLSearchParams(filter);
+  if (cursor) for (const [key, value] of Object.entries(cursor)) query.set(key, value);
+  if (!preservePages) recordsLoading.value = true;
   try {
     let page = await read(api + '/history?' + query, controller.signal) as HistoryPage;
     const entries = new Map((more ? recordSessions.value : []).map(batch => [batch.id, batch]));
     let pages = 1;
     while (true) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || filter !== recordRequest.value) return;
       for (const batch of page.sessions) entries.set(batch.id, batch);
       if (!preservePages || !page.history_cursor || pages >= loadedRecordPages) break;
       for (const [key, value] of Object.entries(page.history_cursor)) query.set(key, value);
@@ -919,13 +945,34 @@ async function fetchRecords(more = false, preservePages = false) {
     loadedRecordPages = more ? loadedRecordPages + 1 : pages;
     recordSessions.value = [...entries.values()];
     recordCursor.value = page.history_cursor;
+    recordProfessions.value = [...new Set([...recordProfessions.value,
+      ...toolProfessionOptions(recordSessions.value.flatMap(batch => batch.history_items || [])).slice(1).map(o => o.value)])];
   } catch (cause) {
     if (!controller.signal.aborted) throw cause;
+  } finally {
+    if (recordsRead === controller) {
+      recordsRead = undefined;
+      recordsLoading.value = false;
+    }
   }
 }
-function loadRecords(more = false) {
-  return perform('records', () => fetchRecords(more));
+async function loadRecords(more = false) {
+  if (lifetime.signal.aborted || (more && recordsLoading.value)) return;
+  clearTimeout(recordsDebounce);
+  error.value = '';
+  try { await fetchRecords(more); }
+  catch (cause) { if (!lifetime.signal.aborted) error.value = message(cause); }
 }
+watch([recordsOpen, recordRequest], ([open]) => {
+  recordsRead?.abort();
+  recordsRead = undefined;
+  clearTimeout(recordsDebounce);
+  recordSessions.value = [];
+  recordCursor.value = null;
+  loadedRecordPages = 1;
+  recordsLoading.value = open && !session.value;
+  if (recordsLoading.value) recordsDebounce = setTimeout(() => void loadRecords(), 220);
+});
 function reloadRecords() {
   emit('records-refresh');
   return loadRecords();
@@ -933,14 +980,13 @@ function reloadRecords() {
 function showRecords(asset?: Asset) {
   recordAsset.value = asset;
   recordProfession.value = '';
-  recordSessions.value = [];
-  recordCursor.value = null;
+  recordQuery.value = recordKind.value = recordState.value = '';
   recordsOpen.value = true;
-  void loadRecords();
   void nextTick(() => document.getElementById('tool-records-title')?.focus());
 }
 function closeRecords() {
   recordsRead?.abort();
+  clearTimeout(recordsDebounce);
   if (props.recordsOnly) {
     emit('choose');
     return;
@@ -1286,7 +1332,7 @@ onMounted(() => {
   recordsTimer = setInterval(() => {
     const resetAt = board.value?.monthly_reset_at;
     if (resetAt && !loading.value && !busy.value && !document.hidden && Date.now() >= Date.parse(resetAt)) void readBoard();
-    if (!recordsOpen.value || session.value || busy.value || document.hidden) return;
+    if (!recordsOpen.value || session.value || busy.value || recordsLoading.value || recordsRead || document.hidden) return;
     if (props.recordsOnly) emit('records-refresh');
     void fetchRecords(false, true).catch(() => { /* Keep the last successful list until the next refresh. */ });
   }, 20_000);
@@ -1297,6 +1343,7 @@ onBeforeUnmount(() => {
   recordsRead?.abort();
   reviewerRequest?.abort();
   clearTimeout(pollTimer);
+  clearTimeout(recordsDebounce);
   clearInterval(recordsTimer);
 });
 

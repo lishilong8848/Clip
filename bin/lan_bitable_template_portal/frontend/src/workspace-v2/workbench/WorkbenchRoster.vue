@@ -15,21 +15,24 @@ const showAll=ref(false), heading=useId();
 const order=['H','A','B','C','D','E','110'];
 const isLongDayIntern=(person:RosterPerson)=>person.position==='运维实习生'&&(person.duty_kind==='长白'||person.group==='长白');
 function rosterPosition(person:RosterPerson){
-  const position=person.position?.trim()||'';
-  return /值班|站长|主管|实习|工程师|经理/.test(position)?position:person.system_position?.trim()||position;
+  return person.system_position?.trim()||person.position?.trim()||'';
 }
-const isLeader=(person:RosterPerson)=>rosterPosition(person).includes('值班长');
-function dayOrder(person:RosterPerson){
-  const position=rosterPosition(person);
-  if(isLeader(person))return 0;
-  if(/站长|主管/.test(position))return 1;
-  if(position.includes('值班员'))return 2;
-  return isLongDayIntern(person)||position.includes('实习')?3:4;
+const isLeader=(person:RosterPerson,index:number)=>index===0&&person.duty_kind!=='长白';
+function scheduleOrder(person:RosterPerson){
+  if(person.duty_kind==='长白')return 4;
+  // Panorama's duty overview orders by 岗位 before assigning the first person responsibility for the shift.
+  const position=person.position?.replace(/\s+/g,'')||'';
+  if(/值班长|站长|主管/.test(position))return 0;
+  if(position.includes('值班员'))return 1;
+  return position.includes('实习')?2:3;
 }
 function staffAt(shift:ShiftRoster|undefined,scope:string){
   const members=shift?.staff?.filter(row=>row.scope===scope).flatMap(row=>row.people)||[];
-  return [...new Map(members.map(person=>[person.open_id||person.name,person])).values()]
-    .sort((a,b)=>dayOrder(a)-dayOrder(b));
+  const people=new Map<string,RosterPerson>();
+  for(const person of members.sort((a,b)=>scheduleOrder(a)-scheduleOrder(b))){
+    if(!people.has(person.name))people.set(person.name,person);
+  }
+  return [...people.values()];
 }
 const rows=computed(()=>order.flatMap(scope=>{
   const current=staffAt(props.handover?.current,scope);
@@ -38,8 +41,10 @@ const rows=computed(()=>order.flatMap(scope=>{
 }));
 const label=(scope:string)=>scope==='110'?'110站':scope+'楼';
 const columns=[{id:'current',label:'当班人员'},{id:'incoming',label:'接班人员'}] as const;
-function personRole(person:RosterPerson){
-  return isLongDayIntern(person)?'长白实习生':rosterPosition(person).replace(/^运维(?=值班[长员]$)/,'');
+function shiftRole(person:RosterPerson,index:number){
+  if(isLeader(person,index))return '值班长（负责人）';
+  if(isLongDayIntern(person))return '长白实习生';
+  return person.duty_kind==='长白'?'长白':'值班人员';
 }
 function chatLink(person:RosterPerson) {
   return !props.impersonating&&/^ou_[A-Za-z0-9]+$/.test(person.open_id||'')
@@ -73,19 +78,20 @@ function chatLink(person:RosterPerson) {
               {{ handover[column.id]?.shift }}
             </span>
           <div class="roster-names">
-            <NPopover v-for="(person,index) in (expanded?row[column.id]:row[column.id].slice(0,3))" :key="(person.open_id||person.name)+'-'+index"
+            <NPopover v-for="(person,index) in row[column.id]" :key="(person.open_id||person.name)+'-'+index"
               trigger="click" placement="top" :show-arrow="false" raw>
               <template #trigger>
-                <button type="button" class="person-key" :class="{'is-intern':isLongDayIntern(person),'is-leader':isLeader(person)}"
-                  :title="personRole(person)||undefined"
-                  :aria-label="['查看'+person.name+'的基本信息',personRole(person)].filter(Boolean).join(' · ')" aria-haspopup="dialog">
-                  <ShieldCheck v-if="isLeader(person)" class="leader-mark" :size="12" aria-hidden="true" />
+                <button type="button" class="person-key" :class="{'is-intern':isLongDayIntern(person),'is-leader':isLeader(person,index)}"
+                  :title="shiftRole(person,index)"
+                  :aria-label="'查看'+person.name+'的基本信息 · '+shiftRole(person,index)" aria-haspopup="dialog">
+                  <ShieldCheck v-if="isLeader(person,index)" class="leader-mark" :size="12" aria-hidden="true" />
                   <span>{{ person.name }}</span>
                 </button>
               </template>
               <section class="roster-person" role="dialog" :aria-label="person.name+'的基本信息'">
                 <strong>{{ person.name }}</strong>
-                <dl><template v-if="personRole(person)"><dt>排班角色</dt><dd>{{ personRole(person) }}</dd></template>
+                <dl><dt>排班角色</dt><dd>{{ shiftRole(person,index) }}</dd>
+                  <template v-if="rosterPosition(person)"><dt>岗位</dt><dd>{{ rosterPosition(person) }}</dd></template>
                   <template v-if="person.group"><dt>班组</dt><dd>{{ person.group }}</dd></template>
                 </dl>
                 <a v-if="chatLink(person)" :href="chatLink(person)" target="_blank" rel="noopener noreferrer">

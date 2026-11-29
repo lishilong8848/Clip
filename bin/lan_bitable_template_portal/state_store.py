@@ -8544,6 +8544,48 @@ class LanPortalStateStore:
                         else:conn.execute('INSERT OR REPLACE INTO json_documents(namespace,key,payload_json,updated_at) VALUES (?,?,?,?)',
                             (namespace,key,self._json(document),time.time()))
 
+    def put_workbench_notice_submission(self, job, retired, draft_key, draft, expected_version, draft_limit):
+        """Commit the checked draft and accepted task together before queue admission."""
+        from .portal_service import PortalConflictError
+
+        namespace = "workbench_notice_draft"
+        owner_pattern = draft_key.rsplit(":", 1)[0] + ":*"
+        with self._lock, closing(self._connect()) as conn:
+            self._ensure_schema_locked(conn)
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                current = self._get_legacy_json_document_locked(conn, namespace, draft_key) or {}
+                version = int(current.get("version") or 0)
+                now = time.time()
+                active = float(current.get("expires_at") or 0) > now
+                if (version if active else 0) != expected_version:
+                    raise PortalConflictError("草稿已被其他窗口修改，请保留本次填写并重新核对，未覆盖对方内容。")
+                draft["version"] = version + 1
+                draft["client_revision"] = int(current.get("client_revision") or 0) + 1
+                draft["submission_job_id"] = job["job_id"]
+                job["workbench_draft_saved"] = True
+                job["request"]["draft_version"] = draft["version"]
+                conn.execute(
+                    "INSERT OR REPLACE INTO json_documents(namespace,key,payload_json,updated_at) VALUES (?,?,?,?)",
+                    (namespace, draft_key, self._json(draft), draft["updated_at"]),
+                )
+                conn.execute(
+                    """DELETE FROM json_documents
+                       WHERE namespace=? AND key GLOB ? AND COALESCE(json_extract(payload_json,'$.expires_at'),0)<=?""",
+                    (namespace, owner_pattern, now),
+                )
+                conn.execute(
+                    """DELETE FROM json_documents WHERE namespace=? AND key IN (
+                         SELECT key FROM json_documents
+                         WHERE namespace=? AND key GLOB ? AND key<>?
+                         ORDER BY updated_at DESC, key DESC LIMIT -1 OFFSET ?
+                       )""",
+                    (namespace, namespace, owner_pattern, draft_key, draft_limit - 1),
+                )
+                for identity, previous in retired.items():
+                    self._put_table_document_locked(conn, "notice_actions", identity, previous)
+                self._put_table_document_locked(conn, "notice_actions", job["job_id"], job)
+
     def put_action_job_with_queue(self, job: dict[str, Any]) -> None:
         """Save the job and its matching queue state in the same transaction."""
         with self._lock:
@@ -8561,6 +8603,16 @@ class LanPortalStateStore:
                         (job["job_id"], {"event_waiting": "event_waiting", "success": "done", "failed": "failed"}.get(job.get("phase"), "queued"),
                          float(job.get("accepted_at") or time.time()), time.time(), time.time()),
                     )
+
+    def queue_accepted_notice_if_missing(self, job_id):
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn:
+            self._ensure_schema_locked(conn)
+            with conn:
+                conn.execute(
+                    """INSERT OR IGNORE INTO runtime_task_queue
+                       (queue_name,job_id,status,available_at,lease_until,attempts,last_error,payload_json,created_at,updated_at)
+                       VALUES ('qt_action',?,'queued',?,0,0,'','{}',?,?)""", (job_id, now, now, now))
 
     def find_qt_event_wait_job(self, operation_id: str) -> dict[str, Any] | None:
         if not operation_id:

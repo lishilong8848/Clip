@@ -6989,6 +6989,21 @@ class FastAPIPortalController:
             except Exception as exc:
                 return self._portal_error_response(exc, default_status=400)
 
+        @app.post("/api/workbench/notice-convergence-preview", include_in_schema=False)
+        async def notice_convergence_preview(request: Request):
+            session = self._current_session(request)
+            if session is None:
+                return self._auth_required_response()
+            try:
+                payload = (await self._read_model_request(
+                    request, WorkbenchActionRequest, reject_large_inline_images=True,
+                )).to_payload()
+                from lan_bitable_template_portal.notice_actions import preview_notice_convergence
+                result = await preview_notice_convergence(self, PortalRuntime, session, payload)
+                return self._json_ok(request, session, result)
+            except Exception as exc:
+                return self._portal_error_response(exc, default_status=403)
+
         @app.post("/api/maintenance-actions")
         @app.post("/api/workbench-actions")
         async def workbench_actions(request: Request):

@@ -40,10 +40,10 @@
         <div class="toolbar">
           <div class="actions">
             <button v-if="completionReturn && reading" :disabled="busy" @click="returnToCompletion"><ChevronLeft :size="16" />返回每日完成</button>
-            <button v-if="reading && tab !== 'today'" :disabled="busy" @click="saveDraft(); reading = false; loadView()"><ChevronLeft :size="16" />返回{{ tab === 'review' ? '复习列表' : '学习历史' }}</button>
+            <button v-if="reading && tab !== 'today'" :disabled="busy" @click="returnToLearningList"><ChevronLeft :size="16" />返回{{ tab === 'review' ? '复习列表' : '学习历史' }}</button>
             <span v-if="tab === 'today'" class="muted">{{ studyMode === 'practice' ? '自主练习' : '每日题单' }} · {{ date }}</span>
             <span v-else>{{ paper?.date }} · {{ paper?.scope }}楼</span>
-            <span v-if="paper" class="muted">本题单已答 {{ answered }} / {{ validCount }} 题</span>
+            <span v-if="paper" class="muted">本题单已提交 {{ answered }} / {{ validCount }} 题<template v-if="correctCount || wrongCount"> · 正确 {{ correctCount }}、错误 {{ wrongCount }}</template><template v-if="pendingReviewCount"> · 待重新核对 {{ pendingReviewCount }}</template></span>
             <span v-if="paper?.status" class="badge">{{ paper.status === 'completed' ? '已完成' : paper.status === 'published' ? '已发布' : paper.status === 'pending' ? '待完成' : paper.status }}</span>
           </div>
           <div v-if="tab === 'today' && viewMode === 'practice' && boot.can_answer" class="actions">
@@ -61,7 +61,7 @@
             <h2>题目 <span>{{ paper.questions.length }}</span></h2>
             <div class="question-numbers"><button v-for="(q, n) in paper.questions" :key="q.id || q.question_id" :class="{ selected: index === n, done: q.attempt, wrong: q.attempt?.correct === false, invalid: q.invalid }" :aria-label="`第 ${Number(n) + 1} 题，${resultText(q)}`" :aria-current="index === n ? 'step' : undefined" :title="resultText(q)" :disabled="busy" @click="selectQuestion(Number(n))">{{ Number(n) + 1 }}<Star v-if="q.favorite" :size="9" class="number-star" /></button></div>
             <progress :value="answered" :max="validCount || 1" aria-label="题单完成进度"></progress>
-            <div class="rail-progress"><strong>{{ answered }} / {{ validCount }}</strong><span>已完成</span></div>
+            <div class="rail-progress"><strong>{{ answered }} / {{ validCount }}</strong><span>已提交<template v-if="correctCount || wrongCount"> · 正确 {{ correctCount }}</template></span></div>
             <div class="rail-legend"><span><CheckCircle2 :size="13" />已答</span><span><AlertCircle :size="13" />错题</span></div>
           </aside>
           <article :key="questionId(current)" class="question-body">
@@ -87,7 +87,7 @@
               <p v-if="!current.answer.answer_text && !current.answer.correct_option_ids?.length && !current.answer.attachments?.length && !current.answer.hint && !current.answer.analysis" class="muted">暂无参考内容，可提交题目质疑。</p>
             </section>
             <details class="notes"><summary>学习笔记<span v-if="noteDirty" class="danger"> · 未保存</span><span v-else-if="noteSaved" class="muted"> · 已记录</span></summary><div class="note-editor"><label class="sr-only" for="learning-note">学习笔记</label><textarea id="learning-note" v-model="note" rows="3" maxlength="5000" :disabled="!canAnswer || busy" /><div class="actions"><button v-if="canAnswer" :disabled="busy || !noteDirty" @click="saveNotes()"><Save :size="16" />保存笔记</button></div></div></details>
-            <Teleport to="body"><footer class="question-footer learning-fixed-bar" aria-label="答题操作"><button :disabled="busy || loading || index === 0" @click="selectQuestion(index - 1)"><ChevronLeft :size="16" />上一题</button><button v-if="canAnswer" class="primary" :disabled="busy || loading || locked" @click="submitAnswer"><Loader2 v-if="busy" :size="16" class="spin" /><Check v-else :size="16" />{{ current.invalid ? '题目已失效' : locked ? '已确认作答' : practice ? '提交本次复习' : '确认作答' }}</button><span v-else>{{ index + 1 }} / {{ paper.questions.length }}</span><button :disabled="busy || loading || index === paper.questions.length - 1" @click="selectQuestion(index + 1)">下一题<ChevronRight :size="16" /></button></footer></Teleport>
+            <Teleport to="body"><footer class="question-footer learning-fixed-bar" aria-label="答题操作"><button :disabled="busy || loading || index === 0" @click="selectQuestion(index - 1)"><ChevronLeft :size="16" />上一题</button><button v-if="canAnswer" class="primary" :disabled="submitDisabled" :title="submitTitle" @click="submitAnswer"><Loader2 v-if="busy" :size="16" class="spin" /><Check v-else-if="currentSubmitted" :size="16" /><ArrowRight v-else :size="16" />{{ submitLabel }}</button><span v-else>{{ index + 1 }} / {{ paper.questions.length }}</span><button :disabled="busy || loading || index === paper.questions.length - 1" @click="selectQuestion(index + 1)">下一题<ChevronRight :size="16" /></button></footer></Teleport>
           </article>
         </div>
       </template>
@@ -456,7 +456,7 @@ summary { cursor: pointer; color: #2357a0; padding: 8px 0; }.issue-snapshot { ba
 import { useUsagePage } from '../usageNavigation';
 
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
-import { AlertCircle, BookOpen, Check, CheckCircle2, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Copy, Download, Eye, FileText, History, Lightbulb, Loader2, MessageSquare, Pencil, Plus, RefreshCw, RotateCcw, Save, Search, Send, Settings, Shuffle, Star, Trash2, Upload, Users, X, ChartNoAxesCombined } from "lucide-vue-next";
+import { AlertCircle, ArrowRight, BookOpen, Check, CheckCircle2, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Copy, Download, Eye, FileText, History, Lightbulb, Loader2, MessageSquare, Pencil, Plus, RefreshCw, RotateCcw, Save, Search, Send, Settings, Shuffle, Star, Trash2, Upload, Users, X, ChartNoAxesCombined } from "lucide-vue-next";
 import { ApiError, downloadFile, requestJson } from "../api/client";
 import { usePageReadRefresh } from '../api/usePageReadRefresh';
 import { requestLearning, type LearningApiOptions } from "../api/learning";
@@ -547,7 +547,28 @@ const current = computed<Dict | null>(() => paper.value?.questions?.[index.value
 const displayedAttempt = computed<Dict | null>(() => current.value?.practice?.at(-1) || current.value?.attempt || null);
 const answered = computed(() => (paper.value?.questions || []).filter((q: Dict) => q.attempt && !q.invalid && !q.needs_review).length);
 const validCount = computed(() => (paper.value?.questions || []).filter((q: Dict) => !q.invalid).length);
-const locked = computed(() => !canAnswer.value || !!current.value?.invalid || (!!current.value?.attempt && !practice.value));
+const correctCount = computed(() => (paper.value?.questions || []).filter((q: Dict) => q.attempt && !q.invalid && !q.needs_review && q.attempt.correct === true).length);
+const wrongCount = computed(() => (paper.value?.questions || []).filter((q: Dict) => q.attempt && !q.invalid && !q.needs_review && q.attempt.correct === false).length);
+const pendingReviewCount = computed(() => (paper.value?.questions || []).filter((q: Dict) => !q.invalid && q.needs_review).length);
+const currentSubmitted = computed(() => !!current.value?.attempt && !practice.value);
+const paperComplete = computed(() => validCount.value > 0 && answered.value === validCount.value);
+const lastPendingSubmit = computed(() => !currentSubmitted.value && answered.value === validCount.value - 1);
+const submitLabel = computed(() => {
+  if (!canAnswer.value) return "";
+  if (current.value?.invalid) return "题目已失效";
+  if (currentSubmitted.value) return current.value?.needs_review ? "待重新核对" : paperComplete.value ? "已提交完成" : "已确认作答";
+  if (practice.value) return "提交本次复习";
+  return lastPendingSubmit.value ? "提交并完成" : "提交并继续";
+});
+const submitTitle = computed(() => {
+  if (busy.value || loading.value) return "";
+  if (current.value?.invalid) return "此题已失效，不计入评价";
+  if (currentSubmitted.value) return current.value?.needs_review ? "请从本题的复习入口重新核对作答" : "本题首次作答已确认";
+  if (practice.value) return "提交本次复习";
+  return lastPendingSubmit.value ? "提交后完成本题单" : "提交后跳到下一道尚未提交的题目";
+});
+const submitDisabled = computed(() => busy.value || loading.value || !canAnswer.value || !!current.value?.invalid || (currentSubmitted.value && !practice.value));
+const locked = computed(() => !canAnswer.value || !!current.value?.invalid || (currentSubmitted.value && !practice.value));
 const draft = reactive({ option_ids: [] as string[], answer_text: "", self_rating: "", operation_id: "" });
 const note = ref(""), noteSaved = ref(""), noteDirty = computed(() => note.value !== noteSaved.value);
 const draftRestored = ref(false);
@@ -684,9 +705,85 @@ function ask(title: string, message: string, tone: "primary" | "danger" | "warni
   return new Promise(resolve => { resolveConfirm = resolve; });
 }
 function confirmed(value: boolean): void { confirm.open = false; resolveConfirm?.(value); resolveConfirm = undefined; }
-function draftKey(q = current.value, p = paper.value): string {
+const draftKeyOf = (q: Dict | null | undefined, p: Dict | null | undefined): string => {
   const user = props.userId || boot.value.user_id;
   return user && q && p ? `learning:draft:${encodeURIComponent(user)}:${encodeURIComponent(p.person_id || "legacy")}:${encodeURIComponent(p.id)}:${encodeURIComponent(questionId(q))}` : "";
+};
+function draftKey(q = current.value, p = paper.value): string { return draftKeyOf(q, p); }
+// A draft exists only while it still differs from the server-confirmed answer for this paper version.
+function hasUnsavedDraft(q: Dict | null = current.value, p: Dict | null = paper.value): boolean {
+  if (!q || !p || q.invalid) return false;
+  const saved = localDraft("read", draftKeyOf(q, p));
+  if (!saved || String(saved.version) !== String(q.version)) return false;
+  if (q.attempt) {
+    if (saved.practice !== true || saved.attempt_submitted_at !== q.attempt.submitted_at) return false;
+    const base = q.practice?.at(-1) || q.attempt;
+    const sameOptions = JSON.stringify([...(saved.option_ids || [])].sort()) === JSON.stringify([...(base?.option_ids || [])].sort());
+    return !sameOptions || String(saved.answer_text || "") !== String(base?.answer_text || "") || String(saved.self_rating || "") !== String(base?.self_rating || "");
+  }
+  return !!(saved.option_ids?.length || String(saved.answer_text || "").trim());
+}
+function unsavedDraftText(): string {
+  if (!canAnswer.value) return "";
+  const pending = (paper.value?.questions || []).flatMap((q: Dict, n: number) => hasUnsavedDraft(q, paper.value) ? [n + 1] : []);
+  if (pending.length === 1) return `第 ${pending[0]} 题已填写、未提交`;
+  if (pending.length > 1) return `还有 ${pending.length} 题已填写、未提交`;
+  return storageWarning.value && !locked.value && (draft.option_ids.length || draft.answer_text.trim()) ? "本题答案未提交，浏览器无法保存草稿" : "";
+}
+function nextUnsubmittedIndex(): number {
+  const questions: Dict[] = paper.value?.questions || [];
+  const open = (q: Dict): boolean => !!q && !q.invalid && (!q.attempt || q.needs_review);
+  for (let step = 1; step < questions.length; step++) {
+    const position = (index.value + step) % questions.length;
+    if (open(questions[position])) return position;
+  }
+  return -1;
+}
+async function submitAnswer(): Promise<void> {
+  if (!current.value || !paper.value || locked.value || busy.value || loading.value) return;
+  // A later review never resubmits a first attempt, and nothing is ever queued automatically.
+  const reviewing = practice.value || !!current.value.attempt;
+  if (current.value.type === "interview" ? !draft.answer_text.trim() || !draft.self_rating : !draft.option_ids.length) { error.value = current.value.type === "interview" ? "请填写面试回答并选择自评。" : "请选择答案。"; return; }
+  const qid = questionId(current.value), key = draftKey();
+  const paperId = paper.value.id, personId = learner.value!.id, version = paper.value.version;
+  const payload = { person_id: personId, question_id: qid, ...copy(draft), version, practice: reviewing };
+  const pendingNote = noteDirty.value ? note.value : null;
+  let confirmed = false, advance = false;
+  await perform(async () => {
+    try {
+      const updated = await requestLearning(learningOptions, `/papers/${encodeURIComponent(paperId)}/answer`, "POST", payload);
+      if (paper.value?.id !== paperId || learner.value?.id !== personId || disposed) return;
+      if (updated.id !== paperId || updated.person_id !== personId) throw new Error("本题回执与当前题单不匹配，草稿已保留，请重试。");
+      const submitted = (updated.questions || []).find((q: Dict) => questionId(q) === qid);
+      if (!reviewing && !submitted?.attempt) throw new Error("本题提交尚未确认，草稿已保留，请重试。");
+      paper.value = updated; localDraft("remove", key); confirmed = true;
+      if (!reviewing) advance = true;
+      const progress = `已提交 ${answered.value} / ${validCount.value} 题，正确 ${correctCount.value} 题。`;
+      notice.value = `${paperComplete.value ? "本题单已提交完成。" : "作答已确认。"}${progress}${updated.sync_pending ? "等待云端同步。" : ""}`;
+    } catch (e) {
+      if (paper.value?.id !== paperId || disposed) throw e;
+      if (e instanceof ApiError && e.status === 409) {
+        const updated = await requestLearning(learningOptions, `/papers/${encodeURIComponent(paperId)}`);
+        if (paper.value?.id !== paperId || learner.value?.id !== personId || disposed) return;
+        paper.value = updated;
+        const latest = (updated.questions || []).find((q: Dict) => questionId(q) === qid) || null;
+        if (latest?.attempt && !latest.needs_review && !reviewing) { confirmed = true; advance = true; notice.value = "该题已有已确认作答，已显示最新记录。"; }
+        else if (latest?.invalid) { notice.value = "此题已失效，原草稿已停止使用。"; }
+        else { error.value = "题单已更新，输入保留，请核对后重试。"; }
+      } else throw e;
+    }
+  });
+  if (!confirmed || disposed || paper.value?.id !== paperId || learner.value?.id !== personId) return;
+  hydrateQuestion();
+  // Restore unsaved notes to the submitted question before changing the active question.
+  if (pendingNote !== null) note.value = pendingNote;
+  if (advance) {
+    const next = nextUnsubmittedIndex();
+    if (next >= 0) selectQuestion(next);
+    else if (paperComplete.value && !notice.value.includes('题单已提交完成')) {
+      notice.value = `本题单已提交完成。已提交 ${answered.value} / ${validCount.value} 题，正确 ${correctCount.value} 题。`;
+    }
+  }
 }
 function localDraft(action: "read" | "write" | "remove", key: string, value?: Dict): Dict | null {
   if (!key) return null;
@@ -759,29 +856,6 @@ function startPractice(): void {
   Object.assign(draft, { option_ids: [], answer_text: "", self_rating: "", operation_id: uid() });
   notice.value = "本次复习单独记录，首次作答保留。";
 }
-async function submitAnswer(): Promise<void> {
-  if (!current.value || !paper.value || locked.value) return;
-  if (current.value.type === "interview" ? !draft.answer_text.trim() || !draft.self_rating : !draft.option_ids.length) { error.value = current.value.type === "interview" ? "请填写面试回答并选择自评。" : "请选择答案。"; return; }
-  const qid = questionId(current.value), key = draftKey();
-  const pendingNote = noteDirty.value ? note.value : null;
-  await perform(async () => {
-    try {
-      const updated = await requestLearning(learningOptions,`/papers/${encodeURIComponent(paper.value!.id)}/answer`, "POST", { person_id: learner.value!.id, question_id: qid, ...copy(draft), version: paper.value!.version, practice: practice.value });
-      paper.value = updated; localDraft("remove", key); hydrateQuestion();
-      if (pendingNote !== null) note.value = pendingNote;
-      notice.value = updated.sync_pending ? "作答已确认，等待云端同步。" : "作答已确认。";
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 409) {
-        const updated = await requestLearning(learningOptions,`/papers/${encodeURIComponent(paper.value!.id)}`);
-        paper.value = updated;
-        if (current.value?.attempt) { hydrateQuestion(); notice.value = "该题已有已确认作答，已显示最新记录。"; }
-        else if (current.value?.invalid) { hydrateQuestion(); notice.value = "此题已失效，原草稿已停止使用。"; }
-        else { notice.value = "题单已更新，输入保留，请核对后重试。"; }
-        if (pendingNote !== null) note.value = pendingNote;
-      } else throw e;
-    }
-  });
-}
 async function reveal(kind: string): Promise<void> {
   if (!paper.value || !current.value || !canAnswer.value) return;
   await perform(async () => {
@@ -809,13 +883,16 @@ async function loadPaper(id: string, qid = ""): Promise<void> {
 }
 async function openCompletionPaper(value:{paperId:string;person:Dict;date:string}):Promise<void>{
   if(busy.value)return;
+  if(!await allowLearningSectionChange())return;
   completionReturn.value={person:learner.value};
   saveDraft();tab.value='history';reading.value=false;notice.value='';
   filters.from=value.date;filters.to=value.date;
   await loadPaper(value.paperId);
 }
-function returnToCompletion():void{
-  saveDraft();learner.value=completionReturn.value?.person||null;completionReturn.value=null;
+async function returnToCompletion():Promise<void>{
+  saveDraft();
+  if(!await allowLearningSectionChange())return;
+  learner.value=completionReturn.value?.person||null;completionReturn.value=null;
   reading.value=false;tab.value='completion';
 }
 async function deletePaper(id: string): Promise<void> {
@@ -875,10 +952,21 @@ async function loadView(): Promise<void> {
   } catch (e) { if (token === epoch && !disposed) { error.value = String((e as Error).message); if (tab.value === 'home') homeProgressError.value = true; } }
   finally { if (token === epoch) loading.value = false; }
 }
+function leaveBlockReason(): string {
+  const parts: string[] = [];
+  if (sharingDirty.value) parts.push("分享会练习的题目修改尚未保存");
+  if (modalDirty.value) parts.push("窗口中有未保存内容或未上传附件");
+  if (tab.value === "settings" && JSON.stringify(settingsForm) !== settingsSnapshot) parts.push("发布设置尚未保存");
+  const draftText = unsavedDraftText();
+  if (draftText) parts.push(draftText);
+  return parts.join("；");
+}
 async function allowLearningSectionChange(): Promise<boolean> {
-  if (tab.value === 'sharing' && sharingDirty.value && !await ask('离开分享会练习', '题目修改尚未保存，确认放弃？')) return false;
+  if (busy.value) { notice.value = "正在保存，请稍候再离开。"; return false; }
+  const reason = leaveBlockReason();
+  if (!reason) return true;
+  if (!await ask("离开当前页面", `${reason}。确认离开？`, "warning")) return false;
   sharingDirty.value = false;
-  if (tab.value === "settings" && JSON.stringify(settingsForm) !== settingsSnapshot && !await ask("离开发布设置", "尚有未保存的设置，确认放弃？")) return false;
   return true;
 }
 async function switchTab(value: Tab): Promise<void> {
@@ -893,9 +981,17 @@ async function switchTab(value: Tab): Promise<void> {
   else await loadView();
   schedulePoll();
 }
+async function returnToLearningList(): Promise<void> {
+  if (!await allowLearningSectionChange()) return;
+  saveDraft();
+  reading.value = false;
+  await loadView();
+}
 async function openLearning(value:string): Promise<void> {
   if (busy.value || loading.value || (value === 'today' && !dailyDuty.value)) return;
   if (value === 'practice' || value === 'today') {
+    const mode = value === 'practice' ? 'practice' : 'daily';
+    if (mode !== studyMode.value && !await allowLearningSectionChange()) return;
     saveDraft(); studyMode.value = value === 'practice' ? 'practice' : 'daily';
     await loadTodayPaper();
   } else if (tabs.value.some(item=>item.id===value)) await switchTab(value as Tab);
@@ -903,6 +999,7 @@ async function openLearning(value:string): Promise<void> {
 async function changeScope(label: string): Promise<void> {
   const next = overviewScopes.value.find(s => s.label === label)?.value;
   if (next === undefined || busy.value) return;
+  if (!await allowLearningSectionChange()) return;
   saveDraft(); scope.value = next; reading.value = false; paper.value = null; learner.value = null; tab.value = "profile"; profile.value = {};
   for (const key of Object.keys(pages)) pages[key] = 1;
   const params = new URLSearchParams({ scope: next });
@@ -923,6 +1020,7 @@ async function loadPeople(): Promise<void> {
 }
 async function selectLearner(person: Dict): Promise<void> {
   if (busy.value) return;
+  if (person.id !== learner.value?.id && !await allowLearningSectionChange()) return;
   saveDraft(); modalKind.value = "";
   const params = new URLSearchParams({ scope: scope.value, person_id: person.id });
   if (viewMode.value === "overview") params.set("view", "overview");
@@ -947,6 +1045,7 @@ function goOverview(): void {
 }
 async function continueLearning(): Promise<void> {
   if (!dailyDuty.value || busy.value || loading.value) return;
+  if (studyMode.value !== 'daily' && !await allowLearningSectionChange()) return;
   studyMode.value = 'daily';
   saveDraft();
   await loadTodayPaper();
@@ -958,11 +1057,13 @@ async function enterPracticeToday(): Promise<void> {
 }
 async function switchStudyMode(mode: 'daily' | 'practice'): Promise<void> {
   if (busy.value || loading.value || studyMode.value === mode || (mode === 'daily' && !dailyDuty.value)) return;
+  if (!await allowLearningSectionChange()) return;
   saveDraft(); studyMode.value = mode; paper.value = null;
   await loadTodayPaper();
 }
 async function startSelfPractice(): Promise<void> {
   if (busy.value || loading.value || viewMode.value !== 'practice' || !boot.value.can_answer || !learner.value) return;
+  if (!await allowLearningSectionChange()) return;
   saveDraft();
   await perform(async () => {
     const data = await requestLearning(learningOptions, '/papers/claim', 'POST', { mode: 'practice', scope: scope.value, person_id: learner.value!.id, operation_id: selfPracticeOperation.value });
@@ -1390,14 +1491,17 @@ watch(modalKind, async (value, previous) => {
 watch(error, (value) => { if (value && modalKind.value) void scrollModalError(); });
 watch(pageNumber, (value) => { jumpPage.value = value; });
 function beforeUnload(event: BeforeUnloadEvent): void {
-  saveDraft(); if (busy.value || sharingDirty.value || modalDirty.value || (tab.value === "settings" && JSON.stringify(settingsForm) !== settingsSnapshot) || (storageWarning.value && (draft.answer_text || draft.option_ids.length || noteDirty.value))) { event.preventDefault(); event.returnValue = ""; }
+  saveDraft();
+  if (busy.value || leaveBlockReason() || (storageWarning.value && noteDirty.value)) { event.preventDefault(); event.returnValue = ""; }
 }
 onMounted(() => {
   releaseGuard = registerNavigationGuard((_target, proceed) => {
     saveDraft();
     if (busy.value) { notice.value = "正在保存，请稍候再离开。"; return false; }
-    if (sharingDirty.value || modalDirty.value || (tab.value === "settings" && JSON.stringify(settingsForm) !== settingsSnapshot)) { void ask("离开画像学练", "尚有未保存内容，确认离开？").then(ok => { if (ok) proceed(); }); return false; }
-    return true;
+    const reason = leaveBlockReason();
+    if (!reason) return true;
+    void ask("离开当前页面", `${reason}。确认离开？`, "warning").then(ok => { if (ok) { sharingDirty.value = false; proceed(); } });
+    return false;
   });
   window.addEventListener("beforeunload", beforeUnload);
   document.addEventListener("visibilitychange", checkToday);

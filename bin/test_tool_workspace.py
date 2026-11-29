@@ -6,9 +6,12 @@ import io
 import json
 import sqlite3
 import tempfile
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 from zipfile import ZipFile
@@ -156,6 +159,43 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(RiskError):
             self.service.workspace_open(engineering, {'kind': 'self', 'asset_ids': ['recTool1'], 'operation_id': 'other-profession'})
         self.assertEqual(len(self.service.workspace_get(self.filler, draft['id'])['items']), 2)
+
+    def test_history_filters_before_pagination_and_respects_scope_access(self):
+        self.open()
+        with self.service.connect(True) as db:
+            db.execute("UPDATE tool_work_orders SET owner_name='办理员甲' WHERE asset_id='recTool0'")
+            for index in range(34):
+                identity = f'old-{index:02d}'
+                old = index < 2
+                stamp = f'2026-09-{index // 2 + 1:02d}T08:00:00'
+                asset = self.cloud.assets[0] | {'model': 'ZX-771' if old else 'ZX-900',
+                                                'profession': '强电' if old else '暖通'}
+                db.execute("""INSERT INTO tool_workspace_sessions
+                    (id,owner,owner_name,operation,fingerprint,kind,status,created_at,updated_at)
+                    VALUES (?,?,'原办理员',?,'fixture','self','archived',?,?)""",
+                           (identity, self.filler['id'], identity, stamp, stamp))
+                db.execute("""INSERT INTO tool_workspace_items
+                    (session_id,asset_id,position,asset,template_id,template_version,template_key,previous_template,draft,remote_id)
+                    VALUES (?,'recTool0',0,?,'','','','','{}','recFixture')""", (identity, json.dumps(asset)))
+
+        def history(**filters):
+            return self.service.workspace_history(self.filler, **filters)
+
+        filters = {'kind': 'self', 'asset_id': 'recTool0', 'status': 'archived', 'scope': 'A'}
+        page = history(**filters)
+        self.assertEqual(len(page['sessions']), 30)
+        cursor = page['history_cursor']
+        older = history(before=cursor['before'], before_id=cursor['id'], **filters)
+        self.assertEqual([row['id'] for row in older['sessions']], ['old-03', 'old-02', 'old-01', 'old-00'])
+        self.assertIsNone(older['history_cursor'])
+        matching = history(q='zx-771 A楼 原办理员', profession='电气', **filters)
+        self.assertEqual([row['id'] for row in matching['sessions']], ['old-01', 'old-00'])
+        self.assertEqual(history(q='zx-771 ZX-900', **filters)['sessions'], [])
+        self.assertEqual(history(kind='external', q='zx-771')['sessions'], [])
+        current = history(q='办理员甲 测试型号', status='pending')['sessions']
+        self.assertEqual([tool['id'] for row in current for tool in row['history_items']], ['recTool0'])
+        outsider = actor('B', 'other')
+        self.assertEqual(self.service.workspace_history(outsider, q='ZX-771', profession='强电', **filters)['sessions'], [])
 
     def test_general_cells_survive_restart_review_and_each_archived_workbook(self):
         from bin.lan_bitable_template_portal.tool_form_titles import restore_titles, title_anchors
@@ -1076,6 +1116,56 @@ class WorkspaceTests(unittest.TestCase):
         self.assertTrue(all(data == report for _, _, data, _, _ in self.cloud.writes.values()))
         self.assertTrue(all(date == actual for _, _, _, date, _ in self.cloud.writes.values()))
 
+    def test_archive_worker_can_finish_independent_batch_while_shared_report_is_uploading(self):
+        from bin.lan_bitable_template_portal.tool_management_cloud import run_tool_jobs
+
+        self.cloud.assets.append(dict(self.cloud.assets[2], id='recTool4', name='其它批次工具'))
+        self.service.refresh()
+        shared = self.open('external')
+        independent = self.service.workspace_open(self.filler, {
+            'kind': 'external', 'operation_id': 'independent', 'asset_ids': ['recTool4'],
+        })
+        for batch in (shared, independent):
+            attached = self.service.workspace_report(
+                self.filler, batch['id'], batch['revision'], '检验报告.pdf', b'%PDF-1.7\nfixture')
+            self.service.workspace_submit(self.filler, batch['id'], {
+                'revision': attached['revision'], 'actual': dt.datetime.now(TZ).date().isoformat(),
+            })
+        with self.service.connect(True) as db:
+            db.execute("UPDATE tool_work_sync SET next_try=1 WHERE order_id=?", (independent['items'][0]['order_id'],))
+
+        first_shared = min(item['order_id'] for item in shared['items'])
+        shared_started, independent_written, release, stop = Event(), Event(), Event(), Event()
+        write = self.cloud.write
+
+        def delayed_write(dest, order, asset, job, person_for, save_file):
+            if order['id'] == first_shared:
+                shared_started.set()
+                self.assertTrue(release.wait(5))
+            elif order['id'] == independent['items'][0]['order_id']:
+                self.assertTrue(shared_started.wait(5))
+                result = write(dest, order, asset, job, person_for, save_file)
+                independent_written.set()
+                return result
+            else:
+                self.assertTrue(release.is_set())
+            return write(dest, order, asset, job, person_for, save_file)
+
+        with patch.object(self.cloud, 'write', side_effect=delayed_write), ThreadPoolExecutor(max_workers=1) as pool:
+            worker = pool.submit(run_tool_jobs, self.service, stop)
+            try:
+                self.assertTrue(independent_written.wait(5))
+                self.assertEqual(len(self.cloud.tokens), 1)
+            finally:
+                stop.set()
+                release.set()
+            worker.result(5)
+        while self.service.sync_one():
+            pass
+        self.assertEqual(len(self.cloud.tokens), 2)
+        self.assertEqual(len(self.cloud.writes), 3)
+        self.assertEqual(len({self.cloud.writes[(item['order_id'], 'maintenance')][-1] for item in shared['items']}), 1)
+
     def test_report_scope_per_tool_conclusions_and_one_stored_attachment(self):
         self.cloud.assets[3]['scope'] = 'B'
         self.service.refresh()
@@ -1286,9 +1376,12 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual([(a['profession'], a['template_name']) for a in board['assets'][:2]],
                          [('电气', '电气自检.xlsx'), ('暖通', '暖通自检.xlsx')])
         request = {'kind': 'self', 'asset_ids': [electrical['id'], hvac['id']], 'operation_id': 'asset-files', 'new_record': True}
-        with patch.object(self.cloud, 'download_template', side_effect=[self.cloud.content, source_hvac]) as download:
+        def download_file(template, *, inventory):
+            return {'fileA': self.cloud.content, 'fileB': source_hvac}[template['file_token']]
+
+        with patch.object(self.cloud, 'download_template', side_effect=download_file) as download:
             draft = self.service.workspace_open(self.filler, request)
-            self.assertEqual([call.args[0]['file_token'] for call in download.call_args_list], ['fileA', 'fileB'])
+            self.assertCountEqual([call.args[0]['file_token'] for call in download.call_args_list], ['fileA', 'fileB'])
             self.assertTrue(all(call.kwargs == {'inventory': True} for call in download.call_args_list))
         self.assertFalse(self.cloud.bindings)
         first, second = draft['items']
@@ -1307,6 +1400,75 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.service.workspace_get(self.filler, draft['id'])['items'][1]['template_version'], second['template_version'])
         with self.assertRaisesRegex(RiskError, '未上传文件'):
             self.service.workspace_open(self.filler, request | {'operation_id': 'missing-file'})
+
+    def test_cold_inventory_open_overlaps_distinct_downloads_and_reuses_attachments(self):
+        first, second = self.cloud.assets[:2]
+        first['template_attachment'] = {'name': '模板A.xlsx', 'file_token': 'fileA'}
+        second['template_attachment'] = {'name': '模板B.xlsx', 'file_token': 'fileB'}
+        self.cloud.assets.append(dict(first, id='recTool4', name='共用模板工具'))
+        self.service.refresh()
+        ready, release = Event(), Event()
+        both_downloads = Barrier(2, action=ready.set)
+        downloads = []
+
+        def download(template, *, inventory):
+            downloads.append(template['file_token'])
+            both_downloads.wait(5)
+            self.assertTrue(release.wait(5))
+            return self.cloud.content
+
+        request = {'kind': 'self', 'asset_ids': ['recTool0', 'recTool1', 'recTool4'],
+                   'operation_id': 'cold-files', 'new_record': True}
+        with patch.object(self.cloud, 'download_template', side_effect=download), ThreadPoolExecutor(max_workers=3) as pool:
+            opening = pool.submit(self.service.workspace_open, self.filler, request)
+            try:
+                self.assertTrue(ready.wait(5))
+                retry = pool.submit(self.service.workspace_open, self.filler, request)
+                external = pool.submit(self.open, 'external')
+                self.assertEqual(external.result(5)['kind'], 'external')
+            finally:
+                release.set()
+            original = opening.result(5)
+            self.assertEqual(retry.result(5)['id'], original['id'])
+            self.assertEqual(len(original['items']), 3)
+            cached = self.restart().workspace_open(self.filler, request | {'operation_id': 'warm-files'})
+            self.assertEqual(len(cached['items']), 3)
+        self.assertCountEqual(downloads, ['fileA', 'fileB'])
+
+    def test_approval_fill_allows_writes_and_rejects_changed_archive_receipt(self):
+        from bin.lan_bitable_template_portal import tool_workspace_workbook
+
+        draft = self.complete(self.open())
+        session = self.service.workspace_submit(self.filler, draft['id'], {'revision': draft['revision']})
+        order_id = session['items'][1]['order_id']
+        started, edited = Event(), Event()
+        fill = tool_workspace_workbook.fill
+
+        def paused_fill(*args, **kwargs):
+            started.set()
+            self.assertTrue(edited.wait(5))
+            return fill(*args, **kwargs)
+
+        with patch.object(tool_workspace_workbook, 'fill', side_effect=paused_fill), ThreadPoolExecutor(max_workers=1) as pool:
+            approval = pool.submit(self.approve, session)
+            try:
+                self.assertTrue(started.wait(5))
+                # This succeeds immediately only if workbook generation released the SQLite writer.
+                with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
+                    db.execute("INSERT INTO tool_work_sync(order_id,dest,lease,lease_until) VALUES(?,'maintenance','test',?)",
+                               (order_id, int(time.time()) + 60))
+            finally:
+                edited.set()
+            with self.assertRaisesRegex(RiskError, '正在归档'):
+                approval.result(5)
+        with self.service.connect(True) as db:
+            db.execute("DELETE FROM tool_work_sync WHERE order_id=?", (order_id,))
+            self.assertEqual(db.execute('SELECT count(*) FROM tool_work_orders WHERE submitted_at IS NOT NULL').fetchone()[0], 0)
+        self.approve(session)
+        self.approve(session)
+        with self.service.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM tool_work_sync').fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT count(*) FROM tool_work_audit WHERE action LIKE '通过%'").fetchone()[0], 2)
 
     def test_module_holder_can_fill_and_select_completion_without_review_permission(self):
         worker = actor(identity='operator')
@@ -1497,6 +1659,12 @@ class WorkspaceTests(unittest.TestCase):
             opened = client.post(base + '/open', headers=headers, json={
                 'kind': 'external', 'asset_ids': ['recTool2'], 'operation_id': 'api-report',
             }).json()['data']
+            history_filters = {'q': '测试型号 A楼', 'kind': 'external', 'status': 'pending', 'scope': 'A'}
+            records = client.get(base + '/history', headers=headers, params=history_filters)
+            self.assertEqual(records.status_code, 200, records.text)
+            self.assertEqual([row['id'] for row in records.json()['data']['sessions']], [opened['id']])
+            self.assertEqual(client.get(base + '/history', headers=headers,
+                                        params=history_filters | {'status': 'unknown'}).status_code, 400)
             saved = client.post(base + '/' + opened['id'] + f"/report?name=report.pdf&revision={opened['revision']}",
                                 headers=headers, content=b'%PDF-1.7 report').json()
             self.assertTrue(saved['ok'], saved)

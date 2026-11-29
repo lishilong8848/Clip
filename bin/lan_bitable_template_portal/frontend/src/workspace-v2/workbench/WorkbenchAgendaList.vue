@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ChevronRight } from 'lucide-vue-next';
 import type { WorkItem } from './sources';
+import { statusTone, taskStatus } from './taskTiles';
 
 defineProps<{ entries: {key:string;time:string;label:string;title:string;meta:string;task?:WorkItem}[];view?:'cards'|'table' }>();
 defineEmits<{ task:[item:WorkItem] }>();
@@ -18,7 +19,7 @@ defineEmits<{ task:[item:WorkItem] }>();
           <p>{{ entry.meta }}</p>
         </details>
         <b v-else>{{ entry.title }}</b>
-        <p v-if="entry.task&&entry.meta">{{ entry.meta }}</p>
+        <p v-if="entry.task&&(entry.meta||taskStatus(entry.task))">{{ entry.meta }}<template v-if="entry.meta&&taskStatus(entry.task)"> · </template><span :data-wb-state="statusTone(taskStatus(entry.task))">{{ taskStatus(entry.task) }}</span></p>
       </div>
     </li>
   </ol>

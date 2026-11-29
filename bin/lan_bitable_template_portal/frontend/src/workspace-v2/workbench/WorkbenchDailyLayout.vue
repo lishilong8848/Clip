@@ -13,16 +13,17 @@ import WorkbenchAgendaList from './WorkbenchAgendaList.vue';
 import WorkbenchRoster, { type Handover } from './WorkbenchRoster.vue';
 import WorkbenchWeather from './WorkbenchWeather.vue';
 import NavThemePicker from '../NavThemePicker.vue';
+import { statusTone, taskStatus } from './taskTiles';
 import './workbench.css';
 
 type AgendaEntry = {key:string; item:WorkItem; type:'plan'|'change'|'due'; label:string; time:string; stamp:number};
 export type CalendarItem={kind:string;title:string;scopes?:string[];notes?:string[];start?:string;end?:string;source_id?:string;source?:string};
-export type SealStatus='ready'|'stale'|'failed'|'unconfigured';
+export type SealStatus='ready'|'stale'|'failed';
 type CalendarDay={items:CalendarItem[];staff:{scope:string;shift:string;names:string[]}[]};
 type CalendarResponse={month:string;days:Record<string,CalendarDay>;unavailable:string[];roster_dates?:string[];
   handover?:Handover;roster_pending?:boolean;seal_status?:SealStatus;seal_windows?:CalendarItem[]};
 type RosterSnapshot={key:string;state:'ready'|'failed';handover?:Handover};
-type CalendarWeather={warning_ready:boolean;
+type CalendarWeather={warning_ready:boolean;warning_stale?:boolean;guard_ready?:boolean;
   alerts:{id?:string;title:string;guard_level?:string}[];guard_level?:string;guard_actions:string[];guard_note?:string};
 const props = defineProps<{name:string; avatar?:string; clock:number; tasks:WorkItem[]; unread:WorkItem[]; guest?:boolean;
   impersonating?:boolean;
@@ -244,9 +245,12 @@ async function loadCalendarWeather(force=false){
   calendarWeatherBusy.value=true;
   const request=calendarWeatherRequest=new AbortController();
   try{
-    const data=await readWorkbenchRequest('/api/personal-calendar/weather',request.signal);
+    const data=await readWorkbenchRequest('/api/personal-calendar/weather',request.signal) as CalendarWeather & {guard_read_failed?:boolean};
     if(!request.signal.aborted){
-      if(!data.guard_read_failed||!calendarWeather.value)calendarWeather.value=data as CalendarWeather;
+      const previous=calendarWeather.value;
+      calendarWeather.value=data.guard_read_failed&&previous
+        ? {...data,guard_level:previous.guard_level,guard_actions:previous.guard_actions}
+        : data;
       guardFailed.value=data.guard_read_failed===true;
     }
   } catch(error) {
@@ -314,7 +318,7 @@ const itinerary=computed(()=>{
       meta:[record.source,...(record.scopes||[]),...(record.notes||[]),due?'截止 '+due:''].filter(Boolean).join(' · '),task};
   });
   const entries=separateTasks(selected.value).map(entry=>({key:entry.key,stamp:entry.stamp,time:entry.time,label:entry.label,title:entry.item.title,
-    meta:[entry.item.scope,entry.item.status,entry.due?'截止 '+entry.due:''].filter(Boolean).join(' · '),task:entry.item}));
+    meta:[entry.item.scope,entry.due?'截止 '+entry.due:''].filter(Boolean).join(' · '),task:entry.item}));
   return [...records,...entries].sort((a,b)=>(a.stamp??Infinity)-(b.stamp??Infinity));
 });
 function openAgendaTask(item:WorkItem) {
@@ -365,7 +369,9 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
                   <button class="icon-key" aria-label="关闭消息" @click="dismiss"><X :size="15" aria-hidden="true" /></button>
                 </div>
               </div>
-              <button v-for="item in unread.slice(0,5)" :key="item.key" class="notice-row" @click="openNotification(item)"><strong>{{ item.title }}</strong><span v-if="item.scope || item.status">{{ [item.scope,item.status].filter(Boolean).join(' · ') }}</span></button>
+              <button v-for="item in unread.slice(0,5)" :key="item.key" class="notice-row" @click="openNotification(item)">
+                <strong>{{ item.title }}</strong><span v-if="item.scope||taskStatus(item)">{{ item.scope }}<template v-if="item.scope&&taskStatus(item)"> · </template><span :data-wb-state="statusTone(taskStatus(item))">{{ taskStatus(item) }}</span></span>
+              </button>
               <p v-if="!unread.length">{{ queueNote || '暂无未读' }}</p>
             </section>
           </div>
@@ -408,8 +414,7 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
             <div class="agenda-scroll"><WorkbenchAgendaList :entries="itinerary" :view="agendaView" @task="openAgendaTask" /></div>
           </NModal>
           <div v-if="calendarNotice" class="retry-note" role="status">{{ calendarNotice }} <button class="text-key" @click="calendarRevision++">重试日程</button></div>
-          <div v-if="sealStatus==='unconfigured'" class="retry-note muted" role="status">封网表未接入</div>
-          <div v-else-if="sealStatus==='stale'" class="retry-note" role="status">封网待更新 · 显示最近核验结果 <button class="text-key" @click="calendarRevision++">重试封网</button></div>
+          <div v-if="sealStatus==='stale'" class="retry-note" role="status">封网待更新 · 显示最近核验结果 <button class="text-key" @click="calendarRevision++">重试封网</button></div>
           <div v-else-if="sealStatus==='failed'" class="retry-note" role="status">封网读取失败 <button class="text-key" @click="calendarRevision++">重试封网</button></div>
           <p v-else-if="sealStatus==='ready'&&!calendarDay?.items.some(item=>item.kind==='封网')" class="retry-note muted">当日无封网</p>
         </section>
@@ -420,11 +425,12 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
             <span v-if="!calendarWeather && calendarWeatherBusy">读取中…</span>
             <span v-else-if="!calendarWeather?.warning_ready && !calendarWeather?.guard_level && !guardFailed">待更新</span>
             <template v-else>
-              <span v-if="!calendarWeather?.warning_ready">预警待更新</span>
+              <span v-if="!calendarWeather?.warning_ready || calendarWeather.warning_stale && !calendarWeather.alerts.length">预警待更新</span>
               <span v-else-if="!calendarWeather.alerts?.length">无天气预警</span>
+              <span v-else-if="calendarWeather.warning_stale">上次读取的预警</span>
               <b v-if="calendarWeather?.guard_level">戒备等级 {{ calendarWeather.guard_level }}</b>
-              <span v-else-if="!guardFailed">{{ calendarWeather?.warning_ready?'当前无戒备':'戒备待更新' }}</span>
-              <span v-if="guardFailed">{{ calendarWeather?.warning_ready?'显示上次识别结果':'戒备暂未读到' }}</span>
+              <span v-else-if="!guardFailed">{{ (calendarWeather?.guard_ready ?? calendarWeather?.warning_ready)?'当前无戒备':'戒备待更新' }}</span>
+              <span v-if="guardFailed">{{ calendarWeather?.guard_level?'戒备显示上次识别':'戒备暂未读到' }}</span>
             </template>
           </div>
           <div v-for="alert in calendarWeather?.alerts" :key="alert.id || alert.title" class="warning"><b>{{ alert.title }}</b><span v-if="alert.guard_level">{{ alert.guard_level }}</span></div>
@@ -485,7 +491,7 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
 .notice-row { background:transparent; border:0; border-radius:8px; padding:9px; text-align:left }
 .notice-row:hover,.icon-key:hover { background:var(--desk-blue-wash)!important }
 .notice-row { display:grid; gap:2px }
-.notice-row span,.muted,.itinerary h3 small { color:var(--desk-muted); font-size:12px; font-weight:normal }
+.notice-row > span,.muted,.itinerary h3 small { color:var(--desk-muted); font-size:12px; font-weight:normal }
 .desk-head.masthead { display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px 16px;min-width:0;padding:4px 0 }
 .mast-actions:empty { display:none }
 .mast-actions { display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:5px;min-width:0;margin-inline-start:auto }

@@ -210,14 +210,19 @@ def normalize_weather_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("天气预警接口的 hasGuard 与 guard.required 数据不一致。")
     sheet_types = required_weather_sheets(payload)
     warnings: list[dict[str, Any]] = []
+    display_warnings: list[dict[str, Any]] = []
     for raw in raw_warnings:
         if not isinstance(raw, dict):
             raise ValueError("天气预警接口 warnings 中存在无效记录。")
-        if raw.get("guardRequired") is not True:
-            continue
-        warning_guard = _text(raw.get("guardLevel") or guard_level)
         title = _text(raw.get("title"))
         warning_id = _text(raw.get("id"))
+        needs_guard = raw.get("guardRequired") is True
+        warning_guard = _text(raw.get("guardLevel") or guard_level) if needs_guard else ""
+        if title:
+            display_warnings.append({"id": warning_id, "title": title, "guard_level": warning_guard,
+                                     "color": _text(raw.get("color")).lower()})
+        if not needs_guard:
+            continue
         if not warning_id or not warning_guard or not title:
             raise ValueError("天气预警接口的戒备预警缺少 id、title 或 guardLevel。")
         warning = {
@@ -301,6 +306,7 @@ def normalize_weather_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
         "guard_level": guard_level,
         "primary_warning_id": _text(payload.get("primaryWarningId")),
         "warnings": warnings,
+        "display_warnings": display_warnings,
         "unmatched_warning_count": max(0, len(raw_warnings) - len(warnings)),
         "sheet_types": sheet_types,
         "actions": [_text(item) for item in actions if _text(item)],

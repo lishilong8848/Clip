@@ -52,7 +52,8 @@ def _ready(service, scope, types):
     return snapshot
 
 
-def candidate_page(service, *, scope, month, work_type="", ongoing_items=(), page=1, page_size=200, professions=None):
+def candidate_page(service, *, scope, month, work_type="", ongoing_items=(), page=1, page_size=200, professions=None,
+                   source_record_id=None):
     from .identity_utils import canonical_source_record_id, canonical_target_record_id
     types = (work_type,) if work_type else TYPES
     if any(kind not in TYPES for kind in types):
@@ -69,6 +70,8 @@ def candidate_page(service, *, scope, month, work_type="", ongoing_items=(), pag
         candidates = service.list_bindable_source_items(scope=scope, month=month,
             work_type=kind, ongoing_items=list(ongoing_items), limit=None, include_linked=True, strict_month=True,
             **({'professions': professions} if professions is not None else {}))
+        if source_record_id:
+            candidates = [item for item in candidates if item['source_record_id'] == source_record_id]
         linked_ids = service._state_store.notice_sources_with_targets(kind, [item["source_record_id"] for item in candidates])
         for item in candidates:
             key = (kind, item["source_record_id"])
@@ -86,16 +89,10 @@ def candidate_page(service, *, scope, month, work_type="", ongoing_items=(), pag
             "scope": scope, "month": month}
 
 
-def prefill(service, *, scope, month, work_type, source_record_id, ongoing_items=(), professions=None):
-    from .workbench_lite import _draft_from_record, _datetime_local, REQUIRED_UPLOAD_FIELDS_BY_WORK_TYPE
-    from .portal_service import NOTICE_TYPE_BY_WORK_TYPE, WORK_TYPE_BY_NOTICE_TYPE
+def prefill(service, *, scope, month, work_type, source_record_id, ongoing_items=(), professions=None, recommendations=True):
     page = candidate_page(service, scope=scope, month=month, work_type=work_type,
-                          ongoing_items=ongoing_items, page_size=500, professions=professions)
-    items = page["items"]
-    for number in range(2, (page["total"] + 499) // 500 + 1):
-        items += candidate_page(service, scope=scope, month=month, work_type=work_type,
-                                ongoing_items=ongoing_items, page=number, page_size=500, professions=professions)["items"]
-    selected = next((row for row in items if row["source_record_id"] == source_record_id), None)
+                          ongoing_items=ongoing_items, professions=professions, source_record_id=source_record_id)
+    selected = next((row for row in page['items'] if row['source_record_id'] == source_record_id), None)
     if selected is None:
         _error("计划已不在当前可发送列表中，请重新选择；本次未新增。")
     if selected["requires_verification"]:
@@ -104,10 +101,11 @@ def prefill(service, *, scope, month, work_type, source_record_id, ongoing_items
                    if row.get("record_id") == source_record_id and service._record_work_type(row) == work_type), None)
     if record is None:
         _error("未读取到完整计划，请重新加载。")
-    return prefill_record(service, record, selected, scope=scope, month=month, work_type=work_type)
+    return prefill_record(service, record, selected, scope=scope, month=month, work_type=work_type,
+                          recommendations=recommendations)
 
 
-def prefill_record(service, record, selected, *, scope, month, work_type, source=None):
+def prefill_record(service, record, selected, *, scope, month, work_type, source=None, recommendations=True):
     """Build the same read-only draft for name matching and scheduled cards."""
     from .workbench_lite import _draft_from_record, _datetime_local, REQUIRED_UPLOAD_FIELDS_BY_WORK_TYPE
     from .portal_service import NOTICE_TYPE_BY_WORK_TYPE, WORK_TYPE_BY_NOTICE_TYPE
@@ -152,6 +150,8 @@ def prefill_record(service, record, selected, *, scope, month, work_type, source
     version = hashlib.sha256(json.dumps(version_data, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
     result = {"source_record": source, "selected": selected, "draft": draft, "field_sources": origins,
               "missing_fields": missing, "version": version, "scope": scope, "month": month}
+    if not recommendations:
+        return result
     from .planned_notice_recommendations import build_recommendations
     recommendation_payload = build_recommendations(
         service, record=record, draft=draft, scope=scope, month=month, work_type=work_type)
@@ -169,7 +169,7 @@ def validate_submission(service, payload):
         _error("计划预览只能通过原计划开始流程提交。")
     current = prefill(service, scope=payload["scope"], month=payload["source_month"],
         work_type=payload["work_type"], source_record_id=payload["source_record_id"],
-        ongoing_items=service._state_store.list_qt_active_items(include_deleted=False))
+        ongoing_items=service._state_store.list_qt_active_items(include_deleted=False), recommendations=False)
     if current["version"] != version:
         _error("计划或历史内容已变化，请重新预览并确认；本次未发送。")
     fixed = {"title", "building_codes", "repair_management_record_id", "device", "repair_device", "cabinet", "quantity"}

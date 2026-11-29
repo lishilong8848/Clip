@@ -23,7 +23,7 @@ import { todoTimestamp } from '../businessTodos';
 import { eventLevelTone } from '../../eventManagementUtils';
 import { isMopBuilding } from '../../mopSelectionUtils';
 import { beijingDate, eventPeriodRange } from '../eventPeriod';
-import { noticeTileLabel, taskTileKey, taskTilePriority, taskTileStyle } from './taskTiles';
+import { noticeTileLabel, statusTone, taskStatus, taskTileKey, taskTilePriority, taskTileStyle } from './taskTiles';
 
 const props=withDefaults(defineProps<{user:Dict;scopes:ScopeOption[];scope:string;explicitScope?:boolean}>(),{explicitScope:true});
 const emit=defineEmits<{open:[url:string]}>();
@@ -627,7 +627,7 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
                 :style="{'--tile-hue':group.hue,'--tile-available':groupMaxHeight===undefined?undefined:groupMaxHeight+'px'}"
                 @vue:mounted="(node:VNode)=>node.el?.focus({preventScroll:true})" @keydown.esc.stop.prevent="closeGroup">
                 <header><component :is="group.icon" :size="17" aria-hidden="true" /><h3>{{ group.label }}</h3>
-                  <span>{{ group.rows.length ? (group.source==='notices'?'进行中 ':'')+group.rows.length+' 项' : '暂无已读明细' }}</span>
+                  <span><span v-if="group.rows.length&&group.source==='notices'" data-wb-state="running">进行中 </span>{{ group.rows.length ? group.rows.length+' 项' : '暂无已读明细' }}</span>
                   <RecordViewSwitch v-if="group.rows.length" v-model="popoverView"/>
                   <button v-if="states[group.source]?.result?.more" type="button" class="tile-more" :disabled="states[group.source]?.status==='loading'" @click="load(group.source,true,true)">继续读取</button>
                   <button type="button" class="tile-close" aria-label="关闭待办条目" @click="closeGroup"><X :size="16" /></button>
@@ -659,7 +659,7 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
           <section v-if="caseListOpen" id="workbench-case-list" class="case-list" aria-label="选择另一条待办">
             <label class="case-search"><Search :size="16" aria-hidden="true" /><input v-model="caseSearch" type="search" aria-label="搜索可切换待办" placeholder="搜索名称、楼栋或模块"></label>
             <ul><li v-for="item in switchableCases" :key="item.key"><button type="button" @click="caseListOpen=false;openItem(item)">
-              <small>{{ [taskModuleLabel(item.kind),taskScopeLabel(item.scope),item.status].filter(Boolean).join(' · ') }}</small><strong>{{ item.title }}</strong><ChevronRight :size="15" aria-hidden="true" />
+              <small>{{ [taskModuleLabel(item.kind),taskScopeLabel(item.scope)].filter(Boolean).join(' · ') }}<template v-if="taskStatus(item)"> · <span :data-wb-state="statusTone(taskStatus(item))">{{ taskStatus(item) }}</span></template></small><strong>{{ item.title }}</strong><ChevronRight :size="15" aria-hidden="true" />
             </button></li></ul>
             <p v-if="!switchableCases.length" role="status">{{ caseSearch?'没有匹配的待办':'当前楼栋暂无其他待办' }}</p>
           </section>
@@ -672,7 +672,7 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
               :user="user" :active="true" record-only @record-close="closeCase" />
             <EventNoticeBoard v-else-if="activeCase.mode==='event'" ref="caseEditor" :scope="activeCase.scope" :focus-event-id="activeCase.focusId" :active="true" />
             <NoticeChangeConfirmations v-else-if="activeCase.mode==='change'" ref="caseEditor" :scope="activeCase.scope" :focus-id="activeCase.focusId" embedded @close="closeCase" @changed="refresh(['ali_confirmation','notices'])" />
-            <dl v-else><div v-for="[label,value] in [['业务',sourceLabels.get(activeCase.item.kind)],['楼栋',taskScopeLabel(activeCase.scope)],['类型',activeCase.item.detail],['状态',activeCase.item.status],['开始时间',activeCase.item.noticeWindow?.start || activeCase.item.time],['结束时间',activeCase.item.noticeWindow?.end || (activeCase.item.dueAt && deadline(activeCase.item.dueAt))]]" :key="label"><dt>{{ label }}</dt><dd>{{ value || '暂未提供' }}</dd></div></dl>
+            <dl v-else><div v-for="[label,value] in [['业务',sourceLabels.get(activeCase.item.kind)],['楼栋',taskScopeLabel(activeCase.scope)],['类型',activeCase.item.detail],['状态',taskStatus(activeCase.item)],['开始时间',activeCase.item.noticeWindow?.start || activeCase.item.time],['结束时间',activeCase.item.noticeWindow?.end || (activeCase.item.dueAt && deadline(activeCase.item.dueAt))]]" :key="label"><dt>{{ label }}</dt><dd :data-wb-state="label==='状态'?statusTone(taskStatus(activeCase.item)):undefined">{{ value || '暂未提供' }}</dd></div></dl>
           </div>
         </section>
       </div>

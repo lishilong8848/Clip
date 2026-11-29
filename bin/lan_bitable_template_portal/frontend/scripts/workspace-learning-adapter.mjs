@@ -41,7 +41,7 @@ export function adaptLearningPage(source) {
     <template v-if="v2AnswerScene">
       <div class="v2-learning-answer-heading">
         <NButton v-if="completionReturn" secondary :disabled="busy || loading" @click="returnToCompletion"><ChevronLeft :size="16" />返回每日完成</NButton>
-        <NButton v-else-if="reading && tab!=='today'" secondary :disabled="busy || loading" @click="saveDraft(); reading=false; loadView()"><ChevronLeft :size="16" />返回{{tab==='review'?'复习列表':'学习历史'}}</NButton>
+        <NButton v-else-if="reading && tab!=='today'" secondary :disabled="busy || loading" @click="returnToLearningList"><ChevronLeft :size="16" />返回{{tab==='review'?'复习列表':'学习历史'}}</NButton>
         <NButton v-else secondary :disabled="busy || loading" @click="switchTab('home')"><ChevronLeft :size="16" />返回学习首页</NButton>
         <strong>{{tab==='review'?'错题复习':tab==='history'?'历史题单':studyMode==='practice'?'自主练习':'每日题单'}}</strong>
       </div>
@@ -76,7 +76,7 @@ export function adaptLearningPage(source) {
   code = replaceNode(code, has('notes'), old => old.replace('<details ', '<details :open="v2NotesOpen" '));
   code = replaceNode(code, node=>node.tag==='Teleport' && node.loc.source.includes('class="question-footer learning-fixed-bar"'), `<Teleport to="body"><footer class="question-footer v2-learning-answerbar" data-v2-navigation aria-label="答题操作">
     <NButton secondary :disabled="busy || loading || index===0" aria-label="上一题" @click="v2Question(index-1)"><ChevronLeft :size="17" /><span class="v2-learning-prev-text">上一题</span></NButton>
-    <NButton v-if="canAnswer" type="primary" :loading="busy" :disabled="busy || loading || locked" @click="submitAnswer">{{current.invalid?'题目已失效':locked?'已确认作答':practice?'提交本次复习':'确认作答'}}</NButton><span v-else>{{index+1}} / {{paper.questions.length}}</span>
+    <NButton v-if="canAnswer" type="primary" :loading="busy" :disabled="submitDisabled" :title="submitTitle" @click="submitAnswer">{{submitLabel}}</NButton><span v-else>{{index+1}} / {{paper.questions.length}}</span>
     <NButton secondary :disabled="busy || loading || index===paper.questions.length-1" @click="v2Question(index+1)">下一题<ChevronRight :size="17" /></NButton>
   </footer></Teleport>`);
   code = replaceNode(code, has('profile-toolbar'), `<form class="toolbar profile-toolbar v2-learning-profile-filter" @submit.prevent="loadView" data-v2-navigation>
@@ -138,6 +138,7 @@ const v2MediaChange=()=>v2Mobile.value=v2Media.matches;
 onMounted(()=>v2Media.addEventListener('change',v2MediaChange));
 onBeforeUnmount(()=>v2Media.removeEventListener('change',v2MediaChange));
 watch(()=>paper.value?.id,()=>{v2CompletionHidden.value=false;v2AnswerCard.value=false;});
+watch(index,()=>{v2AnswerCard.value=false;v2NotesOpen.value=false;});
 const v2PrimaryTabs=computed(()=>['home','today','review','profile','history'].flatMap(id=>tabs.value.filter(item=>item.id===id).map(item=>({...item,label:id==='today'?'答题':id==='review'?'错题':id==='history'?'历史':item.label}))));
 const v2AuxOptions=computed(()=>tabs.value.filter(item=>!['home','today','review','profile','history'].includes(item.id)).map(item=>({key:item.id,label:item.label,disabled:busy.value})));
 const v2AuxTitle=computed(()=>v2AuxOptions.value.find(item=>item.key===tab.value)?.label|| (isAdmin.value?'学练管理':'更多'));
@@ -156,10 +157,8 @@ const v2LearningTabs=computed(()=>{
     ...(isAdmin.value?[{id:'questions',label:'题库管理'},{id:'settings',label:'发布设置'}]:[]),
   ];
 });
-async function v2ChangeMode(mode:'practice'|'overview',section:Tab='home'){
+function v2ChangeMode(mode:'practice'|'overview',section:Tab='home'){
   if(busy.value || viewMode.value===mode || (mode==='overview'?!canViewBuildings.value:!boot.value.can_answer))return;
-  if(!await allowLearningSectionChange())return;
-  saveDraft();
   const params=new URLSearchParams({view:mode,tab:section});
   if(mode==='overview'&&scope.value)params.set('scope',scope.value);
   navigate('/learning?'+params);
@@ -179,7 +178,7 @@ const v2PaperStats=computed(()=>{const qs=(paper.value?.questions||[]).filter((q
 async function v2Resume(mode:'daily'|'practice'){
   if(busy.value||loading.value||viewMode.value!=='practice'||!boot.value.can_answer||learner.value?.id!==boot.value.self_person?.id||(mode==='daily'&&!dailyDuty.value))return;
   if(studyMode.value!==mode)await switchStudyMode(mode);else if(!paper.value)await loadTodayPaper();
-  if(!paper.value)return;
+  if(studyMode.value!==mode||!paper.value)return;
   tab.value='today';reading.value=true;
   const next=paper.value.questions.findIndex((q:Dict)=>!q.invalid&&(!q.attempt||q.needs_review));
   v2Question(next<0?0:next);

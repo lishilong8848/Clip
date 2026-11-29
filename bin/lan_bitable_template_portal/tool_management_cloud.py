@@ -1,5 +1,6 @@
 """Read the existing tool inventory and write only the configured ledgers."""
 
+from concurrent.futures import ThreadPoolExecutor, wait
 import datetime as dt
 import hashlib
 import json
@@ -684,9 +685,14 @@ class ToolCloud:
             if name not in schema:
                 # A timeout may occur after Feishu created the field. Always
                 # discard the old schema so a retry reads before creating.
-                try:self.cloud.request('POST',path+'/fields',json={'field_name':name,'type':17})
-                finally:self.fields.pop(dest,None)
-                schema=self.schema(dest,path)
+                with self.workspace_lock:
+                    schema = self.schema(dest, path)
+                    if name not in schema:
+                        try:
+                            self.cloud.request('POST', path+'/fields', json={'field_name':name, 'type':17})
+                        finally:
+                            self.fields.pop(dest, None)
+                        schema = self.schema(dest, path)
             if (schema.get(name) or {}).get('type')!=17:
                 raise RiskError(f'{DESTINATIONS[dest]}的「{name}」必须为附件字段。',503)
             if not job['file_token']:
@@ -809,49 +815,58 @@ def run_tool_jobs(service, stop, *, deliver_review=None, review_link=None, resol
                   deliver_result=None):
     from .tool_review_cards import send_scrap_review_one
     from .tool_result_notices import result_notice_one
-    next_inventory = next_ledger_check = 0
-    while not stop.is_set():
-        now = time.monotonic()
-        try:
-            if deliver_review and review_link and resolve_leader:
+
+    def archive_orders():
+        for _ in range(2):
+            if stop.is_set() or not service.sync_one():
+                break
+
+    with ThreadPoolExecutor(max_workers=2) as archives:
+        next_inventory = next_ledger_check = 0
+        while not stop.is_set():
+            now = time.monotonic()
+            try:
+                if deliver_review and review_link and resolve_leader:
+                    for _ in range(4):
+                        if stop.is_set() or not service.workspace_review_notice_one(deliver_review, review_link, resolve_leader):
+                            break
+                if deliver_review and scrap_review_link:
+                    for _ in range(4):
+                        if stop.is_set() or not send_scrap_review_one(service, deliver_review, scrap_review_link):
+                            break
+                if now >= next_inventory:
+                    next_inventory = now + 300
+                    try:
+                        service.refresh()
+                    except Exception as exc:
+                        logging.warning('Tool inventory refresh failed (%s)', type(exc).__name__)
+                        with service.connect(True) as db:
+                            service.set_state(db, 'inventory_error', str(exc) if isinstance(exc, RiskError)
+                                              else '工具底表读取失败，保留上次库存并自动重试。')
+                # SQLite claims fence each order and serialize siblings sharing an external report.
+                workers = [archives.submit(archive_orders) for _ in range(2)]
+                wait(workers)
+                for worker in workers:
+                    worker.result()
+                if deliver_review and review_link and scrap_review_link:
+                    for _ in range(4):
+                        if stop.is_set() or not result_notice_one(service, deliver_result or deliver_review, review_link, scrap_review_link):
+                            break
                 for _ in range(4):
-                    if stop.is_set() or not service.workspace_review_notice_one(deliver_review, review_link, resolve_leader):
+                    if stop.is_set() or not service.workspace_sync_one():
                         break
-            if deliver_review and scrap_review_link:
-                for _ in range(4):
-                    if stop.is_set() or not send_scrap_review_one(service, deliver_review, scrap_review_link):
-                        break
-            if now >= next_inventory:
-                next_inventory = now + 300
-                try:
-                    service.refresh()
-                except Exception as exc:
-                    logging.warning('Tool inventory refresh failed (%s)', type(exc).__name__)
-                    with service.connect(True) as db:
-                        service.set_state(db, 'inventory_error', str(exc) if isinstance(exc, RiskError)
-                                          else '工具底表读取失败，保留上次库存并自动重试。')
-            for _ in range(4):
-                if stop.is_set() or not service.sync_one():
-                    break
-            if deliver_review and review_link and scrap_review_link:
-                for _ in range(4):
-                    if stop.is_set() or not result_notice_one(service, deliver_result or deliver_review, review_link, scrap_review_link):
-                        break
-            for _ in range(4):
-                if stop.is_set() or not service.workspace_sync_one():
-                    break
-            bind_pending = getattr(service, 'workspace_binding_tick', None)
-            if callable(bind_pending) and not stop.is_set():
-                bind_pending()
-            delete_record = getattr(service, 'tool_ledger_delete_one', None)
-            if callable(delete_record):
-                for _ in range(4):
-                    if stop.is_set() or not delete_record():
-                        break
-            reconcile_deleted = getattr(service, 'reconcile_tool_ledger_deletions', None)
-            if callable(reconcile_deleted) and not stop.is_set() and now >= next_ledger_check:
-                next_ledger_check = now + 60
-                reconcile_deleted()
-        except Exception:
-            logging.exception('Tool management background work deferred')
-        stop.wait(5)
+                bind_pending = getattr(service, 'workspace_binding_tick', None)
+                if callable(bind_pending) and not stop.is_set():
+                    bind_pending()
+                delete_record = getattr(service, 'tool_ledger_delete_one', None)
+                if callable(delete_record):
+                    for _ in range(4):
+                        if stop.is_set() or not delete_record():
+                            break
+                reconcile_deleted = getattr(service, 'reconcile_tool_ledger_deletions', None)
+                if callable(reconcile_deleted) and not stop.is_set() and now >= next_ledger_check:
+                    next_ledger_check = now + 60
+                    reconcile_deleted()
+            except Exception:
+                logging.exception('Tool management background work deferred')
+            stop.wait(5)

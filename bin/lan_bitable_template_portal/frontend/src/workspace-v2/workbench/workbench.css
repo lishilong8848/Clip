@@ -113,3 +113,7 @@
 @media (prefers-reduced-motion:reduce) {
   .wb-home :is(.wb-focus-card,.wb-shortcut,.wb-primary,.wb-link) { transition:none;animation:none; }
 }
+[data-wb-state=late]{--wb-state-ink:var(--cf-danger,#a43c31);color:var(--wb-state-ink)}
+[data-wb-state=planned]{--wb-state-ink:var(--cf-warning,#8a4d11);color:var(--wb-state-ink)}
+[data-wb-state=running]{color:var(--v2-blue,#2457e6)}
+[data-wb-state=done]{color:var(--cf-success,#047857)}

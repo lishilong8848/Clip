@@ -1,6 +1,8 @@
 """Shared native notice submission for web and assistant notice drafts."""
 import asyncio
+import logging
 import sqlite3
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from . import account_impersonation as impersonation
@@ -195,7 +197,26 @@ def notice_job_impersonation(runtime, job_id, *, required=False):
         impersonation.CURRENT_IMPERSONATION.reset(token)
 
 
-async def submit_notice_action(controller, runtime, session, payload, *, card_submission=False):
+def workbench_draft_admission(runtime, session, payload):
+    from .portal_service import PortalError
+
+    draft = payload.pop('submit_draft', None)
+    if draft is None:
+        return {}
+    target = str(payload.get('target_record_id') or '').strip()
+    if (not isinstance(draft, dict) or not target or not payload.get('operation_id')
+            or payload.get('action') not in {'update', 'end'}
+            or type(draft.get('expected_version')) is not int or draft['expected_version'] < 0
+            or not isinstance(draft.get('fields'), dict)):
+        raise PortalError('提交草稿信息不完整，请重新打开通告后提交。')
+
+    def persist(job, retired):
+        runtime.persist_workbench_notice_submission(job, retired, owner=impersonation.draft_identity(session),
+                                                    target=target, version=draft['expected_version'], fields=draft['fields'])
+    return {'persist_submission': persist}
+
+
+async def prepare_notice_submission(controller, runtime, session, payload):
     payload = normalize_notice_identity_payload(payload)
     payload.pop("_notice_card_submission", None)
     scope = controller._authorized_scope_or_error(
@@ -208,6 +229,7 @@ async def submit_notice_action(controller, runtime, session, payload, *, card_su
         user.get("name") or user.get("en_name") or ""
     )
     payload["_web_action_request"] = True
+    admission = workbench_draft_admission(runtime, session, payload)
     if str(payload.get("command_format") or "") == "notice_command":
         standalone_start = (
             payload.get("action") == "start"
@@ -233,8 +255,6 @@ async def submit_notice_action(controller, runtime, session, payload, *, card_su
         )
         payload["_web_action_request"] = True
     payload.pop("_notice_card_submission", None)
-    if card_submission:
-        payload["_notice_card_submission"] = True
     from .module_access import require_module
     require_module(runtime.auth_manager, session, str(payload.get("work_type") or "maintenance"))
     from .portal_auth import topic_execution
@@ -242,7 +262,41 @@ async def submit_notice_action(controller, runtime, session, payload, *, card_su
     payload.pop('_topic_delegation_id', None)
     if delegated is not None:
         payload['_topic_delegation_id'] = delegated.grant['id']
-    job_id, should_start = await asyncio.to_thread(runtime.service.create_action_job, payload)
+    return payload, admission
+
+
+async def preview_notice_convergence(controller, runtime, session, payload):
+    from .module_access import require_module
+    from .planned_notices import validate_source_scope
+    from .portal_service import PortalError
+
+    if (payload.get('action') != 'start' or payload.get('work_type') not in {'repair', 'change'}
+            or payload.get('command_format') != 'notice_command'):
+        raise PortalError('请选择变更或检修的开始通告再核对。')
+    require_module(runtime.auth_manager, session, payload['work_type'])
+    payload, _ = await prepare_notice_submission(controller, runtime, session, payload)
+
+    def check():
+        normalized = trusted_notice_request(normalize_notice_identity_payload(payload))
+        runtime.service.validate_manual_notice_type_consistency(normalized)
+        normalized = runtime.service._normalize_request_notice_type(normalized)
+        if normalized['work_type'] not in {'repair', 'change'} or normalized['action'] != 'start':
+            raise PortalError('通告类型或动作已变化，请重新预览。')
+        require_module(runtime.auth_manager, session, normalized['work_type'])
+        validate_source_scope(runtime.service, normalized)
+        guard = getattr(runtime.service, '_notice_plan_guard', None)
+        return guard(normalized, preview=True) if callable(guard) else {'state': 'unavailable'}
+    return await asyncio.to_thread(check)
+
+
+async def submit_notice_action(controller, runtime, session, payload, *, card_submission=False):
+    started = time.monotonic()
+    payload, admission = await prepare_notice_submission(controller, runtime, session, payload)
+    user = session.get("user") or {}
+    scope = payload["scope"]
+    if card_submission:
+        payload["_notice_card_submission"] = True
+    job_id, should_start = await asyncio.to_thread(runtime.service.create_action_job, payload, **admission)
     binding_pending = False
     try:
         await asyncio.to_thread(bind_notice_job, runtime, job_id)
@@ -312,25 +366,35 @@ async def submit_notice_action(controller, runtime, session, payload, *, card_su
                 ),
                 message_sent=bool(job.get("message_sent")),
             )
-    if should_start or binding_pending:
+    resume_admission = bool(admission) and job.get('phase') in {'accepted', 'queued', 'event_waiting'}
+    if should_start or binding_pending or resume_admission:
         runtime.clear_payload_cache()
         controller._clear_read_cache()
-        # The accepted job+queue already committed together; let the worker repair its own binding.
+        # A repeated admission can restore a missing queue row without resetting a running lease.
         token = impersonation.CURRENT_IMPERSONATION.set(None) if binding_pending else None
         try:
-            runtime.enqueue_initial_message_or_upload_job(job_id)
+            if admission:
+                runtime.enqueue_action_job(job_id, if_missing=True)
+            else:
+                runtime.enqueue_initial_message_or_upload_job(job_id)
         finally:
             if token is not None:
                 impersonation.CURRENT_IMPERSONATION.reset(token)
     job = await asyncio.to_thread(runtime.service.get_job, job_id) or job
     from .event_priority import public_job
     job = public_job(job, runtime.auth_manager, session)
+    admission_ms = round((time.monotonic() - started) * 1000, 1)
+    if admission_ms >= 1000:
+        logging.getLogger(__name__).info('通告受理耗时 job_id=%s work_type=%s action=%s elapsed_ms=%.1f',
+                                         job_id, payload.get('work_type'), payload.get('action'), admission_ms)
     return JSONResponse(
         {
             "ok": True,
             "data": {
                 "job_id": job_id,
                 "accepted_at": job.get("accepted_at") or 0,
+                "admission_ms": admission_ms,
+                "draft_version": (job.get('request') or {}).get('draft_version') or 0,
                 "initial_phase": job.get("phase") or "accepted",
                 "event_wait": job.get("event_wait") or {},
                 "authorization_pending": bool(job.get('impersonation_binding_pending')),

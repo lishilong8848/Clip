@@ -7,14 +7,15 @@ import sys
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 from fastapi import FastAPI
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lan_bitable_template_portal.workbench_calendar import (
-    CalendarReads, handover_roster, install_workbench_calendar, public_schedule, read_changes, read_roster, read_zhihang_schedule, TZ,
+    CalendarReads, handover_roster, install_workbench_calendar, merge_scheduled_roster, public_schedule, read_changes,
+    read_roster, read_scheduled_shifts, read_zhihang_schedule, TZ,
 )
 
 
@@ -139,11 +140,16 @@ class WorkbenchCalendarTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(handover_roster(*args, include_chat_ids=False)['current']['staff'][0]['people'],
                          [{'name':'隔离值班员', 'position':'运维值班员'}])
 
-    async def test_seal_scope_and_missing_source_state(self):
+    async def test_seals_default_to_panorama_and_keep_configured_scope_filtering(self):
         auth = SimpleNamespace(session_scopes=lambda _: ['A','B'], account_profile=lambda _: {'level':'L1'})
         controller = SimpleNamespace(_current_session=lambda _: {'user':{'open_id':'isolated'}})
         app = FastAPI()
-        install_workbench_calendar(app, controller, SimpleNamespace(auth_manager=auth, service=object()))
+        http = SimpleNamespace(request_json=Mock(side_effect=[
+            {'sealings': self.seals, 'total': 1, 'sourceStatus': 'stale'},
+            {'sealings': self.seals, 'total': 2, 'sourceStatus': 'fresh'},
+        ]))
+        service = SimpleNamespace(_critical_guard_weather_http_client=http)
+        install_workbench_calendar(app, controller, SimpleNamespace(auth_manager=auth, service=service))
         keys = {'CLIPFLOW_CALENDAR_SEALING_APP_TOKEN':'', 'CLIPFLOW_CALENDAR_SEALING_TABLE_ID':''}
         scoped = [dict(self.seals[0], buildings=['B'])]
         with patch('lan_bitable_template_portal.workbench_calendar.allowed_modules', return_value=set()), \
@@ -152,8 +158,17 @@ class WorkbenchCalendarTests(unittest.IsolatedAsyncioTestCase):
              patch.dict(os.environ, keys):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
                 endpoint='/api/personal-calendar?month=2026-11'
-                unconfigured=(await client.get(endpoint+'&scope=A')).json()['data']
-                self.assertEqual(unconfigured['seal_status'],'unconfigured')
+                panorama=(await client.get(endpoint+'&scope=A')).json()['data']
+                self.assertEqual(panorama['seal_status'],'stale')
+                self.assertEqual(panorama['seal_windows'][0]['title'],'封网窗口')
+                self.assertEqual(panorama['days']['2026-11-18']['items'][0]['kind'],'封网')
+                same_year=(await client.get('/api/personal-calendar?month=2026-12&scope=B')).json()['data']
+                self.assertEqual(same_year['seal_status'],'stale')
+                http.request_json.assert_called_once()
+                self.assertTrue(http.request_json.call_args.args[1].endswith('/api/sealing-info/2026'))
+                incomplete=(await client.get('/api/personal-calendar?month=2027-01&scope=A')).json()['data']
+                self.assertEqual(incomplete['seal_status'],'failed')
+                self.assertEqual(incomplete['seal_windows'],[])
                 read_seals.assert_not_called()
                 keys['CLIPFLOW_CALENDAR_SEALING_APP_TOKEN']='synthetic'
                 os.environ.update(keys, CLIPFLOW_CALENDAR_SEALING_TABLE_ID='tblUnavailable')
@@ -255,7 +270,7 @@ class WorkbenchCalendarTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('已暂停', received['guard_note'])
             self.assertEqual(received['guard_actions'], [])
             guard_state.update(current_warnings=[], current_guard_level='', last_error='', paused=False,
-                               snapshot={'authoritative_for_state':True})
+                               snapshot={'authoritative_for_state':True, 'source_state':'fresh', 'display_warnings':[]})
             cleared = (await client.get('/api/personal-calendar/weather')).json()['data']
             self.assertTrue(cleared['warning_ready'])
             self.assertEqual((cleared['alerts'], cleared['guard_level'], cleared['guard_note']), ([], '', ''))
@@ -266,6 +281,59 @@ class WorkbenchCalendarTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(unavailable['guard_read_failed'])
             self.assertEqual(unavailable['guard_note'], '暂时无法读取重保管理状态')
         app.state.lighthouse_icon_weather.get.assert_not_awaited()
+
+    def test_handover_prefers_actual_dated_shifts_and_projects_staff_roles(self):
+        day = '2026-11-28'
+        payload = {'schedules': [
+            {'scheduleDate': day, 'building': 'building_h', 'shift': 'white', 'teamText': 'B班',
+             'dutyStaffActual': ['当班员', '当班长'], 'personText': '原定白班人员'},
+            {'scheduleDate': day, 'building': 'building_h', 'shift': 'night', 'teamText': 'A班',
+             'dutyStaffActual': [], 'personText': '接班长、接班员'},
+            {'scheduleDate': day, 'building': 'building_d', 'shift': 'white',
+             'dutyStaffActual': ['D楼值班员']},
+        ]}
+        service = SimpleNamespace(_critical_guard_weather_http_client=SimpleNamespace(
+            request_json=lambda *_args, **_kwargs: payload))
+        scheduled = read_scheduled_shifts(service, day[:7])
+        legacy = [{'scheduleDate': day, 'building': 'H', 'shiftText': '白',
+                   'people': [{'name': '已请假人员'}]}]
+        profiles = [{'name': '当班长', 'scopes': ['H'], 'system_position': '运维值班长',
+                     'position': '运维值班员', 'open_id': 'ou_leader'}]
+        result = handover_roster({'H'}, merge_scheduled_roster(legacy, scheduled, profiles), [day],
+                                 dt.datetime(2026, 11, 28, 10, tzinfo=TZ))
+        current = result['current']['staff'][0]['people']
+        self.assertEqual([person['name'] for person in current], ['当班员', '当班长'])
+        self.assertEqual(current[1]['system_position'], '运维值班长')
+        self.assertEqual(current[1]['open_id'], 'ou_leader')
+        self.assertEqual([person['name'] for person in result['incoming']['staff'][0]['people']], ['接班长', '接班员'])
+
+    async def test_unmatched_weather_warning_remains_visible_without_starting_guard(self):
+        from lan_bitable_template_portal.critical_guard_weather import normalize_weather_snapshot
+
+        payload = {
+            'schemaVersion': '2.0', 'status':'clear', 'sourceState':'fresh', 'guardDecisionState':'fresh',
+            'hasWarning':True, 'hasGuard':False, 'guard': {'required':False},
+            'warnings':[{'id':'cold', 'title':'江苏省气象台发布寒潮蓝色预警', 'color':'blue', 'guardRequired':False}],
+        }
+        snapshot = normalize_weather_snapshot(payload)
+        self.assertEqual(snapshot['warnings'], [])
+        self.assertFalse(snapshot['fresh_for_publish'])
+        controller = SimpleNamespace(_current_session=lambda _request: {'user':{'open_id':'isolated'}})
+        store = SimpleNamespace(get_critical_guard_weather_state=lambda: {'current_warnings': [], 'current_guard_level': ''})
+        service = SimpleNamespace(_state_store=store, _fetch_critical_guard_weather_snapshot=lambda: snapshot)
+        app = FastAPI()
+        install_workbench_calendar(app, controller, SimpleNamespace(service=service))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+            data = (await client.get('/api/personal-calendar/weather')).json()['data']
+            self.assertEqual(data['alerts'][0]['title'], payload['warnings'][0]['title'])
+            self.assertTrue(data['warning_ready'])
+            self.assertFalse(data['warning_stale'])
+            self.assertEqual(data['guard_level'], '')
+            self.assertEqual(data['guard_actions'], [])
+            with patch.object(store, 'get_critical_guard_weather_state', side_effect=OSError):
+                data = (await client.get('/api/personal-calendar/weather')).json()['data']
+            self.assertTrue(data['guard_read_failed'])
+            self.assertEqual(len(data['alerts']), 1)
         await app.router.shutdown()
 
 

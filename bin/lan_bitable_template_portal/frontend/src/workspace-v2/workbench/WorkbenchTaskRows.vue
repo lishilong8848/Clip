@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ChevronRight } from 'lucide-vue-next';
 import type { WorkItem } from './sources';
+import { statusTone, taskStatus } from './taskTiles';
 
 defineProps<{ groups:{building:string;rows:WorkItem[]}[];view:'cards'|'table';label?: (item:WorkItem)=>string;
   action:(item:WorkItem)=>string; when:(item:WorkItem)=>string; seen:(item:WorkItem)=>boolean;
@@ -17,7 +18,7 @@ defineEmits<{open:[item:WorkItem]}>();
           <button type="button" class="record-key" :class="{'wb-read-only':readOnly(item)}" :aria-label="action(item)+' '+item.title" @click="$emit('open',item)">
             <span class="read-pin"><span class="wb-sr-only">{{ seen(item)?'已读':'未读' }}</span></span>
             <span class="task-copy"><span class="task-title"><strong>{{ item.title }}</strong></span>
-              <span class="task-meta"><span v-if="label">{{ label(item) }}</span><span v-if="item.status">{{ item.status }}</span>
+              <span class="task-meta"><span v-if="label">{{ label(item) }}</span><span v-if="taskStatus(item)" :data-wb-state="statusTone(taskStatus(item))">{{ taskStatus(item) }}</span>
                 <span v-if="item.detail&&(item.kind==='tool_management'||item.kind==='tool_external')">{{ item.detail }}</span>
                 <span v-if="when(item)" class="due">{{ when(item) }}{{ late(item)?' · 逾期':'' }}</span></span>
             </span>

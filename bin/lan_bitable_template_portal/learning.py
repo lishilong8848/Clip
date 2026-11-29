@@ -478,6 +478,7 @@ class LearningService:
                 and not self._get("publication", self._publication_key(date)))
 
     def tick(self, current=None):
+        live_tick = current is None
         current = current or now()
         current = current.astimezone(TZ) if current.tzinfo else current.replace(tzinfo=TZ)
         try:
@@ -493,7 +494,7 @@ class LearningService:
             if self._restored:
                 from .learning_engagement import send_due
                 with self._notification_lock:
-                    send_due(self, current or now())
+                    send_due(self, now() if live_tick else current)
                     if sender := getattr(self, '_issue_card_sender', None):
                         try:
                             sender()

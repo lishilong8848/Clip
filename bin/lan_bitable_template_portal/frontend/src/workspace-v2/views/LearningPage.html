@@ -19,8 +19,8 @@
     <button v-for="entry in v2LearningTabs" :key="entry.id" type="button"
       :aria-current="(tab==='pending'?'issues':tab)===entry.id?'page':undefined" :disabled="busy" @click="v2OpenSection(entry.id)">{{ entry.label }}</button>
   </nav>
-  <p v-if="error && !modalKind" class="lp-msg error" role="alert">{{ error }}</p>
-  <p v-if="notice && !modalKind" class="lp-msg" role="status">{{ notice }}</p>
+  <p v-if="error && !modalKind" class="lp-msg error" role="alert" data-v2-inline-feedback>{{ error }}</p>
+  <p v-if="notice && !modalKind" class="lp-msg" role="status" data-v2-inline-feedback>{{ notice }}</p>
   <p v-if="storageWarning || identityIssue" class="lp-msg warn">{{ [identityIssue,storageWarning].filter(Boolean).join(' · ') }}</p>
   <p v-if="!ready && loading" class="lp-empty" role="status">正在读取学习权限和题单…</p>
   <template v-if="ready">
@@ -44,7 +44,7 @@
           <button v-if="tab==='today' && studyMode==='daily' && !paper && dailyDuty" class="lp-btn primary" :disabled="busy || loading" @click="v2Resume('daily')">打开当班题单</button>
           <span v-if="paper && current" data-v2-layout-tools="learning-practice"></span>
           <button v-if="completionReturn" class="lp-btn" :disabled="busy" @click="returnToCompletion">返回每日完成</button>
-          <button v-else-if="tab!=='today'" class="lp-btn" :disabled="busy" @click="saveDraft(); reading=false; loadView()">返回记录列表</button>
+          <button v-else-if="tab!=='today'" class="lp-btn" :disabled="busy" @click="returnToLearningList">返回记录列表</button>
         </div>
       </header>
       <p v-if="startWarning" class="lp-msg warn">{{ startWarning }} <button class="lp-btn" :disabled="busy" @click="markStarted">重试计时</button></p>
@@ -73,13 +73,12 @@
               <div v-if="current.type!=='interview'" class="lp-options" role="group" aria-label="作答选项">
                 <button v-for="(o,i) in current.options" :key="o.id" :aria-pressed="draft.option_ids.includes(o.id)" :disabled="locked || busy || loading" @click="chooseOption(o.id)"><b>{{ String.fromCharCode(65+Number(i)) }}</b><span>{{ o.text }}</span></button>
               </div>
-              <div v-else class="lp-interview"><label class="lp-field">我的回答<textarea v-model="draft.answer_text" :disabled="locked || busy || loading" rows="3" /></label>
-                <div class="lp-tools"><span>掌握程度</span><button v-for="r in ratingLabels" :key="r" class="lp-btn" :aria-pressed="draft.self_rating===r" :disabled="locked || busy || loading" @click="draft.self_rating=r">{{ r }}</button></div></div>
+              <div v-else class="lp-interview"><label class="lp-field">我的回答<textarea v-model="draft.answer_text" :disabled="locked || busy || loading" rows="3" @input="draft.operation_id=uid()" /></label>
+                <div class="lp-tools"><span>掌握程度</span><button v-for="(label, rating) in ratingLabels" :key="rating" class="lp-btn" :aria-pressed="draft.self_rating===rating" :disabled="locked || busy || loading" @click="draft.self_rating=rating; draft.operation_id=uid()">{{ label }}</button></div></div>
               <Teleport to="body" :disabled="embedded || !v2Mobile || !!modalKind || confirm.open">
               <div class="lp-answer-actions" :class="{ 'lp-mobile-answer': !embedded && v2Mobile && !modalKind && !confirm.open }" role="group" aria-label="答题操作"><span>{{ !canAnswer ? '只读题单' : draftRestored ? '草稿已恢复' : practice ? '复习作答' : current.invalid ? '题目已失效' : current.attempt ? '已记录作答' : '首次作答' }}</span>
                 <div class="lp-tools"><button class="lp-btn" :disabled="busy || loading || !index" @click="v2Question(index-1)">上一题</button>
-                <button v-if="!locked" class="lp-btn primary" :disabled="busy || loading" @click="submitAnswer">{{ busy ? '正在保存…' : '确认作答' }}</button>
-                <button v-else-if="current.invalid || current.attempt" class="lp-btn" disabled>{{ current.invalid ? '题目已失效' : '已确认作答' }}</button>
+                <button v-if="canAnswer" class="lp-btn" :class="{ primary: !locked }" :disabled="submitDisabled" :title="submitTitle" @click="submitAnswer">{{ busy ? '正在保存…' : submitLabel }}</button>
                 <button class="lp-btn" :disabled="busy || loading || index+1>=paper.questions.length" @click="v2Question(index+1)">下一题</button></div>
               </div>
               </Teleport>

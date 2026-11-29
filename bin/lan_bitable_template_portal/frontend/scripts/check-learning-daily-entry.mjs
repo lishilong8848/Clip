@@ -22,15 +22,15 @@ try{
     if(process.argv.includes('--serve') && v2!==!process.argv.includes('--legacy'))continue;
     let published=false,daily=null,practice=null,admin=false,onDuty=true,profileFailure=false,profileDay=day,profileReads=0;
     const claims=[],errors=[];let auditPage;
-    const makePaper=(id,mode)=>({id,mode,person_id:person.id,person,scope:'A',date:day,status:'pending',version:1,
-      questions:Array.from({length:2},(_,n)=>({id:id+'-q'+n,version:'1',bank:'written',type:'single',
+    const makePaper=(id,mode,count=2)=>({id,mode,person_id:person.id,person,scope:'A',date:day,status:'pending',version:1,
+      questions:Array.from({length:count},(_,n)=>({id:id+'-q'+n,version:'1',bank:'written',type:'single',
         stem:`隔离${mode==='daily'?'每日题单':'自主练习'}第${n+1}题`,options:[{id:'A',text:'核对安全条件'},{id:'B',text:'直接操作'}]}))});
     const groupFeedback=[{id:'issue-one',scope:'A',description:'题干建议明确问的是第一步。',created_at:day},{id:'issue-two',scope:'D',description:'建议补充判断依据。',created_at:day}];
     const revision={id:'daily-q1',version:'v1',stem:'设备异常时，应先核对什么？',bank:'written',type:'single',status:'published',options:[{id:'A',text:'确认人员安全与设备状态'},{id:'B',text:'立即复位全部设备'}],correct_option_ids:['A']};
     const problem={id:'bank-check',stem:'校验待核对的题目',bank:'duty',type:'interview',status:'draft',problems:['缺少参考答案']};
     const editRequests=[];
     const publicPaper=p=>p?{...structuredClone(p),status:p.questions.every(q=>q.attempt)?'completed':'pending',
-      stats:{total:2,answered:p.questions.filter(q=>q.attempt).length}}:null;
+      stats:{total:p.questions.length,answered:p.questions.filter(q=>q.attempt).length}}:null;
     const server=createServer(async(req,res)=>{
         const url=new URL(req.url,'http://fixture');
         if(!url.pathname.startsWith('/api/')){
@@ -251,7 +251,14 @@ try{
         await page.clock.setFixedTime(new Date(day+'T14:00:00+08:00'));
         const ready=async()=>{await page.waitForFunction(()=>document.querySelector('.learning-page')?.getAttribute('aria-busy')==='false');assert.deepEqual(errors,[]);};
         const dailyButton=()=>page.getByRole('button',{name:'打开当班题单',exact:true});
-        const switchMode=mode=>page.getByRole('group',{name:v2?'题单类型':'学练方式'}).getByRole('button',{name:mode==='每日题单'?'当班题单':mode,exact:true}).click();
+        const switchMode=async(mode,leave='')=>{
+          await page.getByRole('group',{name:v2?'题单类型':'学练方式'}).getByRole('button',{name:mode==='每日题单'?'当班题单':mode,exact:true}).click();
+          if(leave){
+            const dialog=page.getByRole('dialog',{name:'离开当前页面'});
+            await dialog.getByText(/第 1 题已填写、未提交/).waitFor();
+            await dialog.getByRole('button',{name:leave,exact:true}).click();
+          }
+        };
         const openSection=async(label)=>{
           const nav=page.getByRole('navigation',{name:'学练页面'});
           await nav.getByRole('button',{name:label,exact:true}).click();
@@ -287,21 +294,25 @@ try{
         assert.equal(claims.length,1);assert.notEqual(claims[0].mode,'practice');
         await chooseFirst();
         assert.equal(await dailyButton().count(),0,'an open paper does not show another start/continue button');
-        await switchMode('自主练习');await ready();await switchMode('每日题单');
+        await switchMode('自主练习','取消');assert(await firstIsSelected(),'cancel keeps the current answer open');
+        await switchMode('自主练习','确认');await ready();await switchMode('每日题单');
         await ready();
         assert(await firstIsSelected(),'reopening daily keeps unsent answer draft');
         assert(daily.questions.every(q=>!q.attempt));
-        await switchMode('自主练习');await ready();
+        await switchMode('自主练习','确认');await ready();
         await page.getByRole('button',{name:v2?'新练习15题':'开始自主练习',exact:true}).click();await ready();
         await page.locator('.stem').filter({hasText:'自主练习第1题'}).waitFor();
         assert.equal(claims.filter(c=>c.mode==='practice').length,1);
         for(let i=0;i<2;i++){
           const bar=page.locator('[aria-label="答题操作"]');const before=await bar.boundingBox();assert(before&&before.y>=0&&before.y+before.height<=height,'answer controls visible before submit');
-          await chooseFirst();await page.getByRole('button',{name:'确认作答',exact:true}).click();await ready();
-          const confirmed=bar.getByRole('button',{name:'已确认作答',exact:true});await confirmed.waitFor();assert(await confirmed.isDisabled());
-          if(v2)await page.getByText(longAnalysis,{exact:false}).waitFor();
+          await chooseFirst();await bar.getByRole('button',{name:i?'提交并完成':'提交并继续',exact:true}).click();await ready();
+          if(i===0)await page.locator('.stem').filter({hasText:'自主练习第2题'}).waitFor();
+          else {
+            const confirmed=bar.getByRole('button',{name:'已提交完成',exact:true});
+            await confirmed.waitFor();assert(await confirmed.isDisabled());
+            if(v2)await page.getByText(longAnalysis,{exact:false}).waitFor();
+          }
           const after=await bar.boundingBox();assert(after&&Math.abs(after.y-before.y)<2&&Math.abs(after.height-before.height)<2,'long answers do not move action controls: '+JSON.stringify({v2,width,before,after}));
-          if(i===0)await page.getByRole('button',{name:'下一题',exact:true}).click();
         }
         assert(practice.questions.every(q=>q.attempt));assert(daily.questions.every(q=>!q.attempt));
         await page.getByRole('button',{name:'查看每日完成',exact:true}).click();
@@ -318,6 +329,36 @@ try{
         const invalidAction=page.getByRole('button',{name:'题目已失效',exact:true});await invalidAction.waitFor();assert(await invalidAction.isDisabled());
         assert.equal(await page.getByRole('button',{name:'已确认作答',exact:true}).count(),0,'invalid unanswered questions are not shown as submitted');
         delete daily.questions[0].invalid;
+        daily=makePaper('daily','daily',15);
+        const firstAttempt={option_ids:['A'],correct:true,submitted_at:day+'T14:00:00+08:00'};
+        for(const question of daily.questions.slice(1,14))question.attempt=firstAttempt;
+        await page.goto(origin+entry+'&paper_id=daily');await ready();
+        if(v2 && width<760)await page.getByRole('button',{name:/题号 \d+ \/ 15/}).click();
+        const questionNumber=page.getByRole('button',{name:/第 15 题/});
+        await questionNumber.click();
+        await chooseFirst();
+        await page.getByRole('button',{name:'提交并继续',exact:true}).click();await ready();
+        await page.locator('.stem').filter({hasText:'每日题单第1题'}).waitFor();
+        assert.equal(daily.questions.filter(q=>q.attempt).length,14,'skipped first question is the only gap');
+        await chooseFirst();
+        const finalOperationIds=[];
+        await page.route('**/api/learning/papers/daily/answer',async route=>{
+          finalOperationIds.push(route.request().postDataJSON().operation_id);
+          await route.fulfill({status:503,json:{ok:false,error:'隔离测试：暂未收到最后一题回执'}});
+        },{times:1});
+        await page.getByRole('button',{name:'提交并完成',exact:true}).click();await ready();
+        await page.getByText('隔离测试：暂未收到最后一题回执',{exact:false}).waitFor();
+        assert(await firstIsSelected(),'failed final submission keeps the selected answer');
+        assert.equal(daily.questions.filter(q=>q.attempt).length,14);
+        if(v2)await page.screenshot({path:path.join(output,`v2-${width}-last-question.png`),fullPage:true,animations:'disabled'});
+        await page.route('**/api/learning/papers/daily/answer',async route=>{
+          finalOperationIds.push(route.request().postDataJSON().operation_id);
+          await route.continue();
+        },{times:1});
+        await page.getByRole('button',{name:'提交并完成',exact:true}).click();await ready();
+        await page.getByText(/本题单已提交完成。已提交 15 \/ 15 题/).waitFor();
+        assert.equal(daily.questions.filter(q=>q.attempt).length,15);
+        assert(finalOperationIds[0] && finalOperationIds[0]===finalOperationIds[1],'retry uses the original operation ID');
         for(const [label,selector] of [['每日完成','.completion'],['分享会练习','.sharing-exercises']]){
           let releasePapers,markEntered;const held=new Promise(resolve=>releasePapers=resolve),entered=new Promise(resolve=>markEntered=resolve);
           await page.route('**/api/learning/papers?*',async route=>{markEntered();await held;await route.continue();},{times:1});

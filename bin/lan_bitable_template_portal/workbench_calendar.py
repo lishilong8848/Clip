@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import time
+from urllib.parse import urljoin
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
@@ -242,15 +243,79 @@ def read_roster(service, month, today, *, cached_only=False, today_only=False):
     return rows, covered
 
 
-def handover_roster(scopes, roster, covered, current, *, include_chat_ids=True):
+def handover_shifts(current):
     today = current.date()
     start, end = windows(today.isoformat(), '白')
     if current < start:
-        pairs = ((today-dt.timedelta(days=1), '夜'), (today, '白'))
-    elif current < end:
-        pairs = ((today, '白'), (today, '夜'))
-    else:
-        pairs = ((today, '夜'), (today+dt.timedelta(days=1), '白'))
+        return ((today-dt.timedelta(days=1), '夜'), (today, '白'))
+    if current < end:
+        return ((today, '白'), (today, '夜'))
+    return ((today, '夜'), (today+dt.timedelta(days=1), '白'))
+
+
+def read_scheduled_shifts(service, month):
+    from .portal_service import CRITICAL_GUARD_WEATHER_URL
+
+    year, number = map(int, month.split('-'))
+    url = urljoin(CRITICAL_GUARD_WEATHER_URL, f'/api/monthly-schedules/{year}/{number}')
+    result = service._critical_guard_weather_http_client.request_json('GET', url, retries=0)
+    rows = result.get('schedules') if isinstance(result, dict) else None
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError('值班概览未完整返回。')
+    groups = defaultdict(list)
+    for row in rows:
+        day = row.get('scheduleDate')
+        scope = building(row.get('building') or row.get('buildingText'))
+        shift = {'white':'白','night':'夜','白':'白','夜':'夜','白班':'白','夜班':'夜'}.get(row.get('shift'))
+        shift = shift or {'白':'白','夜':'夜','白班':'白','夜班':'夜'}.get(row.get('shiftText'))
+        if scope not in BUILDINGS or not shift or not isinstance(day, str) or not day.startswith(month + '-'):
+            continue
+        actual = strings(row.get('dutyStaffActual'))
+        names = [part for value in (actual or strings([row.get('personText')]))
+                 for part in re.split(r'[、，,；;\s]+', value) if part]
+        group = str(row.get('teamText') or row.get('team') or '').strip()
+        groups[(day, scope, shift)].extend({'name': name, 'group': group} for name in names)
+    return dict(groups)
+
+
+def merge_scheduled_roster(roster, scheduled, profiles):
+    by_name = defaultdict(list)
+    def key(name):
+        return ''.join(str(name).split())
+
+    for person in profiles:
+        if isinstance(person, dict) and person.get('name') and isinstance(person.get('scopes'), list):
+            by_name[key(person['name'])].append(person)
+    directory_names = set(by_name)
+    for row in roster:
+        for person in row.get('people', []):
+            name = key(person['name'])
+            if name not in directory_names:
+                profile = {field: person.get(field, '') for field in ('position', 'system_position', 'open_id')}
+                profile['scopes'] = [row['building']]
+                if profile not in by_name[name]:
+                    by_name[name].append(profile)
+
+    def person_profile(name, scope):
+        matches = by_name.get(key(name), [])
+        local = [person for person in matches if scope in person['scopes']]
+        matches = local or matches
+        if len(matches) != 1:
+            return {}
+        return {key: matches[0].get(key, '') for key in ('position', 'system_position', 'open_id')}
+
+    result = [row for row in roster if (row['scheduleDate'], row['building'], row['shiftText']) not in scheduled]
+    for (day, scope, shift), assignments in scheduled.items():
+        people = {}
+        for assignment in assignments:
+            name = assignment['name']
+            people.setdefault(key(name), {**person_profile(name, scope), **assignment})
+        result.append({'scheduleDate': day, 'building': scope, 'shiftText': shift,
+                       'dutyStaffActual': [person['name'] for person in people.values()], 'people': list(people.values())})
+    return result
+
+
+def handover_roster(scopes, roster, covered, current, *, include_chat_ids=True):
 
     def shift_rows(day, shift):
         date = day.isoformat()
@@ -273,7 +338,7 @@ def handover_roster(scopes, roster, covered, current, *, include_chat_ids=True):
             staff.append({'scope':scope, 'people':people})
         return {'date':date, 'shift':shift, 'end':finish.isoformat(), 'verified':date in covered, 'staff':staff}
 
-    return {name: shift_rows(day, shift) for name, (day, shift) in zip(('current', 'incoming'), pairs)}
+    return {name: shift_rows(day, shift) for name, (day, shift) in zip(('current', 'incoming'), handover_shifts(current))}
 
 
 def read_seals(service, app_token, table_id):
@@ -302,6 +367,18 @@ def read_seals(service, app_token, table_id):
         seen.add(token)
         params = {**params,'page_token':token}
     raise ValueError('封网记录分页未完成')
+
+
+def read_panorama_seals(service, year):
+    from .portal_service import CRITICAL_GUARD_WEATHER_URL
+
+    url = urljoin(CRITICAL_GUARD_WEATHER_URL, f'/api/sealing-info/{year}')
+    result = service._critical_guard_weather_http_client.request_json('GET', url, retries=0)
+    records = result.get('sealings') if isinstance(result, dict) else None
+    if (not isinstance(records, list) or result.get('total') != len(records)
+            or any(not isinstance(row, dict) for row in records)):
+        raise ValueError('全景平台封网记录未完整返回。')
+    return records, result.get('sourceStatus') != 'stale'
 
 
 def read_changes(service):
@@ -435,6 +512,10 @@ def install_workbench_calendar(app, controller, runtime):
         current = dt.datetime.now(TZ)
         today = current.date()
         if request.query_params.get('view') == 'roster':
+            handover_dates = {day.isoformat() for day, _ in handover_shifts(current)}
+            schedule_months = sorted({date[:7] for date in handover_dates})
+            schedules = asyncio.gather(*(reads.read(('值班概览', value),
+                lambda value=value: read_scheduled_shifts(service, value), timeout=3) for value in schedule_months))
             try:
                 roster, covered = await asyncio.to_thread(read_roster, service, month, today, cached_only=True, today_only=True)
             except Exception:
@@ -448,15 +529,32 @@ def install_workbench_calendar(app, controller, runtime):
                     stored, _ = await reads.read(key, loader, timeout=8)
                     if stored and today.isoformat() in stored[1]:
                         roster, covered = stored
+            scheduled = {key: staff for value, _ in await schedules for key, staff in (value or {}).items()
+                         if key[0] in handover_dates and key[1] in scopes}
+            if scheduled:
+                try:
+                    snapshot = await asyncio.to_thread(service._state_store.get_document, ROSTER_NAMESPACE, today.isoformat()) or {}
+                    profiles = snapshot.get('calendar_profiles') or []
+                    if (not isinstance(profiles, list) or snapshot.get('source') != PERSONNEL_TABLE
+                            or snapshot.get('app_id') != config.app_id or not observed_on_day(snapshot.get('observed_at'), today.isoformat())):
+                        profiles = []
+                except Exception:
+                    profiles = []
+                roster = merge_scheduled_roster(roster, scheduled, profiles)
+                covered = sorted(set(covered) | {key[0] for key in scheduled})
             return JSONResponse({'ok':True,'data':{'month':month,'days':public_schedule(month, scopes, roster, [], [], today),
                 'handover':handover_roster(scopes, roster, covered, current, include_chat_ids=not session.get('impersonation')),
                 'unavailable':[] if today.isoformat() in covered else ['排班'],'roster_dates':covered,
                 'roster_pending':key in reads.pending and today.isoformat() not in covered}},
                 headers={'Cache-Control':'private, no-store'})
+        year = month[:4]
+        if seal_configured:
+            seal_read = reads.read(('seals', sealing_app, sealing_table), lambda: (read_seals(service, sealing_app, sealing_table), True))
+        else:
+            seal_read = reads.read(('seals', 'panorama', year), lambda: read_panorama_seals(service, year))
         staff_data, seal_result, change_result = await asyncio.gather(
             asyncio.to_thread(read_roster, service, month, today, cached_only=True),
-            reads.read(('seals', sealing_app, sealing_table), lambda: read_seals(service, sealing_app, sealing_table))
-            if seal_configured else asyncio.sleep(0, result=(None, False)),
+            seal_read,
             reads.read(('changes', config.app_id), lambda: read_changes(service))
             if include_changes else asyncio.sleep(0, result=([], True)),
             return_exceptions=True)
@@ -464,8 +562,9 @@ def install_workbench_calendar(app, controller, runtime):
         if changes is not None and professions is not None:
             changes = [row for row in changes if professional_record_visible(professions, row)]
         roster, covered = staff_data if isinstance(staff_data, tuple) else ([], [])
-        seals, seal_fresh = seal_result if isinstance(seal_result, tuple) else (None, False)
-        seal_status = ('ready' if seal_fresh else 'stale') if seals is not None else 'failed' if seal_configured else 'unconfigured'
+        seal_snapshot, seal_fresh = seal_result if isinstance(seal_result, tuple) else (None, False)
+        seals, upstream_fresh = seal_snapshot if seal_snapshot is not None else (None, False)
+        seal_status = ('ready' if seal_fresh and upstream_fresh else 'stale') if seals is not None else 'failed'
         missing = [label for label, value in [('封网', seals), ('计划变更', changes)] if value is None]
         days = public_schedule(month, scopes, roster, seals, changes, today)
         if include_shared:
@@ -507,23 +606,34 @@ def install_workbench_calendar(app, controller, runtime):
             snapshot_state = {}
         snapshot = snapshot_state.get('snapshot') or {}
         snapshot = snapshot if isinstance(snapshot, dict) else {}
-        # 重保管理保留上次权威识别结果，即使接下来的天气查询失败或降级。
         current_warnings = snapshot_state.get('current_warnings')
-        warning_ready = isinstance(current_warnings, list)
-        alerts = [{key: row.get(key) for key in ('id','title','guard_level')}
-                  for row in (current_warnings if warning_ready else []) if isinstance(row, dict)]
-        guard_level = str(snapshot_state.get('current_guard_level') or '') if warning_ready else ''
+        guard_ready = isinstance(current_warnings, list)
+
+        def read_alerts():
+            weather = runtime.service._fetch_critical_guard_weather_snapshot()
+            if weather.get('source_state') != 'fresh' or not isinstance(weather.get('display_warnings'), list):
+                raise ValueError('天气预警数据待更新。')
+            return weather['display_warnings']
+
+        latest, latest_fresh = await reads.read(('天气预警',), read_alerts, timeout=2)
+        display = latest if latest is not None else snapshot.get('display_warnings') if snapshot.get('source_state') == 'fresh' else None
+        warning_ready = isinstance(display, list)
+        alerts = [{key: row[key] for key in ('id','title','guard_level','color') if key in row}
+                  for row in (display if warning_ready else current_warnings or []) if isinstance(row, dict)]
+        warning_ready = warning_ready or bool(alerts)
+        guard_level = str(snapshot_state.get('current_guard_level') or '') if guard_ready else ''
         authoritative = snapshot.get('authoritative_for_state') is True
         guard_notes = []
         if guard_read_failed:
             guard_notes.append('暂时无法读取重保管理状态')
         if snapshot_state.get('paused'):
             guard_notes.append('重保自动查询已暂停')
-        if warning_ready and (snapshot_state.get('last_error') or (snapshot and not authoritative)):
+        if guard_ready and (snapshot_state.get('last_error') or (snapshot and not authoritative)):
             guard_notes.append('显示上次识别结果')
         return JSONResponse({'ok': True, 'data': {
-            'alerts': alerts, 'warning_ready': warning_ready, 'guard_level': guard_level,
+            'alerts': alerts, 'warning_ready': warning_ready, 'warning_stale': warning_ready and not latest_fresh,
+            'guard_ready': guard_ready, 'guard_level': guard_level,
             'guard_note': '，'.join(guard_notes), 'guard_read_failed': guard_read_failed,
-            'guard_actions': strings(snapshot.get('actions')) if authoritative and (alerts or guard_level) else []}},
+            'guard_actions': strings(snapshot.get('actions')) if authoritative and (current_warnings or guard_level) else []}},
             headers={'Cache-Control': 'private, no-store'})
 

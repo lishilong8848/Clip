@@ -97,7 +97,12 @@
         <NAlert v-if="(confirming||job||ambiguous)&&cycleWarnings.length" type="warning" :bordered="false" data-cycle-warning-summary><p v-for="warning in cycleWarnings" :key="warning">{{ warning }}</p></NAlert>
         <NoticeDeskReceipt v-if="job||ambiguous" :job="job" :title="taskTitle" :ambiguous="ambiguous" :succeeded="succeeded"
           :terminal="terminal" :event-waiting="eventWaiting" :delivery-label="deliveryLabel">
-          <div class="v2-notice-tools"><NButton v-if="job?.phase==='failed'&&job.error_retryable&&job.can_retry!==false" type="primary" :disabled="!form.values.dingtalk_robot_ids?.length" :loading="busy" data-v2-submit @click="retryJob">重试原任务</NButton><NButton v-else-if="job?.phase==='failed'&&job.error_category==='field_or_payload'" type="primary" :disabled="busy" @click="resetRejected">返回填写</NButton><NButton v-if="ambiguous" :disabled="!form.values.dingtalk_robot_ids?.length" :loading="busy" data-v2-submit @click="send">核验并重试原提交</NButton><NButton v-if="job&&!terminal" data-v2-navigation @click="pollJob">查询进度</NButton><NButton v-if="job" data-v2-navigation @click="showTaskRecords">查看办理记录</NButton>
+          <div class="v2-notice-tools">
+            <NButton v-if="job?.phase==='failed'&&job.error_retryable&&job.can_retry!==false" type="primary" :loading="busy" data-v2-submit @click="retryJob">重试原任务</NButton>
+            <NButton v-else-if="job?.phase==='failed'&&job.error_category==='field_or_payload'" type="primary" :disabled="busy" @click="resetRejected">返回填写</NButton>
+            <NButton v-if="ambiguous&&frozen" :loading="busy" data-v2-submit @click="send">核验并重试原提交</NButton>
+            <NButton v-if="job&&(!terminal||deliveryPending)" data-v2-navigation @click="pollJob">查询进度</NButton>
+            <NButton v-if="job" data-v2-navigation @click="showTaskRecords">查看办理记录</NButton>
             <NButton class="v2-notice-close" secondary data-v2-navigation :disabled="busy||uploading||saving" @click="closeEditor">{{job&&!terminal?'后台处理，返回列表':'返回列表'}}</NButton>
           <NButton v-if="succeeded&&nextRecord" type="primary" data-v2-navigation @click="openRecord(nextRecord)">办理下一条</NButton>
           <NButton v-if="form.canDelete&&!confirming" type="error" text :loading="busy" :disabled="locked" @click="deleteNotice"><Trash2 :size="16" />删除通告</NButton>
@@ -105,6 +110,10 @@
         </NoticeDeskReceipt>
         <section v-if="confirming" class="desk-review" aria-label="发送前确认">
           <header class="editor-section-title"><Send :size="18" /><h2>发送前确认</h2><span>{{ actionLabel(action) }}</span></header>
+          <NAlert v-if="planPreview==='checking'" type="info" :bordered="false" role="status" data-v2-inline-feedback>正在核对智航计划，可先查看通告正文。</NAlert>
+          <NAlert v-else-if="planPreview==='matched'" type="success" :bordered="false" role="status" data-v2-inline-feedback>智航计划已匹配。</NAlert>
+          <NAlert v-else-if="planPreview==='unmatched'" type="warning" :bordered="false" role="status" data-v2-inline-feedback>{{ planPreviewReason }} 发送时仍需确认。</NAlert>
+          <NAlert v-else-if="planPreview==='unavailable'" type="warning" :bordered="false" role="status" data-v2-inline-feedback>暂未完成智航核对，发送时会重新核对。</NAlert>
           <NAlert v-if="form.values.sync_maintenance_target==='1'||form.values.sync_maintenance_target===true" type="warning" :bordered="false">本次变更同时写入关联的维保目标记录。</NAlert>
           <div class="review-columns">
             <section class="review-paper"><h3>通告全文</h3><pre tabindex="0" aria-label="待发送通告全文">{{ noticePreview(form,action) }}</pre></section>
@@ -169,7 +178,7 @@
 
           <div v-if="form&&!job&&!ambiguous&&!bindingFinished" class="v2-notice-submit-group" data-notice-section="action">
             <NRadioGroup v-if="!confirming&&!verifyBeforeStart" v-model:value="action" :disabled="locked" size="small" role="radiogroup" aria-label="本次操作" @update:value="changeAction"><NRadioButton v-for="value in form.actions" :key="value" :value="value">{{ actionLabel(value) }}</NRadioButton></NRadioGroup>
-            <NButton v-if="confirming" type="primary" :disabled="!form.values.dingtalk_robot_ids?.length" :loading="busy" data-v2-submit @click="send">确认发送{{ actionLabel(action) }}</NButton>
+            <NButton v-if="confirming" type="primary" :disabled="planPreview==='checking'||!form.values.dingtalk_robot_ids?.length" :loading="busy" data-v2-submit @click="send">确认发送{{ actionLabel(action) }}</NButton>
             <NButton v-else-if="verifyBeforeStart||needsOriginalNotice(form,action)" type="primary" :disabled="locked" @click="locateOriginal"><Search :size="16" />查找原通告</NButton>
             <NButton v-else type="primary" :disabled="locked||!form.actions.length||!form.values.dingtalk_robot_ids?.length" :loading="busy" @click="preview"><Send :size="16" />预览并确认{{ actionLabel(action) }}</NButton>
           </div>
@@ -355,17 +364,26 @@ const changedFields=computed(()=>form.value?.fields.filter(f=>String(form.value!
 const terminal=computed(()=>!!job.value&&['success','succeeded','completed','failed','cancelled'].includes(job.value.phase));
 const succeeded=computed(()=>!!job.value&&['success','succeeded','completed'].includes(job.value.phase));
 const eventWaiting=computed(()=>job.value?.phase==='event_waiting');
-const messagesDelivered=computed(()=>job.value?.message_first && [job.value.feishu_group_state,job.value.message_delivery_state,job.value.dingtalk_state].every(state=>['sent','done','skipped'].includes(state)));
+const channelStates=computed(()=>job.value?.message_first?[job.value.feishu_group_state,job.value.dingtalk_state,job.value.message_delivery_state]:[]);
+const deliverySettled=(state:string)=>['sent','done','skipped','failed','blocked','blocked_permission','verification_required','uncertain','superseded'].includes(state);
+const deliveryPending=computed(()=>job.value?.phase!=='cancelled'&&channelStates.value.some(state=>!deliverySettled(state)));
+const deliveryNeedsReview=computed(()=>channelStates.value.some(state=>deliverySettled(state)&&!['sent','done','skipped','superseded'].includes(state)));
+const groupsDelivered=computed(()=>{
+  const groups=channelStates.value.slice(0,2);
+  return groups.some(state=>state==='sent'||state==='done')&&groups.every(state=>['sent','done','skipped'].includes(state));
+});
 const taskTitle=computed(()=>{
   if(eventWaiting.value)return '已排队，等待事件结束';
   if(ambiguous.value)return '提交结果待核验';
+  if(succeeded.value&&deliveryPending.value)return '多维已同步，消息投递中';
+  if(succeeded.value&&deliveryNeedsReview.value)return '多维已同步，消息回执待核验';
   if(succeeded.value)return '通告办理完成';
-  if(messagesDelivered.value)return job.value?.phase==='failed'?'消息已送达，多维同步待处理':'消息已送达，多维后台同步中';
+  if(groupsDelivered.value)return job.value?.phase==='failed'?'群消息已送达，多维同步待处理':'群消息已送达，多维后台同步中';
   if(job.value?.phase==='failed')return '本次未完成';
   if(job.value?.phase==='cancelled')return '任务已取消';
-  return job.value?.message_first?'通告已受理，消息投递与多维同步中':'后台处理中';
+  return job.value?.message_first?'通告已受理，消息投递与多维同步中':'通告已受理，后台处理中';
 });
-function deliveryLabel(state:string){return ({sent:'已送达',done:'已送达',skipped:'无需发送',failed:'失败，请核验',blocked:'权限待核验',verification_required:'回执待核验',uncertain:'回执待核验'} as Record<string,string>)[state]||'正在投递';}
+function deliveryLabel(state:string){return ({sent:'已送达',done:'已送达',skipped:'无需发送',superseded:'已被替代',failed:'失败，请核验',blocked:'权限待核验',blocked_permission:'权限待核验',verification_required:'回执待核验',uncertain:'回执待核验'} as Record<string,string>)[state]||'正在投递';}
 const shownEventWaits=new Set<string>();
 function showEventWait(value:Dict){
   if(value.phase!=='event_waiting'||shownEventWaits.has(value.job_id))return;
@@ -377,6 +395,32 @@ function showTaskRecords(){if(!props.recordOnly)closeEditor();recordsOpen.value=
 const locked=computed(()=>busy.value||saving.value||uploading.value||detailLoading.value||ambiguous.value||!!job.value||bindingFinished.value||!form.value?.actions.length);
 const saved=ref('');
 let draftVersion=0,operationId='',frozen:Dict|null=null,formKey='',originalProgress='',progressBeforeEnd='';
+const planPreview=ref(''),planPreviewReason=ref('');
+const planPreviewKey=computed(()=>editing.value&&confirming.value&&action.value==='start'
+  &&form.value&&['change','repair'].includes(form.value.values.work_type)
+  ?JSON.stringify(noticeCommand(form.value,action.value,'',draftVersion,sop.value,photos.value,aliPhotos.value)):'');
+let planPreviewOperationId='';
+watch(planPreviewKey,async(key,_previous,onCleanup)=>{
+  planPreview.value='';planPreviewReason.value='';planPreviewOperationId='';
+  if(!key)return;
+  const controller=new AbortController();
+  onCleanup(()=>controller.abort());
+  const command=JSON.parse(key);
+  planPreviewOperationId=createRepairOperationId('v2-notice');
+  command.operation_id=planPreviewOperationId;
+  command.patch.operation_id=command.operation_id;
+  planPreview.value='checking';
+  try {
+    const result=await requestJson('/api/workbench/notice-convergence-preview',{
+      method:'POST',body:JSON.stringify(command),signal:controller.signal,timeoutMs:10_000,
+    });
+    if(controller.signal.aborted||planPreviewKey.value!==key)return;
+    planPreview.value=result.state||'unavailable';planPreviewReason.value=result.reason||'';
+  }catch{
+    if(!controller.signal.aborted&&planPreviewKey.value===key)planPreview.value='unavailable';
+  }
+},{flush:'sync'});
+let pollingJobId='', fastPollUntil=0;
 const snapshot=()=>JSON.stringify({values:form.value?.values,sop:sop.value,photos:photos.value,aliPhotos:aliPhotos.value,action:action.value});
 const dirty=computed(()=>!!form.value&&(snapshot()!==saved.value||pendingPhotos.value>0));
 function query(){return new URLSearchParams({scope:props.scope,work_type:kind.value,month:applied.value.month,search:applied.value.search,profession_view:applied.value.specialty||'all',sections:'records,ongoing',records_page:String(pages.value.planned),records_page_size:'20',ongoing_page:String(pages.value.ongoing),ongoing_page_size:'20',...(selectedBuildings.value?{buildings:selectedBuildings.value.join(',')}:{})});}
@@ -490,7 +534,7 @@ async function openRecord(row:Dict|null,initial=false,desiredAction='',parsedHtm
       else if(next.actions.length){action.value='';detailError.value='该记录当前不能'+actionLabel(desiredAction)+'，请核对首条上传状态，并重新选择本次操作。';}
     }
     attentionKeys.value=[...new Set([...attentionKeys.value,...next.fields.filter(f=>f.required&&!String(next.values[f.key]??'').trim()).map(f=>f.key)])];
-    if(job.value&&!terminal.value)void pollJob();
+    if(job.value&&(!terminal.value||deliveryPending.value))void pollJob();
     if(focusBinding&&!job.value&&!ambiguous.value){
       detailLoading.value=false;await nextTick();
       document.querySelector<HTMLElement>('[data-notice-section="binding"]')?.scrollIntoView({block:'nearest'});
@@ -510,6 +554,11 @@ function changeAction(){
   }
   confirming.value=false;
 }
+function draftFields(current:NoticeForm){
+  const fields=Object.fromEntries(current.fields.map(f=>[f.key,String(current.values[f.key]??'').trim()]));
+  fields.building_codes=current.values.building_codes.join(',');
+  return fields;
+}
 async function saveDraft(){
   if(!form.value||saving.value)return false;
   persist();
@@ -521,8 +570,7 @@ async function saveDraft(){
     const conflict='草稿已被其他窗口修改，请保留本次填写并重新核对，未覆盖对方内容。';
     const base=current.draft||current.draft_base;
     if(Number(base?.version||0)!==draftVersion)throw new Error(conflict);
-    const fields=Object.fromEntries(form.value.fields.map(f=>[f.key,String(v[f.key]??'').trim()]));
-    fields.building_codes=v.building_codes.join(',');
+    const fields=draftFields(form.value);
     const revision=Number(base?.client_revision||0)+1;
     const result=await requestJson('/api/workbench/draft',{method:'PUT',body:JSON.stringify({scope:v.scope,work_type:v.work_type,target_record_id:v.target_record_id,action:action.value,fields,client_revision:revision})});
     if(Number(result.draft?.client_revision)!==revision||Object.entries(fields).some(([key,value])=>String(result.draft?.fields?.[key]??'')!==value))throw new Error(conflict);
@@ -564,11 +612,20 @@ function focusIssue(){
   });
 }
 async function submit(){
-  if(!form.value||busy.value)return {ok:false};
+  if(!form.value||busy.value||saving.value||planPreview.value==='checking')return {ok:false};
   if(bindingFinished.value||!frozen&&verifyBeforeStart.value){detailError.value='请核对原通告的关联状态。';return {ok:false};}
   busy.value=true;detailError.value='';
   try{
-    if(!frozen){const issue=validateNotice(form.value,action.value,sop.value,photos.value);if(issue)throw new Error(issue);if(!await saveDraft()){confirming.value=false;return {ok:false};}operationId=createRepairOperationId('v2-notice');frozen=noticeCommand(form.value,action.value,operationId,draftVersion,sop.value,photos.value,aliPhotos.value);persist();}
+    if(!frozen){
+      const issue=validateNotice(form.value,action.value,sop.value,photos.value);
+      if(issue)throw new Error(issue);
+      operationId=planPreviewOperationId||createRepairOperationId('v2-notice');
+      frozen=noticeCommand(form.value,action.value,operationId,draftVersion,sop.value,photos.value,aliPhotos.value);
+      if(form.value.values.target_record_id&&['update','end'].includes(action.value)){
+        frozen.submit_draft={expected_version:draftVersion,fields:draftFields(form.value)};
+      }
+      persist();
+    }
     let response:Dict;
     for(;;){
       try{response=await requestJson('/api/workbench-actions',{method:'POST',body:JSON.stringify(frozen)});break;}
@@ -591,7 +648,8 @@ async function submit(){
       }
     }
     if(!response.job_id)throw new Error('未收到任务编号，保留原提交等待核验。');
-    job.value={...response,phase:response.phase||response.initial_phase||'queued'};ambiguous.value=false;confirming.value=false;saved.value=snapshot();persist();showEventWait(job.value);void pollJob();
+    if(Number(response.draft_version)>0)draftVersion=Number(response.draft_version);
+    job.value={...response,phase:response.phase||response.initial_phase||'queued'};ambiguous.value=false;confirming.value=false;saved.value=snapshot();draftWarning.value='';persist();showEventWait(job.value);fastPollUntil=Date.now()+8000;void pollJob();
     rememberNoticeTask(props.user.open_id,response,form.value.values);
     return response;
   }catch(e){
@@ -600,26 +658,32 @@ async function submit(){
   }finally{busy.value=false;}
 }
 function send(){return trackButtonRequest(submit());}
+function applyJobReceipt(value:Dict){
+  const wasSuccessful=job.value?.phase==='success';
+  job.value=value;persist();showEventWait(value);
+  if(value.phase==='success'&&(frozen||!wasSuccessful)){
+    frozen=null;saved.value=snapshot();
+    try{sessionStorage.removeItem(formKey);}catch{/* Submission success does not depend on browser storage. */}
+    window.dispatchEvent(new Event('clipflow-business-changed'));void load(true);
+  }
+}
 async function pollJob(){
   window.clearTimeout(timer);
   if(!job.value?.job_id||!editing.value||!props.active||document.hidden||disposed)return;
   const id=job.value.job_id;
+  if(pollingJobId===id)return;
+  pollingJobId=id;
   try{
     const value=await requestJson('/api/jobs/'+encodeURIComponent(id),{cache:'no-store'});
     if(job.value?.job_id!==id||disposed||!props.active||!editing.value)return;
-    job.value=value;persist();showEventWait(value);
-    if(terminal.value){
-      if(value.phase==='success'){
-        frozen=null;saved.value=snapshot();
-        try{sessionStorage.removeItem(formKey);}catch{/* Submission success does not depend on browser storage. */}
-        window.dispatchEvent(new Event('clipflow-business-changed'));void load(true);
-      }
-      return;
-    }
+    applyJobReceipt(value);
   }catch{if(job.value?.job_id===id)detailError.value='任务进度暂时不可用，原任务仍保留，请勿重复新增。';}
-  if(!disposed&&props.active&&editing.value)timer=window.setTimeout(pollJob,eventWaiting.value?15000:4000);
+  finally{if(pollingJobId===id)pollingJobId='';}
+  if(job.value?.job_id===id&&!disposed&&props.active&&editing.value&&!document.hidden&&(!terminal.value||deliveryPending.value)){
+    timer=window.setTimeout(pollJob,eventWaiting.value?15000:Date.now()<fastPollUntil?1250:4000);
+  }
 }
-async function retryJob(){if(!job.value||busy.value)return;busy.value=true;try{job.value=await requestJson('/api/jobs/'+encodeURIComponent(job.value.job_id)+'/retry',{method:'POST',body:'{}'});void pollJob();}catch(e){detailError.value=String((e as Error).message);}finally{busy.value=false;}}
+async function retryJob(){if(!job.value||busy.value)return;busy.value=true;detailError.value='';try{applyJobReceipt(await requestJson('/api/jobs/'+encodeURIComponent(job.value.job_id)+'/retry',{method:'POST',body:'{}'}));fastPollUntil=Date.now()+8000;void pollJob();}catch(e){detailError.value=String((e as Error).message);}finally{busy.value=false;}}
 async function loadSops(q=''){
   if(!form.value)return;
   const current=form.value,s=sopScope.value;

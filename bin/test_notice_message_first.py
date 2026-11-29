@@ -1,6 +1,9 @@
 """Isolated delivery-before-archive checks with durable queues and no network."""
+import asyncio
 import copy
 import threading
+import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -64,6 +67,165 @@ class NoticeMessageFirstTests(unittest.TestCase):
         self.assertEqual(len(self.store.list_outbox_events('notice_robot')), 1)
         self.assertEqual(len(self.store.list_outbox_events('notice_personal')), 1)
         self.runtime.enqueue_message_job.assert_called_once_with('job-end')
+
+    def test_update_reuses_archive_target_read_and_stages_before_writing(self):
+        prepared = {**self.prepared, '_remote_operation_id': self.operation['operation_id'],
+                    'expected_record_version': 'expected'}
+        with patch('lan_bitable_template_portal.dingtalk_notices.DingTalkNotices.snapshot', return_value=[]), patch(
+                'lan_bitable_template_portal.server.query_record_by_id',
+                return_value=(True, {'fields': {}, 'record_version': 'expected'})) as read, patch.object(
+                self.runtime, '_create_backend_undo_checkpoint', return_value=''), patch.object(
+                self.runtime, '_upload_extra_images_for_notice', return_value=(True, '', [], [])), patch.object(
+                self.runtime, '_upload_change_confirmation_images', return_value=(True, '', [], [])), patch.object(
+                self.runtime, '_mark_local_notice_images_target_written'), patch(
+                'lan_bitable_template_portal.server.update_bitable_record_by_payload') as write:
+            def archive(*_):
+                self.assertTrue(self.service.get_job('job-end')['message_first'])
+                self.assertEqual(len(self.store.list_outbox_events('notice_robot')), 1)
+                return True, 'saved'
+
+            write.side_effect = archive
+            outcome = self.runtime._execute_backend_prepared_upload(
+                prepared, on_target_verified=lambda record: self.runtime._stage_message_first_notice(
+                    'job-end', prepared, self.operation, archive_record=record))
+        self.assertEqual(outcome, (True, 'saved', 'rec-target'))
+        read.assert_called_once_with('rec-target', self.prepared['notice_type'])
+        write.assert_called_once()
+
+    def test_bound_start_validates_once_and_cannot_create_a_duplicate(self):
+        from lan_bitable_template_portal import server
+
+        title = '110站隔离设备调整'
+        prepared = {**self.prepared, 'action': 'start', 'title': title, 'building_codes': ['110'],
+                    'polling_work_order_required': False, 'polling_work_order_exempt': False}
+        config = server.get_field_config(prepared['notice_type'])
+        title_field = config.get('title') or config.get('name') or '名称'
+        record = {'fields': {title_field: title}, 'record_version': 'fixture-v1'}
+        with patch('lan_bitable_template_portal.dingtalk_notices.DingTalkNotices.snapshot', return_value=[]), patch.object(
+                server, 'query_record_by_id', return_value=(True, record)) as read, patch.object(
+                self.service, '_target_record_lifecycle', return_value={'active': True, 'finished': False}) as lifecycle, patch.object(
+                self.service, '_target_record_building_codes', return_value=['110']), patch.object(
+                self.runtime, '_upload_change_confirmation_images', return_value=(True, '', [], [])), patch.object(
+                self.runtime, '_create_backend_undo_checkpoint', return_value='undo-fixture'), patch.object(
+                self.store, 'bind_notice_undo_target', return_value=True), patch.object(
+                server, 'create_bitable_record_by_payload') as create:
+            def stage(_):
+                self.runtime._stage_message_first_notice(
+                    'job-end', prepared, self.operation, start_verified=True)
+
+            outcome = self.runtime._execute_backend_prepared_upload(prepared, on_target_verified=stage)
+            self.assertEqual(outcome, (True, 'rec-target', 'rec-target'))
+            read.assert_called_once_with('rec-target', prepared['notice_type'])
+            create.assert_not_called()
+            self.runtime.enqueue_message_job.assert_called_once_with('job-end')
+
+            lifecycle.return_value = {'active': False, 'finished': True}
+            stage_again = Mock()
+            with self.assertRaises(server.PortalError):
+                self.runtime._execute_backend_prepared_upload(prepared, on_target_verified=stage_again)
+            stage_again.assert_not_called()
+            create.assert_not_called()
+
+    def test_admission_saves_expected_draft_and_replays_the_same_task(self):
+        from lan_bitable_template_portal.notice_actions import workbench_draft_admission
+        from lan_bitable_template_portal.portal_service import PortalConflictError
+
+        session = {'user': {'open_id': 'isolated-draft-owner'}}
+        def accept(operation, version, progress):
+            payload = {'action': 'update', 'work_type': 'adjust', 'notice_type': '设备调整', 'scope': '110',
+                       'operation_id': operation, 'target_record_id': 'rec-draft', 'record_id': 'rec-draft',
+                       'progress': progress, '_auth_open_id': session['user']['open_id'],
+                       'submit_draft': {'expected_version': version, 'fields': {'progress': progress}}}
+            return self.service.create_action_job(payload, **workbench_draft_admission(self.runtime, session, payload))
+
+        identity, started = accept('once', 0, '正在隔离验证')
+        self.assertTrue(started)
+        self.assertEqual(self.store.get_document(STATE_NS_ACTION_JOB, identity)['request']['draft_version'], 1)
+        args = {'open_id': session['user']['open_id'], 'work_type': 'adjust', 'target_record_id': 'rec-draft'}
+        saved = self.runtime.get_workbench_notice_draft(**args)
+        self.assertEqual(saved['fields']['progress'], '正在隔离验证')
+        self.assertEqual(accept('once', 0, '正在隔离验证'), (identity, False))
+        with self.assertRaises(PortalConflictError):
+            accept('stale-window', 0, '不应覆盖的内容')
+        self.assertEqual(self.runtime.get_workbench_notice_draft(**args), saved)
+        self.assertFalse(any((row['payload'].get('request') or {}).get('operation_id') == 'stale-window'
+                             for row in self.store.list_documents(STATE_NS_ACTION_JOB)))
+
+    def test_queue_recovery_does_not_reset_a_processing_lease(self):
+        self.store.queue_accepted_notice_if_missing('job-end')
+        self.assertEqual(self.runtime._dequeue_runtime_job('qt_action'), 'job-end')
+        self.store.queue_accepted_notice_if_missing('job-end')
+        self.assertFalse(self.runtime._dequeue_runtime_job('qt_action'))
+
+    def test_atomic_submission_keeps_original_per_account_draft_retention(self):
+        from lan_bitable_template_portal import server
+
+        owner, other = 'fixture-owner-a', 'fixture-owner-b'
+        namespace = server.WORKBENCH_NOTICE_DRAFT_NAMESPACE
+        now = time.time()
+        old = self.runtime._workbench_draft_key(owner, 'adjust', 'rec-old')
+        recent = self.runtime._workbench_draft_key(owner, 'adjust', 'rec-recent')
+        expired = self.runtime._workbench_draft_key(owner, 'adjust', 'rec-expired')
+        unrelated = self.runtime._workbench_draft_key(other, 'adjust', 'rec-unrelated')
+        for key, expires_at in ((old, now + 600), (recent, now + 600), (expired, now - 1), (unrelated, now + 600)):
+            self.store.put_document(namespace, key, {'expires_at': expires_at, 'version': 1})
+
+        job = {'job_id': 'admitted-with-draft', 'phase': 'accepted', 'request': {
+            'action': 'update', 'scope': '110', 'work_type': 'adjust', 'target_record_id': 'rec-new',
+        }}
+        with patch.object(server, 'WORKBENCH_NOTICE_DRAFT_MAX_PER_USER', 2):
+            self.runtime.persist_workbench_notice_submission(job, {}, owner=owner, target='rec-new',
+                                                              version=0, fields={'progress': '隔离进度'})
+        self.assertIsNone(self.store.get_document(namespace, old))
+        self.assertIsNone(self.store.get_document(namespace, expired))
+        self.assertIsNotNone(self.store.get_document(namespace, recent))
+        self.assertIsNotNone(self.store.get_document(namespace, unrelated))
+        self.assertEqual(self.store.get_document(STATE_NS_ACTION_JOB, job['job_id'])['request']['draft_version'], 1)
+
+    def test_submitted_draft_cleanup_leaves_a_recreated_draft_with_the_same_version(self):
+        from lan_bitable_template_portal import server
+
+        identity = {'open_id': 'isolated-owner', 'work_type': 'adjust', 'target_record_id': 'rec-draft'}
+        key = self.runtime._workbench_draft_key(**identity)
+        namespace = server.WORKBENCH_NOTICE_DRAFT_NAMESPACE
+        self.store.put_document(namespace, key, {'version': 1, 'submission_job_id': 'isolated-job'})
+        expected = {**identity, 'expected_version': 1, 'expected_submission_job_id': 'isolated-job'}
+        self.assertTrue(self.runtime.delete_workbench_notice_draft(**expected)['deleted'])
+        self.store.put_document(namespace, key, {'version': 1, 'fields': {'progress': '另一窗口的新草稿'}})
+        self.assertFalse(self.runtime.delete_workbench_notice_draft(**expected)['deleted'])
+        self.assertEqual(self.store.get_document(namespace, key)['fields']['progress'], '另一窗口的新草稿')
+
+    def test_real_preview_expands_same_start_as_send_without_creating_a_job(self):
+        from lan_bitable_template_portal.notice_actions import prepare_notice_submission, preview_notice_convergence
+        from lan_bitable_template_portal.plan_convergence_send import NoticeConvergenceGuard
+        from lan_bitable_template_portal.portal_service import PortalError
+
+        matcher = Mock(return_value={'records': [{'hits': [{'blockId': 'fixture'}]}]})
+        self.service._notice_plan_guard = NoticeConvergenceGuard(
+            self.service, self.store, lambda: SimpleNamespace(_check_records=matcher)
+        ).check
+        controller = SimpleNamespace(_authorized_scope_or_error=lambda _, scope: scope, _get_ongoing=lambda _: [])
+        session = {'user': {'open_id': 'isolated-preview-user'}}
+        self.fixture.auth.account_profile.return_value = {'modules': ['repair', 'change']}
+        before = self.store.list_documents(STATE_NS_ACTION_JOB)
+        for work, title in (('change', 'A楼隔离变更'), ('repair', 'EA118_C01机房A楼隔离空调检修')):
+            request = {'command_format': 'notice_command', 'action': 'start', 'work_type': work, 'scope': 'A',
+                       'operation_id': 'preview-test-' + work, 'manual': True, 'manual_binding_choice': 'unbound',
+                       'patch': {'title': title, 'content': '隔离检查', 'building_codes': ['A'], 'location': 'A楼',
+                                 'execution_party': '厂维', 'repair_device': 'A-201空调'}}
+            result = asyncio.run(preview_notice_convergence(controller, self.runtime, session, request))
+            self.assertEqual(result['state'], 'matched')
+            actual, _ = asyncio.run(prepare_notice_submission(controller, self.runtime, session, request))
+            normalized = self.service._normalize_request_notice_type(actual)
+            self.service._notice_plan_guard(normalized)
+        self.assertEqual(matcher.call_count, 2)
+        self.assertEqual(self.store.list_documents(STATE_NS_ACTION_JOB), before)
+        self.runtime.enqueue_action_job.assert_not_called()
+        self.runtime.enqueue_message_job.assert_not_called()
+        self.fixture.auth.account_profile.return_value = {'modules': ['adjust']}
+        with self.assertRaises(PortalError):
+            asyncio.run(preview_notice_convergence(controller, self.runtime, session, request))
+        self.assertEqual(matcher.call_count, 2)
 
     def test_personal_send_precedes_archive_and_restart_does_not_resend(self):
         self.stage()

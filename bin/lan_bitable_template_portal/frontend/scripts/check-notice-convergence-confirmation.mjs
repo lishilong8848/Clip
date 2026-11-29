@@ -49,13 +49,14 @@ try{
    const ok=data=>route.fulfill({json:{ok:true,data}});
    if(url.pathname==='/__legacy')return route.fulfill({contentType:'text/html',body:fixture.html});
    if(!url.pathname.startsWith('/api/'))return route.continue();
+   if(url.pathname==='/api/usage/events')return ok({});
    if(url.pathname==='/api/auth/status')return ok({logged_in:true,user:{open_id:'ou_fixture',name:'测试用户',role:'building',level:'L4',modules:['change']},scope_options:[{value:'A',label:'A楼'}]});
    if(url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend'}});
    if(url.pathname==='/api/workbench')return ok({records:[],ongoing:[fixture.row],source_snapshot_ready:true,records_pagination:{total:0},ongoing_pagination:{total:1}});
    if(url.pathname==='/api/workbench/lite-detail')return ok({fragments:{detail:fixture.detail}});
    if(url.pathname==='/api/workbench/dingtalk-options')return ok({robots:[{id:robotId,name:robotName,types:['变更通告'],scopes:['A']}],selected_robot_ids:[]});
    if(url.pathname==='/api/workbench/draft'){
-    if(request.method()==='PUT'){const body=request.postDataJSON();draft={...body,version:(draft?.version||0)+1};}
+    if(request.method()==='PUT'){assert(legacy,'V2 saves the draft with the submission');const body=request.postDataJSON();draft={...body,version:(draft?.version||0)+1};}
     return ok({draft});
    }
    if(url.pathname==='/api/workbench-actions'){
@@ -63,6 +64,7 @@ try{
     assert.equal(body.action,action);
     assert.deepEqual(body.dingtalk_robot_ids,[robotId]);
     assert.deepEqual(body.patch.dingtalk_robot_ids,[robotId]);
+    if(!legacy)assert.equal(body.submit_draft.fields.content,body.patch.content);
     if(body.plan_convergence_confirmation&&expire){expire=false;ticket='b'.repeat(48);}
     if(body.plan_convergence_confirmation!==ticket)return route.fulfill({status:409,json:{ok:false,error_code:'confirmation_required',error:'核对未完成，当前尚未发送。',details:{kind:'plan_convergence_unmatched',confirmation:ticket,notice_name:fixture.row.title,reason:'计划收敛核对未完成，请检查 VPN 和智航登录；不能判断为已匹配。'}}});
     accepted.push(body);return ok({job_id:'job_fixture',initial_phase:'accepted'});

@@ -9,7 +9,9 @@ import re
 import threading
 import time
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache
+from tempfile import SpooledTemporaryFile
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from requests.exceptions import ConnectionError as RequestsConnectionError, Timeout as RequestsTimeout
@@ -20,6 +22,10 @@ from . import tool_result_notices
 
 
 MAX_ASSETS = 200
+TEMPLATE_READERS = 4
+HISTORY_PAGE_SIZE = 30
+HISTORY_STATUSES = {'opening', 'draft', 'pending', 'review_pending', 'archive_pending',
+                    'verifying', 'retrying', 'archived', 'cancelled'}
 ARCHIVE_RETRY_SECONDS = 60
 ARCHIVE_LEASE_SECONDS = 600
 EDIT_FIELDS = ("values", "checks", "completion", "reviewer_id", "outcome", "reason", "quantity", "actual", "scrap_photos")
@@ -53,6 +59,9 @@ class ToolWorkspaceMixin:
     def _init_tool_workspace(self):
         self._workspace_open_lock = threading.Lock()
         self._workspace_refresh_lock = threading.Lock()
+        self._workspace_template_slots = threading.BoundedSemaphore(TEMPLATE_READERS)
+        self._workspace_template_lock = threading.Lock()
+        self._workspace_template_reads = {}
         with self.connect(True) as db:
             tool_result_notices.init_tables(db)
             db.executescript("""
@@ -376,11 +385,15 @@ class ToolWorkspaceMixin:
         return {"assets": assets, "templates": templates, "warning": warning,
                 "inventory_error": inventory_error, "monthly_reset_at": monthly_reset_at, **history}
 
-    def _workspace_history_page(self, db, actor, before='', before_id='', *, kind='', asset_id=''):
+    def _workspace_history_page(self, db, actor, before='', before_id='', *, kind='', asset_id='',
+                                q='', status='', profession='', scope=''):
+        from .module_access import profession_codes
         from .tool_management import BUILDINGS, can_scope
 
         allowed = [scope for scope in BUILDINGS if can_scope(actor, scope)]
         slots = ','.join('?' for _ in allowed)
+        terms = q.casefold().split()
+        professions = profession_codes(actor.get('specialties') if profession == 'own' else profession)
         sessions = []
         cursor = None
         rows = db.execute(f'''SELECT {WORKSPACE_SESSION_SUMMARY_FIELDS},operation FROM tool_workspace_sessions s
@@ -397,25 +410,50 @@ class ToolWorkspaceMixin:
             items = [item for item in items if not item['deleted_at'] and (not asset_id or item['asset_id'] == asset_id)]
             if not items:
                 continue
-            if len(sessions) == 30:
+            summary = self._workspace_detail(db, row, items, actor, status_only=True)
+            matches = []
+            for tool in summary.pop('items'):
+                if (scope and tool['scope'] != scope) or (status and tool['record_status'] != status):
+                    continue
+                if profession and profession != 'all':
+                    codes = profession_codes(tool['profession'])
+                    if (profession == '未填写' and codes) or (profession != '未填写' and not codes & professions):
+                        continue
+                if terms:
+                    building = tool['scope'] + ('站' if tool['scope'] == '110' else '楼')
+                    search_text = ' '.join(str(value or '') for value in (
+                        tool['asset_name'], tool['model'], tool['location'], tool['scope'], building,
+                        tool['profession'], tool['owner_name'], row['owner_name'],
+                    )).casefold()
+                    if not all(term in search_text for term in terms):
+                        continue
+                matches.append(tool)
+            if not matches:
+                continue
+            if len(sessions) == HISTORY_PAGE_SIZE:
                 last = sessions[-1]
                 cursor = {'before': last['updated_at'], 'id': last['id']}
                 break
-            summary = self._workspace_detail(db, row, items, actor, status_only=True)
-            summary['history_items'] = summary.pop('items')
+            summary['history_items'] = matches
             if row['owner'] == actor['id']:
                 summary['operation_id'] = row['operation']
             sessions.append(summary)
         return {'sessions': sessions, 'history_cursor': cursor}
 
-    def workspace_history(self, actor, before='', before_id='', kind='', asset_id='', *, include_due=False):
+    def workspace_history(self, actor, before='', before_id='', kind='', asset_id='', *, include_due=False,
+                          q='', status='', profession='', scope=''):
         self._workspace_access(actor)
         if len(before) > 40 or len(before_id) > 128 or bool(before) != bool(before_id) or kind not in ('', 'self', 'external'):
             raise RiskError('办理记录分页参数无效。')
         asset_id = text(asset_id, 120)
+        q, profession = text(q, 200), text(profession, 120)
+        status, scope = text(status, 40), text(scope, 10)
+        if status and status not in HISTORY_STATUSES:
+            raise RiskError('办理记录筛选参数无效。')
         with self.connect() as db:
             db.execute('BEGIN')
-            result = self._workspace_history_page(db, actor, before, before_id, kind=kind, asset_id=asset_id)
+            result = self._workspace_history_page(db, actor, before, before_id, kind=kind, asset_id=asset_id,
+                                                  q=q, status=status, profession=profession, scope=scope)
             if include_due and kind == 'external' and not before and not asset_id:
                 from .tool_management import clock
 
@@ -570,6 +608,11 @@ class ToolWorkspaceMixin:
             can_release = bool(order and not order['submitted_at'] and not order['outcome'] and (can_manage or owner))
             if status_only:
                 asset = json.loads(item['asset'])
+                record_status = archive_status
+                if order_status == 'pending':
+                    record_status = 'opening' if item['binding_error'] or item['binding_pending'] else 'pending'
+                elif archive_status == 'pending':
+                    record_status = 'archive_pending'
                 deletion = self._tool_delete_job(db, item['order_id'] or f"{row['id']}:{item['asset_id']}")
                 if order:
                     can_delete = order['outcome'] not in {'repair', 'scrap'} and (owner or manager) and (
@@ -579,6 +622,8 @@ class ToolWorkspaceMixin:
                 result.append(status | {'asset_name': asset['name'], 'scope': asset['scope'],
                                         'profession': self._tool_profession(db, asset),
                                         'location': asset.get('location', ''), 'model': asset.get('model', ''),
+                                        'record_status': record_status,
+                                        'owner_name': order['owner_name'] if order else row['owner_name'],
                                         'deletion_pending': bool(deletion), 'deletion_error': deletion['error'] if deletion else '',
                                         'can_release': can_release, 'can_delete': can_delete})
                 continue
@@ -654,16 +699,24 @@ class ToolWorkspaceMixin:
             assets.append(asset)
         return assets
 
+    @staticmethod
+    def _workspace_inventory_stamp(template):
+        return (template.get("file_token") or template["id"], template.get("digest") or "")
+
     def _workspace_snapshot(self, template, *, inventory=False):
         from .tool_workspace_workbook import describe
 
         parts = [template["id"], template.get("file_token"), template.get("digest")]
-        cache_key = digest(['inventory', *parts] if inventory else parts)
+        cache_key = digest(['inventory-attachment', *self._workspace_inventory_stamp(template)] if inventory else parts)
         with self.connect() as db:
             row = db.execute("SELECT * FROM tool_workspace_templates WHERE cache_key=?", (cache_key,)).fetchone()
+            if not row and inventory:
+                row = db.execute("SELECT * FROM tool_workspace_templates WHERE cache_key=?",
+                                 (digest(['inventory', *parts]),)).fetchone()
+        layout = {}
         if row:
             layout = json.loads(row["layout"])
-            if layout.get('editable_grid_version') == 2:
+            if row['cache_key'] == cache_key and layout.get('editable_grid_version') == 2:
                 return cache_key, row["content"], layout
             content = row["content"]
         elif inventory:
@@ -675,11 +728,80 @@ class ToolWorkspaceMixin:
                                      (template["id"],)).fetchone()
             content = (catalog["content"] if catalog and self._library_stamp(json.loads(catalog["entry"]))
                        == self._library_stamp(template) else self.cloud.download_template(template))
-        layout = describe(content)
+        if layout.get('editable_grid_version') != 2:
+            layout = describe(content)
         with self.connect(True) as db:
             db.execute("""INSERT INTO tool_workspace_templates VALUES(?,?,?)
                 ON CONFLICT(cache_key) DO UPDATE SET layout=excluded.layout""", (cache_key, content, dumps(layout)))
         return cache_key, content, layout
+
+    def _workspace_inventory_snapshots(self, assets):
+        attachments = {}
+        for asset in assets:
+            attachment = asset.get('template_attachment')
+            if not attachment:
+                if 'template_attachment' not in asset:  # Legacy template library binding.
+                    continue
+                reason = asset.get('template_error') or '工具台账缺少模板文件，请刷新核对。'
+                raise RiskError(f"「{asset['name']}」{reason}", 409)
+            template = attachment | {'id': asset['id']}
+            attachments.setdefault(self._workspace_inventory_stamp(template), (template, asset['name']))
+
+        def snapshot(stamp, template):
+            with self._workspace_template_lock:
+                pending = self._workspace_template_reads.get(stamp)
+                if pending is None:
+                    future = self._workspace_template_reads[stamp] = Future()
+            if pending is not None:
+                return stamp, pending.result()
+            try:
+                with self._workspace_template_slots:
+                    key, _, layout = self._workspace_snapshot(template, inventory=True)
+                result = key, layout
+                future.set_result(result)
+                return stamp, result
+            except BaseException as exc:
+                future.set_exception(exc)
+                raise
+            finally:
+                with self._workspace_template_lock:
+                    self._workspace_template_reads.pop(stamp)
+
+        def load(stamp, template, name):
+            try:
+                return snapshot(stamp, template)
+            except RiskError as exc:
+                raise RiskError(f"「{name}」{exc}", exc.status) from None
+
+        if not attachments:
+            return {}
+        if len(attachments) == 1:
+            stamp, (template, name) = next(iter(attachments.items()))
+            return dict([load(stamp, template, name)])
+        with ThreadPoolExecutor(max_workers=TEMPLATE_READERS) as pool:
+            tasks = [pool.submit(load, stamp, template, name) for stamp, (template, name) in attachments.items()]
+            return dict(task.result() for task in tasks)
+
+    def _workspace_open_target(self, db, actor, operation, fingerprint, kind, asset_ids, template_id, template_ids, new_record):
+        existing = db.execute(
+            "SELECT id,fingerprint FROM tool_workspace_sessions WHERE owner=? AND operation=?", (actor["id"], operation),
+        ).fetchone()
+        if existing:
+            legacy_fingerprint = digest([kind, sorted(asset_ids), template_id])
+            if existing["fingerprint"] != fingerprint and (new_record or template_ids or existing["fingerprint"] != legacy_fingerprint):
+                raise RiskError("同一操作编号已用于其他工具或模板。", 409)
+            row, items = self._workspace_session(db, actor, existing["id"])
+            if row["status"] != "opening" or not any(item["order_id"] for item in items):
+                return None, self._workspace_detail(db, row, items, actor), []
+        assets = self._workspace_assets_for_open(db, actor, asset_ids, kind)
+        if not existing:
+            if kind == 'external' and len({asset['scope'] for asset in assets}) != 1:
+                raise RiskError('共用送检报告只能选择同一楼栋的工具，请按楼栋分批办理。')
+            if not new_record and len(assets) == 1:
+                plan = self._workspace_asset_state(db, actor, assets[0], kind)
+                if plan["mode"] == "resume":
+                    return None, self._workspace_detail(db, *self._workspace_session(db, actor, plan["workspace_id"]), actor), []
+        return existing["id"] if existing else None, None, assets
 
     def workspace_open(self, actor, body):
         self._workspace_access(actor)
@@ -706,41 +828,32 @@ class ToolWorkspaceMixin:
             fingerprint = digest([kind, sorted(asset_ids), sorted(template_ids.items())])
         if new_record:
             fingerprint = digest([fingerprint, 'new_record'])
+        target = (actor, operation, fingerprint, kind, asset_ids, template_id, template_ids, new_record)
+        with self.connect() as db:
+            identity, detail, assets = self._workspace_open_target(db, *target)
+        if detail is not None:
+            return detail
+        inventory_snapshots = self._workspace_inventory_snapshots(assets) if kind == "self" and not identity else {}
         with self._workspace_open_lock:
             with self.connect() as db:
-                existing = db.execute(
-                    "SELECT * FROM tool_workspace_sessions WHERE owner=? AND operation=?", (actor["id"], operation),
-                ).fetchone()
-                if existing:
-                    legacy_fingerprint = digest([kind, sorted(asset_ids), template_id])
-                    if existing["fingerprint"] != fingerprint and (new_record or template_ids or existing["fingerprint"] != legacy_fingerprint):
-                        raise RiskError("同一操作编号已用于其他工具或模板。", 409)
-                    row, items = self._workspace_session(db, actor, existing["id"])
-                    if row["status"] != "opening":
-                        return self._workspace_detail(db, row, items, actor)
-                    if not any(item["order_id"] for item in items):
-                        return self._workspace_detail(db, row, items, actor)
-                assets = self._workspace_assets_for_open(db, actor, asset_ids, kind)
-                if not existing:
-                    if kind == 'external' and len({asset['scope'] for asset in assets}) != 1:
-                        raise RiskError('共用送检报告只能选择同一楼栋的工具，请按楼栋分批办理。')
-                    if not new_record and len(assets) == 1:
-                        plan = self._workspace_asset_state(db, actor, assets[0], kind)
-                        if plan["mode"] == "resume":
-                            return self._workspace_detail(db, *self._workspace_session(db, actor, plan["workspace_id"]), actor)
-            if existing:
-                identity = existing["id"]
-            else:
+                identity, detail, current = self._workspace_open_target(db, *target)
+            if detail is not None:
+                return detail
+            if not identity:
+                if current != assets:
+                    raise RiskError("工具台账已变化，请刷新后重试。", 409)
                 identity = self._workspace_create_session(actor, operation, fingerprint, kind, assets, template_id, template_ids,
+                                                          inventory_snapshots,
                                                           new_record=new_record)
             if kind == "self" and not defer_bindings:
                 self._workspace_apply_bindings(actor, identity)
             with self.connect(True) as db:
-                row, items = self._workspace_session(db, actor, identity)
+                self._workspace_session(db, actor, identity, include_files=False)
                 self._workspace_finish_open(db, identity)
-                return self._workspace_detail(db, *self._workspace_session(db, actor, identity), actor)
+        return self.workspace_get(actor, identity)
 
-    def _workspace_create_session(self, actor, operation, fingerprint, kind, assets, template_id, template_ids, *, new_record=False):
+    def _workspace_create_session(self, actor, operation, fingerprint, kind, assets, template_id, template_ids,
+                                  inventory_snapshots, *, new_record=False):
         from .tool_management import clock
 
         from .tool_workspace_workbook import initial_values
@@ -771,10 +884,8 @@ class ToolWorkspaceMixin:
                         reason = asset.get('template_error') or '工具台账缺少模板文件，请刷新核对。'
                         raise RiskError(f"「{asset['name']}」{reason}", 409)
                     saved_asset['template_name'] = attachment['name']
-                    try:
-                        cache_key, _, layout = self._workspace_snapshot(attachment | {'id': asset['id']}, inventory=True)
-                    except RiskError as exc:
-                        raise RiskError(f"「{asset['name']}」{exc}", exc.status) from None
+                    stamp = self._workspace_inventory_stamp(attachment | {'id': asset['id']})
+                    cache_key, layout = inventory_snapshots[stamp]
                 version = layout["template_sha256"]
                 values = initial_values(layout, asset, actor["name"], now.date().isoformat())
             draft = {"values": values, "checks": {}, "reviewer": "", "reviewed_at": "",
@@ -1340,6 +1451,58 @@ class ToolWorkspaceMixin:
         if receipt:
             db.execute('INSERT INTO tool_card_review_receipts VALUES(?,?)', (receipt, count))
 
+    def _workspace_review_targets(self, db, actor, identity, selected, state, note, from_card):
+        row, items = self._workspace_session(db, actor, identity, include_files=False)
+        by_id = {item["asset_id"]: item for item in items}
+        seen = set()
+        for entry in selected:
+            if not isinstance(entry, dict):
+                raise RiskError("审核项目格式无效。")
+            asset_id = text(entry.get("asset_id"), 120, True)
+            if asset_id in seen or (asset_id not in by_id and not from_card):
+                raise RiskError("审核项目无权访问或重复。", 403)
+            seen.add(asset_id)
+            item = by_id.get(asset_id)
+            if item is None:
+                continue
+            order = self._workspace_order(db, item)
+            if entry.get('order_id') and (not order or entry['order_id'] != order['id']):
+                if from_card:
+                    continue
+                raise RiskError('卡片对应的原工单已变化，请打开最新记录。', 409)
+            if from_card and (not order or entry["revision"] != order["revision"]):
+                continue
+            if not order or not self.workspace_can_review(db, actor, order):
+                raise RiskError("仅本楼楼长或获授权的代审人可审核。", 403)
+            review = db.execute("SELECT * FROM tool_work_reviews WHERE order_id=?", (order["id"],)).fetchone()
+            if (review and review["status"] == state and review["reviewer"] == actor["id"]
+                    and entry.get("revision") == order["revision"] - 1 and review["note"] == note):
+                continue
+            self.check_revision(order, entry.get("revision"))
+            if not review or review["status"] != "pending" or order["submitted_at"] or order["outcome"]:
+                raise RiskError("原工单已变化，请刷新后审核。", 409)
+            draft = json.loads(review["payload"])
+            if draft.get("reviewer_id") not in (None, "", actor["id"]):
+                raise RiskError("请选择该记录指定的审核人账号登录确认。", 403)
+            self._workspace_check_scopes(db, [item], require_available=state == "approved")
+            if state == "approved":
+                if not order["workspace_direct"] and self._workspace_legacy_overlaps(
+                        db, asset_id, row["kind"], order["month"]):
+                    raise RiskError("旧工作台批次可能已归档，请先核对原台账回执。", 409)
+            yield entry, item, order, review, draft
+
+    @staticmethod
+    def _workspace_approval_stamp(db, identity, item, order, review):
+        session = db.execute("SELECT lease,lease_until FROM tool_workspace_sessions WHERE id=?", (identity,)).fetchone()
+        jobs = db.execute("SELECT * FROM tool_work_sync WHERE order_id=? ORDER BY dest", (order['id'],)).fetchall()
+        now = time.time()
+        if (session['lease_until'] > now or any(job['lease_until'] > now for job in jobs)
+                or db.execute("SELECT 1 FROM tool_ledger_deletions WHERE receipt_key=?", (order['id'],)).fetchone()):
+            raise RiskError("原工单正在归档或核对台账，请稍后重试。", 409)
+        return (order['id'], order['revision'], review['payload'], item['asset'], item['template_key'],
+                item['template_version'], item['remote_id'], item['attempted_at'], tuple(session),
+                tuple(tuple(job) for job in jobs))
+
     def workspace_review(self, actor, identity, body, *, from_card=False, card_receipt=''):
         from .tool_management import MAX_REPORT, clock
         from .tool_workspace_workbook import fill, validate_signature
@@ -1373,51 +1536,19 @@ class ToolWorkspaceMixin:
                 raise RiskError("读取本人已登记签名失败，请核对签名或手绘签名。", 409) from None
             validate_signature(shared)
         now = clock()
-        with self.connect(True) as db:
-            if card_receipt:
-                count = self._card_review_count(db, card_receipt)
-                if count is not None:
-                    return {'card_review_count': count}
-            row, items = self._workspace_session(db, actor, identity)
-            by_id = {item["asset_id"]: item for item in items}
-            seen = set()
-            reviewed = 0
-            result_batch = uuid.uuid4().hex
-            for entry in selected:
-                if not isinstance(entry, dict):
-                    raise RiskError("审核项目格式无效。")
-                asset_id = text(entry.get("asset_id"), 120, True)
-                if asset_id in seen or (asset_id not in by_id and not from_card):
-                    raise RiskError("审核项目无权访问或重复。", 403)
-                seen.add(asset_id)
-                item = by_id.get(asset_id)
-                if item is None:
-                    continue
-                order = self._workspace_order(db, item)
-                if entry.get('order_id') and (not order or entry['order_id'] != order['id']):
-                    if from_card:
-                        continue
-                    raise RiskError('卡片对应的原工单已变化，请打开最新记录。', 409)
-                if from_card and (not order or entry["revision"] != order["revision"]):
-                    continue
-                if not order or not self.workspace_can_review(db, actor, order):
-                    raise RiskError("仅本楼楼长或获授权的代审人可审核。", 403)
-                review = db.execute("SELECT * FROM tool_work_reviews WHERE order_id=?", (order["id"],)).fetchone()
-                state = "approved" if approval else "rejected"
-                if (review and review["status"] == state and review["reviewer"] == actor["id"]
-                        and entry.get("revision") == order["revision"] - 1 and review["note"] == note):
-                    continue
-                self.check_revision(order, entry.get("revision"))
-                if not review or review["status"] != "pending" or order["submitted_at"] or order["outcome"]:
-                    raise RiskError("原工单已变化，请刷新后审核。", 409)
-                draft = json.loads(review["payload"])
-                if draft.get("reviewer_id") not in (None, "", actor["id"]):
-                    raise RiskError("请选择该记录指定的审核人账号登录确认。", 403)
-                self._workspace_check_scopes(db, [item], require_available=approval)
-                if approval:
-                    if not order["workspace_direct"] and self._workspace_legacy_overlaps(
-                            db, asset_id, row["kind"], order["month"]):
-                        raise RiskError("旧工作台批次可能已归档，请先核对原台账回执。", 409)
+        state = "approved" if approval else "rejected"
+        with SpooledTemporaryFile(max_size=16 * 1024 * 1024) as reports:
+            prepared = {}
+            if approval:
+                with self.connect() as db:
+                    db.execute("BEGIN")
+                    targets = [
+                        (entry, draft, self._workspace_approval_stamp(db, identity, item, order, review), item)
+                        for entry, item, order, review, draft in
+                        self._workspace_review_targets(db, actor, identity, selected, state, note, from_card)
+                    ]
+                # Release the read snapshot before signing workbooks so other writers can commit.
+                for entry, draft, stamp, item in targets:
                     signature = entry.get("signature") or shared
                     validate_signature(signature)
                     selected_time = entry.get("reviewed_at") or body.get("reviewed_at") or ""
@@ -1425,45 +1556,66 @@ class ToolWorkspaceMixin:
                     if not reviewed_at or dt.datetime.fromisoformat(reviewed_at).replace(tzinfo=TZ) > now:
                         raise RiskError("请选择有效的审核日期和时间，不能晚于当前时间。")
                     draft.update(reviewer=actor["name"], reviewed_at=reviewed_at, signature=signature)
-                    content = db.execute("SELECT content FROM tool_workspace_templates WHERE cache_key=?",
-                                         (item["template_key"],)).fetchone()[0]
+                    with self.connect() as db:
+                        content = db.execute("SELECT content FROM tool_workspace_templates WHERE cache_key=?",
+                                             (item["template_key"],)).fetchone()[0]
                     asset = json.loads(item["asset"])
                     report = fill(content, draft["values"], draft["reviewer"], draft["reviewed_at"], signature,
                                   draft["checks"], asset, expected_sha256=item["template_version"],
                                   completion=draft.get("completion", ""))
                     if len(report) > MAX_REPORT:
                         raise RiskError("单份归档报告超过 12 MB。", 413)
-                    outcome = draft["outcome"]
-                    updates = {"outcome": outcome, "actual": draft["actual"], "submitted_at": now.isoformat(),
-                               "report_name": "自检记录单.xlsx", "report": report, "reason": draft.get("reason", "")}
-                    if outcome == "scrap":
-                        updates.update(self.scrap_request(db, order, draft))
-                    if outcome == "repair":
-                        updates['repair_started_at'] = now.isoformat()
-                    self.enqueue(db, order["id"], "maintenance")
-                    fields = ",".join(f"{name}=?" for name in updates)
-                    db.execute(f"UPDATE tool_work_orders SET {fields},revision=revision+1 WHERE id=?",
-                               (*updates.values(), order["id"]))
-                    if updates['outcome'] == 'scrap':
-                        self._queue_scrap_votes(db, order['id'], order['revision'] + 1)
-                    db.execute("UPDATE tool_work_archives SET needs_refresh=1 WHERE month=?", (order["month"],))
-                    db.execute("UPDATE tool_workspace_items SET draft=? WHERE session_id=? AND asset_id=?",
-                               (dumps(draft), identity, asset_id))
-                else:
-                    db.execute("UPDATE tool_work_orders SET revision=revision+1 WHERE id=?", (order["id"],))
-                db.execute("UPDATE tool_work_reviews SET status=?,reviewer=?,reviewed_at=?,note=? WHERE order_id=?",
-                           (state, actor["id"], now.isoformat(), note, order["id"]))
-                label = ("通过" if approval else "驳回") + ("（楼长）" if self.is_building_leader(db, actor, order["scope"]) else "（代审）")
-                self.audit(db, order["id"], actor, label, note)
-                tool_result_notices.queue_result(db, order, draft['outcome'] if approval else 'rejected',
-                                                 actor, now.isoformat(timespec='seconds'), note, result_batch)
-                reviewed += 1
-            if reviewed or not from_card:
-                self._workspace_bump(db, identity)
-            if from_card:
-                self._save_card_review_count(db, card_receipt, reviewed)
-                return {'card_review_count': reviewed}
-            return self._workspace_detail(db, *self._workspace_session(db, actor, identity), actor)
+                    prepared[item['order_id']] = (stamp, draft, reports.tell(), len(report))
+                    reports.write(report)
+                reports.flush()
+            with self.connect(True) as db:
+                if card_receipt:
+                    count = self._card_review_count(db, card_receipt)
+                    if count is not None:
+                        return {'card_review_count': count}
+                reviewed = 0
+                result_batch = uuid.uuid4().hex
+                for _, item, order, review, draft in self._workspace_review_targets(
+                        db, actor, identity, selected, state, note, from_card):
+                    asset_id = item["asset_id"]
+                    if approval:
+                        result = prepared.get(order["id"])
+                        if not result or result[0] != self._workspace_approval_stamp(db, identity, item, order, review):
+                            raise RiskError("原工单或归档凭据已变化，请刷新后审核。", 409)
+                        _, draft, offset, size = result
+                        reports.seek(offset)
+                        report = reports.read(size)
+                        outcome = draft["outcome"]
+                        updates = {"outcome": outcome, "actual": draft["actual"], "submitted_at": now.isoformat(),
+                                   "report_name": "自检记录单.xlsx", "report": report, "reason": draft.get("reason", "")}
+                        if outcome == "scrap":
+                            updates.update(self.scrap_request(db, order, draft))
+                        if outcome == "repair":
+                            updates['repair_started_at'] = now.isoformat()
+                        self.enqueue(db, order["id"], "maintenance")
+                        fields = ",".join(f"{name}=?" for name in updates)
+                        db.execute(f"UPDATE tool_work_orders SET {fields},revision=revision+1 WHERE id=?",
+                                   (*updates.values(), order["id"]))
+                        if updates['outcome'] == 'scrap':
+                            self._queue_scrap_votes(db, order['id'], order['revision'] + 1)
+                        db.execute("UPDATE tool_work_archives SET needs_refresh=1 WHERE month=?", (order["month"],))
+                        db.execute("UPDATE tool_workspace_items SET draft=? WHERE session_id=? AND asset_id=?",
+                                   (dumps(draft), identity, asset_id))
+                    else:
+                        db.execute("UPDATE tool_work_orders SET revision=revision+1 WHERE id=?", (order["id"],))
+                    db.execute("UPDATE tool_work_reviews SET status=?,reviewer=?,reviewed_at=?,note=? WHERE order_id=?",
+                               (state, actor["id"], now.isoformat(), note, order["id"]))
+                    label = ("通过" if approval else "驳回") + ("（楼长）" if self.is_building_leader(db, actor, order["scope"]) else "（代审）")
+                    self.audit(db, order["id"], actor, label, note)
+                    tool_result_notices.queue_result(db, order, draft['outcome'] if approval else 'rejected',
+                                                     actor, now.isoformat(timespec='seconds'), note, result_batch)
+                    reviewed += 1
+                if reviewed or not from_card:
+                    self._workspace_bump(db, identity)
+                if from_card:
+                    self._save_card_review_count(db, card_receipt, reviewed)
+                    return {'card_review_count': reviewed}
+        return self.workspace_get(actor, identity)
 
     def workspace_can_review(self, db, actor, order, *, leaders=None):
         from .tool_management import can_scope, full_access

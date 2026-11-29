@@ -70,6 +70,135 @@ class RepeatedReminderTests(unittest.TestCase):
                     'attempt': {'correct': True, 'submitted_at': DAY + 'T14:00:00+08:00'}}}}, conn, False)
         return paper
 
+    def deadline_progress(self, answered, *, required=15, shift='白', needs_review=False):
+        self.hr['people']['r1'].setdefault('entry_date', '2026-08-01')
+        self.roster[0]['shift'] = shift
+        paper = {'id': 'daily', 'person_id': 'canonical', 'scope': 'A', 'date': DAY, 'shift': shift,
+                 'questions': [self.question(n) for n in range(1, required + 1)]}
+        submitted_at = DAY + ('T21:00:00+08:00' if shift == '夜' else 'T14:00:00+08:00')
+        entries = {f'written:{n}': {'attempt': {'correct': True, 'submitted_at': submitted_at}}
+                   for n in range(1, answered + 1)}
+        if needs_review:
+            entries[f'written:{required}'] = {'attempt': {'submitted_at': submitted_at}, 'needs_review': True}
+        with self.service.transaction() as conn:
+            self.service._put('paper', 'daily', paper, conn, False)
+            self.service._put('record', 'daily', {'id': 'daily', 'person_id': 'canonical', 'entries': entries}, conn, False)
+
+    def test_deadline_day_sends_once_after_earlier_regular_reminder(self):
+        self.deadline_progress(14)
+        self.send(self.at(17, 29))
+        self.send(self.at(17, 30))
+        self.send(self.at(17, 59))
+        self.send(self.at(18))
+        self.assertEqual(len(self.sender.calls), 2)
+        target, card, identity = self.sender.calls[-1]
+        self.assertEqual(target, 'ou_person')
+        self.assertIn('本班已答14/15题，只差1题', card['elements'][0]['text']['content'])
+        self.assertIn('18:00', card['elements'][0]['text']['content'])
+        self.assertEqual(identity, 'deadline:2026-10-10:白:canonical')
+        self.assertEqual(self.service._get('engagement', identity)['status'], 'sent')
+
+    def test_deadline_night_uses_roster_date_and_actual_required_count(self):
+        self.deadline_progress(12, required=13, shift='夜')
+        self.service._portal_url = lambda: 'https://lighthouse.example.test/'
+        self.send(self.at(8, 30, day=11).astimezone(dt.timezone.utc))
+        self.assertEqual(len(self.sender.calls), 1)
+        _, card, _ = self.sender.calls[0]
+        self.assertIn('12/13题，只差1题', card['elements'][0]['text']['content'])
+        self.assertIn('10-11 09:00', card['elements'][0]['text']['content'])
+        link = urlsplit(card['elements'][-1]['actions'][0]['url'])
+        self.assertEqual((link.scheme, link.netloc, link.path), ('https', 'lighthouse.example.test', '/learning'))
+        self.assertEqual(parse_qs(link.query), {'view': ['practice'], 'tab': ['today']})
+        with patch.object(learning, 'now', return_value=self.at(8, 31, day=11)):
+            boot = self.service.bootstrap('', {'id': 'ou_person', 'person_id': 'canonical', 'can_answer': True})
+        self.assertEqual((boot['daily_duty']['date'], boot['daily_duty']['shift']), (DAY, '夜'))
+
+    def test_deadline_excludes_unconfirmed_shortfall_or_ineligible_learner(self):
+        for answered, review, entry, on_duty, open_id in (
+            (13, False, '2026-08-01', True, 'ou_person'),
+            (15, False, '2026-08-01', True, 'ou_person'),
+            (14, True, '2026-08-01', True, 'ou_person'),
+            (14, False, '2026-09-11', True, 'ou_person'),
+            (14, False, '', True, 'ou_person'),
+            (14, False, '2026-08-01', False, 'ou_person'),
+            (14, False, '2026-08-01', True, 'ou_shared'),
+        ):
+            with self.subTest(answered=answered, review=review, entry=entry, on_duty=on_duty, open_id=open_id):
+                self.roster[:] = [{'name': 'Worker', 'scope': 'A', 'shift': '白', 'open_id': open_id}]
+                self.deadline_progress(answered, needs_review=review)
+                row = self.hr['people']['r1']
+                row.update(entry_date=entry, login_ids=[open_id])
+                if not on_duty:
+                    self.roster.clear()
+                with self.service.transaction() as conn:
+                    self.service._put('local', 'shift_roster', {}, conn, False)
+                    self.service._put('local', 'shift_roster:' + DAY, {}, conn, False)
+                self.send(self.at(17, 30))
+                self.send(self.at(18))
+                self.assertFalse(any(job.get('near_deadline') for job in self.service._all('engagement')))
+
+    def test_deadline_rechecks_progress_after_queue_and_before_delivery(self):
+        self.deadline_progress(14)
+
+        def complete_with_practice():
+            with self.service.transaction() as conn:
+                self.service._put('paper', 'practice', {'id': 'practice', 'person_id': 'canonical',
+                    'scope': 'A', 'date': DAY, 'mode': 'practice', 'questions': [self.question(16)]}, conn, False)
+                self.service._put('record', 'practice', {'id': 'practice', 'person_id': 'canonical',
+                    'entries': {'written:16': {'attempt': {'correct': True,
+                        'submitted_at': DAY + 'T17:30:00+08:00'}}}}, conn, False)
+            return 'https://lighthouse.example.test'
+
+        self.service._portal_url = complete_with_practice
+        self.send(self.at(17, 30))
+        self.assertFalse(self.sender.calls)
+        job = self.service._get('engagement', 'deadline:2026-10-10:白:canonical')
+        self.assertEqual(job['status'], 'skipped_progress')
+
+    def test_deadline_yields_to_regular_reminder_delivered_in_final_window(self):
+        self.deadline_progress(13)
+        self.send(self.at(17, 30))
+        self.deadline_progress(14)
+        self.send(self.at(17, 35))
+        self.assertEqual(len(self.sender.calls), 1)
+        self.assertTrue(self.sender.calls[0][2].startswith('unfinished:'))
+
+    def test_deadline_replaces_pending_practice_timer_in_final_window(self):
+        self.deadline_progress(14)
+        with self.service.transaction() as conn:
+            paper = {'id': 'practice', 'person_id': 'canonical', 'scope': 'A', 'date': DAY,
+                     'mode': 'practice', 'questions': [self.question(16)], 'started_at': self.at(15, 30).isoformat()}
+            self.service._put('paper', 'practice', paper, conn, False)
+            engagement.ensure_timeout(self.service, paper, conn)
+        self.send(self.at(17, 30))
+        self.assertEqual(len(self.sender.calls), 1)
+        self.assertTrue(self.sender.calls[0][2].startswith('deadline:'))
+        self.assertEqual(self.service._get('engagement', 'timeout:practice')['status'], 'skipped_deadline')
+
+    def test_deadline_without_public_url_expires_at_cutoff(self):
+        self.deadline_progress(14)
+        self.service._portal_url = lambda: 'http://localhost:8000'
+        self.send(self.at(17, 54))
+        self.service._portal_url = lambda: 'https://lighthouse.example.test'
+        self.send(self.at(18))
+        self.assertFalse(self.sender.calls)
+        self.assertEqual(self.service._get('engagement', 'deadline:2026-10-10:白:canonical')['status'], 'expired')
+
+    def test_deadline_retry_and_parallel_restart_keep_one_identity(self):
+        self.deadline_progress(14)
+        engagement.repeated_reminders(self.service, self.at(17, 25))
+        self.sender.fail_once = True
+        self.send(self.at(17, 30))
+        self.assertEqual(len(self.sender.calls), 1, 'no regular card while the deadline card is pending')
+        other = learning.LearningService(self.root, self.cloud, self.sender,
+            get_login_people=lambda: self.hr, get_shift_roster=self.reader, get_portal_url=self.service._portal_url)
+        other._restored = True
+        with patch('threading.Thread.start', REAL_THREAD_START), ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda n: engagement.send_due(self.service if n % 2 else other, self.at(17, 35)), range(8)))
+        self.assertEqual(len(self.sender.calls), 2)
+        self.assertEqual(len(self.sender.delivered), 1)
+        self.assertEqual(self.sender.calls[0][2], self.sender.calls[1][2])
+
     def test_unclaimed_day_reminds_at_15_17_and_stops_at_existing_shift_end(self):
         for current in (self.at(13), self.at(14, 59), self.at(15), self.at(15), self.at(17), self.at(18), self.at(19)):
             self.send(current)

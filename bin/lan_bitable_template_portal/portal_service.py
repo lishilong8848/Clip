@@ -44981,7 +44981,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             expanded["record_id"] = source_record_id
         return normalize_notice_identity_payload(expanded, action=action)
 
-    def create_action_job(self, request_payload: dict[str, Any]) -> tuple[str, bool]:
+    def create_action_job(self, request_payload: dict[str, Any], *, persist_submission=None) -> tuple[str, bool]:
         if not isinstance(request_payload, dict):
             raise PortalError("请求体格式错误。")
         from .notice_actions import trusted_notice_request, check_notice_job_owner
@@ -45080,6 +45080,8 @@ class MaintenancePortalService(RepairOperationsMixin):
                     }:
                         return str(existing.get("job_id") or ""), False
                     if phase == "failed":
+                        if persist_submission is not None:
+                            return str(existing.get("job_id") or ""), False
                         if existing.get("paired_upload_pending"):
                             existing["paired_upload_retry_count"] = 0
                         existing["request"] = copy.deepcopy(request_payload)
@@ -45224,12 +45226,14 @@ class MaintenancePortalService(RepairOperationsMixin):
                     retired[item["job_id"]] = {**copy.deepcopy(item), "superseded_by_job_id": job["job_id"],
                         "superseded_at": time.time(), "superseded_error": item.get("error", ""),
                         "error": "旧任务已被最新提交替代，不可重试。", "error_category": "superseded", "error_retryable": False}
-                self._chain_event_wait_job(job)
+            self._chain_event_wait_job(job)
+            if persist_submission is not None:
+                persist_submission(job, retired)
+            elif retired:
                 self._state_store.put_documents(STATE_NS_ACTION_JOB, {**retired, job["job_id"]: job})
-                self._jobs.update(retired)
             else:
-                self._chain_event_wait_job(job)
                 self._persist_action_job_locked(job)
+            self._jobs.update(retired)
             self._jobs[job["job_id"]] = job
             self.hold_action_job_for_event(job["job_id"])
             self._trim_jobs_locked()

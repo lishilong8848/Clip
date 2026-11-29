@@ -83,6 +83,37 @@ class GuardTests(unittest.TestCase):
         self.guard.check({**self.payload,'action':'end','status':'结束'})
         self.matcher._check_records.assert_called_once()
 
+    def test_matched_preview_is_reused_only_for_the_same_start_content(self):
+        self.matcher._check_records.return_value = {'records': [{'hits': [{'blockId': 'fixture'}]}]}
+        original = self.payload | {'content': '检查风机', 'actual_action_time': '2026-10-01 09:00'}
+        self.assertEqual(self.guard.check(original, preview=True)['state'], 'matched')
+        self.guard.check(original | {'actual_action_time': '2026-10-01 09:01', 'response_time': '2026-10-01 09:01'})
+        self.matcher._check_records.assert_called_once()
+        changed = original | {'content': '检查轴承'}
+        self.assertEqual(self.guard.check(changed, preview=True)['state'], 'matched')
+        self.guard.check(changed)
+        self.assertEqual(self.matcher._check_records.call_count, 2)
+
+    def test_unmatched_preview_does_not_authorize_sending(self):
+        original = self.payload | {'content': '隔离草稿'}
+        preview = self.guard.check(original, preview=True)
+        self.assertEqual(preview['state'], 'unmatched')
+        self.assertNotIn('confirmation', preview)
+        ticket = self.challenge(original)
+        self.matcher._check_records.assert_called_once()
+        self.guard.check(original | {'plan_convergence_confirmation': ticket})
+        changed = original | {'content': '修改后的隔离草稿', 'plan_convergence_confirmation': ticket}
+        self.assertNotEqual(self.challenge(changed), ticket)
+        self.assertEqual(self.matcher._check_records.call_count, 2)
+
+    def test_expired_preview_is_rechecked_before_sending(self):
+        with patch('lan_bitable_template_portal.plan_convergence_send.time.time', return_value=1000):
+            self.assertEqual(self.guard.check(self.payload, preview=True)['state'], 'unmatched')
+        self.matcher._check_records.return_value = {'records': [{'hits': [{'blockId': 'fixture'}]}]}
+        with patch('lan_bitable_template_portal.plan_convergence_send.time.time', return_value=1031):
+            self.guard.check(self.payload)
+        self.assertEqual(self.matcher._check_records.call_count, 2)
+
     def test_qt_raw_text_parser_and_repair_change(self):
         for kind, marker in (('repair', '设备检修'), ('change', '变更通告')):
             ticket = self.challenge({**self.payload, 'work_type': kind, 'notice_type': marker, 'action': 'upload',

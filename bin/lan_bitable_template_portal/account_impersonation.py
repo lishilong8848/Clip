@@ -155,6 +155,7 @@ def request_allowed(path, method):
         return bool(READ_ROUTES.fullmatch(path))
     # Explicit business edits only; new endpoints never inherit impersonation access.
     if path in {'/api/workbench-actions', '/api/maintenance-actions', '/api/notice-attachments',
+                '/api/workbench/notice-convergence-preview',
                 '/api/notice-target-candidates', '/api/change-target-candidates', '/api/notice-identity/bind',
                 '/api/workbench/repair-event-bind',
                 '/api/capacity/water/uploads', '/api/capacity/water/records',

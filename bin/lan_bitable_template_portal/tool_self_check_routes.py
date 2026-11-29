@@ -68,7 +68,9 @@ def install_tool_self_check_routes(app, controller, service, read_actor, same_or
                         query = request.query_params
                         return response(await asyncio.to_thread(svc.workspace_history, actor, query.get('before', ''),
                                                                query.get('id', ''), query.get('kind', ''), query.get('asset_id', ''),
-                                                               include_due=query.get('include_due') == '1'))
+                                                               include_due=query.get('include_due') == '1',
+                                                               q=query.get('q', ''), status=query.get('status', ''),
+                                                               profession=query.get('profession', ''), scope=query.get('scope', '')))
                     if path.endswith('/report-file'):
                         return report_response(await asyncio.to_thread(svc.workspace_report_attachment, actor, identity))
                     if path.endswith('/people'):

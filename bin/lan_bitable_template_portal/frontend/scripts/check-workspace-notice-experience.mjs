@@ -29,12 +29,19 @@ const server=await preview({root,...(process.env.CLIPFLOW_WORKSPACE_BUILD_DIR?{c
 const browser=await chromium.launch({headless:true});let page;const errors=[],writes=[],uploads=[];
 let jobPhase='queued',prefillDelay=0,useSop=false,photoRequired=true,waitingScenario=false,jobId='job-experience';
 const bindingOnly=process.argv.includes('--binding-only');
+const draftOnly=process.argv.includes('--draft-only');
+const recoveryOnly=process.argv.includes('--recovery-only');
+const previewOnly=process.argv.includes('--preview-only');
+let draftReads=0, jobReceipts={};
+let recoveryRequest=null, recoveryRetries=0;
+let previewState='', trackHeldPreview, releasePreview, heldPreview=false;
+const previewBodies=[], sendBodies=[];
 let bindingStatus='';
 const waitMessage='当前 A楼事件：隔离测试事件\n发生时间：2026-10-16 09:00；事件来源：动环；级别：I3；当前进度：处理中。\n当前通告已排队，将在所有已上传事件结束或删除后自动发送。\n提醒：A楼发生事件，钉钉群中不要发送其它非事件通告，保证钉钉群事件通告可读性。';
 const escape=v=>String(v).replaceAll('&','&amp;').replaceAll('"','&quot;').replaceAll('<','&lt;');
 const form=(ongoing=false)=>`<form id="lite-notice-form" data-action="${ongoing?'update':'start'}">
-${Object.entries({scope:'E',work_type:'maintenance',notice_type:'维保通告',source_record_id:'plan-E',target_record_id:ongoing?'target-E':'',active_item_id:ongoing?'active-E':'',site_photo_count:0}).map(([k,v])=>`<input type="hidden" name="${k}" value="${v}">`).join('')}
-<input type="checkbox" name="building_codes" checked value="E">
+${Object.entries({scope:previewOnly?'A':'E',work_type:previewOnly?'change':'maintenance',notice_type:previewOnly?'变更通告':'维保通告',source_record_id:'plan-E',target_record_id:ongoing?'target-E':'',active_item_id:ongoing?'active-E':'',site_photo_count:0}).map(([k,v])=>`<input type="hidden" name="${k}" value="${v}">`).join('')}
+<input type="checkbox" name="building_codes" checked value="${previewOnly?'A':'E'}">
 ${Object.entries({title:'EA118机房E楼BA系统资料维护',content:ongoing?'原有内容':'',reason:'本楼现场原因',impact:'',progress:'现场检查已完成',start_time:'2026-10-14T09:00',end_time:'2026-10-14T18:30'}).map(([k,v])=>`<label><span>${({title:'名称',content:'内容',reason:'原因',impact:'影响',progress:'进度',start_time:'开始时间',end_time:'结束时间'})[k]}</span>${k.endsWith('time')?`<input type="datetime-local" name="${k}" value="${v}" required>`:k==='title'?`<input name="${k}" value="${escape(v)}" required>`:`<textarea name="${k}" required>${v}</textarea>`}</label>`).join('')}
 ${photoRequired?'<div data-site-photo-panel data-existing-images="[]"></div>':''}${useSop?'<div data-polling-work-order-select></div>':''}
 ${(ongoing?['update','end']:['start']).map(v=>`<button name="submit_action" value="${v}"></button>`).join('')}</form>`;
@@ -43,12 +50,19 @@ try{
  const context=await browser.newContext({viewport:{width:1440,height:1000},reducedMotion:'reduce'});
  await context.route('**/*',async route=>{
   const req=route.request(),u=new URL(req.url());if(u.origin!==origin)return route.abort();if(!u.pathname.startsWith('/api/'))return route.continue();
+  if(u.pathname==='/api/usage/events')return ok(route,{});
   if(req.method()!=='GET')writes.push(u.pathname);
   if(u.pathname==='/api/auth/status')return ok(route,{logged_in:true,user:{open_id:'experience-fixture',name:'隔离测试',role:'admin',level:'L1',modules:['maintenance','change']},scope_options:[{value:'E',label:'E楼'},{value:'A',label:'A楼'}]});
   if(u.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'experience-fixture'}});
   if(u.pathname==='/api/workbench')return ok(route,{records:[{record_id:'plan-E',work_type:'maintenance',title:u.searchParams.get('month')+'计划',source_progress:bindingOnly?'进行中':'未开始',building:'E楼'}],ongoing:[{active_item_id:'active-E',work_type:'maintenance',title:'E楼进行中',status:'开始',building:'E楼'}],records_pagination:{total:1},ongoing_pagination:{total:1}});
   if(u.pathname==='/api/workbench/lite-detail')return ok(route,{fragments:{detail:form(u.searchParams.has('active_item_id'))}});
-  if(u.pathname==='/api/workbench/draft')return ok(route,{draft:null});
+  if(previewOnly&&u.pathname==='/api/workbench/notice-convergence-preview'){
+   previewBodies.push(req.postDataJSON());
+   const state=previewState;
+   if(heldPreview)await new Promise(resolve=>{releasePreview=resolve;trackHeldPreview?.();});
+   return ok(route,{state,reason:'隔离核对未匹配。'}).catch(()=>{});
+  }
+  if(u.pathname==='/api/workbench/draft'){draftReads++;return ok(route,{draft:draftOnly?{version:7,fields:{}}:null});}
   if(u.pathname==='/api/workbench/dingtalk-options')return ok(route,{robots:[{id:'fixture-ding',name:'隔离钉钉群',enabled:true,scopes:[],types:[]}],selected_robot_ids:['fixture-ding']});
   if(bindingOnly&&u.pathname==='/api/notice-target-candidates'){
     assert.equal(req.postDataJSON().lookup_context,'planned_target_table');
@@ -77,20 +91,135 @@ try{
    return ok(route,{upload_id:'upload-'+name,file_name:name});
   }
   if(u.pathname==='/api/workbench-actions'){
-   const payload=req.postDataJSON();assert.equal(payload.source_record_id,'plan-E');assert.equal(payload.patch.reason,'本楼现场原因');assert.equal(payload.patch.content,'E楼BA资料核验');if(!waitingScenario)assert.equal(payload.patch.site_photos.length,2);
+   const payload=req.postDataJSON();
+   if(previewOnly){
+    sendBodies.push(payload);
+    if(previewState==='unmatched')return route.fulfill({status:409,json:{ok:false,error_code:'confirmation_required',details:{kind:'plan_convergence_unmatched',confirmation:'a'.repeat(48),reason:'隔离核对未匹配。'}}});
+    return ok(route,{job_id:jobId,initial_phase:'queued'});
+   }
+   if(recoveryOnly){
+    if(!recoveryRequest){
+     recoveryRequest=payload;
+     return route.fulfill({status:504,json:{ok:false,error:'隔离测试：受理后回执丢失'}});
+    }
+    assert.deepEqual(payload,recoveryRequest,'retry must reuse exact submission, including the original recipients');
+    return ok(route,{job_id:jobId,initial_phase:'queued',draft_version:1});
+   }
+   if(draftOnly){
+    assert.equal(payload.target_record_id,'target-E');
+    assert.equal(payload.action,'update');
+    assert.equal(payload.submit_draft.expected_version,7);
+    assert.equal(payload.submit_draft.fields.progress,'单次提交验证');
+    assert.equal(payload.patch.progress,'单次提交验证');
+    return ok(route,{job_id:jobId,initial_phase:'queued',draft_version:8});
+   }
+   assert.equal(payload.source_record_id,'plan-E');assert.equal(payload.patch.reason,'本楼现场原因');assert.equal(payload.patch.content,'E楼BA资料核验');if(!waitingScenario)assert.equal(payload.patch.site_photos.length,2);
    return ok(route,waitingScenario?{job_id:jobId,initial_phase:'event_waiting',event_wait:{message:waitMessage}}:{job_id:jobId,phase:'queued'});
   }
-  if(u.pathname==='/api/jobs/'+jobId)return ok(route,{job_id:jobId,phase:jobPhase,event_wait:{message:waitMessage}});
+  if(u.pathname==='/api/jobs/'+jobId)return ok(route,{job_id:jobId,phase:jobPhase,event_wait:{message:waitMessage},...jobReceipts});
+  if(recoveryOnly&&u.pathname==='/api/jobs/'+jobId+'/retry'){
+   recoveryRetries++;jobPhase='success';
+   return ok(route,{job_id:jobId,phase:'success'});
+  }
   if(u.pathname==='/api/change-confirmations')return ok(route,{can_confirm:true,items:[{target_record_id:'change-A',building_codes:['A'],building:'A楼',title:'A楼不可混入',state:'missing_screenshot'},{target_record_id:'change-E',building_codes:['E'],building:'E楼',title:'E楼待确认',state:'missing_screenshot'}]});
   if(req.method()!=='GET')throw new Error('Unexpected isolated write: '+u.pathname);
   return ok(route,{items:[],records:[],settings:{},available:false});
  });
- page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));await page.addInitScript(()=>sessionStorage.clear());
+ page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));if(!recoveryOnly)await page.addInitScript(()=>sessionStorage.clear());
  const goto=async(kind='maintenance')=>{await page.goto(origin+'/assets/workspace-v2/index.html?__page=/workbench-lite&scope=E&month=10月&work_type='+kind);await page.locator('[data-list=planned] .desk-record').first().waitFor();};
  const scrollSection=label=>page.locator({'通告内容':'.v2-notice-pane-form','推荐填写':'[data-notice-section=memory]','照片':'[data-notice-section=photos]'}[label]).scrollIntoViewIfNeeded();
  const pickRobot=()=>page.getByRole('checkbox',{name:'隔离钉钉群',exact:true}).check();
  const open=async()=>{await page.locator('[data-list=planned]').getByRole('button',{name:'开始',exact:true}).click();await page.getByRole('textbox',{name:'名称',exact:true}).waitFor();assert.equal(await page.locator('.v2-notice-pane-tabs').count(),0);assert(await page.getByRole('textbox',{name:'原因',exact:true}).isVisible());assert(await page.locator('[data-notice-section=memory]').isVisible());if(photoRequired)assert(await page.locator('[data-notice-section=photos]').isVisible());assert(await page.getByRole('button',{name:'查找目标通告',exact:true}).isVisible());await scrollSection('推荐填写');};
- if(bindingOnly){
+ if(previewOnly){
+  photoRequired=false;previewState='unmatched';
+  await page.setViewportSize({width:390,height:844});
+  await page.clock.install({time:new Date('2026-10-14T09:59:00+08:00')});
+  await page.goto(origin+'/assets/workspace-v2/index.html?__page=/workbench-lite&scope=A&month=10月&work_type=change&record_id=plan-E');
+  await page.getByRole('textbox',{name:'内容',exact:true}).fill('待核对的隔离正文');
+  await page.getByRole('textbox',{name:'影响',exact:true}).fill('无现场影响');
+  await pickRobot();
+  const preview=page.getByRole('button',{name:'预览并确认开始',exact:true});
+  const send=page.getByRole('button',{name:'确认发送开始',exact:true});
+  await preview.click();
+  await page.getByText(/发送时仍需确认/).waitFor();
+  assert.equal(sendBodies.length,0,'preview does not submit');
+  await send.click();
+  await page.getByRole('button',{name:'返回核对',exact:true}).click();
+  assert.equal(await page.getByRole('textbox',{name:'内容',exact:true}).inputValue(),'待核对的隔离正文');
+  previewState='matched';heldPreview=true;
+  const inFlight=new Promise(resolve=>trackHeldPreview=resolve);
+  await page.getByRole('textbox',{name:'内容',exact:true}).fill('更新后的隔离正文');
+  await preview.click();
+  await page.getByText(/正在核对智航计划/).waitFor();
+  await inFlight;
+  assert(await send.isDisabled());
+  await page.clock.fastForward(10500);
+  await page.getByText(/暂未完成智航核对/).waitFor();
+  assert(await send.isEnabled(),'preview timeout falls back to confirmation-time checking');
+  await page.getByRole('button',{name:'返回修改',exact:true}).click();
+  releasePreview?.();heldPreview=false;releasePreview=null;
+  await page.getByRole('textbox',{name:'内容',exact:true}).fill('最终隔离正文');
+  await preview.click();
+  await page.getByText('智航计划已匹配。',{exact:true}).waitFor();
+  assert.deepEqual(previewBodies.map(body=>body.patch.content),['待核对的隔离正文','更新后的隔离正文','最终隔离正文']);
+  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+  await page.clock.setFixedTime(new Date('2026-10-14T10:01:00+08:00'));
+  await send.click();
+  await page.getByRole('status',{name:'通告已受理，后台处理中',exact:true}).waitFor();
+  const posted=sendBodies.at(-1);
+  assert.equal(posted.operation_id,previewBodies.at(-1).operation_id);
+  assert.equal(posted.patch.content,'最终隔离正文');
+  assert.equal(posted.actual_action_time,'2026-10-14 10:01','preview must not become the recorded send time');
+  assert.equal(posted.patch.response_time,posted.actual_action_time);
+  assert.equal(sendBodies.length,2);
+  assert.deepEqual(errors,[]);
+  await page.screenshot({path:path.join(output,'plan-preview-mobile.png'),fullPage:true});
+  console.log('PASS: mobile start preview, explicit unmatched confirmation, timeout fallback, edit/recheck, final click timestamp.');
+ }else if(recoveryOnly){
+  photoRequired=false;
+  await page.goto(origin+'/assets/workspace-v2/index.html?__page=/workbench-lite&scope=E&month=10月&work_type=maintenance&active_item_id=active-E&notice_action=update');
+  await page.getByRole('textbox',{name:'影响',exact:true}).fill('隔离恢复验证');
+  await pickRobot();
+  await page.getByRole('button',{name:'预览并确认更新',exact:true}).click();
+  await page.getByRole('button',{name:'确认发送更新',exact:true}).click();
+  await page.getByRole('status',{name:'提交结果待核验',exact:true}).waitFor();
+  await page.reload();
+  const recover=page.getByRole('button',{name:'核验并重试原提交',exact:true});
+  await recover.waitFor();
+  assert(await recover.isEnabled(),'reopened ambiguous submission uses its saved recipients');
+  jobPhase='failed';jobReceipts={error_retryable:true,can_retry:true,error:'隔离测试：多维同步暂时失败'};
+  await recover.click();
+  const retry=page.getByRole('button',{name:'重试原任务',exact:true});
+  await retry.waitFor();
+  await page.reload();
+  await retry.waitFor();
+  assert(await retry.isEnabled(),'reopened failed task can retry its existing job');
+  await retry.click();
+  await page.getByRole('status',{name:'通告办理完成',exact:true}).waitFor();
+  assert.equal(writes.filter(url=>url==='/api/workbench-actions').length,2);
+  assert.equal(recoveryRetries,1);
+  assert.deepEqual(errors,[]);
+  console.log('PASS: after each reload, resume the exact original submission and retry the same failed job.');
+ }else if(draftOnly){
+  photoRequired=false;jobPhase='uploading';
+  jobReceipts={message_first:true,feishu_group_state:'sent',dingtalk_state:'sent',message_delivery_state:'sent'};
+  await goto();
+  await page.locator('[data-list=ongoing]').getByRole('button',{name:'更新',exact:true}).click();
+  await page.getByRole('textbox',{name:'进度',exact:true}).fill('单次提交验证');
+  await page.getByRole('textbox',{name:'影响',exact:true}).fill('对IT业务无影响');
+  await pickRobot();
+  await page.getByRole('button',{name:'预览并确认更新',exact:true}).click();
+  const readsBeforeSend=draftReads;
+  await page.getByRole('button',{name:'确认发送更新',exact:true}).click();
+  await page.getByRole('status',{name:'群消息已送达，多维后台同步中',exact:true}).waitFor();
+  assert.equal(draftReads,readsBeforeSend,'submission does not read draft a second time');
+  assert.deepEqual(writes,['/api/workbench-actions'],'submission has only one business POST');
+  jobPhase='success';
+  await page.getByRole('button',{name:'查询进度',exact:true}).click();
+  await page.getByRole('status',{name:'通告办理完成',exact:true}).waitFor();
+  assert.deepEqual(errors,[]);
+  console.log('PASS: checked draft version and submitted in one POST; group delivery and archive states are distinct.');
+ }else if(bindingOnly){
   await page.clock.install();
   for(const [width,status] of [[1440,'active'],[390,'pending']]){
    await page.setViewportSize({width,height:900});
@@ -144,7 +273,7 @@ try{
  assert.deepEqual(uploads,['成功.png','失败.png','失败.png']);assert.equal(await page.locator('[data-notice-upload-kind=site] figure').count(),2);
  await page.screenshot({path:path.join(output,'missing-recommendation-desktop.png'),fullPage:true});
  await page.getByRole('button',{name:'预览并确认开始',exact:true}).click();await page.getByLabel('发送前确认',{exact:true}).waitFor();assert(!writes.includes('/api/workbench-actions'));
- await page.getByRole('button',{name:'确认发送开始',exact:true}).click();await page.getByRole('status',{name:'后台处理中',exact:true}).waitFor();
+ await page.getByRole('button',{name:'确认发送开始',exact:true}).click();await page.getByRole('status',{name:'通告已受理，后台处理中',exact:true}).waitFor();
  assert.equal(await page.getByRole('textbox',{name:'内容',exact:true}).count(),0,'accepted jobs show results, not a locked form');
  jobPhase='success';await page.getByRole('button',{name:'查询进度',exact:true}).click();await page.getByRole('status',{name:'通告办理完成',exact:true}).waitFor();
  await page.getByRole('button',{name:'返回列表',exact:true}).click();
