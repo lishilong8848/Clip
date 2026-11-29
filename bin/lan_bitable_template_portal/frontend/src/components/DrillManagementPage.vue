@@ -1921,7 +1921,11 @@ function sheetCellContent(cell: SheetCell): ReturnType<typeof h>[] | string {
     const slots = Math.max(1, Number(signature.signature_slots || 1));
     content.push(h("div", {
       class: ["sheet-signers", { vertical }],
-      style: vertical ? { gridTemplateRows: `repeat(${slots}, minmax(0, 1fr))` } : undefined,
+      style: vertical ? {
+        display: "grid",
+        gridTemplateColumns: "minmax(0, 1fr)",
+        gridTemplateRows: `repeat(${slots}, minmax(0, 1fr))`,
+      } : undefined,
     }, arrayFrom(signature.signers).map((signer: Dict, index: number) => h("span", {
       key: personId(signer) || index,
       style: vertical ? { gridRow: String(Number(signer.slot_index ?? index) + 1) } : undefined,

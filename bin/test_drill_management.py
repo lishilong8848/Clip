@@ -760,6 +760,141 @@ class DrillManagementTests(unittest.TestCase):
                     self.assertLess(center, area_height * (index + 1) / slots)
             self.assertEqual(Path(definition["source"]["path"]).read_bytes(), source)
 
+    def test_step_signatures_follow_native_cells_in_preview_print_and_download(self) -> None:
+        def split_step(content: bytes) -> bytes:
+            root = ET.fromstring(content)
+            namespace = root.tag.split("}")[0] + "}"
+            rows = root.find(f"{namespace}sheetData")
+            for row in rows:
+                number = int(row.attrib["r"])
+                if number == 14:
+                    cell = ET.SubElement(row, f"{namespace}c", {"r": "H14", "t": "inlineStr"})
+                    inline = ET.SubElement(cell, f"{namespace}is")
+                    ET.SubElement(inline, f"{namespace}t").text = "旧模板执行人"
+                if number < 15:
+                    continue
+                row.attrib["r"] = str(number + 2)
+                for cell in row:
+                    cell.attrib["r"] = cell.attrib["r"].removesuffix(str(number)) + str(number + 2)
+            next_step = next(row for row in rows if row.attrib["r"] == "17")
+            start = list(rows).index(next_step)
+            for offset, height in enumerate((40, 65)):
+                rows.insert(
+                    start + offset,
+                    ET.Element(f"{namespace}row", {"r": str(15 + offset), "ht": str(height)}),
+                )
+            merges = root.find(f"{namespace}mergeCells")
+            for merge in merges:
+                merge.attrib["ref"] = merge.attrib["ref"].replace("17", "19").replace("16", "18")
+            for col in "CDEFGI":
+                ET.SubElement(merges, f"{namespace}mergeCell", {"ref": f"{col}14:{col}16"})
+            merges.attrib["count"] = str(len(merges))
+            return ET.tostring(root)
+
+        source = _replace_zip_part(_fixture_xlsx(), "xl/worksheets/sheet1.xml", split_step)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            service = DrillManagementService(LanPortalStateStore(root / "state.sqlite3"), data_root=root / "drills")
+            definition = service.create_definition(name="分格演练", year=2026, month=11, file_name="test.xlsx", source=source)
+            drill_id = definition["drill_id"]
+            self.assertEqual([(s["row"], s["signature_slots"]) for s in definition["configuration"]["steps"] if s["row"] <= 16],
+                             [(13, 1), (14, 3)])
+            definition = service.publish(drill_id, expected_version=definition["version"])
+            people = [{"record_id": f"p{n}", "name": f"测试人员{n}"} for n in range(1, 4)]
+            ids = [person["record_id"] for person in people]
+            assignments = {"13": ids[:1], "14": ids, "17": []}
+            service.save_execution(drill_id, "A", {
+                "drill_date": "2026-11-26", "first_start_time": "21:05",
+                "commander": people[0], "participants": people, "step_signers": assignments,
+            }, expected_version=0)
+
+            preview = service.preview_model(drill_id, "A", "record")
+            generated = service.generate(drill_id, "A", signatures={key: _signature_png() for key in ids})
+            print_model = service.print_model(drill_id, "A", "record")
+            for model in (preview, print_model, generated["print_models"]["record"]):
+                self.assertEqual(model["rows"][13][7], "")
+                self.assertEqual(
+                    [(item["range"], [signer["record_id"] for signer in item["signers"]])
+                     for item in model["signature_cells"] if item["range"] in {"H14", "H15", "H16", "H17"}],
+                    [("H14", ids[:1]), ("H15", ids[1:2]), ("H16", ids[2:]), ("H17", [])],
+                )
+            path, _name = service.generated_file(drill_id, "A")
+            record = _parse_workbook(path)["sheets"][0]
+            source_sheet = _parse_workbook(Path(definition["source"]["path"]))["sheets"][0]
+            self.assertEqual(record["merges"], source_sheet["merges"])
+            self.assertEqual([record["row_heights"][row] for row in (14, 15, 16)], [90, 40, 65])
+            self.assertFalse(record["cells"].get("H14"))
+            self.assertEqual(record["cells"]["F14"], "21:07")
+            self.assertEqual(record["cells"]["F17"], "21:10")
+            with zipfile.ZipFile(path) as archive:
+                drawing = ET.fromstring(archive.read(record["drawing_path"]))
+            images = [
+                element.find("{*}from")
+                for element in drawing
+                if any(item.attrib.get("name", "").startswith("演练签名-") for item in element.findall(".//{*}cNvPr"))
+            ]
+            self.assertEqual([image.findtext("{*}row") for image in images if image.findtext("{*}col") == "7"],
+                             ["12", "13", "14", "15"])
+            self.assertFalse(any(line["from_row"] in {13, 14, 15} for line in record["connectors"]))
+            sparse = _derived_values(
+                definition,
+                {**generated["execution"], "step_signers": {**assignments, "14": [ids[0], "", ids[2]]}},
+                record_sheet=source_sheet,
+            )
+            self.assertEqual(
+                [(item["range"], [signer["record_id"] for signer in item["signers"]])
+                 for item in sparse["signature_cells"] if item["range"] in {"H14", "H15", "H16"}],
+                [("H14", ids[:1]), ("H15", []), ("H16", ids[2:])],
+            )
+
+            def partially_merge_executor(content: bytes) -> bytes:
+                sheet = ET.fromstring(content)
+                merges = sheet.find("{*}mergeCells")
+                ET.SubElement(merges, merges.tag.replace("mergeCells", "mergeCell"), {"ref": "H15:H16"})
+                merges.attrib["count"] = str(len(merges))
+                return ET.tostring(sheet)
+
+            mixed_source = _replace_zip_part(source, "xl/worksheets/sheet1.xml", partially_merge_executor)
+            people.append({"record_id": "p4", "name": "测试人员4"})
+            ordered_ids = [person["record_id"] for person in people]
+            for count in (1, 4):
+                with self.subTest(published_signature_count=count):
+                    mixed = service.create_definition(name="部分合并", year=2026, month=11, file_name="mixed.xlsx", source=mixed_source)
+                    mixed_id = mixed["drill_id"]
+                    config = mixed["configuration"]
+                    target = next(step for step in config["steps"] if step["row"] == 14)
+                    self.assertEqual(target["signature_slots"], 2)
+                    target["signature_slots"] = count
+                    mixed = service.save_configuration(mixed_id, config, expected_version=mixed["version"])
+                    service.publish(mixed_id, expected_version=mixed["version"])
+                    selected = ordered_ids[:count]
+                    saved = service.save_execution(mixed_id, "A", {
+                        "drill_date": "2026-11-26", "first_start_time": "21:05",
+                        "commander": people[0], "participants": people,
+                        "step_signers": {**assignments, "14": selected},
+                    }, expected_version=0)
+                    self.assertEqual(saved["validation_errors"], [])
+                    preview = service.preview_model(mixed_id, "A", "record")
+                    service.generate(mixed_id, "A", signatures={key: _signature_png() for key in ordered_ids})
+                    for model in (preview, service.print_model(mixed_id, "A", "record")):
+                        self.assertEqual(
+                            [(item["range"], item["signature_slots"], [signer["record_id"] for signer in item["signers"]])
+                             for item in model["signature_cells"] if item["range"] in {"H14", "H15:H16"}],
+                            [("H14", 1, selected[:1]), ("H15:H16", count - 1, selected[1:])],
+                        )
+                    path, _ = service.generated_file(mixed_id, "A")
+                    record = _parse_workbook(path)["sheets"][0]
+                    self.assertIn("H15:H16", record["merges"])
+                    with zipfile.ZipFile(path) as archive:
+                        drawing = ET.fromstring(archive.read(record["drawing_path"]))
+                    signature_rows = [
+                        int(marker.findtext("{*}row")) + 1
+                        for item in drawing
+                        if any(node.attrib.get("name", "").startswith("演练签名-") for node in item.findall(".//{*}cNvPr"))
+                        and (marker := item.find("{*}from")).findtext("{*}col") == "7"
+                    ]
+                    self.assertEqual(sum(14 <= row <= 16 for row in signature_rows), count)
+
     def test_shared_drawing_is_detached_for_record_and_assessment_signatures(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             service = DrillManagementService(LanPortalStateStore(Path(temporary) / "state.sqlite3"), data_root=Path(temporary) / "drills")

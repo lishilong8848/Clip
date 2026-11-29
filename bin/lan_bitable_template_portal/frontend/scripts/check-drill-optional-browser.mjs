@@ -19,8 +19,9 @@ with tempfile.TemporaryDirectory() as tmp:
  definition=service.create_definition(name='可选评估验收',year=2026,month=10,file_name='fixture.xlsx',source=_fixture_xlsx(with_evaluator=True))
  definition=service.publish(definition['drill_id'],expected_version=definition['version'])
  people=[{'record_id':'p1','name':'指挥人','has_signature':True,'building':'A'},{'record_id':'p2','name':'评估人','has_signature':True,'building':'H'},{'record_id':'external:p3','name':'跨楼签名人','source':'external','has_signature':True,'building':'B'},{'record_id':'p4','name':'未签名人员','has_signature':False,'building':'C'}]
- execution=service.save_execution(definition['drill_id'],'A',{'drill_date':'2026-10-13','first_start_time':'09:00','commander':people[0],'participants':[people[0]],'step_signers':{str(s['row']):['p1'] for s in definition['configuration']['steps']}},expected_version=0)
- print(json.dumps({'definition':definition,'execution':execution,'people':people,'preview':service.preview_model(definition['drill_id'],'A','assessment')},ensure_ascii=False))
+ execution=service.save_execution(definition['drill_id'],'A',{'drill_date':'2026-10-13','first_start_time':'09:00','commander':people[0],'participants':people[:2],'step_signers':{str(s['row']):['p1','','p2'] if s['signature_slots']==3 else ['p1'] for s in definition['configuration']['steps']}},expected_version=0)
+ previews={sheet:service.preview_model(definition['drill_id'],'A',sheet) for sheet in ('record','assessment')}
+ print(json.dumps({'definition':definition,'execution':execution,'people':people,'previews':previews},ensure_ascii=False))
 `],{cwd:project,encoding:'utf8',env:{...process.env,PYTHONIOENCODING:'utf-8'}}));
 const server=await createServer({root,configFile:false,plugins:[vue()],logLevel:'error',server:{host:'127.0.0.1',port:0}});
 await server.listen();const origin=`http://127.0.0.1:${server.httpServer.address().port}`;
@@ -39,7 +40,7 @@ try{
         if(route.request().method()!=='GET')execution={...execution,...route.request().postDataJSON(),version:execution.version+1};
         return ok({drill:fixture.definition,execution});
       }
-      if(url.pathname.endsWith('/preview'))return ok({model:fixture.preview});
+      if(url.pathname.endsWith('/preview'))return ok({model:fixture.previews[url.searchParams.get('sheet')]});
       if(url.pathname.endsWith('/generate')){generated++;return ok({execution});}
       return ok({});
     });
@@ -59,6 +60,13 @@ try{
     await times.first().fill('');await page.getByRole('button',{name:'生成并归档',exact:true}).click();
     await page.getByText('已提交生成任务，完成后会自动同步飞书。',{exact:true}).waitFor();assert.equal(generated,2);assert.equal(execution.signature_time,'');
     await page.getByRole('button',{name:'演练记录表',exact:true}).click();
+    const stackedSigners=page.locator('.sheet-preview-table .sheet-signers.vertical').filter({hasText:'评估人'});
+    await stackedSigners.waitFor();
+    assert(await stackedSigners.evaluate(el=>{
+      const [first,last]=el.children;
+      return first.style.gridRow==='1' && last.style.gridRow==='3'
+        && first.getBoundingClientRect().top<last.getBoundingClientRect().top;
+    }),'one Excel cell renders signers on separate rows and preserves the skipped slot');
     await page.locator('.people-options').getByText('跨楼签名人',{exact:true}).waitFor();
     const row=fixture.definition.configuration.steps[1].row;
     await page.locator(`#drill-step-${row}-1`).click();

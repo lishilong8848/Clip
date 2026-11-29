@@ -726,18 +726,56 @@ def _target_right(sheet: dict[str, Any], label: tuple[int, int] | None) -> str:
     return _merged_range_for(sheet, row, last_col + 1)
 
 
-def _connector_slot_count(sheet: dict[str, Any], row: int, executor_col: int) -> int:
+def _connector_slot_count(
+    sheet: dict[str, Any], row: int, executor_col: int, last_row: int,
+) -> int:
     anchor_row = row - 1
     executor_zero = executor_col - 1
     separators = 0
     for item in sheet.get("connectors") or []:
-        if int(item.get("from_row") or -1) != anchor_row or int(item.get("to_row") or -1) != anchor_row:
+        start_row = int(item.get("from_row", -1))
+        end_row = int(item.get("to_row", -1))
+        if start_row != end_row or not anchor_row <= start_row < last_row:
             continue
         left = min(int(item.get("from_col") or 0), int(item.get("to_col") or 0))
         right = max(int(item.get("from_col") or 0), int(item.get("to_col") or 0))
         if left <= executor_zero <= right:
             separators += 1
     return max(1, separators + 1)
+
+
+def _step_signature_ranges(
+    sheet: dict[str, Any], mapping: dict[str, Any], row: int, next_row: int | None = None,
+) -> list[str]:
+    executor_col = _column_number(mapping["executor_col"])
+    last_row = row
+    # The content/time merges describe this step even when the executor cells are separate.
+    for key in ("content_col", "duration_col", "start_col", "end_col", "result_col", "executor_col"):
+        merged = _merged_range_for(sheet, row, _column_number(mapping[key]))
+        first, _left, last, _right = _range_bounds(merged)
+        if first == row:
+            last_row = max(last_row, last)
+    if next_row is not None:
+        last_row = min(last_row, next_row - 1)
+    ranges = []
+    while row <= last_row:
+        reference = _merged_range_for(sheet, row, executor_col)
+        first, _left, last, _right = _range_bounds(reference)
+        if first != row or last > last_row:
+            return []
+        ranges.append(reference)
+        row = last + 1
+    return ranges
+
+
+def _default_step_signature_slots(
+    sheet: dict[str, Any], mapping: dict[str, Any], row: int, next_row: int | None = None,
+) -> int:
+    ranges = _step_signature_ranges(sheet, mapping, row, next_row)
+    if len(ranges) > 1:
+        return len(ranges)
+    last_row = _range_bounds(ranges[0])[2] if ranges else row
+    return _connector_slot_count(sheet, row, _column_number(mapping["executor_col"]), last_row)
 
 
 def _detect_record_configuration(sheet: dict[str, Any]) -> dict[str, Any]:
@@ -784,7 +822,6 @@ def _detect_record_configuration(sheet: dict[str, Any]) -> dict[str, Any]:
         if not any((location, content, duration_minutes)):
             continue
         skipped = duration_minutes == 0
-        executor_col = int(headers["executor_col"][1])
         steps.append(
             {
                 "row": row,
@@ -793,7 +830,6 @@ def _detect_record_configuration(sheet: dict[str, Any]) -> dict[str, Any]:
                 "duration_text": duration_text,
                 "duration_minutes": duration_minutes,
                 "skipped": skipped,
-                "signature_slots": 0 if skipped else _connector_slot_count(sheet, row, executor_col),
             }
         )
     if not steps:
@@ -804,6 +840,10 @@ def _detect_record_configuration(sheet: dict[str, Any]) -> dict[str, Any]:
         "end_row": max(item["row"] for item in steps),
         **{key: _column_name(int(value[1])) for key, value in headers.items()},
     }
+    for step, following in zip(steps, steps[1:] + [{"row": end_row + 1}]):
+        step["signature_slots"] = 0 if step["skipped"] else _default_step_signature_slots(
+            sheet, mapping["steps"], step["row"], following["row"]
+        )
     predicted_target = _cell_target(mapping["predicted_total"]) if mapping.get("predicted_total") else ""
     scenario_target = _cell_target(mapping["scenario"]) if mapping.get("scenario") else ""
     return {
@@ -1140,9 +1180,7 @@ def _validate_configuration(workbook: dict[str, Any], configuration: dict[str, A
         slots = 0 if skipped else supplied_slots.get(
             row,
             int(detected.get("signature_slots") or 0)
-            or _connector_slot_count(
-                record, row, _column_number(step_mapping["executor_col"])
-            ),
+            or _default_step_signature_slots(record, step_mapping, row),
         )
         if slots not in range(0, DRILL_MAX_PARTICIPANTS + 1):
             raise DrillError(f"第 {row} 行步骤签名人数必须在 0–10 人之间。")
@@ -1234,7 +1272,8 @@ def _parse_evaluation_time(value: Any) -> dt.datetime | None:
 
 
 def _derived_values(
-    definition: dict[str, Any], execution: dict[str, Any], *, allow_incomplete: bool = False
+    definition: dict[str, Any], execution: dict[str, Any], *, allow_incomplete: bool = False,
+    record_sheet: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     configuration = definition["configuration"]
     mapping = configuration["mapping"]
@@ -1367,24 +1406,34 @@ def _derived_values(
         ])
     step_signers = execution.get("step_signers") if isinstance(execution.get("step_signers"), dict) else {}
     participant_by_id = {item["record_id"]: item for item in participants}
-    for step in steps:
+    for step, following in zip(steps, steps[1:] + [None]):
         if step.get("skipped"):
             continue
         row = int(step["row"])
-        signers = [participant_by_id.get(str(record_id or ""), {}) for record_id in step_signers.get(str(row), [])]
-        signature_cells.append(
-            {
+        slots = int(step["signature_slots"])
+        signers = [participant_by_id.get(str(record_id or "")) for record_id in step_signers.get(str(row), [])]
+        ranges = _step_signature_ranges(
+            record_sheet, step_mapping, row, int(following["row"]) if following else None
+        ) if record_sheet is not None else [f"{step_mapping['executor_col']}{row}"]
+        if not ranges:
+            raise DrillError(f"第 {row} 行步骤执行人单元格与相邻步骤重叠。")
+        for index, reference in enumerate(ranges):
+            # Use every available native cell before subdividing the last one.
+            local_slots = max(0, slots - index)
+            if index < len(ranges) - 1:
+                local_slots = min(1, local_slots)
+            record_values[_cell_target(reference)] = ""
+            signature_cells.append({
                 "sheet_type": "record",
-                "range": f"{step_mapping['executor_col']}{row}",
+                "range": reference,
                 "layout": "vertical",
-                "signature_slots": int(step["signature_slots"]),
+                "signature_slots": local_slots,
                 "signers": [
-                    {**item, "slot_index": index}
-                    for index, item in enumerate(signers)
+                    {**item, "slot_index": slot}
+                    for slot, item in enumerate(signers[index:index + local_slots])
                     if item
                 ],
-            }
-        )
+            })
     return {
         "record_values": record_values,
         "assessment_values": assessment_values,
@@ -1433,12 +1482,16 @@ def _validate_execution(definition: dict[str, Any], execution: dict[str, Any]) -
         row = int(step.get("row") or 0)
         slots = [str(item or "") for item in step_signers.get(str(row), [])]
         assigned = [item for item in slots if item]
-        if len(assigned) > int(step.get("signature_slots") or 0):
-            errors.append(f"第 {row} 行步骤最多选择 {int(step.get('signature_slots') or 0)} 名执行人。")
+        slot_count = int(step.get("signature_slots") or 0)
+        if len(assigned) > slot_count:
+            errors.append(f"第 {row} 行步骤最多选择 {slot_count} 名执行人。")
+            continue
+        if any(slots[slot_count:]):
+            errors.append(f"第 {row} 行存在超出签名格的执行人，请重新选择。")
             continue
         if len(assigned) != len(set(assigned)) or any(item not in selected for item in assigned):
             errors.append(f"第 {row} 行步骤执行人必须来自参演人员且不能重复。")
-        if int(step.get("signature_slots") or 0) > 0 and "ECC" in str(step.get("location") or "").upper() and commander["record_id"] not in assigned:
+        if slot_count > 0 and "ECC" in str(step.get("location") or "").upper() and commander["record_id"] not in assigned:
             errors.append(f"第 {row} 行 ECC 步骤需选择指挥人签名。")
     return errors
 
@@ -1453,15 +1506,17 @@ def _row_col_pixels(sheet: dict[str, Any], reference: str) -> tuple[int, int, in
 
 
 def _ensure_step_signature_row_heights(
-    sheet: dict[str, Any], steps: list[dict[str, Any]],
+    sheet: dict[str, Any], placements: list[dict[str, Any]],
 ) -> dict[int, float]:
     updated: dict[int, float] = {}
     heights = sheet.setdefault("row_heights", {})
-    for step in steps:
-        row, slots = int(step["row"]), int(step["signature_slots"])
-        minimum = DRILL_MIN_SIGNATURE_SLOT_HEIGHT_PX * slots
-        if _row_col_pixels(sheet, f"A{row}")[5] < minimum:
-            points = minimum * 72 / 96
+    for placement in placements:
+        if placement.get("layout") != "vertical":
+            continue
+        row, _col, _last_row, _last_col, _width, height = _row_col_pixels(sheet, placement["range"])
+        minimum = DRILL_MIN_SIGNATURE_SLOT_HEIGHT_PX * int(placement["signature_slots"])
+        if height < minimum:
+            points = (_row_col_pixels(sheet, f"A{row}")[5] + minimum - height) * 72 / 96
             heights[row] = points
             updated[row] = points
     return updated
@@ -1982,18 +2037,27 @@ def _is_step_signature_divider(
     end = anchor.find(f"{{{_XDR_NS}}}to")
     if start is None or end is None:
         return False
-    start_row, start_col, _x1, y1 = _marker_pixels(sheet, start)
-    end_row, end_col, _x2, y2 = _marker_pixels(sheet, end)
+    start_row, start_col, x1, y1 = _marker_pixels(sheet, start)
+    end_row, end_col, x2, y2 = _marker_pixels(sheet, end)
     if abs(y2 - y1) > 3:
         return False
-    for row, col, _left, _top, _width, _height in bounds:
-        if start_row == end_row == row - 1 and min(start_col, end_col) <= col - 1 <= max(start_col, end_col):
+    for row, col, left, top, width, height in bounds:
+        within_cell = (
+            top < (y1 + y2) / 2 < top + height
+            and left - 3 <= min(x1, x2) <= max(x1, x2) <= left + width + 3
+        )
+        on_start_row = (
+            start_row == end_row == row - 1
+            and min(start_col, end_col) <= col - 1 <= max(start_col, end_col)
+        )
+        if within_cell or on_start_row:
             return True
     return False
 
 
 def _append_step_signature_divider(
     drawing_root: ET.Element,
+    sheet: dict[str, Any],
     *,
     shape_id: int,
     row: int,
@@ -2009,9 +2073,12 @@ def _append_step_signature_divider(
     anchor = ET.SubElement(drawing_root, f"{{{_XDR_NS}}}twoCellAnchor")
     for marker_name, x_offset in (("from", inset), ("to", width - inset)):
         marker = ET.SubElement(anchor, f"{{{_XDR_NS}}}{marker_name}")
+        anchor_row, anchor_col, col_offset, row_offset = _anchor_from_offset(
+            sheet, row, col, x_offset, y_offset
+        )
         for tag, value in (
-            ("col", col - 1), ("colOff", round(x_offset * _EMU_PER_PIXEL)),
-            ("row", row - 1), ("rowOff", round(y_offset * _EMU_PER_PIXEL)),
+            ("col", anchor_col - 1), ("colOff", round(col_offset * _EMU_PER_PIXEL)),
+            ("row", anchor_row - 1), ("rowOff", round(row_offset * _EMU_PER_PIXEL)),
         ):
             ET.SubElement(marker, f"{{{_XDR_NS}}}{tag}").text = str(value)
     connector = ET.SubElement(anchor, f"{{{_XDR_NS}}}cxnSp")
@@ -2056,8 +2123,12 @@ def _patch_workbook(
             record_sheet["path"]: ET.fromstring(archive.read(record_sheet["path"])),
             assessment_sheet["path"]: ET.fromstring(archive.read(assessment_sheet["path"])),
         }
+        for reference, value in (derived.get("record_values") or {}).items():
+            _set_inline_text(sheet_roots[record_sheet["path"]], reference, value)
+        for reference, value in (derived.get("assessment_values") or {}).items():
+            _set_inline_text(sheet_roots[assessment_sheet["path"]], reference, value)
         for row, points in _ensure_step_signature_row_heights(
-            record_sheet, configuration.get("steps") or []
+            record_sheet, derived.get("signature_cells") or []
         ).items():
             row_node = next(
                 (
@@ -2070,10 +2141,6 @@ def _patch_workbook(
                 raise DrillError(f"演练步骤第 {row} 行在模板中不存在。")
             row_node.attrib.update({"ht": f"{points:g}", "customHeight": "1"})
         styles_root = ET.fromstring(archive.read("xl/styles.xml"))
-        for reference, value in (derived.get("record_values") or {}).items():
-            _set_inline_text(sheet_roots[record_sheet["path"]], reference, value)
-        for reference, value in (derived.get("assessment_values") or {}).items():
-            _set_inline_text(sheet_roots[assessment_sheet["path"]], reference, value)
         step_mapping = configuration["mapping"]["steps"]
         centered_styles: dict[int, int] = {}
         _center_cells(
@@ -2120,15 +2187,17 @@ def _patch_workbook(
                 ) > 1,
             )
             drawing_paths.append(drawing_path)
-            step_bounds = [
-                _step_signature_bounds(
-                    current_sheet, f"{step_mapping['executor_col']}{int(step['row'])}"
-                )
+            step_placements = [item for item in placements if item.get("layout") == "vertical"]
+            step_bounds = [_step_signature_bounds(current_sheet, item["range"]) for item in step_placements]
+            skipped_bounds = [
+                _step_signature_bounds(current_sheet, f"{step_mapping['executor_col']}{int(step['row'])}")
                 for step in configuration.get("steps") or []
+                if step.get("skipped")
             ] if sheet_type == "record" else []
+            cleanup_bounds = step_bounds + skipped_bounds
             for anchor in list(drawing_root):
                 if _is_drill_signature_anchor(anchor) or (
-                    step_bounds and _is_step_signature_divider(anchor, current_sheet, step_bounds)
+                    cleanup_bounds and _is_step_signature_divider(anchor, current_sheet, cleanup_bounds)
                 ):
                     drawing_root.remove(anchor)
             existing_ids = [
@@ -2137,13 +2206,13 @@ def _patch_workbook(
                 if str(item.attrib.get("id") or "").isdigit()
             ]
             shape_id = max(existing_ids or [0]) + 1
-            for step, (row, col, left, top, width, height) in zip(
-                configuration.get("steps") or [], step_bounds
+            for placement, (row, col, left, top, width, height) in zip(
+                step_placements, step_bounds
             ):
-                slots = int(step["signature_slots"])
+                slots = int(placement["signature_slots"])
                 for index in range(1, slots):
                     _append_step_signature_divider(
-                        drawing_root, shape_id=shape_id, row=row, col=col,
+                        drawing_root, current_sheet, shape_id=shape_id, row=row, col=col,
                         index=index, left=left, top=top, width=width,
                         y_offset=height * index / slots,
                     )
@@ -2336,22 +2405,22 @@ def _verify_generated_workbook(
             if len(generated_anchors) != expected_count:
                 raise DrillError(f"工作表“{sheet_name}”生成文件中的签名图片数量不正确（应有 {expected_count}，实际 {len(generated_anchors)}）。")
             if sheet_type == "record":
-                step_mapping = configuration["mapping"]["steps"]
+                step_placements = [item for item in placements if item.get("layout") == "vertical"]
                 bounds = [
-                    _step_signature_bounds(sheet, f"{step_mapping['executor_col']}{int(step['row'])}")
-                    for step in configuration.get("steps") or []
+                    _step_signature_bounds(sheet, item["range"])
+                    for item in step_placements
                 ]
                 dividers = [
                     anchor for anchor in drawing_root
                     if _is_step_signature_divider(anchor, sheet, bounds)
                 ]
-                expected_dividers = sum(max(0, int(step["signature_slots"]) - 1) for step in configuration.get("steps") or [])
+                expected_dividers = sum(max(0, int(item["signature_slots"]) - 1) for item in step_placements)
                 if len(dividers) != expected_dividers:
                     raise DrillError("生成文件中的步骤签名分隔线数量不正确。")
-                for step, (_row, _col, _left, _top, _width, height) in zip(
-                    configuration.get("steps") or [], bounds
+                for placement, (row, _col, _left, top, _width, height) in zip(
+                    step_placements, bounds
                 ):
-                    row, slots = int(step["row"]), int(step["signature_slots"])
+                    slots = int(placement["signature_slots"])
                     for index in range(1, slots):
                         name = f"演练步骤分隔线-{row}-{index}"
                         matches = [
@@ -2362,7 +2431,7 @@ def _verify_generated_workbook(
                         if len(matches) != 1:
                             raise DrillError(f"第 {row} 行步骤签名分隔线缺失。")
                         marker = matches[0].find(f"{{{_XDR_NS}}}from")
-                        actual = int(marker.findtext(f"{{{_XDR_NS}}}rowOff") or 0) / _EMU_PER_PIXEL if marker is not None else -1
+                        actual = _marker_pixels(sheet, marker)[3] - top if marker is not None else -1
                         if abs(actual - height * index / slots) > 1:
                             raise DrillError(f"第 {row} 行步骤签名分隔线位置不正确。")
             expected_hashes: Counter[str] = Counter()
@@ -2446,14 +2515,7 @@ def _sheet_preview_model(sheet: dict[str, Any], *, sheet_type: str, derived: dic
         sheet = {**sheet, "row_heights": dict(sheet.get("row_heights") or {})}
         _ensure_step_signature_row_heights(
             sheet,
-            [
-                {
-                    "row": _cell_parts(str(item["range"]))[0],
-                    "signature_slots": item["signature_slots"],
-                }
-                for item in derived.get("signature_cells") or []
-                if item.get("layout") == "vertical" and item.get("signature_slots")
-            ],
+            derived.get("signature_cells") or [],
         )
     values = dict(sheet.get("cells") or {})
     values.update(derived.get(f"{sheet_type}_values") or {})
@@ -3039,8 +3101,10 @@ class DrillManagementService:
                 str(configuration.get("assessment_sheet") or ""),
             },
         )
-        derived = _derived_values(definition, execution, allow_incomplete=not require_complete)
         record_sheet, assessment_sheet = _find_drill_sheets(workbook, configuration)
+        derived = _derived_values(
+            definition, execution, allow_incomplete=not require_complete, record_sheet=record_sheet
+        )
         record = _sheet_preview_model(record_sheet, sheet_type="record", derived=derived, generated_current=current)
         assessment = _sheet_preview_model(assessment_sheet, sheet_type="assessment", derived=derived, generated_current=current)
         return definition, execution, derived, {"record": record, "assessment": assessment}
