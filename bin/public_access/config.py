@@ -10,6 +10,7 @@ DATA = PROJECT / 'bin/data/public_access'
 CONFIG = DATA / 'config.json'
 SPEC = Path(__file__).with_name('frpc-distribution.json')
 DEPLOYMENT = Path(__file__).with_name('deployment.json')
+STANDBY_DEPLOYMENT = Path(__file__).with_name('standby-deployment.json')
 DISABLED = DATA / 'autostart-disabled.json'
 
 
@@ -60,8 +61,9 @@ class Settings:
 
     def validate_enabled(self, *, require_token=True):
         url = urlsplit(self.public_url)
+        port = url.port
         if url.scheme != 'https' or not url.hostname or url.username or url.password or url.query or url.fragment \
-                or url.path not in ('', '/') or url.port not in (None, 443):
+                or url.path not in ('', '/') or (port not in (None, 443) and port < 1024):
             raise ValueError('启用公网前必须配置有效的 HTTPS 域名，不允许 HTTP 或子路径。')
         if not re.fullmatch(r'[A-Za-z0-9.-]+', url.hostname) or '.' not in url.hostname \
                 or url.hostname in {'127.0.0.1', 'localhost'}:
@@ -71,7 +73,12 @@ class Settings:
 
     @property
     def origin(self):
-        return self.public_url.rstrip('/').lower()
+        url = urlsplit(self.public_url)
+        if not url.hostname:
+            return ''
+        port = url.port
+        authority = f'{url.hostname}:{port}' if port not in (None, 443) else url.hostname
+        return f'{url.scheme}://{authority}'
 
     def frpc_config(self):
         # Generate a single safe proxy; never import arbitrary plugins/local targets.

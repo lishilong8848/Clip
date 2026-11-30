@@ -14,7 +14,7 @@ from public_access.config import atomic_json
 
 class PublicLinkTests(unittest.TestCase):
     def setUp(self):
-        self.origin = 'https://portal.example.com'
+        self.origin = 'https://portal.example.com:18443'
         self.lan = 'http://192.168.224.130:18766'
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -42,7 +42,7 @@ class PublicLinkTests(unittest.TestCase):
         self.assertEqual(links.preferred_base(self.lan), self.lan)
         for change in ({'ok': False}, {'state': 'preparing'}, {'state': 'stopped'},
                 {'checked_at': time.time() - 76}, {'checked_at': time.time() + 100},
-                {'public_url': 'https://wrong.example.com'}, {'deployment_host': '192.168.224.122'}, {'checked_at': True}):
+                {'public_url': 'https://portal.example.com'}, {'deployment_host': '192.168.224.122'}, {'checked_at': True}):
             with self.subTest(change=change):
                 atomic_json(self.file, {**self.healthy, **change})
                 self.assertEqual(links.preferred_base(self.lan), self.lan)
@@ -52,7 +52,7 @@ class PublicLinkTests(unittest.TestCase):
     def test_public_request_origin_falls_back_to_http_lan_not_https_lan(self):
         with patch('upload_event_module.config.config.lan_template_portal_port', 18766):
             self.assertEqual(links.preferred_base(self.origin), self.lan)
-            self.assertEqual(links.preferred_base(self.origin + ':18766'), self.lan)
+            self.assertEqual(links.preferred_base('https://portal.example.com:18766'), self.lan)
 
     def test_dev_host_does_not_probe_or_send_its_signed_links_to_production(self):
         atomic_json(self.file, self.healthy)

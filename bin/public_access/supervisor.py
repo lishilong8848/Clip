@@ -47,7 +47,8 @@ class PublicAccess:
                 return
             if self.deployment is not None:
                 from .health import Monitor
-                self.health = Monitor(self.deployment['deployment_host'], self.settings.origin, data=self.data)
+                self.health = Monitor(self.deployment['deployment_host'], self.settings.origin, data=self.data,
+                                      remote_port=self.settings.remote_port)
                 try:
                     self.health.start()
                 except Exception as exc:

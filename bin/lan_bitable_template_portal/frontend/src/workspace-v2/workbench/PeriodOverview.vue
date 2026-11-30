@@ -28,8 +28,8 @@ const filters=[
   {id:'running',label:'进行中'},{id:'planned',label:'未开始'},{id:'seal',label:'封网'},
   {id:'today',label:'今日待办'},{id:'repairs',label:'未完维修'},
 ] as const;
-type Filter = typeof filters[number]['id'];
-const filter=ref<Filter>('all');
+export type OverviewFilter = typeof filters[number]['id'];
+const filter=defineModel<OverviewFilter>('filter',{required:true});
 const category=ref('');
 const pageLimit=ref(8);
 const today=computed(()=>beijingDate(props.clock));
@@ -118,7 +118,7 @@ const sealRows=computed(()=>props.seals.filter(item=>{
   const start=todoTimestamp(item.start),end=todoTimestamp(item.end);
   return start!==undefined&&end!==undefined&&start<range.value.end&&end>=range.value.start&&end>=props.clock;
 }).sort((a,b)=>(todoTimestamp(a.start)??0)-(todoTimestamp(b.start)??0)));
-const matchesFilter=(item:WorkItem,value:Filter)=>{
+const matchesFilter=(item:WorkItem,value:OverviewFilter)=>{
   switch(value){
     case 'today':return props.todayTask?.(item)??false;
     case 'repairs':return item.kind==='repair_management';
@@ -434,9 +434,8 @@ watch(metricCounts,counts=>emit('metrics',counts),{immediate:true});
 .status-filters{display:flex;gap:5px;flex-wrap:wrap}
 .status-filters button,.row-count{font-variant-numeric:tabular-nums;white-space:nowrap}
 .status-filters button b{margin-inline-start:3px;font-size:.82rem}
-.status-filters button[data-filter=late][data-has-items=true]{color:var(--cf-danger,#a43c31)}
-.status-filters button:is([data-filter=soon],[data-filter=planned]){color:var(--cf-warning,#8a4d11)}
-.status-filters button:is([data-filter=running],[data-filter=seal]){color:var(--v2-blue)}
+.status-filters button[data-filter=late][data-has-items=true]:not([aria-pressed=true]){color:var(--cf-danger,#a43c31)}
+.status-filters button:is([data-filter=soon],[data-filter=planned]):not([aria-pressed=true]){color:var(--cf-warning,#8a4d11)}
 .period-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,248px),1fr));gap:8px;align-items:start}
 .period-grid[data-view=table]{grid-template-columns:minmax(0,1fr)}
 .period-card{min-width:0;display:grid;gap:6px;padding:9px;border:1px solid color-mix(in srgb,var(--tile-accent) 26%,var(--desk-line));border-radius:10px;

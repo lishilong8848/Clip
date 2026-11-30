@@ -3,30 +3,30 @@
   "deployment_host": "192.168.224.130",
   "settings": {
     "enabled": true,
-    "public_url": "https://dt.sjhl.online",
-    "server_addr": "182.254.244.136",
+    "public_url": "https://dt.sjhl.online:18443",
+    "server_addr": "124.222.19.16",
     "server_port": 7000,
-    "remote_port": 6100,
-    "ingress_port": 18767,
+    "remote_port": 18766,
+    "ingress_port": 18768,
     "max_requests": 24
   },
   "credential": {
     "format": 1,
     "component": "public_access_profile",
-    "version": "414a60a2355337800a9809c9c8bdfbf2e3d19536f4d549ad86c0c62bd7e5526c",
+    "version": "99a363b54a24fd2308ffeff70ab0a32d2a949efedf5b8e011a91e97789468698",
     "platform": "windows_amd64",
     "base": "H7DLbpdQiaIw4ssg5sCcSoGMn5M",
     "table": "tblUECEItaUpOWvd",
-    "sha256": "414a60a2355337800a9809c9c8bdfbf2e3d19536f4d549ad86c0c62bd7e5526c",
-    "size": 275,
+    "sha256": "99a363b54a24fd2308ffeff70ab0a32d2a949efedf5b8e011a91e97789468698",
+    "size": 323,
     "parts": [
       {
         "index": 1,
-        "size": 275,
-        "sha256": "414a60a2355337800a9809c9c8bdfbf2e3d19536f4d549ad86c0c62bd7e5526c",
+        "size": 323,
+        "sha256": "99a363b54a24fd2308ffeff70ab0a32d2a949efedf5b8e011a91e97789468698",
         "name": "clipflow-public-profile.json",
-        "record_id": "reczz28NbQlP3dKV",
-        "file_token": "PO6WbpZX5ojAD7xCZN4cK5MJnlb"
+        "record_id": "reczz28fnULoVzpD",
+        "file_token": "HwpNbkoHzo9fzyxirg2cU2hynnb"
       }
     ]
   }

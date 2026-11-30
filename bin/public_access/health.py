@@ -44,8 +44,9 @@ def alert_recipients():
 
 
 class Monitor:
-    def __init__(self, host, origin, *, data=DATA, notify=send_alert):
+    def __init__(self, host, origin, *, data=DATA, notify=send_alert, remote_port=6100):
         self.host, self.origin, self.data, self.notify = host, origin, Path(data), notify
+        self.remote_port = remote_port
         self.stop_event = threading.Event()
         self.thread = self.client = None
         self.started_at = time.time()
@@ -93,9 +94,9 @@ class Monitor:
             '程序生成的入口链接已回退局域网；局域网业务不因公网检查失败而停止。\n'
             '建议依次检查与处理：\n'
             '1. 正式机 ' + self.host + '：确认灯塔正在运行；查看 FRP 连接日志，断线时重启灯塔即可，不要另开隧道。\n'
-            '2. HTTP 502/504：检查正式机 18766、FRP 控制连接及服务器 frps/nginx 状态，恢复对应服务；不要开放 6100 公网直连。\n'
+            f'2. HTTP 502/504：检查正式机 18766、FRP 控制连接和服务器 HTTPS 转发服务。本机转发端口 {self.remote_port} 仅限回环访问。\n'
             '3. 连接超时或解析失败：检查正式机联网、域名 DNS 和服务器防火墙；证书错误时检查系统时间及证书自动续期。\n'
-            '4. 返回非灯塔内容：核对灯塔独立站点转发是否仍指向 127.0.0.1:6100。\n'
+            f'4. 返回非灯塔内容：核对灯塔独立站点转发是否仍指向 127.0.0.1:{self.remote_port}。\n'
             '恢复后检查结果会自动更新；无需重复发送通告或重新安装程序。')
 
     def check_once(self, *, now=None, notify=True):

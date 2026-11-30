@@ -10,7 +10,7 @@ import { widget, type Widget } from '../dashboard/layout';
 import { preShiftHomeAccount, preShiftHomeVisible, preShiftSummary } from '../../preShiftUtils';
 import { requestEmbeddedChange, runNavigationAction } from '../navigation';
 import PreShiftCheck from '../dashboard/PreShiftCheck.vue';
-import PeriodOverview, { type OverviewMetric } from './PeriodOverview.vue';
+import PeriodOverview, { type OverviewFilter, type OverviewMetric } from './PeriodOverview.vue';
 import WorkbenchDailyLayout from './WorkbenchDailyLayout.vue';
 import WorkbenchTaskRows from './WorkbenchTaskRows.vue';
 import RecordViewSwitch from '../../components/RecordViewSwitch.vue';
@@ -78,6 +78,8 @@ const readScopes=computed(()=>composite(dataScope.value)&&concreteScopes.value.l
   &&(dataScope.value==='CAMPUS'||!authorizedScopes.value.some(option=>option.value==='ALL'))
   ?concreteScopes.value.map(option=>option.value):undefined);
 const context=computed(()=>JSON.stringify([accessKey.value,dataScope.value]));
+const overviewFilter=ref<OverviewFilter>('all');
+const overviewSelection=ref<{filter:OverviewMetric}>();
 const lazy=(loader:()=>Promise<any>)=>defineAsyncComponent({loader,loadingComponent:AsyncPageState,errorComponent:AsyncPageState,delay:80,timeout:30000});
 const NoticeWorkspace=lazy(()=>import('../NoticeWorkspace.vue'));
 const EventNoticeBoard=lazy(()=>import('../../components/EventNoticeBoard.vue'));
@@ -502,6 +504,7 @@ function restoreFocus(){
 watch([context,selectedScope],()=>{
   activeCase.value=undefined;caseListOpen.value=false;caseSearch.value='';trigger=null;
   taskView.value='all'; activeGroup.value='';tileTrigger=null; allShortcuts.value=false;
+  overviewFilter.value='all';overviewSelection.value=undefined;
 },{flush:'sync'});
 
 function readDuty(data:Dict){
@@ -552,7 +555,6 @@ function showQueue(view:TaskView){
   content.value?.scrollIntoView({block:'start'});
   content.value?.focus({preventScroll:true});
 }
-const overviewSelection=ref<{filter:OverviewMetric}>();
 const overviewCounts=ref<Record<OverviewMetric,number>>({today:0,late:0,soon:0,running:0,repairs:0});
 const metricItems:{id:OverviewMetric;label:string}[]=[
   {id:'today',label:'今日待办'},{id:'late',label:'逾期'},{id:'soon',label:'今明截止'},
@@ -581,7 +583,7 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
       <template #summary>
         <section class="work-metrics" aria-label="待办概览">
           <button v-for="metric in metricItems" :key="metric.id" type="button" class="work-metric" :data-metric="metric.id"
-            :title="queueNote||undefined" @click="overviewSelection={filter:metric.id}">
+            :aria-pressed="overviewFilter===metric.id" :title="queueNote||undefined" @click="overviewSelection={filter:metric.id}">
             <ClipboardList v-if="metric.id==='today'" class="metric-icon" :size="25" aria-hidden="true"/>
             <span>{{ metric.label }}</span>
             <strong>{{ (allLoading||queueNote==='待办暂不可用')&&!overviewCounts[metric.id]?'—':overviewCounts[metric.id] }}</strong>
@@ -663,7 +665,7 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
         :scopes="concreteScopes" :role="role" :clock="clock" :tasks="periodTasks" :plan-state="states.notice_plans?.status"
         :seal-status="sealStatus" :seals="seals" :partial="!!queueNote && queueNote!=='暂无待办'" :action="actionLabel"
         :inspection-state="orderedSources.some(source=>source.id==='inspection')?states.inspection?.status||'loading':undefined"
-        :learning-revision="learningRevision" :selection="overviewSelection" :today-task="isTodayTask"
+        v-model:filter="overviewFilter" :learning-revision="learningRevision" :selection="overviewSelection" :today-task="isTodayTask"
         @metrics="overviewCounts=$event" @task="openItem" @retry="load('notice_plans',true)"
         @retry-inspection="load('inspection',true)" /></template>
     </WorkbenchDailyLayout>
@@ -708,10 +710,10 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
 .work-metric strong{font-size:clamp(21px,2.7vw,39px);line-height:1;font-weight:740;font-variant-numeric:tabular-nums}
 .work-metric svg{flex:none}
 .work-metric:nth-child(n+3)::before{content:"";position:absolute;left:0;height:45%;border-inline-start:1px solid var(--desk-line)}
-.task-desk .work-metric[data-metric=today]{background:linear-gradient(112deg,var(--desk-primary),color-mix(in srgb,var(--desk-primary) 80%,#0032b8));color:#fff}
-.work-metric[data-metric=late] :is(span,strong){color:var(--cf-danger,#bc3029)}
-.work-metric[data-metric=soon] :is(span,strong){color:var(--cf-warning,#985517)}
-.task-desk .work-metric:hover{background-color:var(--desk-blue-wash)}
+.task-desk .work-metric[aria-pressed=true]{background:linear-gradient(112deg,var(--desk-primary),color-mix(in srgb,var(--desk-primary) 80%,#0032b8));color:#fff}
+.task-desk .work-metric[data-metric=late]:not([aria-pressed=true]){color:var(--cf-danger,#bc3029)}
+.task-desk .work-metric[data-metric=soon]:not([aria-pressed=true]){color:var(--cf-warning,#985517)}
+.task-desk .work-metric:not([aria-pressed=true]):hover{background-color:var(--desk-blue-wash)}
 .task-desk .work-metric:focus-visible{outline-offset:-3px}
 .work-queue-drawer{min-width:0;color:var(--desk-ink)}
 .work-queue-drawer>summary{display:flex;align-items:center;gap:6px;min-height:37px;width:max-content;max-width:100%;padding:4px 7px;color:var(--desk-blue);font-size:.82rem;cursor:pointer}

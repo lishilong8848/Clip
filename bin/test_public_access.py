@@ -279,6 +279,19 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ConfigAndDistributionTests(unittest.TestCase):
+    def test_public_origin_accepts_named_https_port_and_canonicalizes_default(self):
+        for url, expected in (
+                ('https://PORTAL.example.com:18443/', 'https://portal.example.com:18443'),
+                ('https://portal.example.com:443', 'https://portal.example.com')):
+            settings = replace(SETTINGS, public_url=url)
+            settings.validate_enabled()
+            self.assertEqual(settings.origin, expected)
+        for url in ('https://portal.example.com:0', 'https://portal.example.com:80',
+                    'https://portal.example.com:65536', 'https://portal.example.com:18443/path',
+                    'https://name@portal.example.com:18443', 'http://portal.example.com:18443'):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                replace(SETTINGS, public_url=url).validate_enabled()
+
     def test_update_bundles_health_runtime_and_retains_local_incident_state(self):
         import shutil
         import package_portable as package
