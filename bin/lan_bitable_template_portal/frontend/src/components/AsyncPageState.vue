@@ -4,34 +4,22 @@
     <LoadingIndicator v-else />
     <div class="state-copy">
       <strong>{{ error ? "页面加载失败" : "正在打开页面" }}</strong>
-      <p v-if="error">当前模块未能加载，请重新加载页面。</p>
+      <p v-if="error">页面资源未加载完整，请重新加载。</p>
     </div>
     <button type="button" v-if="error" class="btn blue" @click="reload">
       重新加载
     </button>
-    <ConfirmDialog :open="confirmReload" title="重新加载页面？" message="重新加载会丢失尚未保存的输入，请确认后继续。" confirm-label="重新加载" @resolve="resolveReload" />
+    <ReloadPageConfirmation ref="confirmation" />
   </section>
 </template>
 
 <script setup lang="ts">
 import { ref } from "vue";
-import { requestPageReload } from "../navigation";
-import ConfirmDialog from "./ConfirmDialog.vue";
-const props = defineProps<{
-  error?: Error;
-  retry?: () => void;
-  attempts?: number;
-}>();
-const confirmReload = ref(false);
-let pendingReload: (() => void) | undefined;
+import ReloadPageConfirmation from "./ReloadPageConfirmation.vue";
+defineProps<{ error?: Error }>();
+const confirmation = ref<InstanceType<typeof ReloadPageConfirmation> | null>(null);
 function reload(): void {
-  if (props.retry) props.retry();
-  else requestPageReload(proceed => { pendingReload = proceed; confirmReload.value = true; });
-}
-function resolveReload(confirmed: boolean): void {
-  confirmReload.value = false;
-  if (confirmed) pendingReload?.();
-  pendingReload = undefined;
+  confirmation.value?.request();
 }
 </script>
 

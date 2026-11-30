@@ -1,5 +1,10 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><script>
+  const retryUrl = new URL(window.location.href);
+  if (retryUrl.searchParams.has('__reload')) {
+    retryUrl.searchParams.delete('__reload');
+    history.replaceState(history.state, '', retryUrl.href);
+  }
   window.addEventListener('unhandledrejection', event => {
     const reason = event.reason;
     if (reason instanceof DOMException && ((reason.name === 'AbortError' && reason.message === 'Transition was skipped') || (reason.name === 'InvalidStateError' && reason.message === 'Transition was aborted because of invalid state. ViewTransition opt-in disabled'))) event.preventDefault();
@@ -44,7 +49,14 @@
     if (status) status.textContent = '新版页面未能完整加载。请重新加载，或返回旧版继续办理。';
     document.querySelector('.entry-spinner')?.remove();
     const retry = document.getElementById('entry-retry');
-    if (retry) { retry.hidden = false; retry.onclick = () => window.location.reload(); }
+    if (retry) {
+      retry.hidden = false;
+      retry.onclick = () => {
+        const url = new URL(window.location.href);
+        url.searchParams.set('__reload', String(Date.now()));
+        window.location.replace(url.href);
+      };
+    }
   } finally {
     clearTimeout(timeout);
   }

@@ -86,7 +86,12 @@ export function navigateBack(fallback = '/', hardFallback = false) {
 }
 export function replaceRoute(target: string | URL) { navigate(target, { replace: true }); }
 export function requestPageReload(confirm: (proceed: () => void) => void) {
-  const proceed = () => window.location.reload();
+  const proceed = () => {
+    // Start a new document after a module fetch failure and bypass a cached WebView error.
+    const url = new URL(window.location.href);
+    url.searchParams.set('__reload', String(Date.now()));
+    window.location.replace(url.href);
+  };
   if (!guards.size) confirm(proceed); else if (allowNavigation(toAbsoluteUrl(window.location.href), proceed)) proceed();
 }
 window.addEventListener('popstate', event => {

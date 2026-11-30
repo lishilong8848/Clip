@@ -2,19 +2,21 @@
   <Teleport :to="pageHost || 'body'">
     <button class="assistant-entry-fallback" :class="{'assistant-fallback-inline':pageHost,'assistant-fallback-above-nav':mobileNavigation && !pageHost}" type="button" :disabled="!error"
       :title="error ? '助手加载失败，刷新页面重试' : '正在载入灯塔助手'"
-      :aria-label="error ? '助手加载失败，刷新页面重试' : '正在载入灯塔助手'" @click="reload">
+      :aria-label="error ? '助手加载失败，刷新页面重试' : '正在载入灯塔助手'" @click="confirmation?.request()">
       <Bot v-if="error" :size="26" /><Loader2 v-else :size="26" class="spin" /><span>{{ error ? '刷新重试' : '加载中' }}</span>
     </button>
   </Teleport>
+  <ReloadPageConfirmation ref="confirmation" />
 </template>
 
 <script setup lang="ts">
 import { Bot, Loader2 } from 'lucide-vue-next';
 import { inject, ref } from 'vue';
+import ReloadPageConfirmation from './ReloadPageConfirmation.vue';
 const pageHost = inject('lighthouse-page-host', ref<HTMLElement | null>(null));
 const mobileNavigation = inject('workspace-mobile-navigation', ref(false));
 defineProps<{ error?: Error }>();
-function reload(): void { window.location.reload(); }
+const confirmation = ref<InstanceType<typeof ReloadPageConfirmation> | null>(null);
 </script>
 
 <style scoped>
