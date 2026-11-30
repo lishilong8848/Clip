@@ -13,9 +13,11 @@ async function make(options){
  const context=await browser.newContext(options);contexts.push(context);
  await context.route('**/*',async route=>{const req=route.request(),url=new URL(req.url());if(url.origin!==origin)return route.abort();
  if(url.pathname==='/assets/vnet-logo.png')return route.fulfill({contentType:'image/png',body:await readFile(path.join(root,'public/assets/vnet-logo.png'))});
- if(!url.pathname.startsWith('/api/'))return route.continue();assert.equal(req.method(),'GET','navigation review must never write business data');
+ if(!url.pathname.startsWith('/api/'))return route.continue();
  const ok=data=>route.fulfill({json:{ok:true,data}});
- if(url.pathname==='/api/auth/status')return ok({logged_in:true,user:{open_id:'rail-boundary',name:'导航边界检查',role:'building',level:'L4',home_scope:'A',modules:['learning','knowledge','maintenance','plan_convergence'],login_method:'password'},scope_options:[{value:'A',label:'A楼'}]});
+ if(req.method()==='POST'&&url.pathname==='/api/usage/events')return ok({accepted:true});
+ assert.equal(req.method(),'GET','navigation review must never write business data');
+ if(url.pathname==='/api/auth/status')return ok({logged_in:true,user:{open_id:'rail-boundary',name:'导航边界检查',role:'building',level:'L4',home_scope:'A',modules:['learning','knowledge','documents','maintenance','plan_convergence'],login_method:'password'},scope_options:[{value:'A',label:'A楼'}]});
  if(url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'rail-boundary'}});
  if(url.pathname.startsWith('/api/workspace-layouts/'))return ok({revision:0,value:null});
  if(url.pathname==='/api/workbench')return ok({ongoing:[{active_item_id:'notice-1',building:'A楼',scope:'A',owner_open_id:'rail-boundary',work_type:'maintenance',title:'A楼维护进行中',status:'开始'}],records:[],ongoing_pagination:{total_pages:1},records_pagination:{total_pages:1}});
@@ -46,7 +48,8 @@ try {
  await page.evaluate(()=>{const d=document.createElement('div');d.id='existing-dialog-probe';d.style.cssText='position:fixed;inset:0;z-index:140;background:white';d.innerHTML='<button style="position:absolute;left:12px;top:12px;width:60px;height:44px">对话框操作</button>';document.body.append(d);});
  assert(await page.evaluate(()=>!!document.elementFromPoint(36,36)?.closest('#existing-dialog-probe')));
  await page.getByRole('button',{name:'对话框操作'}).click();await page.locator('#existing-dialog-probe').evaluate(e=>e.remove());
- await page.getByRole('button',{name:'夜间模式',exact:true}).click();
+ await page.getByRole('button',{name:'主题配色',exact:true}).click();
+ await page.locator('.n-dropdown-menu:visible').getByText('深色外观',{exact:true}).click();
  await page.setViewportSize({width:402,height:874});
  await nav.waitFor({state:'detached'});await page.locator('.v2-mobile-nav').waitFor();
  assert.equal(await page.locator('html').getAttribute('data-v2-theme'),'dark');

@@ -177,6 +177,17 @@ class WorkpartnerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(AssistantError, '已撤回'):
             await self.service.message_context(actor, route)
 
+    async def test_reference_text_reads_card_without_resolving_mentioned_recipients(self):
+        actor, route, row = self.reference_message()
+        kind, text = await self.service.reference_text(actor, route)
+        self.assertEqual(kind, 'interactive')
+        self.assertIn('最新进度', text)
+        self.assertNotIn('must-not-read', text)
+        self.assertFalse(self.writes())
+        row['chat_id'] = 'oc_foreign'
+        with self.assertRaisesRegex(AssistantError, '不属于当前会话'):
+            await self.service.reference_text(actor, route)
+
     async def test_card_pages_are_versioned_and_cannot_mix_updated_messages(self):
         actor, route, row = self.reference_message(msg_type='text', body={'content': json.dumps({'text': '原文' * 2500})})
         first = await self.service.message_context(actor, route)

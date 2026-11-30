@@ -636,14 +636,14 @@ class Workpartner:
         return {'items': items, 'has_more': data['has_more'], 'cursor': data.get('page_token', ''),
                 'note': '仅列出当前人与智能体共同所在的群，本页未找到时须继续分页。'}
 
-    async def message_context(self, actor, route, target='reference', offset=0, version=''):
+    async def _context_source(self, actor, route, target):
         snapshot = self._capture_identity()
         app = snapshot['app']
         if (not isinstance(route, dict) or route.get('app_id') != app
                 or actor.get('channel') != 'feishu:' + str(route.get('chat_id') or '')
                 or route.get('chat_type') not in {'group', 'p2p'}):
             raise AssistantError('当前请求没有已核验的飞书会话引用；请在原消息或卡片的话题中提问。', 403)
-        if target not in {'reference', 'root', 'current'} or offset < 0:
+        if target not in {'reference', 'root', 'current'}:
             raise AssistantError('消息读取位置无效。', 422)
         identity = (route.get('parent_id') or route.get('root_id')) if target == 'reference' else route.get(
             'root_id' if target == 'root' else 'message_id')
@@ -669,6 +669,21 @@ class Workpartner:
             raise AssistantError('原消息已撤回，不能根据已失效的卡片发送。', 410)
         if source.get('msg_type') not in {'text', 'post', 'interactive'}:
             raise AssistantError('该引用不是可读取的文字或卡片，请使用原附件读取流程。', 422)
+        return snapshot, source
+
+    async def reference_text(self, actor, route):
+        snapshot, source = await self._context_source(actor, route, 'reference')
+        text = message_projection((source.get('body') or {}).get('content'))['text'].strip()
+        self._check_identity(snapshot)
+        if not text:
+            raise AssistantError('飞书没有返回引用消息的可读正文。', 422)
+        return source['msg_type'], text[:1200]
+
+    async def message_context(self, actor, route, target='reference', offset=0, version=''):
+        if offset < 0:
+            raise AssistantError('消息读取位置无效。', 422)
+        snapshot, source = await self._context_source(actor, route, target)
+        identity = source['message_id']
         projection = message_projection((source.get('body') or {}).get('content'))
         mentions = source.get('mentions') or []
         if not isinstance(mentions, list):

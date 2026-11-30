@@ -34,12 +34,19 @@
               </section>
             </NPopover>
             <WorkbenchWeather v-if="workbenchActive&&!user.impersonation" :identity="identityKey" />
+            <div v-if="workbenchActive" ref="workbenchTools" class="workbench-nav-tools" />
             <NDropdown trigger="click" placement="bottom-end" :show="accountMenuOpen" :options="accountOptions" :node-props="accountNodeProps" @update:show="accountMenuOpen=$event" @select="selectAccountAction">
               <NButton data-v2-navigation quaternary class="topnav-account" :aria-label="'账户菜单：'+user.name" :disabled="logoutBusy"><UserRound :size="22" /><span class="topnav-username">{{ user.name }}</span><ChevronDown aria-hidden="true" :size="14" /></NButton>
             </NDropdown>
             <NavThemePicker :user-id="String(user.open_id||'')" />
           </template>
         </TopNavigation>
+        <nav v-if="!desktopNavigation && workbenchActive && !impersonationBlocked && loggedIn && !publicLink && !printMode && user.role!=='guest'"
+          class="mobile-workbench-nav" aria-label="工作台导航">
+          <WorkbenchWeather v-if="!user.impersonation" :identity="identityKey" />
+          <div ref="workbenchTools" class="workbench-nav-tools" />
+          <NavThemePicker :user-id="String(user.open_id||'')" />
+        </nav>
         <main v-if="!impersonationBlocked" class="v2-main">
           <nav v-if="breadcrumb && !impersonationBlocked && !checking && !denied && !printMode && !publicLink && !immersiveInspection && user.role!=='guest'" class="v2-breadcrumb" aria-label="当前位置">
             <button type="button" @click="navigate('/')" aria-label="返回个人工作台"><House :size="15" aria-hidden="true" /></button>
@@ -67,7 +74,7 @@
             </nav>
             <KeepAlive :key="identityKey">
               <WorkbenchHome v-if="workbenchActive" :user="user" :scopes="scopes" :scope="currentScope"
-                :explicit-scope="route.searchParams.has('scope')" @open="openWorkspaceModule($event,true)" />
+                :explicit-scope="route.searchParams.has('scope')" :toolbar="workbenchTools" @open="openWorkspaceModule($event,true)" />
             </KeepAlive>
             <template v-if="workbenchActive" />
             <HomePage v-else-if="homeViews.includes(view) && route.pathname === '/' && !route.searchParams.get('mode')" :key="identityKey" :user="user" :scopes="scopes" :scope="currentScope" :view="view" :menu-groups="menuGroups" :initial-kind="route.searchParams.get('kind')||undefined" @select-menu="selectMenu" />
@@ -325,6 +332,7 @@ const pageTitle = computed(() => {
 });
 watch(pageTitle, label => {document.title = label ? '灯塔 · '+label : '南通灯塔运维平台';}, {immediate:true});
 const appsOpen=ref(false), appsTrigger=ref<HTMLButtonElement>(), appsPanel=ref<HTMLElement>();
+const workbenchTools=ref<HTMLElement>();
 async function showApps(open:boolean){
   appsOpen.value=open;
   if(!open)return;

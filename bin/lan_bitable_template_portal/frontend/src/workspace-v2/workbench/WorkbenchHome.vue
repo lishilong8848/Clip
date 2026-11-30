@@ -3,14 +3,14 @@ import { recordPage } from '../../usageEvents';
 import { noticePage } from '../../usageRoutes';
 import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch, type VNode } from 'vue';
 import { NModal, NPopover, useMessage } from 'naive-ui';
-import { Bell, BookOpen, ChevronRight, CircleAlert, ClipboardList, Layers3, ListChecks, Search, ShieldCheck, Siren, Wrench, X } from 'lucide-vue-next';
+import { BookOpen, ChevronRight, CircleAlert, ClipboardList, Layers3, ListChecks, Search, ShieldCheck, Siren, Wrench, X } from 'lucide-vue-next';
 import type { Dict } from '../client';
 import { moduleForRoute, moduleIcons, moduleUrl, NOTICE_IDS } from '../modules';
 import { widget, type Widget } from '../dashboard/layout';
 import { preShiftHomeAccount, preShiftHomeVisible, preShiftSummary } from '../../preShiftUtils';
 import { requestEmbeddedChange, runNavigationAction } from '../navigation';
 import PreShiftCheck from '../dashboard/PreShiftCheck.vue';
-import PeriodOverview from './PeriodOverview.vue';
+import PeriodOverview, { type OverviewMetric } from './PeriodOverview.vue';
 import WorkbenchDailyLayout from './WorkbenchDailyLayout.vue';
 import WorkbenchTaskRows from './WorkbenchTaskRows.vue';
 import RecordViewSwitch from '../../components/RecordViewSwitch.vue';
@@ -25,10 +25,11 @@ import { isMopBuilding } from '../../mopSelectionUtils';
 import { beijingDate, eventPeriodRange } from '../eventPeriod';
 import { noticeTileLabel, statusTone, taskStatus, taskTileKey, taskTilePriority, taskTileStyle } from './taskTiles';
 
-const props=withDefaults(defineProps<{user:Dict;scopes:ScopeOption[];scope:string;explicitScope?:boolean}>(),{explicitScope:true});
+const props=withDefaults(defineProps<{user:Dict;scopes:ScopeOption[];scope:string;explicitScope?:boolean;toolbar?:HTMLElement}>(),{explicitScope:true});
 const emit=defineEmits<{open:[url:string]}>();
 const message=useMessage();
 const content=ref<HTMLElement>();
+const queueDrawer=ref<HTMLDetailsElement>();
 const clock=ref(Date.now());
 const authorizedScopes=computed(()=>workbenchScopes(props.scopes));
 const accessKey=computed(()=>JSON.stringify([props.user.open_id,props.user.union_id,props.user.level,props.user.role,
@@ -47,9 +48,6 @@ const globalDesk=computed(()=>accountLevel.value==='L0'||accountLevel.value==='L
 const role=computed(()=>globalDesk.value?'manager':accountLevel.value==='L2'?'engineer':accountLevel.value==='L3'?'supervisor':
   accountLevel.value==='duty'?'duty':workbenchRole(props.user,authorizedScopes.value,Boolean(shift.value)));
 const recipe=computed(()=>recipes[role.value]);
-const roleLabel=computed(()=>accountLevel.value
-  ? {L0:'超级管理员',L1:'全楼管理员',L2:'工程师编辑',L3:'本楼主管',L4:'本楼基础账号',duty:'固定值班账号'}[accountLevel.value]
-  : recipe.value.label);
 const composite=(scope:string)=>['ALL','CAMPUS'].includes(scope);
 const scopeOptions=computed(()=>{
   if (accountLevel.value==='L2') return concreteScopes.value;
@@ -535,7 +533,6 @@ onBeforeUnmount(pause);
 
 
 const currentScopeLabel=computed(()=>scopeOptions.value.find(option=>option.value===selectedScope.value)?.label || '');
-const accountName=computed(()=>String(props.user.name||props.user.display_name||'').trim());
 const visibleShortcuts=computed(()=>allShortcuts.value?shortcuts.value:shortcuts.value.slice(0,6));
 const showQueueCount=computed(()=>matchedTasks.value.length>0 && (
   taskView.value!=='all'||selectedScope.value!==dataScope.value
@@ -550,10 +547,17 @@ const queueNote=computed(()=>{
   return '';
 });
 function showQueue(view:TaskView){
+  if(queueDrawer.value)queueDrawer.value.open=true;
   taskView.value=view;
   content.value?.scrollIntoView({block:'start'});
   content.value?.focus({preventScroll:true});
 }
+const overviewSelection=ref<{filter:OverviewMetric}>();
+const overviewCounts=ref<Record<OverviewMetric,number>>({today:0,late:0,soon:0,running:0,repairs:0});
+const metricItems:{id:OverviewMetric;label:string}[]=[
+  {id:'today',label:'今日待办'},{id:'late',label:'逾期'},{id:'soon',label:'今明截止'},
+  {id:'running',label:'进行中'},{id:'repairs',label:'未完维修'},
+];
 const viewButtons=computed<{view:TaskView;label:string;count?:number}[]>(()=>[
   {view:'all',label:'全部'},
   {view:'today',label:'今日',count:queueTasks.value.filter(isTodayTask).length},
@@ -565,12 +569,25 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
 
 <template>
   <div class="wb-home task-desk">
-    <WorkbenchDailyLayout :name="accountName" :avatar="user.avatar_url || user.avatar" :clock="clock"
+    <WorkbenchDailyLayout :toolbar="toolbar" :clock="clock"
       :tasks="periodTasks" :unread="unreadTasks" :calendar-scope="dataScope" :impersonating="!!user.impersonation"
-      :calendar-identity="accessKey" :user-id="String(user.open_id||'')" :queue-note="queueNote" @open="emit('open',$event)" @task="openItem" @unread="showQueue('unread')">
-      <template #context><span class="wb-identity role-context">{{ [roleLabel,scopeOptions.length<=1?currentScopeLabel:'',shift?shift+'班':''].filter(Boolean).join(' · ') }}</span></template>
-      <template v-if="scopeOptions.length>1" #focus>
-        <label class="wb-scope scope-choice"><select data-native-select :value="selectedScope" aria-label="工作台楼栋" @change="switchScope"><option v-for="opt in scopeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option></select></label>
+      :calendar-identity="accessKey" :queue-note="queueNote" @open="emit('open',$event)" @task="openItem" @unread="showQueue('unread')">
+      <template #scope>
+        <select v-if="scopeOptions.length>1" class="scope-choice" data-native-select :value="selectedScope" aria-label="工作台楼栋" @change="switchScope">
+          <option v-for="opt in scopeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+        </select>
+        <span v-else-if="currentScopeLabel" class="scope-current">{{ currentScopeLabel }}</span>
+      </template>
+      <template #summary>
+        <section class="work-metrics" aria-label="待办概览">
+          <button v-for="metric in metricItems" :key="metric.id" type="button" class="work-metric" :data-metric="metric.id"
+            :title="queueNote||undefined" @click="overviewSelection={filter:metric.id}">
+            <ClipboardList v-if="metric.id==='today'" class="metric-icon" :size="25" aria-hidden="true"/>
+            <span>{{ metric.label }}</span>
+            <strong>{{ (allLoading||queueNote==='待办暂不可用')&&!overviewCounts[metric.id]?'—':overviewCounts[metric.id] }}</strong>
+            <ChevronRight v-if="metric.id!=='today'" :size="16" aria-hidden="true"/>
+          </button>
+        </section>
       </template>
       <template #shortcuts>
         <nav v-if="shortcuts.length" class="wb-shortcuts business-strip" aria-label="常用业务">
@@ -580,6 +597,8 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
         </nav>
       </template>
 
+      <details ref="queueDrawer" class="work-queue-drawer">
+      <summary><ClipboardList :size="16" aria-hidden="true"/><span>按模块办理</span><small v-if="queueIssues.length">{{ queueIssues.length }} 类待更新</small><ChevronRight :size="14" aria-hidden="true"/></summary>
       <section v-if="priorities.length" class="priority-board" aria-label="紧急事项">
         <header><h2><CircleAlert :size="17" aria-hidden="true" />紧急事项 <span>{{ priorities.length }}</span></h2>
           <RecordViewSwitch v-model="priorityView"/>
@@ -639,11 +658,13 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
           </li>
         </ul>
       </section>
+      </details>
       <template #overview="{seals,sealStatus}"><PeriodOverview :key="accessKey" :user="user" :scope="dataScope" :scope-label="currentScopeLabel"
         :scopes="concreteScopes" :role="role" :clock="clock" :tasks="periodTasks" :plan-state="states.notice_plans?.status"
         :seal-status="sealStatus" :seals="seals" :partial="!!queueNote && queueNote!=='暂无待办'" :action="actionLabel"
         :inspection-state="orderedSources.some(source=>source.id==='inspection')?states.inspection?.status||'loading':undefined"
-        :learning-revision="learningRevision" @task="openItem" @retry="load('notice_plans',true)"
+        :learning-revision="learningRevision" :selection="overviewSelection" :today-task="isTodayTask"
+        @metrics="overviewCounts=$event" @task="openItem" @retry="load('notice_plans',true)"
         @retry-inspection="load('inspection',true)" /></template>
     </WorkbenchDailyLayout>
 
@@ -682,6 +703,26 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
 
 <style scoped>
 .task-desk.wb-home { display:block; width:100%; min-width:0; max-width:none; margin:0; padding:0 }
+.work-metrics{display:grid;grid-template-columns:1.16fr 1fr 1fr 1fr 1fr;min-width:0;border:1px solid var(--desk-line);border-radius:10px;overflow:hidden}
+.task-desk .work-metric{position:relative;min-height:74px;min-width:0;display:flex;align-items:center;justify-content:center;gap:clamp(4px,1vw,15px);padding:8px 6px;border:0;background:transparent;color:var(--desk-ink);font-size:clamp(12px,1.35vw,19px);font-weight:650;white-space:nowrap}
+.work-metric strong{font-size:clamp(21px,2.7vw,39px);line-height:1;font-weight:740;font-variant-numeric:tabular-nums}
+.work-metric svg{flex:none}
+.work-metric:nth-child(n+3)::before{content:"";position:absolute;left:0;height:45%;border-inline-start:1px solid var(--desk-line)}
+.task-desk .work-metric[data-metric=today]{background:linear-gradient(112deg,var(--desk-primary),color-mix(in srgb,var(--desk-primary) 80%,#0032b8));color:#fff}
+.work-metric[data-metric=late] :is(span,strong){color:var(--cf-danger,#bc3029)}
+.work-metric[data-metric=soon] :is(span,strong){color:var(--cf-warning,#985517)}
+.task-desk .work-metric:hover{background-color:var(--desk-blue-wash)}
+.task-desk .work-metric:focus-visible{outline-offset:-3px}
+.work-queue-drawer{min-width:0;color:var(--desk-ink)}
+.work-queue-drawer>summary{display:flex;align-items:center;gap:6px;min-height:37px;width:max-content;max-width:100%;padding:4px 7px;color:var(--desk-blue);font-size:.82rem;cursor:pointer}
+.work-queue-drawer>summary small{color:var(--desk-muted)}
+.work-queue-drawer[open]>summary svg:last-child{transform:rotate(90deg)}
+.work-queue-drawer[open]>.priority-board{margin-bottom:9px}
+@media(max-width:720px){
+  .task-desk .work-metric{min-height:62px;flex-direction:column;gap:4px;padding:6px 2px;font-size:clamp(10px,2.6vw,14px)}
+  .work-metric strong{font-size:clamp(19px,5vw,30px)}
+  .work-metric svg{display:none}
+}
 .task-desk :is(button,select,input) { font:inherit }
 .task-desk button,.task-dialog button { cursor:pointer }
 .task-dialog[data-case=pre_shift] { max-width:min(760px,calc(100vw - 16px)) }
@@ -690,11 +731,10 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
 .task-dialog[data-case=pre_shift] :deep(.v2-check-items) {padding-block-end:8px;scroll-padding-block-end:8px}
 .task-desk button:disabled { cursor:default }
 .business-strip,.business-key,.queue-title,.queue-switches,.expand-key { display:flex; align-items:center; gap:7px }
-.scope-choice { min-width:0 }
-.scope-choice select { max-width:100%;min-height:36px;padding:4px 8px;border:1px solid var(--desk-line);border-radius:9px;background:var(--desk-paper);color:var(--desk-ink);font-size:12px }
+.scope-choice { max-width:120px;min-height:36px;padding:4px 7px;border:1px solid var(--soft-edge);border-radius:8px;background:var(--soft-face);color:var(--v2-ink);font:inherit;font-size:12px }
+.scope-current { padding:0 5px;white-space:nowrap;font-size:12px;color:var(--v2-muted) }
 .quiet-message { color:var(--desk-muted); font-size:12px }
 .task-desk button:focus-visible,.task-dialog button:focus-visible { outline:2px solid var(--v2-blue,#24799f); outline-offset:2px }
-.task-desk .role-context { font-size:12px; color:var(--desk-muted); background:transparent; padding:0; margin:0 }
 .task-desk .business-strip { flex-wrap:wrap; gap:5px 7px; padding:0; background:transparent }
 .business-strip>strong { color:var(--desk-muted); font-size:12px; margin-right:4px }
 .task-desk .business-key,.more-key,.expand-key,.queue-health button { width:auto; min-height:32px; justify-content:center; padding:4px 9px; border:1px solid var(--desk-line); border-radius:9px; background:var(--desk-paper); color:var(--desk-ink); font-size:12px }
@@ -753,7 +793,7 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
 .task-dialog { width:min(1240px,calc(100vw - 36px)); border:1px solid var(--soft-edge,#aebdc1); border-radius:16px; background:var(--soft-face,#f4f7f7); box-shadow:0 18px 65px #10252c3d; color:var(--v2-ink,#20373b); box-sizing:border-box; overflow-wrap:anywhere }
 .close-key { display:grid; place-items:center; min-width:38px; min-height:36px; padding:5px 9px; color:inherit; background:var(--soft-field,#edf2f3); border:1px solid #879b9c66; border-radius:8px }
 @media(max-width:760px) {
-  .scope-choice select { min-height:44px }
+  .scope-choice { min-height:44px }
   .task-desk :is(.business-key,.more-key,.expand-key,.queue-switches button),.close-key { min-height:44px }
   .queue-switches { gap:2px }
   .task-dialog { width:calc(100vw - 12px) }

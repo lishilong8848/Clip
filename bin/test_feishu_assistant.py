@@ -65,6 +65,16 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(parsed['question'], '请给 测试收件人 发消息确认时间')
         self.assertNotIn('ou_Recipient', parsed['question'])
 
+    def test_addressing_mentions_do_not_become_the_subject_of_a_card_question(self):
+        payload = event(chat_type='group', content='@_user_1 @_user_10 这是啥？')
+        raw = payload['event']['message']
+        raw.update(parent_id='om_Card', root_id='om_Topic')
+        raw['mentions'].append({'key': '@_user_10', 'id': {'open_id': 'ou_Colleague'}, 'name': '测试同事'})
+        parsed = parse_message(payload, 'cliTest', 'ouBot')
+        self.assertEqual(parsed['question'], '这是啥?')
+        self.assertEqual(parsed['parent_id'], 'om_Card')
+        self.assertEqual(parsed['root_id'], 'om_Topic')
+
     def test_post_link_keeps_the_document_address_and_label(self):
         payload = event()
         url = 'https://vnet.feishu.cn/docx/FixtureMinutes'
@@ -860,6 +870,32 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
         result = await self.channel.answer(message)
         self.assertIn("没有唯一", result["text"])
         self.assertEqual(self.channel._call.await_count, 1)
+
+    async def test_card_explanation_reads_quote_before_model_and_handles_failed_read(self):
+        payload = event(chat_type='group', content='@_user_1 @_user_2 这是啥')
+        raw = payload['event']['message']
+        raw.update(parent_id='om_Card', root_id='om_Root')
+        raw['mentions'].append({'key': '@_user_2', 'id': {'open_id': 'ou_Colleague'}, 'name': '测试同事'})
+        message = parse_message(payload, 'cliTest', 'ouBot')
+        route = {**message}
+        request = SimpleNamespace(state=SimpleNamespace(feishu_message_route=route))
+        actor = {'id': 'ou_Person', 'channel': 'feishu:oc_Chat', 'scopes': ['B']}
+        self.channel._request_context = AsyncMock(return_value=(request, actor))
+        self.channel._call = AsyncMock(return_value={'conversation_id': 'fixture', 'turns': []})
+        read = AsyncMock(return_value=('interactive', '维保通告到期未发 · 12 项\n2026-11-30（北京时间）'))
+        self.channel._reference_reader = SimpleNamespace(reference_text=read)
+        result = await self.channel.answer(message)
+        self.assertIn('维保通告截止提醒', result['text'])
+        self.assertIn('12 项', result['text'])
+        self.assertNotIn('测试同事', result['text'])
+        read.assert_awaited_once_with(actor, route)
+        self.assertEqual([call.args[2] for call in self.channel._call.await_args_list], ['conversation'])
+        read.side_effect = AssistantError('暂无访问权限', 403)
+        self.assertIn('识别到了引用', (await self.channel.answer(message))['text'])
+        route = request.state.feishu_message_route = {**route, 'parent_id': '', 'root_id': ''}
+        read.reset_mock()
+        self.assertIn('直接回复', (await self.channel.answer({**message, 'parent_id': '', 'root_id': ''}))['text'])
+        read.assert_not_called()
 
     async def test_confirmation_preview_includes_values(self):
         text = self.channel.plan_text({"title": "更新通告", "status": "awaiting_confirmation", "operations": [{"body": {"name": "设备维护", "progress": "已检查"}}]})

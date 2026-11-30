@@ -68,6 +68,7 @@ const server=createServer(async(req,res)=>{
     if(req.method!=='GET'){
       const chunks=[];for await(const part of req)chunks.push(part);
       const body=JSON.parse(Buffer.concat(chunks).toString()||'{}');
+      if(ep==='/api/usage/events')return ok({accepted:true});
       if(ep==='/api/workbench/draft'&&req.method==='PUT'){
         const key=[body.scope,body.target_record_id,body.action].join('|');
         assert(notices.some(row=>row.scope===body.scope&&'target-'+row.id===body.target_record_id&&!row.ended));
@@ -182,9 +183,11 @@ try{
   const status=page.getByRole('region',{name:'工作状态',exact:true});
   const queue=page.getByRole('region',{name:'待办办理',exact:true});
   const filter=(name,count)=>status.getByRole('button',{name:name+' '+count,exact:true});
-  const entry=title=>status.getByRole('button',{name:new RegExp(title+'.*办理')});
+  const entry=title=>status.locator('.desk-record').filter({hasText:title});
   const panel=title=>page.getByRole('region',{name:'办理 '+title,exact:true});
   const tile=(kind,count)=>queue.locator('[data-group="'+kind+'"][data-count="'+count+'"]');
+  await status.locator('.desk-record-head').waitFor();
+  await page.locator('.work-queue-drawer > summary').click();
   async function tap(button){
     await button.scrollIntoViewIfNeeded();
     assert(await button.evaluate(el=>{

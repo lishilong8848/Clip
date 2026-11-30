@@ -34,8 +34,9 @@ try{
     const request=route.request(),url=new URL(request.url());
     if(url.origin!==origin)return route.abort();
     if(!url.pathname.startsWith('/api/'))return request.method()==='GET'?route.continue():route.abort();
-    requests.push(url.pathname);assert.equal(request.method(),'GET','night mode must not write business data');
     const ok=data=>route.fulfill({json:{ok:true,data}});
+    if(request.method()==='POST'&&url.pathname==='/api/usage/events')return ok({accepted:true});
+    requests.push(url.pathname);assert.equal(request.method(),'GET','night mode must not write business data');
     if(url.pathname==='/api/auth/status')return ok({logged_in:loggedIn,user:loggedIn?{open_id:account,name:'夜间验收人员',role:'building',level:'L4',category:'operator',home_scope:'A',modules:account==='night-a'?['knowledge']:['maintenance'],login_method:'password'}:{},scope_options:loggedIn?[{value:'A',label:'A楼'},{value:'B',label:'B楼'}]:[]});
     if(url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'night-mode-fixture'}});
     if(url.pathname.startsWith('/api/assistant/knowledge'))assert(loggedIn&&account==='night-a','knowledge read without its module grant');
@@ -45,10 +46,13 @@ try{
     return ok({items:[],records:[],users:[],scopes:[],scope_options:[],settings:{},summary:{},stats:{}});
   });
   const page=await context.newPage();page.setDefaultTimeout(15000);page.on('pageerror',e=>errors.push(e.message));
-  const themeToggle=page.getByRole('button',{name:'夜间模式',exact:true});
   const paletteMenu=page.getByRole('button',{name:'主题配色',exact:true});
+  const themeOptions=page.locator('.n-dropdown-menu:visible');
   const theme=async(mode)=>{
-    if(await themeToggle.getAttribute('aria-pressed')!==String(mode==='dark'))await themeToggle.click();
+    if(await page.locator('html').getAttribute('data-v2-theme')!==mode){
+      await paletteMenu.click();
+      await themeOptions.getByText(mode==='dark'?'深色外观':'浅色外观',{exact:true}).click();
+    }
     await page.waitForFunction(value=>document.documentElement.dataset.v2Theme===value,mode);
     await page.waitForTimeout(400);
   };
@@ -64,13 +68,15 @@ try{
   const day=await paint('body');assert(light(day.background)>.5);
   const before=requests.length;await theme('dark');assert.equal(requests.length,before,'switching themes does not refetch business data');
   const night=await paint('body');assert(light(night.background)<.05);assert(contrast(night.color,night.background)>=4.5);
-  await paletteMenu.click();
+  await paletteMenu.focus();await page.keyboard.press('Space');
   const popup=await paint('.n-dropdown-menu');assert(light(popup.background)<.08,'portalled palette menu is dark');
-  await page.keyboard.press('Escape');
+  await themeOptions.getByText('明暗模式',{exact:true}).waitFor();
+  await themeOptions.getByText('全景蓝 · 已选',{exact:true}).waitFor();
+  assert.equal(await page.getByRole('button',{name:'夜间模式',exact:true}).count(),0);
   assert(light((await paint('.v2-topnav')).background)<.08,'desktop navigation has a dark surface');
-  await themeToggle.focus();await page.keyboard.press('Space');
+  await themeOptions.getByText('浅色外观',{exact:true}).click();
   await page.waitForFunction(()=>document.documentElement.dataset.v2Theme==='light');
-  await page.keyboard.press('Space');await page.waitForFunction(()=>document.documentElement.dataset.v2Theme==='dark');
+  await theme('dark');
   const palettes={mineral:'松绿',ocean:'海蓝',violet:'暮紫',panorama:'全景蓝',neon:'霓虹玫红',lava:'熔岩橙',graphite:'石墨银',cyber:'赛博青'};
   async function choosePalette(id){
     await paletteMenu.click();
@@ -137,7 +143,7 @@ try{
   for(const width of [390,360]){
     await page.setViewportSize({width,height:844});await theme('dark');
     assert(!await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1));
-    const box=await themeToggle.boundingBox();assert(box.x>=0&&box.x+box.width<=width);
+    const box=await paletteMenu.boundingBox();assert(box.x>=0&&box.x+box.width<=width);
     await page.screenshot({path:path.join(output,'mobile-night-'+width+'.png')});
   }
   await page.emulateMedia({media:'print'});assert.equal((await paint('body')).background,'rgb(255, 255, 255)','printing is still white');

@@ -521,5 +521,53 @@ print('legacy restart history imported without replay or extra cloud requests')
         self.assertTrue(result["confirmed"])
 
 
+class WriteJsonAtomicReplaceTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="release-journal-write-")
+        self.addCleanup(temporary.cleanup)
+        self.target = Path(temporary.name) / "release_notes_draft.json"
+        self.target.write_bytes(b'{"old":true}')
+
+    def refusal(self, winerror):
+        error = PermissionError("fixture destination is in use")
+        error.winerror = winerror
+        return error
+
+    def assert_no_temporary(self):
+        self.assertEqual(list(self.target.parent.glob("*.tmp")), [])
+
+    def test_transient_windows_refusals_are_retried(self):
+        real_replace = Path.replace
+        for winerror in (5, 32, 33):
+            with self.subTest(winerror=winerror):
+                refusals = iter([self.refusal(winerror), self.refusal(winerror)])
+
+                def replace(temporary, destination):
+                    error = next(refusals, None)
+                    if error:
+                        raise error
+                    return real_replace(temporary, destination)
+
+                with patch.object(Path, "replace", autospec=True, side_effect=replace) as attempt, \
+                        patch.object(journal_module.time, "sleep") as sleep:
+                    journal_module.write_json(self.target, {"saved": winerror})
+                self.assertEqual(attempt.call_count, 3)
+                self.assertEqual(sleep.call_count, 2)
+                self.assertEqual(journal_module.read_json(self.target), {"saved": winerror})
+                self.assert_no_temporary()
+
+    def test_persistent_windows_refusal_keeps_original(self):
+        original = self.target.read_bytes()
+        with patch.object(Path, "replace", side_effect=self.refusal(5)) as attempt, \
+                patch.object(journal_module.time, "sleep") as sleep:
+            with self.assertRaisesRegex(journal_module.ReleaseJournalError, self.target.name):
+                journal_module.write_json(self.target, {"saved": False})
+        self.assertGreater(attempt.call_count, 1)
+        self.assertEqual(sleep.call_count, attempt.call_count - 1)
+        self.assertLessEqual(sum(call.args[0] for call in sleep.call_args_list), 3)
+        self.assertEqual(self.target.read_bytes(), original)
+        self.assert_no_temporary()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -175,6 +175,12 @@ def _live_result(previous, result, *, incomplete=False):
     return result
 
 
+_REFERENCE_EXPLANATION = re.compile(
+    r'(?:这(?:个|条|张)?|上面(?:这条|这张)?)\s*(?:(?:卡片|消息|提醒)\s*)?'
+    r'(?:是\s*(?:什么|啥)|什么意思|啥意思|是?怎么回事)[呀啊呢吗？?。！!\s]*'
+)
+
+
 def parse_message(payload, app_id, bot_id, *, inbox=None):
     header, event = payload.get("header") or {}, payload.get("event") or {}
     if header.get("app_id") != app_id or header.get("event_type") != "im.message.receive_v1":
@@ -215,10 +221,16 @@ def parse_message(payload, app_id, bot_id, *, inbox=None):
                 fragments.append(text)
             lines.append(''.join(fragments))
         question = '\n'.join(lines)
-    for mention in mentions:
+    unaddressed = question
+    for mention in sorted(mentions, key=lambda item: len(str(item.get('key') or '')), reverse=True):
+        key = str(mention.get('key') or '')
+        if not key:
+            continue
         name = '' if (mention.get('id') or {}).get('open_id') == bot_id else str(mention.get('name') or '被提及人员')
-        question = question.replace(str(mention.get("key") or "\x00"), name)
-    question = question.strip()
+        question = question.replace(key, name)
+        unaddressed = unaddressed.replace(key, '')
+    unaddressed = unaddressed.strip()
+    question = unaddressed if _REFERENCE_EXPLANATION.fullmatch(unaddressed) else question.strip()
     from .feishu_assistant_files import parse_resources, parse_audio_resource
     try:
         resources = parse_resources(message, content)
@@ -930,6 +942,7 @@ class FeishuAssistant:
         self.root = Path(path).parent if isinstance(path, (str, Path)) else None
         self.config_path = self.root / "feishu_assistant.json" if self.root else None
         self.config, self.inbox, self.messenger = {}, None, None
+        self._reference_reader = None
         self.process, self.runner, self.bot_id = None, None, ""
         self.tasks, self.sessions = {}, {}
         self.picked_plan = {}
@@ -1149,6 +1162,9 @@ class FeishuAssistant:
                 if isinstance(action_value, dict) and action_value.get('kind') == 'signature_usage':
                     from .signature_usage_cards import callback
                     return JSONResponse(await callback(self.runtime, data, self.config['app_id']))
+                if isinstance(action_value, dict) and action_value.get('kind') == 'maintenance_deadline_complete':
+                    from .planned_notice_deadlines import completion_callback
+                    return JSONResponse(await completion_callback(self.runtime, data, app_id))
                 if isinstance(action_value, dict) and action_value.get('kind') == 'tool_review':
                     from .risk_inspection import RiskError
                     from .tool_review_cards import queued_review
@@ -1465,6 +1481,33 @@ class FeishuAssistant:
             if plan_id is None and (path != 'chat' or not submitted or answered):
                 authority.contexts.pop(context, None)
 
+    async def _explain_reference(self, request, actor):
+        from .assistant_shared_read import original_actor
+        from .feishu_workpartner import Workpartner
+
+        route = getattr(getattr(request, 'state', None), 'feishu_message_route', {})
+        reference = route.get('parent_id') or route.get('root_id')
+        if not reference or reference == route.get('message_id'):
+            return '请直接回复你想问的那条消息或卡片，我就能知道你指的是哪一条。'
+        if self._reference_reader is None:
+            self._reference_reader = Workpartner(self.runtime, self)
+        try:
+            kind, text = await asyncio.wait_for(
+                self._reference_reader.reference_text(original_actor(actor), route), timeout=6
+            )
+        except AssistantError as exc:
+            if exc.status == 410:
+                return '原消息已撤回。你可以发还记得的标题或正文，我帮你说明。'
+            return '我识别到了引用，但暂时读不到原消息。请发卡片标题或正文，我帮你说明。'
+        except (TimeoutError, OSError):
+            return '读取引用消息暂时超时，请稍后重试。'
+        deadline = re.fullmatch(r'维保通告到期未发\s*·\s*(\d+)\s*项(?:（预览）)?', text.splitlines()[0].strip())
+        if kind == 'interactive' and deadline:
+            return (f'这是维保通告截止提醒。卡片列出了 {deadline[1]} 项截至出卡时仍未发送通告的计划，'
+                    '各项的到期日期或时间写在名称下方。具体办理状态以灯塔通告办理中的记录为准。')
+        label = '卡片' if kind == 'interactive' else '消息'
+        return f'你问的是这条飞书{label}。以下是原文摘录。\n\n{text}'
+
     async def answer(self, message):
         if message.get("kind") == "work_handover":
             return await self.handover_cards.handle(message)
@@ -1491,6 +1534,9 @@ class FeishuAssistant:
             from .feishu_notice_cards import handle_card, bind_shared_card
             card_conversation = await bind_shared_card(self, message, request, actor, conversation)
             return direct_reply(await handle_card(self, message, request, actor, card_conversation))
+        if (not message.get('kind') and _REFERENCE_EXPLANATION.fullmatch(message['question'])
+                and (message.get('parent_id') or message.get('root_id') or message.get('chat_type') == 'group')):
+            return direct_reply({'text': await self._explain_reference(request, actor)})
         if message.get('message_type') == 'audio':
             from .feishu_assistant_files import transcribe_message
             speech = await transcribe_message(self, message, request, actor)

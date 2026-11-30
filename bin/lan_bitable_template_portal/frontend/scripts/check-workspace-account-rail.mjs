@@ -29,7 +29,9 @@ let archiveStatus='failed',archiveFail=false,slowWeather=false,releaseWeather;
 const weather=()=>({paused:true,running:false,phase:'idle',last_result:{archive_failed:1},tasks:[{task_id:'weather-1',warning_title:'南通市气象台发布台风蓝色预警',archive_status:archiveStatus,archive_error:archiveStatus==='failed'?'MOP 文件上传失败: 1061004 - forbidden.':''},{task_id:'weather-2',warning_title:'其它未解决任务',archive_status:'failed',archive_error:'独立失败'}]});
 await context.route('**/*',async route=>{
  const req=route.request(),url=new URL(req.url());if(url.origin!==origin)return route.abort();if(!url.pathname.startsWith('/api/'))return req.method()==='GET'?route.continue():route.abort();
- const ok=data=>route.fulfill({json:{ok:true,data}});if(req.method()==='GET')reads.push(url.pathname);else writes.push(url.pathname);
+ const ok=data=>route.fulfill({json:{ok:true,data}});
+ if(req.method()==='POST'&&url.pathname==='/api/usage/events')return ok({accepted:true});
+ if(req.method()==='GET')reads.push(url.pathname);else writes.push(url.pathname);
  if(url.pathname==='/api/auth/status')return ok({logged_in:logged,user:logged?user:{},scope_options:logged?(user.role==='admin'?scopes:scopes.slice(0,1)):[]});
  if(req.method()==='POST'&&url.pathname==='/api/auth/logout'){logged=false;return ok({});}
  if(url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'rail-test'}});
@@ -78,13 +80,16 @@ try{
  await selectWorkspaceSetting(page,'账号与权限');await page.getByRole('searchbox',{name:'搜索账号',exact:true}).waitFor();
  await page.screenshot({path:path.join(out,'desktop-settings.png')});
  await account('个人信息');await page.getByRole('heading',{name:user.name,exact:true}).waitFor();
- const mode=page.getByRole('button',{name:'夜间模式',exact:true});
  const palette=page.getByRole('button',{name:'主题配色',exact:true});
  for(const [id,label] of [['ocean','海蓝'],['violet','暮紫'],['neon','霓虹玫红'],['lava','熔岩橙'],['graphite','石墨银'],['cyber','赛博青']]){
   await palette.click();await page.locator('.n-dropdown-menu:visible').getByText(label,{exact:true}).click();
   await page.waitForFunction(id=>document.documentElement.dataset.v2Palette===id,id);
  }
- await mode.click();await page.waitForFunction(()=>document.documentElement.dataset.v2Theme==='dark');
+ await palette.click();
+ const menu=page.locator('.n-dropdown-menu:visible');
+ await menu.getByText('明暗模式',{exact:true}).waitFor();
+ await menu.getByText('赛博青 · 已选',{exact:true}).waitFor();
+ await menu.getByText('深色外观',{exact:true}).click();await page.waitForFunction(()=>document.documentElement.dataset.v2Theme==='dark');
  await page.reload();await page.getByRole('heading',{name:user.name,exact:true}).waitFor();
  assert.equal(await page.locator('html').getAttribute('data-v2-theme'),'dark');
  assert.equal(await page.locator('html').getAttribute('data-v2-palette'),'cyber');

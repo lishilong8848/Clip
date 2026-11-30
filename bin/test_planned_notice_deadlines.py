@@ -149,9 +149,12 @@ class DeadlineTests(unittest.TestCase):
         card, chat_id = first.args
         self.assertEqual(chat_id, deadlines.MAINTENANCE_GROUP_CHAT_ID)
         self.assertIn('2 项', card['header']['title']['content'])
-        rows = card['elements'][-1]['content']
-        self.assertIn('<font color="red">**已过截止 · 08:30**', rows)
-        self.assertIn('<font color="orange">**今日到期 · 18:30**', rows)
+        lines = [element['columns'][0]['elements'][0]['content']
+                 for element in card['elements'] if element['tag'] == 'column_set']
+        rows = '\n'.join(lines)
+        self.assertTrue(all('\n' not in line for line in lines))
+        self.assertIn('<font color="red">**已过截止 · 10月22日 08:30**', rows)
+        self.assertIn('<font color="orange">**今日到期 · 10月22日 18:30**', rows)
         self.assertIn('已过截止的维保', rows)
         self.assertIn('晚上截止的维保', rows)
         for item in self.records[2:]:
@@ -168,6 +171,54 @@ class DeadlineTests(unittest.TestCase):
         restarted.tick()
         self.assertEqual(group.call_count, 2)
         self.assertEqual(self.sender.call_count, individual_sends)
+
+    def test_group_completion_is_verified_and_lasts_only_for_the_same_plan_month(self):
+        plan = self.plan('A楼测试事项')
+        self.plan('E楼测试事项', scopes=['E'])
+        self.worker.send_group = Mock(return_value=(True, 'ok'))
+        self.worker.tick()
+        card = self.worker.send_group.call_args.args[0]
+        headings = [row['content'] for row in card['elements'] if row['tag'] == 'markdown']
+        self.assertIn('**A楼 · 1 项**', headings)
+        self.assertIn('**E楼 · 1 项**', headings)
+        row = next(row for row in card['elements'] if row['tag'] == 'column_set')
+        done, view = [column['elements'][0] for column in row['columns'][1:]]
+        self.assertEqual([done['text']['content'], view['text']['content']], ['已完成', '查看通告'])
+        self.assertIn('scope=A&work_type=maintenance&record_id=', view['url'])
+        runtime = SimpleNamespace(state_store=self.store, auth_manager=self.auth)
+        payload = {'header': {'app_id': 'cli_fixture', 'event_type': 'card.action.trigger'},
+                   'event': {'action': {'value': done['value']},
+                             'operator': {'open_id': BUILDING_OPEN_ID_MAP['A']},
+                             'context': {'open_chat_id': deadlines.MAINTENANCE_GROUP_CHAT_ID,
+                                         'open_message_id': 'om_GroupCard'}}}
+        with patch.object(deadlines, 'now', side_effect=lambda: self.current):
+            forwarded = copy.deepcopy(payload)
+            forwarded['event']['context']['open_chat_id'] = 'oc_Other'
+            with self.assertRaisesRegex(ValueError, '原群'):
+                deadlines.complete_from_card(runtime, forwarded, 'cli_fixture')
+            self.auth.account_profile.return_value['scope_rules'] = ['E']
+            with self.assertRaisesRegex(ValueError, '没有.*权限'):
+                deadlines.complete_from_card(runtime, payload, 'cli_fixture')
+            self.assertEqual(self.store.list_documents(deadlines.COMPLETION_NS), [])
+            self.auth.account_profile.return_value['scope_rules'] = ['A']
+            result = deadlines.complete_from_card(runtime, payload, 'cli_fixture')
+            self.assertIn('本月不再提醒', result['toast'])
+            self.assertNotIn('A楼测试事项', str(result['card']))
+            self.assertIn('E楼测试事项', str(result['card']))
+            repeated = deadlines.complete_from_card(runtime, payload, 'cli_fixture')
+            self.assertEqual(repeated['card'], result['card'])
+            self.assertEqual(len(self.store.list_documents(deadlines.COMPLETION_NS)), 1)
+            self.assertEqual(plan['display_fields']['维护实施状态'], '未开始')
+            restarted = deadlines.PlannedNoticeDeadlines(self.service, self.store, self.auth, self.sender,
+                                                       clock=lambda: self.current)
+            self.advance(24*60)
+            plan['display_fields']['计划结束维护时间'] = '2026-10-23 18:30'
+            self.assertEqual(restarted.due(self.current), {})
+            self.advance(9*24*60)
+            plan['display_fields']['计划结束维护时间'] = '2026-11-01 18:30'
+            self.assertEqual({row['source_record_id'] for row in restarted.due(self.current).values()}, {'A楼测试事项'})
+            with self.assertRaisesRegex(ValueError, '过期'):
+                deadlines.complete_from_card(runtime, payload, 'cli_fixture')
 
     def test_group_stays_silent_when_all_today_plans_have_started(self):
         self.plan(status='进行中')

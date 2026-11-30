@@ -3491,7 +3491,10 @@ def main() -> None:
     else:
         log("直接打包模式：不运行自动测试；保留前端构建、运行依赖及补丁上传回读校验。")
 
-    journal, release_draft = _prepare_release_notes(args)
+    try:
+        journal, release_draft = _prepare_release_notes(args)
+    except release_journal.ReleaseJournalError as exc:
+        raise SystemExit(str(exc)) from None
 
 
 

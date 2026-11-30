@@ -16,17 +16,22 @@ import { noticeTileLabel, statusTone, taskStatus, taskTileKey, taskTilePriority,
 
 const props=defineProps<{user:Dict;scope:string;scopeLabel:string;scopes:ScopeOption[];role:Role;clock:number;tasks:WorkItem[];
   planState?:'loading'|'ok'|'stale'|'down'|'deny';sealStatus?:SealStatus;seals:CalendarItem[];partial:boolean;learningRevision:number;
-  inspectionState?:'loading'|'ok'|'stale'|'down'|'deny';action:(item:WorkItem)=>string}>();
-defineEmits<{task:[item:WorkItem];retry:[];retryInspection:[]}>();
+  inspectionState?:'loading'|'ok'|'stale'|'down'|'deny';action:(item:WorkItem)=>string; todayTask?:(item:WorkItem)=>boolean;
+  selection?:{filter:OverviewMetric}}>();
+export type OverviewMetric='today'|'late'|'soon'|'running'|'repairs';
+const emit=defineEmits<{task:[item:WorkItem];retry:[];retryInspection:[];metrics:[counts:Record<OverviewMetric,number>]}>();
 const period=ref<'day'|'week'|'month'>('week');
-const view=ref<'cards'|'table'>('cards');
+const view=ref<'cards'|'table'>('table');
 const periods=[{id:'day',label:'今日'},{id:'week',label:'本周'},{id:'month',label:'本月'}] as const;
 const filters=[
   {id:'all',label:'全部'},{id:'late',label:'逾期'},{id:'soon',label:'今明截止'},
   {id:'running',label:'进行中'},{id:'planned',label:'未开始'},{id:'seal',label:'封网'},
+  {id:'today',label:'今日待办'},{id:'repairs',label:'未完维修'},
 ] as const;
 type Filter = typeof filters[number]['id'];
 const filter=ref<Filter>('all');
+const category=ref('');
+const pageLimit=ref(8);
 const today=computed(()=>beijingDate(props.clock));
 const canSeeCampus=computed(()=>props.role==='manager'||props.user.category==='manager');
 const canSeeBuilding=computed(()=>!['guest','temporary'].includes(props.user.role)&&!!props.scope);
@@ -115,6 +120,8 @@ const sealRows=computed(()=>props.seals.filter(item=>{
 }).sort((a,b)=>(todoTimestamp(a.start)??0)-(todoTimestamp(b.start)??0)));
 const matchesFilter=(item:WorkItem,value:Filter)=>{
   switch(value){
+    case 'today':return props.todayTask?.(item)??false;
+    case 'repairs':return item.kind==='repair_management';
     case 'late':return urgency(item)===0;
     case 'soon':return urgency(item)===1||urgency(item)===2;
     case 'running':return running(item);
@@ -124,17 +131,18 @@ const matchesFilter=(item:WorkItem,value:Filter)=>{
   }
 };
 const statusFilters=computed(()=>{
-  const rows=cards.value.flatMap(card=>card.rows);
-  const seals=sealRows.value.length;
+  const rows=cards.value.flatMap(card=>card.rows).filter(item=>!category.value||taskTileKey(item)===category.value);
+  const seals=category.value?0:sealRows.value.length;
   return filters.map(option=>({...option,count:option.id==='seal'?seals:
     option.id==='all'?rows.length+seals:rows.filter(item=>matchesFilter(item,option.id)).length}))
-    .filter(option=>option.id!=='seal'||option.count>0||filter.value==='seal');
+    .filter(option=>option.id==='today'||option.id==='repairs'?filter.value===option.id:
+      option.id!=='seal'||option.count>0||filter.value==='seal');
 });
 const sealCard=computed(()=>canSeeCampus.value?'campus':'building');
 const visibleCards=computed(()=>cards.value.map(card=>({...card,
-  rows:filter.value==='all'?card.rows:card.rows.filter(item=>matchesFilter(item,filter.value)),
-  seals:card.id===sealCard.value&&(filter.value==='all'||filter.value==='seal')?sealRows.value:[],
-  teamSummary:filter.value==='all'&&canReadTeam.value&&card.id===sealCard.value&&hasTeamSummary.value,
+  rows:card.rows.filter(item=>matchesFilter(item,filter.value)&&(!category.value||taskTileKey(item)===category.value)),
+  seals:!category.value&&card.id===sealCard.value&&(filter.value==='all'||filter.value==='seal')?sealRows.value:[],
+  teamSummary:!category.value&&filter.value==='all'&&canReadTeam.value&&card.id===sealCard.value&&hasTeamSummary.value,
 })).filter(card=>card.rows.length||card.seals.length||card.teamSummary||
   (filter.value==='all'&&card.id==='personal'&&(hasPersonalLearning.value||hasQuestionReviews.value||hasPersonalDuty.value))));
 const businessPriority:Record<string,number>={
@@ -158,13 +166,39 @@ const periodModules=computed(()=>visibleCards.value.flatMap(card=>{
   const modules=[...groups].map(([kind,rows])=>group(kind,kind==='planned'?'未开始通告':label(rows[0]),rows));
   if(card.seals.length)modules.push(group('seal','封网',[],card.seals));
   if(card.teamSummary)modules.push(group('team','画像学练情况汇总'));
-  if(filter.value==='all'&&card.id==='personal'){
+  if(!category.value&&filter.value==='all'&&card.id==='personal'){
     if(hasQuestionReviews.value)modules.push(group('question','待处理题目'));
     if(learningEntry.value)modules.push(group('my-learning','我的画像学练'));
     if(hasPersonalDuty.value)modules.push(group('inspection','日常巡检'));
   }
   return modules;
 }).sort((a,b)=>a.priority-b.priority));
+const workRows=computed(()=>visibleCards.value.flatMap(card=>card.rows).sort(sortRows));
+const visibleModules=computed(()=>view.value==='cards'?periodModules.value:periodModules.value.filter(block=>!block.rows.length));
+const categories=computed(()=>{
+  const entries=new Map<string,{key:string;label:string;count:number;icon:ReturnType<typeof taskTileStyle>[0];hue:number}>();
+  for(const item of cards.value.flatMap(card=>card.rows)){
+    const key=taskTileKey(item),found=entries.get(key);
+    if(found){found.count++;continue;}
+    const [icon,hue]=taskTileStyle(key);
+    entries.set(key,{key,label:item.kind==='tool_external'?'送检':item.kind==='repair_management'?'维修':label(item),count:1,icon,hue});
+  }
+  return [...entries.values()].sort((a,b)=>(taskTilePriority[a.key]??businessPriority[a.key]??(a.key.startsWith('notices:')?4:20))
+    -(taskTilePriority[b.key]??businessPriority[b.key]??(b.key.startsWith('notices:')?4:20)));
+});
+const metricCounts=computed<Record<OverviewMetric,number>>(()=>{
+  const rows=cards.value.flatMap(card=>card.rows);
+  return {today:props.tasks.filter(item=>props.todayTask?.(item)).length,late:rows.filter(item=>matchesFilter(item,'late')).length,
+    soon:rows.filter(item=>matchesFilter(item,'soon')).length,running:rows.filter(item=>matchesFilter(item,'running')).length,
+    repairs:rows.filter(item=>matchesFilter(item,'repairs')).length};
+});
+function tableStatus(item:WorkItem){
+  const urgent=urgency(item);
+  if(urgent===0)return {text:'逾期',tone:'late'};
+  if(urgent===1||urgent===2)return {text:'今明截止',tone:'soon'};
+  const status=taskStatus(item)||(planned(item)?'未开始':'待处理');
+  return {text:status,tone:statusTone(status)};
+}
 const incomplete=computed(()=>props.partial||['loading','stale','down'].includes(props.planState||''));
 const rowScope=(item:WorkItem)=>item.referencedScopes?.length
   ?[...new Set(item.referencedScopes)].sort().map(scopeName).join('、'):scopeName(item.scope);
@@ -172,7 +206,15 @@ const rowMeta=(item:WorkItem)=>[rowScope(item),item.urgentEvent,taskStatus(item)
 const expanded=ref<Partial<Record<string,boolean>>>({});
 const plannedOpen=ref(false);
 watch([period,filter],()=>{expanded.value={};plannedOpen.value=filter.value==='planned';});
-watch(()=>props.scope,()=>{filter.value='all';expanded.value={};plannedOpen.value=false;});
+watch([period,filter,category],()=>{pageLimit.value=8;});
+watch(()=>props.scope,()=>{filter.value='all';category.value='';expanded.value={};plannedOpen.value=false;});
+watch(()=>props.selection,value=>{
+  if(!value)return;
+  category.value='';
+  if(value.filter==='today')period.value='day';
+  filter.value=value.filter;
+},{flush:'post'});
+watch(categories,values=>{if(category.value&&!values.some(entry=>entry.key===category.value))category.value='';});
 const issuerScopes=computed(()=>new Set(props.scopes.map(item=>item.value)));
 type Count = {done:number;total:number;pending:number;late:number;checking:number;upcoming:number};
 const team=ref<Count>(), personal=ref<{done:number;total:number;scope:string;canAnswer:boolean}>();
@@ -244,6 +286,7 @@ watch([()=>props.scope,period,today,canReadTeam,canReadPersonalLearning,canSeePe
   }));
   await Promise.allSettled(requests);
 },{immediate:true});
+watch(metricCounts,counts=>emit('metrics',counts),{immediate:true});
 </script>
 
 <template>
@@ -255,6 +298,12 @@ watch([()=>props.scope,period,today,canReadTeam,canReadPersonalLearning,canSeePe
       </div>
       <RecordViewSwitch v-model="view"/>
     </header>
+    <div v-if="categories.length" class="overview-categories" role="group" aria-label="事项类别">
+      <button v-for="entry in categories" :key="entry.key" type="button" :aria-pressed="category===entry.key"
+        :style="{'--category-hue':entry.hue}" @click="category=category===entry.key?'':entry.key">
+        <component :is="entry.icon" :size="17" aria-hidden="true"/><span>{{ entry.label }}</span><b>{{ entry.count }}</b>
+      </button>
+    </div>
     <div class="status-filters" role="group" aria-label="工作状态筛选">
       <button v-for="option in statusFilters" :key="option.id" type="button" :data-filter="option.id" :data-has-items="option.count>0"
         :aria-pressed="filter===option.id" @click="filter=option.id">{{ option.label }} <b>{{ option.count }}</b></button>
@@ -264,8 +313,25 @@ watch([()=>props.scope,period,today,canReadTeam,canReadPersonalLearning,canSeePe
     <p v-if="!periodModules.length&&!incomplete" class="period-empty" role="status">
       {{ filter==='seal'&&sealStatus!=='ready'?'封网信息待更新':'本周期暂无此类事项' }}
     </p>
-    <div v-if="periodModules.length" class="period-grid" :data-view="view">
-      <article v-for="block in periodModules" :key="block.key" class="period-card workbench-module" :data-card="block.scope"
+    <div v-if="view==='table'&&workRows.length" class="desk-record-list" aria-label="工作状态明细">
+      <div class="desk-record-head" aria-hidden="true"><span>事项</span><span>类别</span><span>楼栋</span><span>状态</span><span/></div>
+      <button v-for="item in workRows.slice(0,pageLimit)" :key="item.key" type="button" class="period-entry desk-record"
+        :data-urgent="needsAttention(item)" :data-tone="tableStatus(item).tone"
+        :title="[item.title,rowMeta(item),timing(item)].filter(Boolean).join('\n')"
+        :aria-label="[action(item),item.title,label(item),rowScope(item),tableStatus(item).text].filter(Boolean).join(' ')"
+        @click="$emit('task',item)">
+        <span class="record-title"><i aria-hidden="true"/><span>{{ item.title }}</span></span>
+        <span class="record-kind">{{ label(item) }}</span>
+        <span class="record-scope" :title="rowScope(item)">{{ rowScope(item) }}</span>
+        <span class="record-status" :data-tone="tableStatus(item).tone">{{ tableStatus(item).text }}</span>
+        <ChevronRight :size="16" aria-hidden="true"/>
+      </button>
+      <button v-if="pageLimit<workRows.length" type="button" class="record-more" @click="pageLimit+=16">
+        显示更多 · 还有 {{ workRows.length-pageLimit }} 项 <ChevronDown :size="14" aria-hidden="true"/>
+      </button>
+    </div>
+    <div v-if="visibleModules.length" class="period-grid" :data-view="view">
+      <article v-for="block in visibleModules" :key="block.key" class="period-card workbench-module" :data-card="block.scope"
         :data-module="block.kind" :data-state="block.notice?'ongoing':undefined"
         :style="{'--tile-hue':block.hue}" :aria-label="block.scopeTitle+' · '+block.title">
         <header v-if="block.rows.length||block.seals.length" class="card-head">
@@ -446,4 +512,54 @@ button.personal-duty-row{cursor:pointer}
   .period-grid[data-view=table] .period-entry{grid-template-columns:minmax(0,1fr) minmax(0,.38fr) minmax(0,.3fr) auto}
 }
 @media(pointer:coarse){.period-tools button,.status-filters button,.period-entry,.period-expand,.period-fold,.personal-duty-row{min-height:44px}}
+.wb-period{gap:0}
+.period-tools{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px;padding:6px 0 12px}
+.period-tools h2{font-size:clamp(18px,1.6vw,24px);line-height:1.2}
+.period-switch{gap:0;padding:0;border:1px solid var(--desk-line);border-radius:8px}
+.period-switch button{border:0;border-radius:7px;background:transparent;color:var(--desk-ink)}
+.period-switch button[aria-pressed=true]{background:var(--desk-blue-wash);color:var(--desk-blue);box-shadow:inset 0 0 0 1px var(--desk-blue)}
+.overview-categories,.status-filters{display:flex;align-items:center;flex-wrap:wrap;gap:0;border-top:1px solid var(--desk-line)}
+.overview-categories button,.status-filters button{display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:0 12px;border:0;border-radius:0;background:transparent;color:var(--desk-ink);font-size:.875rem;white-space:nowrap}
+.overview-categories button+button{position:relative}
+.overview-categories button+button::before{content:"";position:absolute;left:0;height:16px;border-left:1px solid var(--desk-line)}
+.overview-categories svg{color:hsl(var(--category-hue) 65% 37%)}
+:global([data-v2-theme="dark"]) .overview-categories svg{color:hsl(var(--category-hue) 65% 70%)}
+.overview-categories button[aria-pressed=true],.overview-categories button:hover{background:var(--desk-blue-wash);color:var(--desk-blue)}
+.overview-categories b,.status-filters b{font-variant-numeric:tabular-nums}
+.status-filters{gap:0 7px;border-bottom:1px solid var(--desk-line)}
+.status-filters button[aria-pressed=true]{color:var(--desk-blue);background:transparent;box-shadow:inset 0 -3px var(--desk-primary)}
+.status-filters button:hover{background:var(--desk-blue-wash)}
+.desk-record-list{min-width:0;padding-inline:2px}
+.desk-record-head,.desk-record.period-entry{display:grid;grid-template-columns:minmax(0,1fr) minmax(60px,16%) minmax(44px,13%) minmax(68px,17%) 16px;gap:8px;align-items:center;padding:0 8px}
+.desk-record-head{min-height:43px;border-bottom:1px solid var(--desk-line);font-size:.83rem;color:var(--desk-muted)}
+.desk-record.period-entry{width:100%;min-height:44px;border:0;border-bottom:1px solid var(--desk-line);border-radius:0;background:transparent;box-shadow:none;color:var(--desk-ink);font:inherit;font-size:.88rem;text-align:left}
+.desk-record.period-entry:hover,.desk-record.period-entry:focus-visible{background:var(--desk-blue-wash)}
+.desk-record.period-entry[data-tone=soon]{background:color-mix(in srgb,var(--cf-warning,#b96b17) 7%,transparent)}
+.desk-record.period-entry[data-tone=soon]:hover{background:color-mix(in srgb,var(--cf-warning,#b96b17) 12%,transparent)}
+.desk-record.period-entry[data-urgent=true] .record-title{font-weight:650}
+.desk-record.period-entry svg{color:var(--desk-ink)}
+.record-title{display:flex;gap:9px;align-items:center;min-width:0}
+.record-title i{width:7px;height:7px;flex:none;border-radius:50%;background:currentColor;visibility:hidden}
+.desk-record[data-urgent=true] .record-title i,.desk-record:is([data-tone=late],[data-tone=soon]) .record-title i{visibility:visible;color:var(--cf-danger,#aa2922)}
+.desk-record[data-tone=soon] .record-title i{color:var(--cf-warning,#99591d)}
+.record-title>span,.record-kind,.record-scope,.record-status{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.record-status{justify-self:start;max-width:100%;padding:3px 8px;border-radius:6px;background:var(--desk-well);font-size:.78rem}
+.record-status[data-tone=late]{color:var(--cf-danger,#a92924);background:color-mix(in srgb,currentColor 12%,transparent)}
+.record-status[data-tone=soon]{color:var(--cf-warning,#985517);background:color-mix(in srgb,currentColor 12%,transparent)}
+.record-status[data-tone=running]{color:var(--desk-blue);background:var(--desk-blue-wash)}
+.record-more{display:flex;align-items:center;gap:4px;min-height:36px;border:0;background:transparent;color:var(--desk-blue);font:inherit;font-size:.78rem;cursor:pointer}
+.period-grid[data-view=table]{margin-top:8px}
+.period-grid[data-view=table] .period-card[data-module=team]{background:transparent;box-shadow:none;border:0;padding:4px 0}
+.period-grid[data-view=table] .period-card[data-module=team] .learning-open{color:var(--desk-blue)}
+.period-grid[data-view=table] .period-card[data-module=team] :is(.learning-kpis,meter){display:none}
+@media(max-width:650px){
+  .period-tools{display:flex}
+  .period-tools h2{flex:1 0 auto}
+  .overview-categories button,.status-filters button{min-height:42px;padding:0 8px;font-size:.78rem}
+  .desk-record-head,.desk-record.period-entry{grid-template-columns:minmax(0,1fr) 42px minmax(58px,22%) 13px;gap:5px;padding:0 4px}
+  .desk-record-head>:nth-child(2),.desk-record .record-kind{display:none}
+  .desk-record.period-entry{font-size:.81rem}
+  .record-title{gap:4px}
+  .record-status{padding:3px 4px;font-size:.7rem}
+}
 </style>

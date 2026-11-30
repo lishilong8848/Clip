@@ -39,6 +39,15 @@
     background:var(--v2-palette-selection);color:var(--v2-palette-accent-text);
   }
   .topnav-account-tools {display:flex;align-items:center;gap:4px}
+  .workbench-nav-tools {display:flex;align-items:center;gap:4px}
+  .workbench-nav-tools:empty {display:none}
+  .mobile-workbench-nav {position:relative;z-index:40;display:flex;align-items:center;justify-content:flex-end;gap:4px;
+    padding:4px 10px;border-bottom:1px solid var(--soft-edge);background:var(--soft-face)}
+  .mobile-workbench-nav .weather-key {max-width:105px}
+  .mobile-workbench-nav .workbench-nav-tools {margin-inline-start:auto}
+  .mobile-workbench-nav .scope-choice {max-width:92px}
+  @media(pointer:coarse){.mobile-workbench-nav .v2-mode-button{width:44px;height:44px}}
+  @media(max-width:380px){.mobile-workbench-nav .weather-key{width:44px}.mobile-workbench-nav .weather-key span{display:none}}
   .v2-topnav .topnav-apps {display:inline-flex;align-items:center;gap:5px;min-height:36px;padding:0 8px;
     border:1px solid var(--soft-edge);border-radius:8px;font-size:13px;white-space:nowrap}
   .v2-topnav .topnav-apps:hover {background:var(--soft-field)}

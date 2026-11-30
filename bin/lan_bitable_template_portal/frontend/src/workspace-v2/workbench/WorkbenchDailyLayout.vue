@@ -3,7 +3,7 @@ import { useUsageOverlay } from '../../usageNavigation';
 
 import { computed, inject, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
 import { NModal, NPopover } from 'naive-ui';
-import { ArrowRight, Bell, CalendarDays, ChevronLeft, ChevronRight, ShieldCheck, UserRound, X } from 'lucide-vue-next';
+import { ArrowRight, Bell, CalendarDays, ChevronLeft, ChevronRight, CircleCheck, ShieldCheck, X } from 'lucide-vue-next';
 import { todoTimestamp } from '../businessTodos';
 import { waitWithSignal } from '../client';
 import { readWorkbenchRequest } from './useWorkbenchReads';
@@ -11,8 +11,6 @@ import type { WorkItem } from './sources';
 import RecordViewSwitch from '../../components/RecordViewSwitch.vue';
 import WorkbenchAgendaList from './WorkbenchAgendaList.vue';
 import WorkbenchRoster, { type Handover } from './WorkbenchRoster.vue';
-import WorkbenchWeather from './WorkbenchWeather.vue';
-import NavThemePicker from '../NavThemePicker.vue';
 import { statusTone, taskStatus } from './taskTiles';
 import './workbench.css';
 
@@ -25,16 +23,13 @@ type CalendarResponse={month:string;days:Record<string,CalendarDay>;unavailable:
 type RosterSnapshot={key:string;state:'ready'|'failed';handover?:Handover};
 type CalendarWeather={warning_ready:boolean;warning_stale?:boolean;guard_ready?:boolean;
   alerts:{id?:string;title:string;guard_level?:string}[];guard_level?:string;guard_actions:string[];guard_note?:string};
-const props = defineProps<{name:string; avatar?:string; clock:number; tasks:WorkItem[]; unread:WorkItem[]; guest?:boolean;
+const props = defineProps<{toolbar?:HTMLElement; clock:number; tasks:WorkItem[]; unread:WorkItem[]; guest?:boolean;
   impersonating?:boolean;
-  calendarScope?:string; calendarIdentity?:string; queueNote?:string; userId?:string}>();
-const emit = defineEmits<{open:[url:string]; unread:[]; task:[item:WorkItem]; 'guest-account':[]}>();
+  calendarScope?:string; calendarIdentity?:string; queueNote?:string}>();
+const emit = defineEmits<{open:[url:string]; unread:[]; task:[item:WorkItem]}>();
 
-const avatar=computed(()=>/^https:\/\//i.test(props.avatar||'')?props.avatar:undefined);
-const avatarFailed=ref(false);
-watch(avatar,()=>{avatarFailed.value=false;});
-const surface = ref<HTMLElement>();
 const mobileNavigation=inject('workspace-mobile-navigation',ref(false));
+const noticeAnchor=ref<HTMLElement>();
 const noticeButton = ref<HTMLButtonElement>();
 const noticesOpen = ref(false);
 function dismiss() {
@@ -44,17 +39,13 @@ function escapePanel(event:KeyboardEvent) {
   if(noticesOpen.value){event.stopPropagation();dismiss();}
 }
 function outside(event:PointerEvent) {
-  if (noticesOpen.value && !(event.target instanceof Element && surface.value?.contains(event.target) && event.target.closest('.desk-anchor'))) noticesOpen.value=false;
+  if (noticesOpen.value && event.target instanceof Node && !noticeAnchor.value?.contains(event.target)) noticesOpen.value=false;
 }
 
 const zone = 'Asia/Shanghai';
 const dayKey = (stamp:number) => new Date(stamp+8*3600000).toISOString().slice(0,10);
 const dayTime = (stamp:number) => new Intl.DateTimeFormat('zh-CN',{timeZone:zone,hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(stamp);
 const today = computed(()=>dayKey(props.clock));
-const greeting=computed(()=>{
-  const hour=new Date(props.clock).getHours();
-  return hour<6?'夜里好':hour<11?'早上好':hour<14?'中午好':hour<18?'下午好':'晚上好';
-});
 
 const selected = ref(today.value), month = ref(today.value.slice(0,7));
 const monthDate = computed(()=>new Date(month.value+'-01T00:00:00Z'));
@@ -78,7 +69,6 @@ const monthCells = computed(()=>{
 });
 const monthExpanded=ref(false), agendaExpanded=ref(false);
 const agendaView=ref<'cards'|'table'>('table');
-const weekday=computed(()=>new Intl.DateTimeFormat('zh-CN',{weekday:'short',timeZone:zone}).format(props.clock));
 const visibleDates=computed(()=>{
   if(monthExpanded.value)return monthCells.value;
   const row=Math.floor(monthCells.value.findIndex(cell=>cell.key===selected.value)/7)*7;
@@ -286,7 +276,6 @@ const noticesByDay = computed(()=>{
   return days;
 });
 
-const selectedWeekday = computed(()=>new Intl.DateTimeFormat('zh-CN',{timeZone:zone,weekday:'long'}).format(new Date(selected.value+'T12:00:00+08:00')));
 onMounted(()=>{document.addEventListener('pointerdown',outside);if(!props.guest)void loadCalendarWeather();});
 onDeactivated(()=>{noticesOpen.value=false;pendingAgendaTask.value=undefined;agendaExpanded.value=false;});
 onBeforeUnmount(()=>{document.removeEventListener('pointerdown',outside);calendarWeatherRequest?.abort();});
@@ -335,58 +324,42 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
 </script>
 
 <template>
-  <div ref="surface" class="daily-desk" @keydown.esc="escapePanel">
-    <header class="desk-head masthead">
-      <div class="desk-title">
-        <span v-if="guest" class="desk-avatar" aria-hidden="true">
-          <img v-if="avatar && !avatarFailed" :src="avatar" alt="" @error="avatarFailed=true">
-          <UserRound v-else :size="20" />
-        </span>
-        <div class="mast-identity">
-          <div v-if="!guest" class="title-line"><h1 data-v2-page-title>个人工作台</h1>
-            <time class="folio-date" :datetime="today">{{ Number(today.slice(5,7)) }}月{{ Number(today.slice(-2)) }}日 · {{ weekday }}</time>
+  <div class="daily-desk">
+    <h1 v-if="!guest" class="wb-sr-only" data-v2-page-title>个人工作台</h1>
+    <Teleport v-if="toolbar && !guest" :to="toolbar">
+      <slot name="scope" />
+      <button v-if="mobileNavigation" type="button" class="tool-key" aria-label="跳到日历" title="日历" @click="showAgenda">
+        <CalendarDays :size="16" aria-hidden="true" />
+      </button>
+      <div ref="noticeAnchor" class="desk-anchor" @keydown.esc="escapePanel">
+        <button ref="noticeButton" type="button" class="tool-key"
+          :aria-label="'消息通知，'+(!unread.length && queueNote?queueNote:unread.length+' 项未读')" :aria-expanded="noticesOpen" @click="noticesOpen=!noticesOpen">
+          <Bell :size="18" aria-hidden="true" /><span v-if="unread.length" class="notice-count" aria-hidden="true">{{ unread.length>99?'99+':unread.length }}</span>
+        </button>
+        <section v-if="noticesOpen" class="workbench-notifications" aria-label="未读消息">
+          <div class="line-head">
+            <h3>未读</h3><div class="notification-actions">
+              <button v-if="unread.length" class="icon-key" aria-label="打开未读清单" title="打开未读清单" @click="showUnreadQueue"><ArrowRight :size="16" aria-hidden="true" /></button>
+              <button class="icon-key" aria-label="关闭消息" @click="dismiss"><X :size="15" aria-hidden="true" /></button>
+            </div>
           </div>
-          <div class="identity-line">
-            <button v-if="guest" class="name-control" @click="emit('guest-account')">{{ name || '访客账号' }}</button>
-            <span v-else>{{ greeting }}{{ name?'，'+name:'' }}</span><slot name="context" />
-            <WorkbenchWeather v-if="mobileNavigation&&!guest&&!impersonating" :clock="clock" :identity="calendarIdentity"/>
-          </div>
-        </div>
+          <button v-for="item in unread.slice(0,5)" :key="item.key" class="notice-row" @click="openNotification(item)">
+            <strong>{{ item.title }}</strong><span v-if="item.scope||taskStatus(item)">{{ item.scope }}<template v-if="item.scope&&taskStatus(item)"> · </template><span :data-wb-state="statusTone(taskStatus(item))">{{ taskStatus(item) }}</span></span>
+          </button>
+          <p v-if="!unread.length">{{ queueNote || '暂无未读' }}</p>
+        </section>
       </div>
-      <div class="mast-actions">
-      <div v-if="!guest && $slots.focus" class="command-line"><slot name="focus" /></div>
-      <div v-if="!guest" class="desk-tools">
-        <button class="small-key agenda-jump" aria-label="跳到日历" title="日历" @click="showAgenda"><CalendarDays :size="16" aria-hidden="true" /></button>
-        <template v-if="!guest">
-          <div class="desk-anchor">
-            <button ref="noticeButton" class="tool-key" :aria-label="'消息通知，'+(!unread.length && queueNote?queueNote:unread.length+' 项未读')" :aria-expanded="noticesOpen" @click="noticesOpen=!noticesOpen">
-              <Bell :size="18" aria-hidden="true" /><span v-if="unread.length" class="notice-count" aria-hidden="true">{{ unread.length>99?'99+':unread.length }}</span>
-            </button>
-            <section v-if="noticesOpen" class="floating notification" aria-label="未读消息">
-              <div class="line-head">
-                <h3>未读</h3><div class="notification-actions">
-                  <button v-if="unread.length" class="icon-key" aria-label="打开未读清单" title="打开未读清单" @click="showUnreadQueue"><ArrowRight :size="16" aria-hidden="true" /></button>
-                  <button class="icon-key" aria-label="关闭消息" @click="dismiss"><X :size="15" aria-hidden="true" /></button>
-                </div>
-              </div>
-              <button v-for="item in unread.slice(0,5)" :key="item.key" class="notice-row" @click="openNotification(item)">
-                <strong>{{ item.title }}</strong><span v-if="item.scope||taskStatus(item)">{{ item.scope }}<template v-if="item.scope&&taskStatus(item)"> · </template><span :data-wb-state="statusTone(taskStatus(item))">{{ taskStatus(item) }}</span></span>
-              </button>
-              <p v-if="!unread.length">{{ queueNote || '暂无未读' }}</p>
-            </section>
-          </div>
-          <NavThemePicker v-if="mobileNavigation" :user-id="userId||''" palette-only />
-        </template>
-      </div>
-      </div>
-    </header>
+    </Teleport>
 
-    <div :class="{'working-grid':!guest}">
-      <div class="desk-content"><slot /></div>
+    <slot name="summary" />
+    <div :class="{'working-grid':!guest,'overview-first':!guest&&$slots.overview}">
+      <div v-if="$slots.overview" class="desk-supplement">
+        <slot name="overview" :seals="seals" :seal-status="sealStatus" />
+      </div>
       <aside v-if="!guest" ref="agendaPanel" class="day-planner" tabindex="-1" aria-label="我的日程">
         <div class="planner-module rail-module">
         <header class="planner-head">
-          <div class="month-tools"><button class="month-mode" :aria-expanded="monthExpanded" :aria-label="monthExpanded?'收起月历':'展开月历'" @click="monthExpanded=!monthExpanded">{{ month.replace('-', '.') }} <span>{{ monthExpanded?'月历 ▴':'周历 ▾' }}</span></button><div>
+          <div class="month-tools"><h3>{{ monthExpanded?'月日历':'周日历' }}</h3><button class="month-mode" :aria-expanded="monthExpanded" :aria-label="monthExpanded?'收起月历':'展开月历'" @click="monthExpanded=!monthExpanded">{{ month.slice(0,4) }}年{{ Number(month.slice(5)) }}月 <span>{{ monthExpanded?'▴':'▾' }}</span></button><div>
             <button class="icon-key" :aria-label="monthExpanded?'上个月':'上一周'" @click="moveCalendar(-1)"><ChevronLeft :size="16" /></button><button class="today-key" @click="goToday">今天</button><button class="icon-key" :aria-label="monthExpanded?'下个月':'下一周'" @click="moveCalendar(1)"><ChevronRight :size="16" /></button>
           </div></div>
           <div class="month-grid">
@@ -403,14 +376,14 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
           </div>
         </header>
         <section class="itinerary" aria-label="所选日期日程">
-          <div class="line-head"><h3>{{ selected.slice(5).replace('-',' / ') }} <small>{{ selectedWeekday }}</small></h3>
-            <RecordViewSwitch v-if="itinerary.length" v-model="agendaView"/>
+          <div class="line-head"><h3>{{ Number(selected.slice(5,7)) }}月{{ Number(selected.slice(-2)) }}日 日程</h3>
+            <button v-if="itinerary.length>2" class="text-key" aria-haspopup="dialog" @click="agendaExpanded=true">查看全部 {{ itinerary.length }} 项 <ChevronRight :size="14" aria-hidden="true"/></button>
           </div>
-          <WorkbenchAgendaList v-if="itinerary.length" :entries="itinerary.slice(0,2)" :view="agendaView" @task="emit('task',$event)" />
+          <WorkbenchAgendaList v-if="itinerary.length" :entries="itinerary.slice(0,2)" view="table" compact @task="emit('task',$event)" />
           <p v-else-if="!calendarNotice" class="muted">{{ calendarBusy?'读取中…':calendarFailed?'日程读取失败':!calendarScope?'暂无授权日程':queueNote?'暂无已读取日程':'当日无安排' }}</p>
-          <button v-if="itinerary.length>2" class="text-key" aria-haspopup="dialog" @click="agendaExpanded=true">展开全部 {{ itinerary.length }} 项日程</button>
           <NModal v-model:show="agendaExpanded" preset="card" class="wb-agenda-dialog" style="width:min(92vw,560px)" :title="selected+' 日程'"
             aria-label="当天全部日程" transform-origin="center" @after-leave="afterAgendaClose">
+            <RecordViewSwitch v-if="itinerary.length" v-model="agendaView"/>
             <div class="agenda-scroll"><WorkbenchAgendaList :entries="itinerary" :view="agendaView" @task="openAgendaTask" /></div>
           </NModal>
           <div v-if="calendarNotice" class="retry-note" role="status">{{ calendarNotice }} <button class="text-key" @click="calendarRevision++">重试日程</button></div>
@@ -420,8 +393,9 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
         </section>
         </div>
         <section class="weather-guard rail-module" aria-label="天气预警与戒备" data-v2-inline-feedback>
-          <div class="line-head"><h3><ShieldCheck :size="16" /> 今日预警与戒备</h3><button class="text-key" :disabled="calendarWeatherBusy" @click="loadCalendarWeather(true)">刷新</button></div>
+          <div class="line-head"><h3><ShieldCheck :size="16" /> 今日预警与戒备</h3><button v-if="guardFailed||calendarWeather?.warning_stale" class="text-key" :disabled="calendarWeatherBusy" @click="loadCalendarWeather(true)">重试</button></div>
           <div class="guard-summary" role="status">
+            <CircleCheck v-if="calendarWeather?.warning_ready&&!calendarWeather.warning_stale&&!calendarWeather.alerts?.length&&!calendarWeather.guard_level&&!guardFailed" class="guard-clear" :size="17" aria-hidden="true"/>
             <span v-if="!calendarWeather && calendarWeatherBusy">读取中…</span>
             <span v-else-if="!calendarWeather?.warning_ready && !calendarWeather?.guard_level && !guardFailed">待更新</span>
             <template v-else>
@@ -439,9 +413,7 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
         <WorkbenchRoster class="rail-module roster-module" :handover="visibleRoster?.handover" :message="rosterMessage"
           :can-retry="visibleRoster?.state==='failed'&&!rosterReading" :impersonating="impersonating" @retry="rosterRevision++" />
       </aside>
-      <div v-if="$slots.overview" class="desk-supplement">
-        <slot name="overview" :seals="seals" :seal-status="sealStatus" />
-      </div>
+      <div class="desk-content"><slot /></div>
       <div v-if="!guest&&$slots.shortcuts" class="desk-shortcuts">
         <slot v-if="!guest" name="shortcuts" />
       </div>
@@ -454,15 +426,14 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
   --desk-paper:var(--soft-face,#f4f7f7); --desk-well:var(--soft-field,#edf2f3);
   --desk-ink:var(--v2-ink,#20373b); --desk-muted:var(--v2-muted); --desk-line:var(--soft-edge);
   --desk-green:var(--v2-palette-accent-text); --desk-green-wash:var(--v2-palette-selection);
-  --desk-blue:#266288; --desk-blue-wash:#dcedf8; --desk-shadow:var(--soft-key);
+  --desk-blue:#1353ce; --desk-blue-wash:#e9f1ff; --desk-primary:#1254dc; --desk-shadow:var(--soft-key);
   display:grid; gap:14px; width:100%; min-width:0; container:daily-desk / inline-size; color:var(--desk-ink); font:inherit;
 }
 :global([data-v2-theme="dark"] .daily-desk) {
-  --desk-blue:#aad5ee; --desk-blue-wash:#243e4f;
+  --desk-blue:#a9cbff; --desk-blue-wash:#233d62; --desk-primary:#245fcc;
 }
 .daily-desk *, .daily-desk *::after { box-sizing:border-box }
 .daily-desk :is(h1,h2,h3,p,ul,ol) { margin:0 }
-.daily-desk h1 { font-size:clamp(20px,2vw,27px); line-height:1.2; letter-spacing:-.035em }
 .daily-desk h2 { font-size:18px }
 .daily-desk h3 { font-size:14px }
 .daily-desk :is(button,select,input) { font:inherit }
@@ -470,39 +441,26 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
 .daily-desk button { cursor:pointer }
 .daily-desk button:disabled { cursor:wait; opacity:.65 }
 .daily-desk :is(button,select,input):focus-visible,.day-planner:focus-visible { outline:2px solid var(--v2-blue,#24799f); outline-offset:2px }
-.desk-head,.desk-title,.desk-tools,.identity-line,.line-head,.month-tools,.month-tools>div,.notification-actions,.weather-guard h3 { display:flex; align-items:center; gap:8px }
-.desk-head,.line-head,.month-tools { justify-content:space-between }
-.desk-head { flex-wrap:wrap; gap:10px 16px }
-.desk-title { gap:12px; min-width:0 }
-.desk-avatar { width:43px; height:43px; border-radius:15px; display:grid; place-items:center; color:var(--desk-blue); background:linear-gradient(135deg,var(--desk-blue-wash),var(--desk-green-wash)); box-shadow:var(--desk-shadow); overflow:hidden }
-.desk-avatar img { width:100%; height:100%; object-fit:cover }
-.identity-line { font-size:12px; color:var(--desk-muted); flex-wrap:wrap; gap:3px 8px; margin-top:3px; overflow-wrap:anywhere }
-.name-control,.text-key { border:0; padding:0; background:transparent; color:var(--desk-green); font-weight:650 }
-.desk-tools { position:relative; flex-wrap:nowrap; max-width:100% }
-.desk-anchor { position:relative; min-width:0 }
-.tool-key,.small-key,.day-planner select,.today-key { background:var(--desk-paper); border:1px solid var(--desk-line); border-radius:10px }
-.tool-key,.small-key,.text-key,.icon-key { display:inline-flex; align-items:center; justify-content:center; gap:5px }
-.tool-key,.small-key { min-height:40px; padding:5px 10px; font-size:13px; position:relative }
+.line-head,.month-tools,.month-tools>div,.notification-actions,.weather-guard h3 { display:flex; align-items:center; gap:8px }
+.line-head,.month-tools { justify-content:space-between }
+.text-key { border:0; padding:0; background:transparent; color:var(--desk-green); font-weight:650 }
+.day-planner select,.today-key { background:var(--desk-paper); border:1px solid var(--desk-line); border-radius:10px }
+.tool-key,.text-key,.icon-key { display:inline-flex; align-items:center; justify-content:center; gap:5px }
+.desk-anchor { position:relative }
+.tool-key,.desk-anchor .tool-key { position:relative;width:36px;height:36px;padding:0;border:1px solid var(--soft-edge);border-radius:8px;background:var(--soft-face);color:var(--v2-ink);cursor:pointer }
+.tool-key:hover,.desk-anchor .tool-key[aria-expanded=true] { background:var(--v2-palette-selection);color:var(--v2-palette-accent-text) }
+.tool-key:focus-visible,.workbench-notifications button:focus-visible { outline:2px solid var(--v2-blue);outline-offset:2px }
 .icon-key { background:transparent; border:1px solid transparent; width:32px; height:32px; border-radius:8px }
-.notice-count { position:absolute; right:0; top:0; min-width:16px; padding:1px 3px; border-radius:999px; background:var(--desk-blue); color:var(--desk-paper); font-size:10px; line-height:1.35; font-weight:700; text-align:center }
+.notice-count { position:absolute; right:0; top:0; min-width:16px; padding:1px 3px; border-radius:999px; background:var(--v2-palette-accent); color:var(--v2-palette-on-accent); font-size:10px; line-height:1.35; font-weight:700; text-align:center }
 .notification-actions { gap:3px }
-.floating { position:absolute; z-index:25; top:calc(100% + 6px); right:0; width:min(310px,85vw); padding:14px; border:1px solid var(--desk-line); border-radius:14px; background:var(--desk-paper); box-shadow:0 12px 30px #122e3a2b; overflow:auto; max-height:60vh; font-size:13px }
-.notification { display:grid; gap:4px }
-.notice-row { background:transparent; border:0; border-radius:8px; padding:9px; text-align:left }
-.notice-row:hover,.icon-key:hover { background:var(--desk-blue-wash)!important }
-.notice-row { display:grid; gap:2px }
-.notice-row > span,.muted,.itinerary h3 small { color:var(--desk-muted); font-size:12px; font-weight:normal }
-.desk-head.masthead { display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px 16px;min-width:0;padding:4px 0 }
-.mast-actions:empty { display:none }
-.mast-actions { display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:5px;min-width:0;margin-inline-start:auto }
-.title-line { display:flex;align-items:center;gap:4px 9px;flex-wrap:wrap }
-.title-line h1 { font-size:21px;letter-spacing:-.03em;line-height:1.25 }
-.folio-date { color:var(--desk-muted);white-space:nowrap;font-size:12px;font-variant-numeric:tabular-nums }
-.masthead .tool-key,.masthead .small-key { width:36px;min-height:36px;padding:0;border-radius:9px;white-space:nowrap;color:var(--desk-ink) }
-.masthead :is(.tool-key,.small-key):hover,.masthead :is(.tool-key,.small-key)[aria-expanded=true] { background:var(--desk-green-wash);border-color:var(--desk-green);color:var(--desk-green) }
-.masthead .desk-tools { gap:5px; margin-inline-start:auto }
-.command-line { display:flex;align-items:center;flex-wrap:wrap;min-width:0;max-width:100% }
-.command-line :slotted(*) { max-width:100%;flex-wrap:wrap }
+.workbench-notifications { position:absolute;z-index:25;top:calc(100% + 6px);right:0;display:grid;gap:4px;box-sizing:border-box;width:min(310px,calc(100vw - 20px));padding:10px;border:1px solid var(--soft-edge);border-radius:12px;background:var(--soft-face);color:var(--v2-ink);box-shadow:0 12px 30px #122e3a2b;overflow:auto;max-height:60vh;font-size:13px }
+.workbench-notifications :is(h3,p) { margin:0 }
+.workbench-notifications .notice-row { display:grid;gap:2px;background:transparent;border:0;border-radius:8px;padding:9px;text-align:left;font:inherit;color:inherit;cursor:pointer }
+.notice-row:hover,.icon-key:hover { background:var(--v2-palette-selection)!important }
+.notice-row > span,.workbench-notifications p,.muted,.itinerary h3 small { color:var(--v2-muted); font-size:12px; font-weight:normal }
+:global(.mobile-workbench-nav .desk-anchor) { position:static }
+:global(.mobile-workbench-nav .workbench-notifications) { right:10px;top:100% }
+@media(pointer:coarse){.tool-key,.desk-anchor .tool-key,.workbench-notifications .icon-key{width:44px;height:44px}}
 .month-mode { display:inline-flex;align-items:center;gap:4px;border:0;background:transparent;padding:4px 0;color:var(--desk-ink);font-weight:650!important }
 .month-mode span { color:var(--desk-blue);font-size:11px }
 .working-grid { display:grid;align-items:start;gap:12px;min-width:0;grid-template-columns:minmax(0,1fr);grid-template-areas:"tasks" "agenda" "supplement" "shortcuts" }
@@ -527,7 +485,7 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
 .day-cell { position:relative; min-width:0; min-height:31px; border:1px solid transparent; border-radius:8px; background:transparent; font-size:13px!important; font-variant-numeric:tabular-nums }
 .day-cell.adjacent { color:var(--desk-muted); font-weight:normal }
 .day-cell.current { border-color:var(--desk-green) }
-.day-cell[aria-pressed="true"] { background:var(--v2-palette-accent); color:var(--v2-palette-on-accent); font-weight:700 }
+.day-cell[aria-pressed="true"] { background:var(--desk-primary);border-color:transparent;color:#fff;font-weight:700 }
 .day-cell i { display:block; position:absolute; bottom:2px; left:calc(50% - 2px); border-radius:50%; background:currentColor; width:4px; height:4px }
 .day-preview { max-width:min(280px,80vw); max-height:230px; overflow:auto; font-size:13px }
 .day-preview p { display:grid; margin:6px 0; gap:2px }
@@ -538,35 +496,37 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
 .retry-note,.weather-guard>*+* { margin-top:6px }
 .weather-guard ul { padding-left:18px }
 .warning { display:flex; justify-content:space-between; padding:6px 9px; background:var(--desk-blue-wash); border-radius:8px }
-.agenda-jump { display:inline-flex }
+.overview-first.working-grid { grid-template-areas:"supplement" "agenda" "tasks" "shortcuts";gap:16px }
+.overview-first .day-planner { gap:0 }
+.overview-first .rail-module { padding:12px 0;border:0;border-radius:0;background:transparent;box-shadow:none }
+.overview-first .rail-module+.rail-module { border-top:1px solid var(--desk-line) }
+.overview-first .planner-module { padding-top:0 }
+.overview-first .roster-module { padding:8px 0 0 }
+.overview-first .month-tools { display:grid;grid-template-columns:auto minmax(0,1fr) auto;column-gap:6px }
+.overview-first .month-mode { justify-self:center }
+.overview-first .month-tools>div { margin-inline-start:0 }
+.overview-first .month-tools h3,.overview-first .itinerary h3,.overview-first .weather-guard h3 { font-size:16px;font-weight:720 }
+.overview-first .month-grid { margin-top:9px;padding-top:6px;border-top:1px solid var(--desk-line) }
+.overview-first .itinerary { margin-top:9px;padding-top:10px }
+.overview-first .itinerary .text-key,.overview-first .roster-module :deep(.roster-all) { color:var(--desk-blue) }
+.guard-clear { color:#12806b }
 @container daily-desk (min-width:980px) {
   .working-grid { grid-template-columns:minmax(0,1fr) minmax(310px,25%);grid-template-areas:"tasks agenda" "supplement agenda" "shortcuts shortcuts";grid-template-rows:auto 1fr auto }
   .desk-supplement,.day-planner { align-self:stretch }
   .desk-supplement :deep(.wb-period) { display:flex;flex-direction:column }
   .day-planner { grid-template-rows:auto auto auto;align-content:start }
-  .agenda-jump { display:none }
+  .overview-first.working-grid { grid-template-columns:minmax(0,7fr) minmax(315px,3fr);grid-template-areas:"supplement agenda" "tasks agenda" "shortcuts shortcuts";gap:14px 20px;grid-template-rows:auto 1fr auto }
+  .overview-first .day-planner { padding-inline-start:20px;border-inline-start:1px solid var(--desk-line);align-self:stretch }
 }
 @container daily-desk (min-width:700px) and (max-width:979px){
   .day-planner { grid-template-columns:repeat(2,minmax(0,1fr)) }
   .planner-module { grid-row:span 2 }
+  .overview-first .day-planner { column-gap:16px }
+  .overview-first .rail-module+.rail-module { border-top:0 }
 }
 @media(max-width:700px) {
   .daily-desk { gap:9px }
-  .desk-head.masthead { grid-template-columns:minmax(0,1fr) auto;gap:6px 10px;padding:0;position:relative }
-  .masthead .desk-title { grid-column:1/-1 }
-  .masthead:has(.name-control) .desk-title { grid-column:auto }
-  .masthead .desk-tools { flex:1 1 auto;flex-wrap:wrap;margin-inline-start:0 }
-  .day-cell,.today-key,.masthead .small-key,.masthead .tool-key { min-height:40px }
-  .masthead .small-key,.masthead .tool-key{width:40px}
-}
-@media(max-width:540px) {
-  .desk-title { width:100% }
-  .mast-actions { margin-inline-start:0;flex-wrap:nowrap }
-  .mast-identity { display:flex;align-items:center;flex-wrap:wrap;gap:2px 10px }
-  .identity-line { margin-top:0 }
-  .masthead .desk-tools { flex-wrap:nowrap }
-  .desk-anchor { position:static }
-  .masthead .floating { left:0;width:100%;box-sizing:border-box;top:100% }
+  .day-cell,.today-key { min-height:40px }
 }
 .month-mode,.today-key { white-space:nowrap }
 </style>

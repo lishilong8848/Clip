@@ -1,14 +1,18 @@
 """09:00 plan-deadline reminders; no notice submissions or source-table writes."""
+import asyncio
 import datetime as dt
 import hashlib
+import hmac
 import html
 import json
 import logging
 import math
 import re
+import secrets
+import sqlite3
 import threading
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from urllib.parse import urlencode
 
 from .account_policy import categorize_position
@@ -18,8 +22,11 @@ from .portal_service import BUILDING_OPEN_ID_MAP, PERMISSION_DIRECTORY_SPECIALTY
 
 ZONE = dt.timezone(dt.timedelta(hours=8))
 NS = 'planned_notice_deadlines'
+COMPLETION_NS = 'planned_notice_deadline_completions'
+COMPLETION_ACTION = 'maintenance_deadline_complete'
 RETRY_SECONDS = 300
 DELIVERY_WINDOW = 3500
+CARD_LIMIT = 24
 MAINTENANCE_GROUP_CHAT_ID = 'oc_3bc648b9b761f24a65366a9b04b32eb2'
 LOG = logging.getLogger(__name__)
 
@@ -63,29 +70,109 @@ def plan_times(service, record):
                  for keys in (starts, ends))
 
 
-def maintenance_deadline_card(items, current, *, preview=False):
+def notice_url(base, item, scope):
+    return base.rstrip('/') + '/workbench-lite?' + urlencode({'scope': scope,
+        'work_type': item['kind'], 'record_id': item['source_record_id']})
+
+
+def _completed_keys(store, month):
+    return {entry['key'] for entry in store.list_documents(COMPLETION_NS, key_prefix=month + ':')}
+
+
+def _matches_snapshot(item, previous):
+    if item and 'plan_key' not in previous:
+        item = {key: value for key, value in item.items() if key != 'plan_key'}
+    return item == previous
+
+
+def maintenance_deadline_card(items, current, *, preview=False, token='', links=None):
     def inline(value):
         clean = html.escape(' '.join(str(value or '').split()))
         return re.sub(r'([\\`*_[\]~])', r'\\\1', clean)
 
-    lines = []
-    ordered = sorted(items, key=lambda item: (item['end'], item['scopes'], item['title']))
-    for item in ordered[:25]:
+    elements = [{'tag': 'markdown', 'content': f'{current:%Y-%m-%d}（北京时间）'}]
+    ordered = sorted(items, key=lambda item: (item['scopes'], item['end'], item['title']))
+    group_counts = Counter(tuple(row['scopes']) for row in ordered)
+    group = None
+    for item in ordered[:CARD_LIMIT]:
+        scopes = tuple(item['scopes'])
+        if scopes != group:
+            group = scopes
+            buildings = '、'.join('110站' if scope == '110' else scope + '楼' for scope in scopes)
+            elements.append({'tag': 'markdown', 'content': f'**{buildings} · {group_counts[scopes]} 项**'})
         end = date_time(item['end'])
         has_time = end.time() != dt.time.min
         late = has_time and end <= current
         label, color = ('已过截止', 'red') if late else ('今日到期', 'orange')
-        deadline = end.strftime('%H:%M') if has_time else end.strftime('%m月%d日')
-        buildings = '、'.join('110站' if scope == '110' else scope + '楼' for scope in item['scopes'])
-        context = ' · '.join(filter(None, (buildings, inline(item['specialty'][:40]))))
-        lines.append(f'**{context}**　{inline(item["title"][:100])}\n'
-                     f'<font color="{color}">**{label} · {deadline}**</font>')
-    if len(ordered) > 25:
-        lines.append(f'另有 {len(ordered) - 25} 项，请在灯塔通告办理查看。')
-    return {'header': {'template': 'orange', 'title': {'tag': 'plain_text',
-                'content': f'维保通告到期未发 · {len(ordered)} 项' + ('（预览）' if preview else '')}},
-            'elements': [{'tag': 'markdown', 'content': f'{current:%Y-%m-%d}（北京时间）'},
-                         {'tag': 'markdown', 'content': '\n\n'.join(lines)}]}
+        deadline = end.strftime('%m月%d日 %H:%M' if has_time else '%m月%d日')
+        text = {'tag': 'markdown', 'content': f'{inline(item["title"][:100])}　'
+                f'<font color="{color}">**{label} · {deadline}**</font>'}
+        if not token or preview:
+            elements.append(text)
+            continue
+        done = {'tag': 'button', 'type': 'primary', 'text': {'tag': 'plain_text', 'content': '已完成'},
+                'value': {'kind': COMPLETION_ACTION, 'day': current.date().isoformat(), 'id': item['id'], 'token': token}}
+        view = {'tag': 'button', 'type': 'default', 'text': {'tag': 'plain_text', 'content': '查看通告'},
+                'url': links[item['id']]}
+        elements.append({'tag': 'column_set', 'columns': [
+            {'tag': 'column', 'width': 'weighted', 'weight': 1, 'vertical_align': 'center', 'elements': [text]},
+            {'tag': 'column', 'width': 'auto', 'vertical_align': 'center', 'elements': [done]},
+            {'tag': 'column', 'width': 'auto', 'vertical_align': 'center', 'elements': [view]},
+        ]})
+    if len(ordered) > CARD_LIMIT:
+        elements.append({'tag': 'markdown', 'content': f'另有 {len(ordered) - CARD_LIMIT} 项，请在灯塔通告办理查看。'})
+    title = f'维保通告到期未发 · {len(ordered)} 项' if ordered else '本卡维保提醒已处理'
+    return {'config': {'update_multi': True}, 'header': {'template': 'orange', 'title': {'tag': 'plain_text',
+                'content': title + ('（预览）' if preview else '')}}, 'elements': elements}
+
+
+def complete_from_card(runtime, payload, app_id):
+    header, event = payload.get('header') or {}, payload.get('event') or {}
+    context = event.get('context') or {}
+    value = (event.get('action') or {}).get('value') or {}
+    sender = str((event.get('operator') or {}).get('open_id') or '')
+    day, item_id, token = (str(value.get(key) or '') for key in ('day', 'id', 'token'))
+    if (header.get('event_type') != 'card.action.trigger' or header.get('app_id') != app_id
+            or value.get('kind') != COMPLETION_ACTION or context.get('open_chat_id') != MAINTENANCE_GROUP_CHAT_ID
+            or not re.fullmatch(r'om_[A-Za-z0-9]+', str(context.get('open_message_id') or ''))
+            or not re.fullmatch(r'ou_[A-Za-z0-9]+', sender) or not re.fullmatch(r'[0-9a-f]{64}', item_id)
+            or not re.fullmatch(r'[A-Za-z0-9_-]{43}', token) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', day)):
+        raise ValueError('请在原群提醒卡片上办理。')
+    current = now()
+    month = current.strftime('%Y-%m')
+    if day[:7] != month or day > current.date().isoformat():
+        raise ValueError('该提醒已过期，请使用本月的提醒卡片。')
+    store, auth = runtime.state_store, runtime.auth_manager
+    receipt = (store.get_document(NS, day) or {}).get('group_delivery') or {}
+    snapshot = receipt.get('snapshot') or {}
+    item = snapshot.get(item_id)
+    if (not item or item.get('kind') != 'maintenance' or receipt.get('app_id') != app_id
+            or not hmac.compare_digest(str(receipt.get('token') or ''), token)):
+        raise ValueError('这条提醒未能核验，请刷新飞书后重试。')
+    if auth.current_feishu_open_id(sender, app_id) != sender:
+        raise ValueError('当前飞书账号未通过人员权限核验，请在灯塔检查账号。')
+    profile = auth.account_profile(sender)
+    scopes = set(profile.get('scope_rules') or [])
+    if 'maintenance' not in profile.get('modules', []) or ('ALL' not in scopes and not set(item['scopes']) <= scopes):
+        raise ValueError('当前账号没有这条维保事项的办理权限。')
+    key = item['plan_key']
+    if not store.get_document(COMPLETION_NS, key):
+        store.put_document(COMPLETION_NS, key, {'completed_at': current.isoformat(),
+            'operator': sender, 'reminder_item': item_id})
+    completed = _completed_keys(store, month)
+    remaining = [row for row in snapshot.values() if row['plan_key'] not in completed]
+    sent_at = dt.datetime.fromtimestamp(receipt['attempted_at'], ZONE)
+    card = maintenance_deadline_card(remaining, sent_at, token=token, links=receipt['links'])
+    return {'ok': True, 'toast': '已标记完成，本月不再提醒此事项。', 'card': card}
+
+
+async def completion_callback(runtime, payload, app_id):
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(complete_from_card, runtime, payload, app_id), timeout=1.4)
+    except ValueError as exc:
+        return {'ok': False, 'toast': str(exc)}
+    except (TimeoutError, OSError, sqlite3.Error):
+        return {'ok': False, 'toast': '完成状态暂未确认，请重试原卡片。'}
 
 
 class PlannedNoticeDeadlines:
@@ -109,6 +196,8 @@ class PlannedNoticeDeadlines:
                 for kind in ('maintenance', 'change', 'repair')):
             raise RuntimeError('计划源表快照尚未完整核验')
         records = service._workbench_records(scope='ALL', source_snapshot=snapshot)
+        month = current.strftime('%Y-%m')
+        completed = _completed_keys(self.store, month)
         candidates = []
         for record in records:
             kind = service._record_work_type(record)
@@ -123,14 +212,19 @@ class PlannedNoticeDeadlines:
                 continue
             if unannounced_maintenance_only and (kind != 'maintenance' or '未开始' not in status):
                 continue
-            candidates.append((record, kind, start, end, status))
+            identity = [kind, record.get('source_app_token') or service.app_token,
+                        record.get('source_table_id') or service.table_id, record['record_id']]
+            plan_key = month + ':' + digest(identity) if kind == 'maintenance' else ''
+            if plan_key in completed:
+                continue
+            candidates.append((record, kind, start, end, status, identity, plan_key))
         summaries = {}
         for kind in TYPES:
             selected = [row for row, work, *_ in candidates if work == kind]
             if selected:
                 summaries.update({(kind, key): value for key, value in service._work_status_by_records(selected, scope='ALL').items()})
         result = {}
-        for record, kind, start, end, status in candidates:
+        for record, kind, start, end, status, identity, plan_key in candidates:
             summary = summaries.get((kind, record['record_id'])) or {}
             ended = date_time(summary.get('ended_at'))
             if ended and start and start <= ended <= current and service._is_completed_work_status_item(summary):
@@ -156,12 +250,12 @@ class PlannedNoticeDeadlines:
             scopes = sorted(set(scopes) & set(BUILDING_OPEN_ID_MAP))
             if not scopes:
                 continue
-            key = digest([kind, record.get('source_app_token') or service.app_token,
-                record.get('source_table_id') or service.table_id, record['record_id'], end.date().isoformat()])
+            key = digest([*identity, end.date().isoformat()])
             result[key] = {'id': key, 'source_record_id': record['record_id'], 'kind': kind,
                 'title': title[:200], 'scopes': scopes, 'specialty': specialty,
                 'start': start.isoformat(timespec='minutes') if start else '',
-                'end': end.isoformat(timespec='minutes'), 'status': status[:50]}
+                'end': end.isoformat(timespec='minutes'), 'status': status[:50],
+                **({'plan_key': plan_key} if plan_key else {})}
         return result
 
     def audience(self, items):
@@ -217,9 +311,7 @@ class PlannedNoticeDeadlines:
             duty = next((code for code, identity in BUILDING_OPEN_ID_MAP.items() if identity == recipient), '')
             allowed = set(self.auth.account_profile(recipient).get('scope_rules', [])) if not duty else {duty}
             scope = next(code for code in item['scopes'] if code in allowed or 'ALL' in allowed)
-            base = self.service._signature_public_base_url(scope=scope)
-            url = base.rstrip('/') + '/workbench-lite?' + urlencode({'scope': scope,
-                'work_type': item['kind'], 'record_id': item['source_record_id']})
+            url = notice_url(self.service._signature_public_base_url(scope=scope), item, scope)
             buildings = '、'.join('110站' if code == '110' else code + '楼' for code in item['scopes'])
             lines.extend([f"{number}. {item['title']}", f"楼栋：{buildings}；专业：{item['specialty'][:80] or '待核对'}",
                 f"计划开始：{item['start'].replace('T', ' ') or '未填写'}；计划结束：{item['end'].replace('T', ' ')}",
@@ -240,12 +332,17 @@ class PlannedNoticeDeadlines:
         if not items:
             return True
         if receipt is None:
-            card = maintenance_deadline_card(items.values(), current)
+            scopes = {item['scopes'][0] for item in items.values()}
+            bases = {scope: self.service._signature_public_base_url(scope=scope) for scope in scopes}
+            links = {key: notice_url(bases[item['scopes'][0]], item, item['scopes'][0]) for key, item in items.items()}
+            token = secrets.token_urlsafe(32)
+            card = maintenance_deadline_card(items.values(), current, token=token, links=links)
             identity = str(uuid.uuid5(uuid.NAMESPACE_URL, f'{NS}:group:{day}:{MAINTENANCE_GROUP_CHAT_ID}'))
             receipt = state['group_delivery'] = {'uuid': identity, 'snapshot': items, 'card': card,
-                                                   'attempted_at': current.timestamp()}
+                'attempted_at': current.timestamp(), 'token': token, 'links': links, 'app_id': self.auth.current_feishu_app_id()}
         elif (current.timestamp() - receipt['attempted_at'] > DELIVERY_WINDOW
-                or any(items.get(key) != row for key, row in receipt['snapshot'].items())):
+                or receipt.get('app_id', self.auth.current_feishu_app_id()) != self.auth.current_feishu_app_id()
+                or any(not _matches_snapshot(items.get(key), row) for key, row in receipt['snapshot'].items())):
             return False
         self.store.put_document(NS, day, state)
         try:
@@ -307,7 +404,7 @@ class PlannedNoticeDeadlines:
                 current_app, eligible, _ = self.audience(fresh) if fresh else ('', {}, False)
                 selected = set(receipt['items'])
                 if (current_app != receipt['app_id'] or not selected <= eligible.get(receipt['recipient'], set())
-                        or any(fresh.get(key) != receipt['snapshot'][key] for key in selected)):
+                        or any(not _matches_snapshot(fresh.get(key), receipt['snapshot'][key]) for key in selected)):
                     receipt['state'] = 'waiting_verification' if receipt.get('attempted_at') else 'cancelled'
                     continue
                 if receipt.get('attempted_at') and self.clock().timestamp() - receipt['attempted_at'] > DELIVERY_WINDOW:

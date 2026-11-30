@@ -1,4 +1,5 @@
 """Local release drafts and immutable, publication-confirmed history bundles."""
+from contextlib import suppress
 import copy
 from datetime import datetime, timezone
 import hashlib
@@ -6,6 +7,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import time
 import uuid
 import zipfile
 
@@ -58,9 +60,23 @@ def write_json(path, value):
     temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
     try:
         temporary.write_bytes(content)
-        temporary.replace(path)
+        # A Windows handle without delete sharing can report either access denied or a sharing violation.
+        for retry_delay in (0.05, 0.10, 0.20, 0.40, 0.80, 1.0, None):
+            try:
+                temporary.replace(path)
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in {5, 32, 33}:
+                    raise
+                if retry_delay is None:
+                    raise ReleaseJournalError(
+                        f"无法保存更新记录 {path.name}（Windows 错误 {exc.winerror}）。"
+                        "请关闭占用该文件的程序，或检查文件权限后重试。"
+                    ) from exc
+                time.sleep(retry_delay)
     finally:
-        temporary.unlink(missing_ok=True)
+        with suppress(OSError):
+            temporary.unlink(missing_ok=True)
 
 
 def notes_items(values, *, required=True):

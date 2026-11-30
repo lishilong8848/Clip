@@ -3,17 +3,17 @@ import { ChevronRight } from 'lucide-vue-next';
 import type { WorkItem } from './sources';
 import { statusTone, taskStatus } from './taskTiles';
 
-defineProps<{ entries: {key:string;time:string;label:string;title:string;meta:string;task?:WorkItem}[];view?:'cards'|'table' }>();
+defineProps<{ entries: {key:string;time:string;label:string;title:string;meta:string;task?:WorkItem}[];view?:'cards'|'table';compact?:boolean }>();
 defineEmits<{ task:[item:WorkItem] }>();
 </script>
 
 <template>
-  <ol class="timeline" :data-view="view">
+  <ol class="timeline" :data-view="view" :data-compact="compact">
     <li v-for="entry in entries" :key="entry.key">
       <time>{{ entry.time }}</time>
       <div>
         <small>{{ entry.label }}</small>
-        <button v-if="entry.task" type="button" class="agenda-task" :title="entry.title" @click="$emit('task',entry.task)">{{ entry.title }} <ChevronRight :size="14" aria-hidden="true" /></button>
+        <button v-if="entry.task" type="button" class="agenda-task" :title="entry.title" @click="$emit('task',entry.task)"><span>{{ entry.title }}</span><ChevronRight :size="14" aria-hidden="true" /></button>
         <details v-else-if="entry.meta">
           <summary class="agenda-task" :title="entry.title">{{ entry.title }} <ChevronRight :size="14" aria-hidden="true" /></summary>
           <p>{{ entry.meta }}</p>
@@ -43,6 +43,14 @@ details[open] summary svg{transform:rotate(90deg)}
 .timeline[data-view=table] li>div{border:0;padding:5px 0}
 .timeline[data-view=table] li>div::before{display:none}
 .agenda-task{min-width:0;overflow-wrap:anywhere}
-/* The compact rail hides long titles behind an ellipsis with no tooltip; on touch show the words instead. */
+.timeline[data-compact=true]{margin:4px 0 0}
+.timeline[data-compact=true] li{min-height:36px;grid-template-columns:48px minmax(0,1fr);align-items:center;gap:8px}
+.timeline[data-compact=true] time{display:flex;align-items:center;gap:6px;padding:0}
+.timeline[data-compact=true] time::before{content:"";width:6px;height:6px;flex:none;border-radius:50%;background:var(--desk-primary)}
+.timeline[data-compact=true] li>div{grid-template-columns:minmax(0,1fr) auto;align-items:center;column-gap:7px;padding:0}
+.timeline[data-compact=true] li>div>small{grid-column:2;grid-row:1;white-space:nowrap}
+.timeline[data-compact=true] .agenda-task{min-height:36px;width:100%;grid-column:1;grid-row:1;justify-content:space-between;color:var(--desk-ink);font-weight:500}
+.timeline[data-compact=true] .agenda-task>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.timeline[data-compact=true] li>div>p{display:none}
 @media(pointer:coarse){.timeline[data-view=table] li>div{overflow-wrap:anywhere}}
 </style>
