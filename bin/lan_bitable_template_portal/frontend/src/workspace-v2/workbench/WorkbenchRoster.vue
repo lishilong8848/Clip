@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, useId } from 'vue';
 import { NModal, NPopover } from 'naive-ui';
-import { ChevronRight, MessageCircle, Moon, ShieldCheck, Sun, UsersRound } from 'lucide-vue-next';
+import { ArrowRight, ChevronRight, MessageCircle, Moon, ShieldCheck, Sun, UsersRound } from 'lucide-vue-next';
 import RecordViewSwitch from '../../components/RecordViewSwitch.vue';
 
 export type RosterPerson = {name:string;open_id?:string;group?:string;position?:string;system_position?:string;duty_kind?:string};
@@ -13,7 +13,9 @@ defineEmits<{retry:[]}>();
 const view=ref<'cards'|'table'>('table');
 const showAll=ref(false), heading=useId();
 const order=['H','A','B','C','D','E','110'];
-const isLongDayIntern=(person:RosterPerson)=>person.position==='运维实习生'&&(person.duty_kind==='长白'||person.group==='长白');
+const isIntern=(person:RosterPerson)=>[person.position,person.system_position].some(value=>value?.includes('实习'));
+const showPerson=(person:RosterPerson)=>props.expanded||!isIntern(person);
+const isLongDayIntern=(person:RosterPerson)=>isIntern(person)&&(person.duty_kind==='长白'||person.group==='长白');
 function rosterPosition(person:RosterPerson){
   return person.system_position?.trim()||person.position?.trim()||'';
 }
@@ -70,6 +72,8 @@ function chatLink(person:RosterPerson) {
         <b class="building-label" :title="label(row.scope)" :aria-label="label(row.scope)" :role="view==='table'?'rowheader':undefined">{{ label(row.scope) }}</b>
         <div v-for="column in columns" :key="column.id" class="roster-shift" :class="{'current-shift':column.id==='current'}"
           :role="view==='table'?'cell':undefined">
+          <ArrowRight v-if="!expanded && column.id==='current' && row.current.some(showPerson) && row.incoming.some(showPerson)"
+            class="roster-arrow" :size="14" aria-hidden="true" />
           <div v-if="view==='cards'" class="shift-heading"><b>{{ column.label }}</b></div>
           <div class="shift-line" :data-shift="handover[column.id]?.shift">
             <span v-if="expanded&&handover[column.id]?.shift" class="shift-badge" :data-shift="handover[column.id]?.shift"
@@ -78,8 +82,8 @@ function chatLink(person:RosterPerson) {
               {{ handover[column.id]?.shift }}
             </span>
           <div class="roster-names">
-            <NPopover v-for="(person,index) in row[column.id]" :key="(person.open_id||person.name)+'-'+index"
-              trigger="click" placement="top" :show-arrow="false" raw>
+            <template v-for="(person,index) in row[column.id]" :key="(person.open_id||person.name)+'-'+index">
+            <NPopover v-if="showPerson(person)" trigger="click" placement="top" :show-arrow="false" raw>
               <template #trigger>
                 <button type="button" class="person-key" :class="{'is-intern':isLongDayIntern(person),'is-leader':isLeader(person,index)}"
                   :title="shiftRole(person,index)"
@@ -99,7 +103,9 @@ function chatLink(person:RosterPerson) {
                 <small v-else-if="!impersonating">飞书身份待核对</small>
               </section>
             </NPopover>
+            </template>
             <small v-if="!row[column.id].length">{{ handover[column.id]?.verified?'暂无排班':'名单待同步' }}</small>
+            <small v-else-if="!row[column.id].some(showPerson)" title="完整名单见排班详情">—</small>
           </div>
           </div>
         </div>
@@ -161,9 +167,17 @@ function chatLink(person:RosterPerson) {
 .roster-compact .roster-head h3{margin-inline-end:auto;font-size:16px}
 .roster-compact .roster-all{border:0;background:transparent;padding-inline:0}
 .roster-compact .roster-grid{padding:0;gap:0}
-.roster-compact .roster-row{min-height:30px;gap:7px;border-bottom:1px solid var(--desk-line)}
+.roster-compact .roster-row{grid-template-columns:52px repeat(2,minmax(0,1fr));min-height:32px;gap:0 16px;border-bottom:1px solid var(--desk-line)}
+.roster-compact .roster-columns{font-weight:650}
+.roster-compact .roster-shift{position:relative;align-self:stretch}
+.roster-compact .roster-arrow{position:absolute;inset-inline-end:-15px;top:50%;transform:translateY(-50%);color:var(--desk-muted);pointer-events:none}
 .roster-compact .roster-row:not(.roster-columns) .current-shift{background:color-mix(in srgb,var(--desk-blue-wash) 45%,transparent);color:var(--desk-ink)}
 .roster-compact .roster-columns .current-shift{background:transparent;color:inherit}
-.roster-compact .building-label{min-height:21px;padding:1px 3px}
+.roster-compact .building-label{justify-self:start;min-width:42px;min-height:22px;padding:1px 5px}
 .roster-compact .roster-names{justify-content:center}
+.roster-compact .person-key{font-size:.85rem;line-height:1.25;max-inline-size:100%}
+@media(max-width:520px){
+  .roster-compact .roster-row{grid-template-columns:42px repeat(2,minmax(0,1fr));gap:0 12px}
+  .roster-compact .roster-arrow{width:12px;inset-inline-end:-12px}
+}
 </style>

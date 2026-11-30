@@ -146,10 +146,22 @@ export default defineConfig({
     },
     generateBundle(_options, bundle) {
       const entry = Object.values(bundle).find(item => item.type === 'chunk' && item.isEntry);
-      if (!entry) throw new Error('Workspace entry is missing');
-      const css = Object.values(bundle).filter(item => item.type === 'asset' && item.fileName.endsWith('.css')).map(item => item.fileName);
-      this.emitFile({ type: 'asset', fileName: 'entry.json', source: JSON.stringify({ entry: entry.fileName, css }) });
-      this.emitFile({ type: 'asset', fileName: 'index.html', source: readFileSync(new URL('./src/workspace-v2/entry.html', import.meta.url), 'utf8') });
+      if (!entry || entry.type !== 'chunk') throw new Error('Workspace entry is missing');
+      const css = new Set<string>();
+      const visited = new Set<string>();
+      const pending = [entry.fileName];
+      for (const name of pending) {
+        if (visited.has(name)) continue;
+        visited.add(name);
+        const asset = bundle[name];
+        if (asset?.type !== 'chunk') continue;
+        for (const style of asset.viteMetadata?.importedCss ?? []) css.add(style);
+        pending.push(...asset.imports);
+      }
+      const manifest = JSON.stringify({ entry: entry.fileName, css: [...css] });
+      const template = readFileSync(new URL('./src/workspace-v2/entry.html', import.meta.url), 'utf8');
+      this.emitFile({ type: 'asset', fileName: 'entry.json', source: manifest });
+      this.emitFile({ type: 'asset', fileName: 'index.html', source: template.replace('null /* workspace asset manifest */', manifest) });
       generated=new Set(Object.keys(bundle));
     },
     writeBundle(options){
@@ -158,7 +170,7 @@ export default defineConfig({
       for(const name of readdirSync(expected))if(/^(?:app|part|res)-[\w-]+\.(?:js|css)$/.test(name)&&!generated.has(name))unlinkSync(join(expected,name));
     },
   }],
-  build: { outDir: outputDir, emptyOutDir: true, cssCodeSplit: false,
+  build: { outDir: outputDir, emptyOutDir: true, cssCodeSplit: true,
     // Fresh names prevent older installers from pruning this generation on their first upgrade.
     rollupOptions: { input: root + 'src/workspace-v2/main.ts', output: { entryFileNames: 'app-v2-[hash].js', chunkFileNames: 'part-v2-[hash].js', assetFileNames: 'res-v2-[hash][extname]' } } },
 });

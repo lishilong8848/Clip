@@ -23,6 +23,7 @@ page.on('pageerror',error=>errors.push(error.message));
 await context.route('**/*',async route=>{
   const req=route.request(),url=new URL(req.url());
   if(url.origin!==origin)return route.abort();
+  if(url.pathname==='/api/usage/events'&&req.method()==='POST')return route.fulfill({json:{ok:true,data:{accepted:true}}});
   if(url.pathname!=='/api/auth/logout')assert.equal(req.method(),'GET','only the fixture logout may write');
   if(!url.pathname.startsWith('/api/'))return route.continue();
   const ok=data=>route.fulfill({json:{ok:true,data}});

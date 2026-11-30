@@ -530,8 +530,8 @@ button.personal-duty-row{cursor:pointer}
 .status-filters button:hover{background:var(--desk-blue-wash)}
 .desk-record-list{min-width:0;padding-inline:2px}
 .desk-record-head,.desk-record.period-entry{display:grid;grid-template-columns:minmax(0,1fr) minmax(60px,16%) minmax(44px,13%) minmax(68px,17%) 16px;gap:8px;align-items:center;padding:0 8px}
-.desk-record-head{min-height:43px;border-bottom:1px solid var(--desk-line);font-size:.83rem;color:var(--desk-muted)}
-.desk-record.period-entry{width:100%;min-height:44px;border:0;border-bottom:1px solid var(--desk-line);border-radius:0;background:transparent;box-shadow:none;color:var(--desk-ink);font:inherit;font-size:.88rem;text-align:left}
+.desk-record-head{min-height:43px;border-bottom:1px solid var(--desk-line);font-size:14px;color:var(--desk-muted)}
+.desk-record.period-entry{width:100%;min-height:46px;border:0;border-bottom:1px solid var(--desk-line);border-radius:0;background:transparent;box-shadow:none;color:var(--desk-ink);font:inherit;font-size:15px;text-align:left}
 .desk-record.period-entry:hover,.desk-record.period-entry:focus-visible{background:var(--desk-blue-wash)}
 .desk-record.period-entry[data-tone=soon]{background:color-mix(in srgb,var(--cf-warning,#b96b17) 7%,transparent)}
 .desk-record.period-entry[data-tone=soon]:hover{background:color-mix(in srgb,var(--cf-warning,#b96b17) 12%,transparent)}

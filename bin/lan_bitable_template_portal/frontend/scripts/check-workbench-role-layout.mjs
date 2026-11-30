@@ -7,6 +7,7 @@ import { createServer } from 'vite';
 import { chromium } from 'playwright';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
+const referenceOnly = process.argv.includes('--reference');
 const output = await mkdtemp(path.join(os.tmpdir(), 'workbench-role-layout-'));
 console.log('Isolated role/layout checks: '+output);
 // Load the same styles as the application, including the shell and current theme.
@@ -126,9 +127,17 @@ try {
         key:'delegated-plan',title:'隔离代登录维保日程',kind:'maintenance',scope,
       }]:[],staff:[]}},
         roster_dates:['2026-11-18'],unavailable:[],
-        handover:{current:{date:'2026-11-18',shift:'白',end:'2026-11-18T17:50:00+08:00',verified:true,staff:denseRoster?['H','A','B','C','D','E','110'].map(building=>({scope:building,people:[{name:building+'人员甲'},{name:building+'人员乙'},{name:building+'人员丙'}]})):[{scope,people:[
+        handover:{current:{date:'2026-11-18',shift:'白',end:'2026-11-18T17:50:00+08:00',verified:true,staff:denseRoster?['H','A','B','C','D','E','110'].map(building=>({
+          scope:building,people:referenceOnly&&building==='110'?[{name:'单独实习人员',position:'实习生'}]:[
+            {name:building+'人员甲'},{name:building+'人员乙'},{name:building+'人员丙'},
+            ...(referenceOnly&&building==='H'?[{name:'白班实习人员',position:'运维实习生',duty_kind:'长白'}]:[]),
+          ],
+        })):[{scope,people:[
           {name:scope+'楼排班测试',position:'运维值班员',system_position:'值班长'},{name:'刘冉',system_position:'值班长'},{name:'薛小明',position:'运维实习生',duty_kind:'长白'},
-        ]}]}}});
+        ]}]},...(referenceOnly?{incoming:{date:'2026-11-18',shift:'夜',verified:true,staff:['H','A','B','C','D','E'].map(scope=>({
+          scope,people:[{name:scope+'接班甲'},{name:scope+'接班乙'},
+            ...(scope==='A'?[{name:'夜班实习人员',system_position:'运维实习生'}]:[])],
+        }))}}:{})}});
     if (url.pathname.startsWith('/api/workspace-layouts/')) return ok({revision:1,value:{version:1,widgets:[
       {kind:'shortcuts',links:['accounts','learning','event','learning','cabinet']},
     ]}});
@@ -228,6 +237,42 @@ try {
     return home&&!home.querySelector('.wb-todo-panel[aria-busy="true"]')&&!/正在读取|待加载/.test(home.textContent);
   });
   const set=async account=>{fixtureAccount=account;await page.evaluate(account=>window.setAccount(account),account);await settle();};
+  if(referenceOnly){
+    denseRoster=true;delegatedCalendar=true;planFixture=true;noticeSize=5;
+    await set(actor('reference-layout','manager',full,{testScopes:['H','A','B','C','D','E']}));
+    await page.evaluate(()=>window.setScope('CAMPUS'));
+    const roster=page.getByRole('region',{name:'交接班人员',exact:true});
+    await roster.getByText('H接班甲',{exact:true}).waitFor();
+    await roster.getByText('E接班乙',{exact:true}).waitFor();
+    assert.equal(await roster.locator('.roster-arrow').count(),6);
+    const hiddenInterns=['白班实习人员','夜班实习人员','单独实习人员'];
+    for(const name of hiddenInterns)assert.equal(await roster.getByText(name,{exact:true}).count(),0);
+    await roster.getByRole('button',{name:/查看H人员甲.*负责人/}).waitFor();
+    const internsOnly=roster.getByRole('row').filter({has:page.getByRole('rowheader',{name:'110站',exact:true})});
+    await internsOnly.getByText('—',{exact:true}).waitFor();
+    for(const width of [1568,390]){
+      await page.setViewportSize({width,height:950});
+      await page.evaluate(wide=>document.querySelector('.v2-shell').classList.toggle('has-topnav',wide),width===1568);
+      const layout=await page.evaluate(()=>{
+        const grid=document.querySelector('.overview-first.working-grid');
+        const rail=grid.querySelector('.day-planner').getBoundingClientRect();
+        const status=grid.querySelector('.desk-supplement').getBoundingClientRect();
+        return {ratio:rail.width/(status.width+rail.width),stacked:rail.top>=status.bottom,
+                overflow:document.documentElement.scrollWidth>innerWidth+1};
+      });
+      assert.equal(layout.overflow,false);
+      if(width===1568)assert(layout.ratio>=.29&&layout.ratio<=.32&&!layout.stacked,JSON.stringify(layout));
+      else assert(layout.stacked);
+      await page.screenshot({path:path.join(output,`workbench-reference-${width}.png`),fullPage:true,animations:'disabled'});
+    }
+    await roster.getByRole('button',{name:'排班详情',exact:true}).click();
+    const details=page.locator('.wb-roster-dialog');
+    for(const name of hiddenInterns)await details.getByText(name,{exact:true}).waitFor();
+    await details.locator('.n-card-header__close').click();
+    await details.waitFor({state:'hidden'});
+    assert.deepEqual(errors,[]);
+    console.log('工作台比例、六楼交接班列、负责人及实习人员仅在详情显示：通过');
+  } else {
   const todo=page.getByRole('region',{name:'待办办理',exact:true});
   const queue=todo.getByRole('list',{name:'待办模块',exact:true});
   const tiles=queue.locator('.wb-task-tile');
@@ -719,8 +764,12 @@ try {
   assert.equal(await roster.getByRole('button',{name:/查看A楼排班测试/}).getAttribute('title'),'值班员');
   assert.equal(await roster.getByRole('button',{name:/查看刘冉/}).getAttribute('title'),'值班长');
   assert.match(await roster.locator('.roster-shift.current-shift .person-key').first().getAttribute('aria-label'),/^查看刘冉/);
-  assert.equal(await roster.getByRole('button',{name:/查看薛小明/}).getAttribute('title'),'长白实习生');
+  assert.equal(await roster.getByRole('button',{name:/查看薛小明/}).count(),0);
   assert.equal(await roster.getByText(/长白实习|11\/18|白班|夜班/).count(),0);
+  await roster.getByRole('button',{name:'排班详情'}).click();
+  const rosterDetails=page.locator('.wb-roster-dialog');
+  assert.equal(await rosterDetails.getByRole('button',{name:/查看薛小明/}).getAttribute('title'),'长白实习生');
+  await rosterDetails.locator('.n-card-header__close').click();
   const guard=page.getByRole('region',{name:'天气预警与戒备'});
   await guard.getByText('戒备等级 一级',{exact:true}).waitFor();
   calendarFailure=true;
@@ -799,4 +848,5 @@ try {
   await writeFile(path.join(output,'results.json'),JSON.stringify({checks,apiReads:requests.length,unexpected,errors},null,2));
   console.log(checks.join('\n'));
   console.log('PASS: isolated fixtures; no real service or message requests. Screenshots and results: '+output);
+  }
 } finally {await browser?.close(); await server.close();}

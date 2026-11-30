@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { useUsageOverlay } from '../../usageNavigation';
 
-import { computed, inject, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
+import { computed, inject, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
 import { NModal, NPopover } from 'naive-ui';
 import { ArrowRight, Bell, CalendarDays, ChevronLeft, ChevronRight, CircleCheck, ShieldCheck, X } from 'lucide-vue-next';
 import { todoTimestamp } from '../businessTodos';
@@ -124,6 +124,9 @@ function separateTasks(day:string){
 const calendarNotice=ref(''), calendarBusy=ref(false);
 const calendarRevision=ref(0), calendarFailed=ref(false);
 let calendarReadAt=0;
+let plannerActive=true;
+let calendarRequest:AbortController|undefined;
+let rosterRequest:AbortController|undefined;
 const calendarDay=computed(()=>calendarDays.value[selected.value]);
 const calendarScope=computed(()=>props.calendarScope||'');
 const sealStatus=ref<SealStatus>();
@@ -156,13 +159,13 @@ async function readCalendar(month:string,scope:string,signal:AbortSignal,rosterO
   return data as CalendarResponse;
 }
 watch([month,calendarScope,()=>props.calendarIdentity,calendarRevision],async([activeMonth,scope,identity],old,onCleanup)=>{
-  if(!old || activeMonth!==old[0] || scope!==old[1] || identity!==old[2])calendarDays.value={};
+  if(!old || activeMonth!==old[0] || scope!==old[1] || identity!==old[2]){calendarDays.value={};calendarReadAt=0;}
   if(!old || scope!==old[1] || identity!==old[2]){sealStatus.value=undefined;seals.value=[];}
   calendarNotice.value='';
   calendarFailed.value=false;
   calendarBusy.value=false;
-  if(props.guest||!scope)return;
-  const controller=new AbortController();
+  if(!plannerActive||props.guest||!scope)return;
+  const controller=calendarRequest=new AbortController();
   calendarBusy.value=true;
   onCleanup(()=>controller.abort());
   try {
@@ -190,8 +193,8 @@ let rosterReadAt=0;
 const rosterReading=ref(false);
 watch([rosterKey,rosterRevision],async([key],_old,onCleanup)=>{
   const scope=calendarScope.value, date=today.value;
-  if(props.guest||!scope)return;
-  const controller=new AbortController();
+  if(!plannerActive||props.guest||!scope)return;
+  const controller=rosterRequest=new AbortController();
   rosterReading.value=true;
   onCleanup(()=>{controller.abort();rosterReading.value=false;});
   try {
@@ -217,11 +220,12 @@ watch([rosterKey,rosterRevision],async([key],_old,onCleanup)=>{
   }
 },{immediate:true});
 watch(()=>props.clock,()=>{
-  if(!props.guest&&!document.hidden&&calendarScope.value&&!calendarBusy.value&&
+  if(!plannerActive||props.guest||document.hidden)return;
+  if(calendarScope.value&&!calendarBusy.value&&
     (calendarFailed.value||sealStatus.value==='stale'||sealStatus.value==='failed')&&Date.now()-calendarReadAt>=30000)
     calendarRevision.value++;
   const shiftEnd=todoTimestamp(visibleRoster.value?.handover?.current?.end);
-  if(!props.guest&&!document.hidden&&!rosterReading.value&&(Date.now()-rosterReadAt>(visibleRoster.value?.state==='ready'?120000:45000)
+  if(!rosterReading.value&&(Date.now()-rosterReadAt>(visibleRoster.value?.state==='ready'?120000:45000)
     ||shiftEnd!==undefined&&rosterReadAt<shiftEnd&&props.clock>=shiftEnd))
     rosterRevision.value++;
 });
@@ -231,7 +235,7 @@ const calendarWeatherBusy=ref(false);
 let calendarWeatherRequest:AbortController|undefined;
 let calendarWeatherAt=0;
 async function loadCalendarWeather(force=false){
-  if(props.guest||calendarWeatherBusy.value||!force&&Date.now()-calendarWeatherAt<60000)return;
+  if(!plannerActive||props.guest||calendarWeatherBusy.value||!force&&Date.now()-calendarWeatherAt<60000)return;
   calendarWeatherBusy.value=true;
   const request=calendarWeatherRequest=new AbortController();
   try{
@@ -249,7 +253,11 @@ async function loadCalendarWeather(force=false){
       guardFailed.value=true;
     }
   } finally {
-    if(calendarWeatherRequest===request){calendarWeatherBusy.value=false;calendarWeatherAt=Date.now();}
+    if(calendarWeatherRequest===request){
+      calendarWeatherRequest=undefined;
+      calendarWeatherBusy.value=false;
+      if(!request.signal.aborted)calendarWeatherAt=Date.now();
+    }
   }
 }
 watch(()=>props.calendarIdentity,()=>{
@@ -277,8 +285,23 @@ const noticesByDay = computed(()=>{
 });
 
 onMounted(()=>{document.addEventListener('pointerdown',outside);if(!props.guest)void loadCalendarWeather();});
-onDeactivated(()=>{noticesOpen.value=false;pendingAgendaTask.value=undefined;agendaExpanded.value=false;});
-onBeforeUnmount(()=>{document.removeEventListener('pointerdown',outside);calendarWeatherRequest?.abort();});
+function pausePlanner() {
+  plannerActive=false;
+  calendarRequest?.abort();
+  rosterRequest?.abort();
+  calendarWeatherRequest?.abort();
+  calendarBusy.value=rosterReading.value=calendarWeatherBusy.value=false;
+}
+onActivated(()=>{
+  if(plannerActive)return;
+  plannerActive=true;
+  const now=Date.now();
+  if(now-calendarReadAt>=60_000)calendarRevision.value++;
+  if(!visibleRoster.value||now-rosterReadAt>=120_000)rosterRevision.value++;
+  void loadCalendarWeather();
+});
+onDeactivated(()=>{pausePlanner();noticesOpen.value=false;pendingAgendaTask.value=undefined;agendaExpanded.value=false;});
+onBeforeUnmount(()=>{pausePlanner();document.removeEventListener('pointerdown',outside);});
 
 
 const agendaPanel=ref<HTMLElement>();
@@ -427,7 +450,8 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
   --desk-ink:var(--v2-ink,#20373b); --desk-muted:var(--v2-muted); --desk-line:var(--soft-edge);
   --desk-green:var(--v2-palette-accent-text); --desk-green-wash:var(--v2-palette-selection);
   --desk-blue:#1353ce; --desk-blue-wash:#e9f1ff; --desk-primary:#1254dc; --desk-shadow:var(--soft-key);
-  display:grid; gap:14px; width:100%; min-width:0; container:daily-desk / inline-size; color:var(--desk-ink); font:inherit;
+  display:grid; gap:14px; width:100%; min-width:0; container:daily-desk / inline-size; color:var(--desk-ink);
+  font-family:var(--cf-font-family,system-ui,sans-serif);line-height:1.45;
 }
 :global([data-v2-theme="dark"] .daily-desk) {
   --desk-blue:#a9cbff; --desk-blue-wash:#233d62; --desk-primary:#245fcc;
@@ -515,8 +539,8 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
   .desk-supplement,.day-planner { align-self:stretch }
   .desk-supplement :deep(.wb-period) { display:flex;flex-direction:column }
   .day-planner { grid-template-rows:auto auto auto;align-content:start }
-  .overview-first.working-grid { grid-template-columns:minmax(0,7fr) minmax(315px,3fr);grid-template-areas:"supplement agenda" "tasks agenda" "shortcuts shortcuts";gap:14px 20px;grid-template-rows:auto 1fr auto }
-  .overview-first .day-planner { padding-inline-start:20px;border-inline-start:1px solid var(--desk-line);align-self:stretch }
+  .overview-first.working-grid { grid-template-columns:minmax(0,7fr) minmax(325px,3fr);grid-template-areas:"supplement agenda" "tasks agenda" "shortcuts shortcuts";gap:14px clamp(14px,1.35cqw,22px);grid-template-rows:auto 1fr auto }
+  .overview-first .day-planner { padding-inline-start:clamp(14px,1.5cqw,24px);border-inline-start:1px solid var(--desk-line);align-self:stretch }
 }
 @container daily-desk (min-width:700px) and (max-width:979px){
   .day-planner { grid-template-columns:repeat(2,minmax(0,1fr)) }

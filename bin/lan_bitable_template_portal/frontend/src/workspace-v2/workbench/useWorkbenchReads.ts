@@ -1,5 +1,5 @@
 import { onActivated, onBeforeUnmount, onDeactivated, ref, shallowRef, watch, type Ref } from 'vue';
-import { JSON_REQUEST_TIMEOUT_MS, requestJson, type Dict } from '../client';
+import { JSON_REQUEST_TIMEOUT_MS, requestJson, waitWithSignal, type Dict } from '../client';
 import { layoutKey } from '../dashboard/layout';
 import type { Source, SourceId, SourceResult } from './sources';
 
@@ -15,8 +15,7 @@ export async function readWorkbenchRequest(path: string, signal: AbortSignal) {
     return await read();
   } catch (error) {
     if (signal.aborted||![0,408,429,502,503,504].includes(statusOf(error)??-1)) throw error;
-    await new Promise(resolve=>setTimeout(resolve,700));
-    signal.throwIfAborted();
+    await waitWithSignal(700,signal);
     return read();
   }
 }

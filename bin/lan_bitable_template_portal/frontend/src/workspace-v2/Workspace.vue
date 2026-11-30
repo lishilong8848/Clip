@@ -118,7 +118,7 @@ import { usageRoute } from '../usageRoutes';
 import { computed, defineAsyncComponent, h, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, watch } from 'vue';
 import { NAlert, NAvatar, NButton, NConfigProvider, NDialogProvider, NDropdown, NEmpty, NMenu, NMessageProvider, NModal, NPopover, NResult, NSelect, NSpin, NTag, darkTheme, dateZhCN, zhCN } from 'naive-ui';
 import { Activity, ArrowLeft, Building2, ChevronDown, ChevronRight, ClipboardList, Droplets, Grid2X2, House, KeyRound, LogOut, Menu, MessageCircle, PanelLeft, Settings, ShieldCheck, UserRound, UsersRound, Ellipsis } from 'lucide-vue-next';
-import { AUTH_EXPIRED_EVENT, requestJson, setReadCacheIdentity, setImpersonationContext, invalidateReadCache, type Dict } from './client';
+import { AUTH_EXPIRED_EVENT, ApiError, requestJson, setReadCacheIdentity, setImpersonationContext, invalidateReadCache, waitWithSignal, type Dict } from './client';
 import { setModulePermissions } from '../api/modulePermissions';
 import { modules, moduleIcons, modulePermission, navigationModules, moduleForRoute, moduleUrl, NOTICE_IDS, SOP_IDS, beijingDate, canManageZhihangData, canReviewHandover, zhihangDataModule, settingsPermissions } from './modules';
 import { canViewInspectionHistory } from '../inspectionAccess';
@@ -126,7 +126,7 @@ import { mopBuildingOptions } from '../mopSelectionUtils';
 import { personaFor } from './persona';
 import { sidebarGroups, sidebarRole } from './sidebarSections';
 import { logicalUrl, saveVersion, workspaceUrl, loginVersionUrl } from './version';
-import { navigate, navigateBack, registerNavigationGuard, runNavigationAction } from './navigation';
+import { navigate, navigateBack, registerNavigationGuard, runNavigationAction, tryInitialResourceReload } from './navigation';
 import { theme,nightTheme,nightMode,loadNightMode,loadPalette } from './theme';
 import vnetLogo from '../assets/vnet-logo-transparent.png?inline';
 import NavThemePicker from './NavThemePicker.vue';
@@ -145,7 +145,10 @@ import { LighthouseAssistant } from '../lighthouseEntry';
 import ImpersonationBanner, { impersonationIdentity } from '../components/ImpersonationBanner.vue';
 import AsyncPageState from '../components/AsyncPageState.vue';
 import AccountSignature from '../components/AccountSignature.vue';
-const lazy = (load: () => Promise<any>) => defineAsyncComponent({ loader: load, loadingComponent: AsyncPageState, errorComponent: AsyncPageState, delay: 100, timeout: 30000 });
+const lazy = (load: () => Promise<any>) => defineAsyncComponent({
+  loader: load, loadingComponent: AsyncPageState, errorComponent: AsyncPageState, delay: 100, timeout: 30000,
+  onError(error, _retry, fail) { if (!tryInitialResourceReload(error)) fail(); },
+});
 const AccountHome=lazy(()=>import('./AccountHome.vue'));
 const HomePage = lazy(() => import('./HomePage.vue'));
 const WorkbenchHome = lazy(() => import('./workbench/WorkbenchHome.vue'));
@@ -466,8 +469,17 @@ async function loadAuth() {
   if (checkingAuth || disposed || logoutBusy.value) return;
   checkingAuth = true;
   const controller=new AbortController();authRead=controller;
+  const path='/api/auth/status?next='+encodeURIComponent(window.location.pathname+window.location.search);
+  const read=()=>requestJson(path,{signal:controller.signal,cache:'no-store',timeoutMs:15000});
   try {
-    const data = await requestJson('/api/auth/status?next=' + encodeURIComponent(window.location.pathname + window.location.search), {signal:controller.signal, cache:'no-store',timeoutMs:15000});
+    let data:Dict;
+    try { data=await read(); }
+    catch(error){
+      if(!checking.value||controller.signal.aborted||!navigator.onLine||!(error instanceof ApiError)||
+        !(error.offline||[502,503,504].includes(error.status)))throw error;
+      await waitWithSignal(400,controller.signal);
+      data=await read();
+    }
     if (disposed || controller.signal.aborted || authRead!==controller) return;
     loggedIn.value = !!data.logged_in;
     const nextUser = data.user || {}, nextScopes = data.scope_options || [];

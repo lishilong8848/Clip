@@ -1,9 +1,17 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><script>
   const retryUrl = new URL(window.location.href);
-  if (retryUrl.searchParams.has('__reload')) {
+  const resourceReloaded = retryUrl.searchParams.has('__reload');
+  if (resourceReloaded) {
     retryUrl.searchParams.delete('__reload');
-    history.replaceState(history.state, '', retryUrl.href);
+    history.replaceState({ ...history.state, workspaceResourceReloaded: true }, '', retryUrl.href);
+  } else if (history.state?.workspaceResourceReloaded) {
+    history.replaceState({ ...history.state, workspaceResourceReloaded: false }, '');
+  }
+  function restartWorkspaceDocument() {
+    const url = new URL(window.location.href);
+    url.searchParams.set('__reload', String(Date.now()));
+    window.location.replace(url.href);
   }
   window.addEventListener('unhandledrejection', event => {
     const reason = event.reason;
@@ -18,12 +26,15 @@
 
 <script type="module">
   const base = '/assets/workspace-v2/';
+  let manifest = null /* workspace asset manifest */;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15000);
   try {
-    const response = await fetch(base + 'entry.json', { cache: 'no-store', credentials: 'same-origin', signal: controller.signal });
-    if (!response.ok) throw new Error('entry');
-    const manifest = await response.json();
+    if (!manifest) {
+      const response = await fetch(base + 'entry.json', { cache: 'no-store', credentials: 'same-origin', signal: controller.signal });
+      if (!response.ok) throw new Error('entry');
+      manifest = await response.json();
+    }
     const safe = name => typeof name === 'string' && /^[a-zA-Z0-9_-]+\.(js|css)$/.test(name);
     if (!safe(manifest.entry) || !manifest.entry.endsWith('.js') || !Array.isArray(manifest.css) || !manifest.css.every(name => safe(name) && name.endsWith('.css'))) throw new Error('manifest');
     const script = document.createElement('link');
@@ -39,23 +50,23 @@
       document.head.append(link);
     }));
     if (controller.signal.aborted) throw new Error('timeout');
-    // Mount only after the page geometry is available, even on cold mobile connections.
-    await Promise.race([Promise.all(styles), new Promise((_, reject) =>
-      controller.signal.addEventListener('abort', () => reject(new Error('stylesheet timeout')), {once:true}))]);
-    await import(base + manifest.entry);
+    // Mount only after the shell styles are available.
+    await Promise.race([Promise.all(styles).then(() => import(base + manifest.entry)),
+      new Promise((_, reject) => controller.signal.addEventListener('abort', () => reject(new Error('resource timeout')), {once:true}))]);
   } catch (error) {
     console.error('Workspace resources did not load', error);
     const status = document.getElementById('entry-status');
-    if (status) status.textContent = '新版页面未能完整加载。请重新加载，或返回旧版继续办理。';
-    document.querySelector('.entry-spinner')?.remove();
-    const retry = document.getElementById('entry-retry');
-    if (retry) {
-      retry.hidden = false;
-      retry.onclick = () => {
-        const url = new URL(window.location.href);
-        url.searchParams.set('__reload', String(Date.now()));
-        window.location.replace(url.href);
-      };
+    if (status && !resourceReloaded && navigator.onLine) {
+      status.textContent = '正在重新连接灯塔…';
+      setTimeout(() => { if (status.isConnected) restartWorkspaceDocument(); }, 400);
+    } else {
+      if (status) status.textContent = '新版页面未能完整加载。请重新加载，或返回旧版继续办理。';
+      document.querySelector('.entry-spinner')?.remove();
+      const retry = document.getElementById('entry-retry');
+      if (retry) {
+        retry.hidden = false;
+        retry.onclick = restartWorkspaceDocument;
+      }
     }
   } finally {
     clearTimeout(timeout);

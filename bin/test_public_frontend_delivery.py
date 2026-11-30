@@ -37,6 +37,8 @@ class FrontendDeliveryTests(unittest.TestCase):
                 ('entry.json', 'application/json', 'no-store'),
                 ('app-test.js', 'text/javascript', 'public, max-age=86400'),
                 ('res-test.css', 'text/css', 'public, max-age=86400'),
+                ('app-v2-1234Ab_c.js', 'text/javascript', 'public, max-age=31536000, immutable'),
+                ('res-v2-FAz12345.css', 'text/css', 'public, max-age=31536000, immutable'),
             ):
                 with self.subTest(name=name):
                     path = Path(temp) / name

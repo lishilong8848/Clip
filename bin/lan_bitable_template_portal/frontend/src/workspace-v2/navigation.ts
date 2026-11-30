@@ -11,6 +11,11 @@ type NavigationGuard=(target:string,proceed:()=>void)=>boolean;
 const guards=new Set<NavigationGuard>();
 const guardOwners=new Map<NavigationGuard,string>();
 let stable = window.location.href;
+const initialDocument = stable;
+let interacted = false;
+for (const event of ['pointerdown', 'keydown', 'input', 'click']) {
+  window.addEventListener(event, () => { interacted = true; }, { capture:true, once:true });
+}
 for (const type of ['pageswap', 'pagereveal']) window.addEventListener(type, event => {
   const transition = (event as Event & { viewTransition?: Partial<Record<'ready'|'finished'|'updateCallbackDone',Promise<void>>> }).viewTransition;
   for(const state of ['ready','finished','updateCallbackDone'] as const)void transition?.[state]?.catch(() => undefined);
@@ -85,14 +90,21 @@ export function navigateBack(fallback = '/', hardFallback = false) {
   if(target)navigate(target, { replace: !hardFallback, hard: hardFallback });
 }
 export function replaceRoute(target: string | URL) { navigate(target, { replace: true }); }
+function replaceWithFreshDocument() {
+  const url = new URL(window.location.href);
+  url.searchParams.set('__reload', String(Date.now()));
+  window.location.replace(url.href);
+}
+export function tryInitialResourceReload(error: Error): boolean {
+  if (interacted || guards.size || !navigator.onLine || window.location.href !== initialDocument
+      || history.state?.workspaceResourceReloaded ||
+      !/failed to fetch dynamically imported module|importing a module script failed|error loading dynamically imported module|unable to preload css/i.test(error.message)) return false;
+  replaceWithFreshDocument();
+  return true;
+}
 export function requestPageReload(confirm: (proceed: () => void) => void) {
-  const proceed = () => {
-    // Start a new document after a module fetch failure and bypass a cached WebView error.
-    const url = new URL(window.location.href);
-    url.searchParams.set('__reload', String(Date.now()));
-    window.location.replace(url.href);
-  };
-  if (!guards.size) confirm(proceed); else if (allowNavigation(toAbsoluteUrl(window.location.href), proceed)) proceed();
+  if (!guards.size) confirm(replaceWithFreshDocument);
+  else if (allowNavigation(toAbsoluteUrl(window.location.href), replaceWithFreshDocument)) replaceWithFreshDocument();
 }
 window.addEventListener('popstate', event => {
   const next = window.location.href;

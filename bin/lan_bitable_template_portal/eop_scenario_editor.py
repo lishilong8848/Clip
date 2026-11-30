@@ -40,6 +40,9 @@ SCHEMA_TTL = 120
 PREVIEW_WINDOW = 900
 MIME = {'PNG': 'image/png', 'JPEG': 'image/jpeg', 'GIF': 'image/gif', 'WEBP': 'image/webp'}
 NUMBER = re.compile(r'^\s*(?:第\s*\d+\s*步[：:]?|\d+[、.．）)])\s*')
+STEP_SIDES = {'field', 'ecc', 'unassigned'}
+STEP_ACTOR = re.compile(r'^\s*(?:执行方\s*[:：]\s*)?[【\[（(]*\s*(现场|H\s*楼|ECC(?![A-Za-z]))', re.IGNORECASE)
+STEP_ACTOR_TAG = re.compile(r'[【\[（(]\s*(现场|H\s*楼|ECC)\s*[】\]）)]', re.IGNORECASE)
 
 
 def plain(value):
@@ -109,6 +112,21 @@ def linked_groups(fields, raw, count):
             or any(not isinstance(group, list) or any(not isinstance(token, str) for token in group) for group in groups)):
         return [[] for _ in range(count)]
     return groups
+
+
+def inferred_step_side(text):
+    if match := STEP_ACTOR.match(text):
+        return 'field' if match[1] == '现场' else 'ecc'
+    tagged = {'field' if actor == '现场' else 'ecc' for actor in STEP_ACTOR_TAG.findall(text)}
+    return tagged.pop() if len(tagged) == 1 else 'unassigned'
+
+
+def step_sides(fields, raw, steps):
+    saved = step_metadata(fields, raw).get('step_sides')
+    if not isinstance(saved, list) or len(saved) != len(steps):
+        saved = [''] * len(steps)
+    return [side if isinstance(side, str) and side in STEP_SIDES else inferred_step_side(text)
+            for text, side in zip(steps, saved, strict=True)]
 
 
 def disposition_cards(fields):
@@ -214,7 +232,7 @@ class EopEditor:
         rows = self.list()
         with self.cache_lock:
             if generation != self.cache_generation:
-                return self.cache()
+                return None
             value = {'version':2, 'updated_at': time.time(), 'records': {row['id']: row['fields'] for row in rows},
                      'schema': self.detail_schema[2] if self.detail_schema else {}}
             if len(value['records']) != len(rows):
@@ -225,19 +243,21 @@ class EopEditor:
             self.cache_generation += 1
             return value
 
-    def cache(self):
+    def snapshot(self):
         with self.cache_lock:
             if self.cached is None and self.store:
                 saved = self.store.get_document('eop_scenario_cache', 'snapshot')
                 if isinstance(saved, dict) and saved.get('version') == 2 and isinstance(saved.get('records'), dict):
                     self.cached = saved
-            value = self.cached
-        return value or self.refresh_cache()
+            return self.cached
 
-    def cached_list(self, priority_scope='p0'):
+    def cache(self):
+        return self.snapshot() or self.refresh_cache() or self.snapshot()
+
+    def cached_list(self, priority_scope='p0', *, snapshot=None):
         if priority_scope not in ('p0','other'):
             raise RiskError('场景范围无效。',400)
-        value = self.cache()
+        value = self.cache() if snapshot is None else snapshot
         return {'items': [{'id': rid, 'fields': {name: plain(fields.get(name)) for name in (*MAIN, SCENARIO_CODE)},
                            'has_steps': bool(split_steps(plain(fields.get(STEPS)))),
                            'has_template': bool(plain(fields.get('原通告模板')).strip()),
@@ -245,40 +265,29 @@ class EopEditor:
                           for rid, fields in value['records'].items()
                           if (plain(fields.get('原优先级')).strip() == 'P0-高') == (priority_scope == 'p0')], 'updated_at': value.get('updated_at')}
 
-    def cached_detail(self, rid, user, editable):
-        with self.cache_lock:
-            snapshot = self.cache()
-            fields = snapshot['records'].get(rid)
-            if not fields:
-                raise RiskError('该场景不在当前缓存中，请刷新后查看。', 404)
-            with self.schema_lock:
-                identity = getattr(self.cloud, 'config_hash', None)
-                cached = self.detail_schema
-                if cached and cached[0] == identity and time.monotonic() < cached[1]:
-                    schema = cached[2]
-                elif isinstance(snapshot.get('schema'), dict) and all(
-                        name in snapshot['schema'] for name in (*SELECTS, IMAGES)):
-                    schema = snapshot['schema']
-                else:
-                    schema = self.schema()
-                    self.detail_schema = (identity, time.monotonic() + SCHEMA_TTL, schema)
+    def cached_detail(self, rid, user, editable, *, snapshot=None):
+        snapshot = self.cache() if snapshot is None else snapshot
+        fields = snapshot['records'].get(rid)
+        if fields is None:
+            raise RiskError('该场景不在当前缓存中，请刷新后查看。', 404)
+        schema = snapshot.get('schema', {})
+        if isinstance(schema, dict) and all(name in schema for name in (*SELECTS, IMAGES)):
             return self.record_detail(rid, user, editable, fields, schema)
+        return self.record_detail(rid, user, editable, fields, self.cached_schema())
 
-    def cache_saved(self, rid, fields):
-        if not self.store:
-            return
-        value = self.cache()
-        records = dict(value['records'])
-        records[rid] = fields
-        value = {'version':2, 'updated_at': value.get('updated_at'), 'records': records, 'schema': value.get('schema', {})}
-        try:
-            self.store.put_document('eop_scenario_cache', 'snapshot', value)
-        except Exception:
-            # The cloud write has already been read back. A local cache error
-            # must not report that the completed cloud save failed.
-            logging.exception('EOP 保存已确认，但本地缓存未能持久化')
-        self.cached = value
-        self.cache_generation += 1
+    def cache_record(self, rid, fields, schema):
+        with self.cache_lock:
+            value = self.snapshot()
+            self.cache_generation += 1
+            if value is None:
+                return
+            value = {**value, 'records': {**value['records'], rid: fields}, 'schema': schema}
+            self.cached = value
+            if self.store:
+                try:
+                    self.store.put_document('eop_scenario_cache', 'snapshot', value)
+                except Exception:
+                    logging.exception('EOP 单条场景本地缓存未能持久化')
 
     def read(self, rid):
         if not re.fullmatch(r'rec[A-Za-z0-9]{1,100}', rid):
@@ -322,8 +331,7 @@ class EopEditor:
             values[SCENARIO_CODE] = code
         return digest([values, list(attachment_rows(fields))])
 
-    def detail(self, rid, user, editable):
-        fields = self.read(rid)
+    def cached_schema(self):
         with self.schema_lock:
             identity = getattr(self.cloud, 'config_hash', None)
             cached = self.detail_schema
@@ -332,6 +340,17 @@ class EopEditor:
             else:
                 schema = self.schema()
                 self.detail_schema = (identity, time.monotonic() + SCHEMA_TTL, schema)
+        return schema
+
+    def detail(self, rid, user, editable, *, update_snapshot=False):
+        generation = self.cache_generation
+        fields = self.read(rid)
+        schema = self.cached_schema()
+        if update_snapshot:
+            with self.cache_lock:
+                if (self.cached is not None and generation == self.cache_generation
+                        and self.cached['records'].get(rid) != fields):
+                    self.cache_record(rid, fields, schema)
         return self.record_detail(rid, user, editable, fields, schema)
 
     def record_detail(self, rid, user, editable, fields, schema):
@@ -345,10 +364,10 @@ class EopEditor:
             names = {}
         assigned = set()
         result = []
-        for step, group in zip(steps, linked_groups(fields, raw, len(steps)), strict=True):
+        for step, group, side in zip(steps, linked_groups(fields, raw, len(steps)), step_sides(fields, raw, steps), strict=True):
             current = [token for token in dict.fromkeys(group) if token in photos and token not in assigned]
             assigned.update(current)
-            result.append({'text': step, 'images': current})
+            result.append({'text': step, 'images': current, 'side': side})
         return {'id': rid, 'revision': self.revision(fields), 'editable': editable,
                 'fields': {name: plain(fields.get(name)) for name in DETAIL_FIELDS}, 'steps': result,
                 'readonly_fields': [SCENARIO_CODE] if schema.get(SCENARIO_CODE, {}).get('type', 1) != 1 else [],
@@ -366,7 +385,7 @@ class EopEditor:
                                       separators=(',', ':'))
 
     def save(self, rid, user, body):
-        with self.cache_lock, self.lock:
+        with self.lock:
             current = self.read(rid)
             if body.get('revision') != self.revision(current):
                 raise RiskError('该记录已变化。请保留当前草稿，重新打开并核对飞书记录。', 409)
@@ -382,7 +401,7 @@ class EopEditor:
                 if not isinstance(previous_names, dict): previous_names = {}
             except (ValueError, AttributeError, TypeError):
                 previous_names = {}
-            files, used, groups, labels, names = [], set(), [], [], {}
+            files, used, groups, labels, sides, names = [], set(), [], [], [], {}
             for item in images:
                 if not isinstance(item, dict) or not isinstance(item.get('token'), str) or item['token'] in files:
                     raise RiskError('图片列表无效或存在重复项。')
@@ -408,6 +427,10 @@ class EopEditor:
                     if len(value) > 16000:
                         raise RiskError(f'第 {index} 步超过 16000 字，请缩短文字后保存。')
                 labels.append(text(value, 16000, True))
+                side = step.get('side')
+                if side is not None and (not isinstance(side, str) or side not in STEP_SIDES):
+                    raise RiskError(f'第 {index} 步的执行方无效。')
+                sides.append(side)
                 group = []
                 for token in step['images']:
                     if not isinstance(token, str) or token not in files or token in used:
@@ -431,7 +454,11 @@ class EopEditor:
                 changes[name] = value or (None if name in SELECTS else '')
             original_text = raw = plain(current.get(STEPS))
             original_steps = record_steps(current, raw)
-            if labels != original_steps:
+            original_sides = step_sides(current, raw, original_steps)
+            same_steps = labels == original_steps
+            sides = [side or (original_sides[i] if same_steps else inferred_step_side(label))
+                     for i, (side, label) in enumerate(zip(sides, labels, strict=True))]
+            if not same_steps:
                 raw = '\n'.join(f'{index}、{label}' for index, label in enumerate(labels, 1))
                 if len(raw) > 100000:
                     raise RiskError('处置步骤合计超过 100000 字，请缩短文字后保存。')
@@ -442,9 +469,12 @@ class EopEditor:
             expected_files.extend(token for token in files if token not in original)
             if expected_files != original_order:
                 changes[IMAGES] = [{'file_token': token} for token in expected_files]
-            if groups != linked_groups(current, original_text, len(original_steps)) or STEPS in changes or names != previous_names:
+            if (groups != linked_groups(current, original_text, len(original_steps)) or STEPS in changes
+                    or names != previous_names or sides != original_sides):
                 counts = [label.count('\n') + 1 for label in labels] if split_steps(raw) != labels else []
-                if used or names or counts:
+                side_overrides = [side if side != inferred_step_side(label) else ''
+                                  for side, label in zip(sides, labels, strict=True)]
+                if used or names or counts or any(side_overrides):
                     if LINK not in schema:
                         self.cloud.request('POST', self.path + '/fields', json={'field_name': LINK, 'type': 1})
                     elif schema[LINK]['type'] != 1:
@@ -452,6 +482,8 @@ class EopEditor:
                     metadata = {'text_hash': digest(raw), 'groups': groups, 'names': names}
                     if counts:
                         metadata['step_lines'] = counts
+                    if any(side_overrides):
+                        metadata['step_sides'] = side_overrides
                     changes[LINK] = json.dumps(metadata, ensure_ascii=False)
                 elif LINK in schema and plain(current.get(LINK)):
                     changes[LINK] = ''
@@ -474,7 +506,7 @@ class EopEditor:
                     raise RiskError('飞书回读的步骤或图片与提交内容不一致，请重新打开核对。', 503)
                 if any(plain(observed.get(name)) != plain(value) for name, value in changes.items() if name in values):
                     raise RiskError('飞书回读的场景字段与提交内容不一致，请重新打开核对。', 503)
-            self.cache_saved(rid, observed)
+            self.cache_record(rid, observed, schema)
             return {'saved': True, 'record': self.record_detail(rid, user, True, observed, schema)}
 
     def upload(self, rid, user, name, content):
@@ -539,6 +571,9 @@ def install_eop_scenario_routes(app, controller, runtime):
     service = None
     lock = threading.Lock()
     stopped = threading.Event()
+    wake = threading.Event()
+    sync_lock = threading.Lock()
+    sync_status = 'idle'
 
     def manager():
         nonlocal service
@@ -547,19 +582,42 @@ def install_eop_scenario_routes(app, controller, runtime):
                 service = EopEditor(RiskCloud(None, runtime.state_store.db_path.parent / 'feishu_assistant.json', None, None), runtime.state_store)
             return service
 
+    def request_sync():
+        nonlocal sync_status
+        with sync_lock:
+            if sync_status != 'syncing':
+                sync_status = 'syncing'
+                wake.set()
+
     def refresh_loop():
+        nonlocal sync_status
         while not stopped.is_set():
+            wake.wait(300)
+            if stopped.is_set():
+                return
+            with sync_lock:
+                wake.clear()
+                sync_status = 'syncing'
             try:
-                manager().refresh_cache()
+                if manager().refresh_cache() is None:
+                    # A save changed the snapshot during pagination. Fetch again before publishing.
+                    wake.set()
+                    continue
             except Exception:
                 logging.exception('EOP 场景定时同步失败，保留上次完整缓存')
-            stopped.wait(300)
+                with sync_lock:
+                    sync_status = 'failed'
+            else:
+                with sync_lock:
+                    sync_status = 'idle'
 
     def startup():
+        request_sync()
         threading.Thread(target=refresh_loop, name='eop-scenario-refresh', daemon=True).start()
 
     def shutdown():
         stopped.set()
+        wake.set()
 
     app.add_event_handler('startup', startup)
     app.add_event_handler('shutdown', shutdown)
@@ -589,17 +647,27 @@ def install_eop_scenario_routes(app, controller, runtime):
             view = request.query_params.get('profession_view') if request.method == 'GET' else None
             professional_scope = await asyncio.to_thread(profession_query, runtime.auth_manager, session, view=view)
             professions = professional_scope.get('professions')
-            if rid and professions is not None:
-                cache = await asyncio.to_thread(svc.cache)
-                fields = cache['records'].get(rid)
-                if not fields or not professional_record_visible(professions, fields):
-                    raise RiskError('该场景不存在或不在当前专业范围。', 404)
             if request.method == 'GET':
-                if not rid and request.query_params.get('refresh') == '1':
-                    await asyncio.to_thread(svc.refresh_cache)
-                data = await asyncio.to_thread(svc.cached_detail, rid, user, editor) if rid else await asyncio.to_thread(svc.cached_list, request.query_params.get('priority_scope','p0'))
-                if not rid and professions is not None:
-                    data = data | {'items': [item for item in data['items'] if professional_record_visible(professions, item)]}
+                force = request.query_params.get('refresh') == '1'
+                if rid:
+                    snapshot = await asyncio.to_thread(svc.snapshot)
+                    if force or snapshot is None:
+                        data = await asyncio.to_thread(svc.detail, rid, user, editor, update_snapshot=force)
+                    else:
+                        data = await asyncio.to_thread(svc.cached_detail, rid, user, editor, snapshot=snapshot)
+                    if not professional_record_visible(professions, data):
+                        raise RiskError('该场景不存在或不在当前专业范围。', 404)
+                else:
+                    if force:
+                        request_sync()
+                    with sync_lock:
+                        status = sync_status
+                    snapshot = await asyncio.to_thread(svc.snapshot)
+                    data = await asyncio.to_thread(svc.cached_list, request.query_params.get('priority_scope', 'p0'),
+                                                   snapshot=snapshot if snapshot is not None else {'records': {}})
+                    if professions is not None:
+                        data['items'] = [item for item in data['items'] if professional_record_visible(professions, item)]
+                    data['sync_status'] = status
             else:
                 source = urlsplit(request.headers.get('origin') or request.headers.get('referer') or '')
                 expected = urlsplit(controller._request_base_url(request))
@@ -620,18 +688,24 @@ def install_eop_scenario_routes(app, controller, runtime):
                         raise RiskError('场景已更新，请刷新并确认最新步骤后再发送。', 409)
                     cards = disposition_cards(fields)
                     data = {'recipients': await send_disposition_cards(runtime, cards, user, rid, revision, delivery_id)}
-                elif request.method == 'POST':
-                    content = bytearray()
-                    async for part in request.stream():
-                        if len(content) + len(part) > MAX_UPLOAD:
-                            raise RiskError('单张图片最大 18 MB。', 413)
-                        content.extend(part)
-                    data = await asyncio.to_thread(svc.upload, rid, user, request.query_params.get('name', ''), bytes(content))
                 else:
-                    body = await controller._read_json_request(request, max_bytes=2 * 1024 * 1024)
-                    if not isinstance(body, dict):
-                        raise RiskError('提交格式无效。')
-                    data = await asyncio.to_thread(svc.save, rid, user, body)
+                    if rid and professions is not None:
+                        snapshot = await asyncio.to_thread(svc.snapshot)
+                        fields = snapshot['records'].get(rid) if snapshot else await asyncio.to_thread(svc.read, rid)
+                        if not professional_record_visible(professions, fields):
+                            raise RiskError('该场景不存在或不在当前专业范围。', 404)
+                    if request.method == 'POST':
+                        content = bytearray()
+                        async for part in request.stream():
+                            if len(content) + len(part) > MAX_UPLOAD:
+                                raise RiskError('单张图片最大 18 MB。', 413)
+                            content.extend(part)
+                        data = await asyncio.to_thread(svc.upload, rid, user, request.query_params.get('name', ''), bytes(content))
+                    else:
+                        body = await controller._read_json_request(request, max_bytes=2 * 1024 * 1024)
+                        if not isinstance(body, dict):
+                            raise RiskError('提交格式无效。')
+                        data = await asyncio.to_thread(svc.save, rid, user, body)
             return JSONResponse({'ok': True, 'data': data}, headers={'Cache-Control': 'private, no-store'})
         except RiskError as exc:
             return JSONResponse({'ok': False, 'error': str(exc)}, status_code=exc.status)

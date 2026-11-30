@@ -17,6 +17,7 @@
     </header>
     <NAlert v-if="error" type="error" :bordered="false" role="alert">{{ error }}</NAlert>
     <NAlert v-if="message" type="success" :bordered="false" role="status">{{ message }}</NAlert>
+    <p v-if="!record && syncHint" class="eop-muted" role="status">{{ syncHint }}</p>
 
     <section v-if="opening" class="eop-panel eop-opening" aria-busy="true" role="status">正在读取场景正文和步骤…</section>
     <section v-else-if="!record" class="eop-panel" aria-label="场景列表">
@@ -46,7 +47,7 @@
           <ChevronRight :size="16" />
         </button>
       </div>
-      <NEmpty v-else-if="!loading" class="eop-empty" description="暂无符合条件的场景" />
+      <NEmpty v-else-if="!loading && updatedAt" class="eop-empty" description="暂无符合条件的场景" />
       <div v-if="filtered.length > pageSize" class="eop-page-controls">
         <NPagination v-model:page="page" :item-count="filtered.length" :page-size="pageSize" simple />
       </div>
@@ -94,13 +95,20 @@
           </div>
         </header>
         <NEmpty v-if="!record.steps.length" class="eop-empty" description="原记录暂无步骤" />
-        <div v-else class="eop-steps">
-        <article v-for="(step,index) in record.steps" :key="step.key" :id="'eop-step-'+step.key" class="eop-step"
-          :class="{ 'has-images': step.images.length, 'eop-drop-ready': draggedPhoto, 'eop-drop-active': dropStep===step.key }"
+        <div v-else class="scene-timeline">
+        <div class="scene-timeline-lanes"><span>现场</span><span>ECC（H楼）</span></div>
+        <div class="scene-timeline-track">
+        <article v-for="(step,index) in record.steps" :key="step.key" :id="'eop-step-'+step.key" class="eop-step scene-step" :data-side="step.side"
+          :class="{ 'eop-drop-ready': draggedPhoto, 'eop-drop-active': dropStep===step.key }"
           @paste.stop="pastePictures($event,step.key)" @dragover="overStep(step.key,$event)" @dragleave="leaveStep(step.key,$event)" @drop.stop="dropPicture(step.key,$event)">
+          <h3 tabindex="-1" :aria-label="'第 '+(index+1)+' 步'">{{ index+1 }}</h3>
+          <div class="scene-step-card">
           <div class="eop-step-body">
             <div class="eop-step-title">
-              <h3 tabindex="-1">第 {{ index + 1 }} 步</h3>
+              <select v-if="editing" v-model="step.side" class="scene-step-role" :aria-label="'第 '+(index+1)+' 步执行方'" :disabled="busy">
+                <option v-for="(label, side) in sideLabels" :key="side" :value="side">{{ label }}</option>
+              </select>
+              <span v-else class="scene-step-role">{{ sideLabels[step.side] }}</span>
               <div v-if="editing" class="eop-step-actions">
                 <NButton quaternary size="small" :disabled="busy || index === 0" :aria-label="`上移第 ${index+1} 步`" title="上移" @click="moveStep(index,-1)"><ArrowUp :size="16" /></NButton>
                 <NButton quaternary size="small" :disabled="busy || index === record.steps.length-1" :aria-label="`下移第 ${index+1} 步`" title="下移" @click="moveStep(index,1)"><ArrowDown :size="16" /></NButton>
@@ -131,7 +139,9 @@
               </figure>
             </div>
           </div>
+          </div>
         </article>
+        </div>
         </div>
       </section>
 
@@ -218,6 +228,7 @@ import {defaultProfessionView,professionChoices,professionMatches,useProfessionU
 import { registerNavigationGuard } from '../navigation';
 import EopDisposition from './EopDisposition.vue';
 import { groupEopDisposition } from './eopDisposition';
+import './eopTimeline.css';
 
 defineOptions({ inheritAttrs: false });
 defineProps<{embedded?:boolean}>();
@@ -225,8 +236,11 @@ const emit=defineEmits<{close:[]}>();
 
 interface Row { id: string; fields: Record<string,string>; has_steps?:boolean; has_template?:boolean; has_images?:boolean }
 interface Photo { token: string; name: string; url: string; ticket?: string }
-interface Step { key: string; text: string; images: string[] }
+const sideLabels = { field: '现场', ecc: 'ECC（H楼）', unassigned: '待分配' } as const;
+type StepSide = keyof typeof sideLabels;
+interface Step { key: string; text: string; images: string[]; side: StepSide }
 interface Detail extends Row { revision: string; editable: boolean; options: Record<string,string[]>; steps: Step[]; images: Photo[]; readonly_fields?: string[] }
+interface ScenarioList { items: Row[]; updated_at?: number; sync_status?: 'idle'|'syncing'|'failed' }
 const api = '/api/eop-scenarios';
 const selectFields = ['专业', '系统/设备', '原优先级'];
 const metaFields = ['场景名称', '场景编号', ...selectFields];
@@ -245,13 +259,20 @@ const professionUser=useProfessionUser();
 const specialty = ref(defaultProfessionView(professionUser?.value));
 const missing = ref('');
 const updatedAt = ref(0);
+const syncStatus = ref<ScenarioList['sync_status']>();
+const syncHint = computed(() => {
+  if (syncStatus.value === 'syncing') return updatedAt.value ? '正在同步飞书，可继续查看已读取的场景。' : '正在首次同步飞书场景。';
+  if (syncStatus.value === 'failed') return updatedAt.value ? '本次同步未完成，当前显示上次成功的数据。' : '场景尚未同步成功，请点击刷新重试。';
+  return '';
+});
 const page = ref(1);
 const pageSize = 20;
 const loading = ref(false);
 const saving = ref(false);
 const uploading = ref(false);
 const sendingCard = ref(false);
-const busy = computed(() => saving.value || uploading.value || loading.value || sendingCard.value);
+const writing = computed(() => saving.value || uploading.value || sendingCard.value);
+const busy = computed(() => writing.value || loading.value);
 const cardBlocked = computed(() => !record.value?.editable || editing.value || busy.value || dirty.value || !record.value.steps.length);
 const progress = ref('');
 const error = ref('');
@@ -279,6 +300,7 @@ let listPosition: {scroller: Element; top: number; id: string} | undefined;
 let pictureTarget: {record: Detail; stepKey: string} | undefined;
 let stepKey = 0;
 let activeRead: AbortController | undefined;
+let syncCheck: ReturnType<typeof setTimeout> | undefined;
 let disposed = false;
 const specialties = computed(() => professionChoices(professionUser?.value,
   [...new Set(['电气','暖通','弱电','消防',...rows.value.map(row=>row.fields['专业']).filter(Boolean)])]));
@@ -295,7 +317,7 @@ const filtered = computed(() => {
 });
 const shown = computed(() => filtered.value.slice((page.value-1)*pageSize,page.value*pageSize));
 const payload = computed(() => record.value && ({
-  fields: record.value.fields, steps: record.value.steps.map(({text,images}) => ({text,images})),
+  fields: record.value.fields, steps: record.value.steps.map(({text,images,side}) => ({text,images,side})),
   images: record.value.images.map(({token,ticket,name}) => ({token,ticket,name})),
 }));
 const dirty = computed(() => !!record.value?.editable && JSON.stringify(payload.value) !== saved.value);
@@ -350,15 +372,19 @@ function closePreview() { previewPhotos.value = []; }
 function restorePreviewFocus() { previewTrigger?.focus({preventScroll:true}); previewTrigger = undefined; }
 const fail = (value: unknown) => { error.value = value instanceof Error ? value.message : '请求未完成，请重试。'; };
 function revokePictures() { for (const photo of record.value?.images || []) if (photo.ticket) URL.revokeObjectURL(photo.url); }
-async function read<T>(path: string, apply: (data:T) => void) {
+async function read<T>(path: string, apply: (data:T) => void, quiet=false) {
   activeRead?.abort();
   const request = activeRead = new AbortController();
-  loading.value = true;
-  error.value = '';
+  if (!quiet) { loading.value = true; error.value = ''; }
   try {
     const data = await requestJson(path,{signal:request.signal,cache:'no-store'}) as T;
     if (!disposed && activeRead === request && !request.signal.aborted) apply(data);
-  } catch (value) { if (!request.signal.aborted) fail(value); }
+  } catch (value) {
+    if (!request.signal.aborted) {
+      if (quiet) syncStatus.value = 'failed';
+      else fail(value);
+    }
+  }
   finally {
     if (activeRead === request) {
       loading.value = false;
@@ -366,11 +392,23 @@ async function read<T>(path: string, apply: (data:T) => void) {
     }
   }
 }
-function loadList(refresh=false) {
+function scheduleSyncCheck() {
+  clearTimeout(syncCheck);
+  if (syncStatus.value === 'syncing' && !record.value && !opening.value && !disposed) {
+    syncCheck = setTimeout(() => { void loadList(false, true); }, 2000);
+  }
+}
+function loadList(refresh=false, quiet=false) {
+  clearTimeout(syncCheck);
   const params=new URLSearchParams({priority_scope:listMode.value});
   if(professionUser)params.set('profession_view',specialty.value||'all');
   if(refresh)params.set('refresh','1');
-  return read<{items:Row[];updated_at?:number}>(api+'?'+params, data => { rows.value = data.items; updatedAt.value=data.updated_at || 0; });
+  return read<ScenarioList>(api+'?'+params, data => {
+    rows.value = data.items;
+    updatedAt.value = data.updated_at || 0;
+    syncStatus.value = data.sync_status;
+    scheduleSyncCheck();
+  }, quiet);
 }
 function changeListMode(mode:'p0'|'other'){if(busy.value||mode===listMode.value)return;listMode.value=mode;priority.value='';missing.value='';search.value='';rows.value=[];page.value=1;void loadList();}
 watch(specialty,()=>{if(professionUser)void loadList();});
@@ -378,7 +416,7 @@ function applyRecord(data: Detail) {
   revokePictures();
   clearPictureDrag();
   pictureTarget = undefined;
-  record.value = { ...data, steps: data.steps.map(step => ({...step,key:String(++stepKey)})) };
+  record.value = { ...data, steps: data.steps.map(step => ({...step,side:step.side || 'unassigned',key:String(++stepKey)})) };
   broken.value = new Set();
   lastAssignment.value = undefined;
   editing.value = editing.value && data.editable;
@@ -393,14 +431,17 @@ function openFromList(id: string, event: MouseEvent) {
   if (container) listPosition = {scroller:container, top:container.scrollTop, id};
   openRecord(id);
 }
-function openRecord(id: string) {
+function openRecord(id: string, refresh=false) {
+  clearTimeout(syncCheck);
   message.value = '';
   if (!record.value) {
     opening.value = rows.value.find(row => row.id === id);
     void nextTick(focusRecordHeading);
   }
-  const view=professionUser?'?'+new URLSearchParams({profession_view:specialty.value||'all'}):'';
-  void read<Detail>(api+'/'+id+view, data => {
+  const params=new URLSearchParams();
+  if(professionUser)params.set('profession_view',specialty.value||'all');
+  if(refresh)params.set('refresh','1');
+  void read<Detail>(api+'/'+id+(params.size ? '?'+params : ''), data => {
     applyRecord(data);
     void nextTick(focusRecordHeading);
   });
@@ -416,6 +457,7 @@ function closeRecord() {
   lastAssignment.value = undefined;
   loading.value = false;
   error.value = message.value = '';
+  scheduleSyncCheck();
   const position = listPosition;
   listPosition = undefined;
   void nextTick(() => {
@@ -437,8 +479,7 @@ function headerBack() {
 }
 function refresh() {
   if (!record.value) { void loadList(true); return; }
-  const id=record.value.id;
-  void read<{items:Row[];updated_at?:number}>(api+'?refresh=1', data=>{rows.value=data.items;updatedAt.value=data.updated_at || 0;openRecord(id);});
+  openRecord(record.value.id, true);
 }
 function finishEditing() {
   const current = record.value;
@@ -455,7 +496,7 @@ function finishEditing() {
 }
 function addStep() {
   if (!record.value) return;
-  record.value.steps.push({key:String(++stepKey),text:'',images:[]});
+  record.value.steps.push({key:String(++stepKey),text:'',images:[],side:'unassigned'});
   void nextTick(() => root.value?.querySelector<HTMLTextAreaElement>('.eop-step:last-child textarea')?.focus());
 }
 function moveStep(index: number, delta: number) {
@@ -587,7 +628,7 @@ async function save() {
   error.value = message.value = '';
   try {
     const result = await requestJson(api+'/'+current.id,{
-      method:'PUT',
+      method:'PUT', timeoutMs:120_000,
       body:JSON.stringify({...payload.value,revision:current.revision,removed_images:[...removedImages]}),
     }) as {saved: boolean; record: Detail};
     if (disposed || record.value !== current) return;
@@ -637,18 +678,18 @@ async function sendCard() {
     error.value = value instanceof Error ? value.message : '发送结果未确认，可点击「发送飞书卡片」重试。';
   } finally { sendingCard.value = false; }
 }
-function leave(action: () => void) { if (!busy.value) { if (dirty.value) discardAction.value = action; else action(); } }
+function leave(action: () => void) { if (!writing.value) { if (dirty.value) discardAction.value = action; else action(); } }
 function discard() { const action = discardAction.value; discardAction.value = undefined; action?.(); }
 const unregister = registerNavigationGuard((_target,proceed) => {
-  if (busy.value) return false;
+  if (writing.value) return false;
   if (!dirty.value) return true;
   discardAction.value = proceed;
   return false;
 });
-function beforeUnload(event: BeforeUnloadEvent) { if (busy.value || dirty.value) event.preventDefault(); }
+function beforeUnload(event: BeforeUnloadEvent) { if (writing.value || dirty.value) event.preventDefault(); }
 let refreshTimer:ReturnType<typeof setInterval> | undefined;
 onMounted(() => { void loadList(); refreshTimer=setInterval(()=>{if (!record.value && !opening.value && !loading.value) void loadList();},300000); window.addEventListener('beforeunload',beforeUnload); });
-onBeforeUnmount(() => { disposed = true; if (refreshTimer) clearInterval(refreshTimer); activeRead?.abort(); unregister(); revokePictures(); window.removeEventListener('beforeunload',beforeUnload); });
+onBeforeUnmount(() => { disposed = true; clearTimeout(syncCheck); if (refreshTimer) clearInterval(refreshTimer); activeRead?.abort(); unregister(); revokePictures(); window.removeEventListener('beforeunload',beforeUnload); });
 </script>
 
 <style scoped>
@@ -661,8 +702,8 @@ onBeforeUnmount(() => { disposed = true; if (refreshTimer) clearInterval(refresh
 .eop-header,.eop-panel,.eop-save { min-width:0; border:1px solid var(--ep-line); border-radius:10px; background:var(--ep-surface); }
 .eop-opening { min-height:72px; display:grid; place-items:center; color:var(--ep-muted); }
 .eop-pool .eop-thumb[draggable=true] { cursor:grab; }
-.eop-work .eop-step.eop-drop-ready { outline:1px dashed var(--ep-accent); outline-offset:-2px; }
-.eop-work .eop-step.eop-drop-active { outline:2px solid var(--ep-accent); background:var(--ep-soft); }
+.eop-work .eop-drop-ready .scene-step-card { outline:1px dashed var(--ep-accent); outline-offset:-2px; }
+.eop-work .eop-drop-active .scene-step-card { outline:2px solid var(--ep-accent); }
 .eop-header { display:flex; align-items:center; gap:10px; padding:10px; background:linear-gradient(110deg,var(--ep-soft),var(--ep-surface)); }
 .eop-heading { flex:1; min-width:0; }
 .eop-header h1 { margin:0; font-size:20px; overflow-wrap:anywhere; }
@@ -709,22 +750,16 @@ onBeforeUnmount(() => { disposed = true; if (refreshTimer) clearInterval(refresh
 .eop-page input,.eop-page select,.eop-page textarea { min-width:0; max-width:100%; box-sizing:border-box; padding:7px 9px; border:1px solid var(--ep-line); border-radius:6px; background:var(--ep-surface); color:inherit; font:inherit; }
 .eop-page textarea { display:block; width:100%; line-height:1.6; resize:vertical; }
 .eop-section-head h2 { margin:0; font-size:16px; }
-/* Steps read as self-contained cards in a responsive grid: several per row instead of one tall
-   row each, and the photos sit inside the card, always visible. */
-.eop-steps { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr)); gap:10px; align-items:start; }
-.eop-step { display:flex; flex-direction:column; gap:8px; min-width:0; padding:8px 10px;
-  border:1px solid var(--ep-line); border-radius:7px; background:var(--ep-surface); }
 .eop-step-body,.eop-step-media { min-width:0; }
 .eop-step-media { border-top:1px solid var(--ep-line); padding-top:8px; font-size:13px; }
 .eop-step-media .eop-media-head { margin-bottom:6px; }
 .eop-step-media .eop-gallery { margin-top:0; grid-template-columns:repeat(auto-fill,minmax(min(100%,76px),1fr)); }
 .eop-step-title { margin-bottom:4px; }
-.eop-step-title h3 { margin:0; padding:3px 7px; border-radius:5px; background:var(--ep-soft); color:var(--ep-ink); font-size:14px; }
-.eop-step-actions { display:flex; gap:4px; }
-.eop-delete-step { margin-inline-start:8px; }
+.eop-step-actions { display:flex; flex-wrap:wrap; gap:4px; }
 .eop-add-image { margin-top:8px; }
+.eop-step-tools { min-width:0; max-width:100%; }
 .eop-step-tools select { max-width:min(215px,100%); }
-.eop-header,.eop-step-title h3,.eop-pool h2 { scroll-margin-top:12px; }
+.eop-header,.scene-step h3,.eop-pool h2 { scroll-margin-top:12px; }
 .eop-step-text { margin:4px 0; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; }
 .eop-gallery { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,104px),1fr)); gap:8px; margin-top:8px; }
 .eop-pool-grid { grid-template-columns:repeat(auto-fill,minmax(min(100%,132px),1fr)); }
@@ -759,7 +794,6 @@ onBeforeUnmount(() => { disposed = true; if (refreshTimer) clearInterval(refresh
   .eop-header { gap:6px; }
   .eop-header h1 { font-size:17px; }
   .eop-header-actions .n-button { padding-inline:8px; }
-  .eop-step.has-images { grid-template-columns:minmax(0,1fr); }
   .eop-step-media { border-inline-start:0; border-top:1px solid var(--ep-line); }
   .eop-list-head { display:none; }
   .eop-list-row { grid-template-columns:minmax(0,1fr) 16px; gap:4px 8px; }

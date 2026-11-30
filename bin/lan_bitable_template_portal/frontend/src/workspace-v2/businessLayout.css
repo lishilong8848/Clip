@@ -111,8 +111,7 @@
   .scene-fields>label {display:grid;align-content:start;gap:4px}
   .scene-fields>label>span {color:var(--v2-muted);font-size:12px}
   .scene-prose {white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;margin:.4em 0}
-  .scene-step {display:grid;grid-template-columns:34px minmax(0,1fr);gap:10px;border-top:1px solid var(--soft-edge);padding:12px 0}
-  .scene-step h3 {display:grid;place-items:center;align-self:start;min-height:30px;margin:0;border-radius:9px;color:var(--v2-blue);background:var(--soft-mint);font-variant-numeric:tabular-nums}
+  .scene-desk .eop-muted {color:var(--v2-muted);font-size:13px}
   .scene-gallery figure {margin:0}.scene-gallery button {padding:3px;cursor:pointer;background:var(--soft-field);color:var(--v2-ink);border:1px solid var(--soft-edge);border-radius:8px}
   .scene-gallery img {display:block;width:90px;height:62px;object-fit:contain}.scene-lightbox {width:min(850px,96vw)}
   .scene-lightbox img {display:block;max-width:100%;max-height:65dvh;object-fit:contain;margin:0 auto 10px}

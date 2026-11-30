@@ -4,7 +4,7 @@
       <h1 ref="heading" tabindex="-1">{{ record?.fields['场景名称'] || 'EOP 场景维护' }}</h1>
       <p v-if="!record">当前 {{ filtered.length }} 个场景</p></div>
     <div class="serenity-actions">
-      <NButton v-if="record" :disabled="busy" @click="headerBack">返回场景列表</NButton>
+      <NButton v-if="record || opening" :disabled="writing" @click="headerBack">返回场景列表</NButton>
       <NButton :loading="loading" :disabled="busy||dirty" @click="refresh">刷新</NButton>
       <NButton v-if="record?.editable && !editing" type="primary" :disabled="busy" @click="editing=true">编辑场景</NButton>
       <NButton v-if="editing" :disabled="busy" @click="leave(finishEditing)">取消编辑</NButton>
@@ -12,6 +12,8 @@
     </div>
   </header>
   <NAlert v-if="error" type="error">{{ error }}</NAlert>
+  <p v-if="!record && syncHint" class="eop-muted" role="status">{{ syncHint }}</p>
+  <p v-if="opening" role="status">正在读取 {{ opening.fields['场景名称'] }}…</p>
   <p v-if="(saving||uploading) && progress" role="status">{{ progress }}</p>
   <p v-else-if="message && !error" role="status">{{ message }}</p>
   <template v-if="!record">
@@ -28,7 +30,7 @@
       <small>{{ [row.fields['专业'],row.fields['系统/设备'],row.fields['原优先级']].filter(Boolean).join(' · ') }}</small>
       <span class="scene-readiness">{{ row.has_steps?'有步骤':'缺少步骤' }} · {{ row.has_template?'有模板':'缺少模板' }} · {{ row.has_images?'有图片':'缺少图片' }}</span>
     </button></div>
-    <NEmpty v-if="!loading&&!shown.length" description="当前条件下没有场景"/>
+    <NEmpty v-if="!loading&&updatedAt&&!shown.length" description="当前条件下没有场景"/>
     <NPagination v-if="filtered.length>pageSize" v-model:page="page" :item-count="filtered.length" :page-size="pageSize" aria-label="场景分页"/>
   </template>
   <template v-else>
@@ -44,25 +46,41 @@
     <section class="serenity-panel scene-playbook" @paste="pastePictures($event,'')" @dragover="overFiles" @drop="dropFiles($event,'')">
       <header class="serenity-heading"><h2>处置步骤 <small>{{ record.steps.length }}</small></h2><div class="serenity-actions">
         <select v-if="record.steps.length>1" aria-label="定位步骤" @change="jumpToStep"><option value="">跳到步骤</option><option v-for="(step,i) in record.steps" :key="step.key" :value="step.key">步骤 {{ i+1 }}</option></select>
-        <NButton v-if="editing" :disabled="busy" @click="addStep">添加步骤</NButton>
+        <NButton v-if="editing" :disabled="busy || record.steps.length >= 200" @click="addStep">添加步骤</NButton>
         <NButton v-if="record.editable && !editing" size="small" :loading="sendingCard" :disabled="cardBlocked"
           :title="!record.steps.length ? '暂无步骤，无法发送' : dirty ? '请先保存修改后再发送' : '发送飞书卡片给 H楼值班账号、李世龙'" @click="sendCard">发送飞书卡片</NButton></div></header>
-      <article v-for="(step,index) in record.steps" :id="'eop-step-'+step.key" :key="step.key" class="eop-step scene-step"
-        @paste.stop="pastePictures($event,step.key)" @dragover="overStep(step.key,$event)" @dragleave="leaveStep(step.key,$event)" @drop.stop="dropPicture(step.key,$event)">
-        <h3 tabindex="-1">{{ index+1 }}</h3><div>
-          <NInput v-if="editing" v-model:value="step.text" type="textarea" :input-props="{'aria-label':'步骤 '+(index+1)}" :disabled="busy"/>
-          <p v-else class="scene-prose">{{ step.text }}</p>
-          <div class="scene-gallery"><template v-for="photo in stepPictures(step)" :key="photo.token">
-            <button type="button" :draggable="editing" @dragstart="startPictureDrag(photo.token,$event)" @dragend="clearPictureDrag"
-              @click="openPreview(photo,stepPictures(step),'步骤 '+(index+1),$event)">
-              <img :src="photo.url" :alt="photo.name" loading="lazy"></button>
-            <button v-if="editing" type="button" :disabled="busy" @click="step.images=step.images.filter(token=>token!==photo.token)">移回待分配</button>
-          </template></div>
-          <div v-if="editing" class="serenity-actions"><NButton size="small" :disabled="busy" @click="choosePictures(step.key)">加图片</NButton>
-            <NButton size="small" :disabled="busy||index===0" @click="moveStep(index,-1)">上移</NButton><NButton size="small" :disabled="busy||index===record.steps.length-1" @click="moveStep(index,1)">下移</NButton>
-            <NButton size="small" type="error" secondary :disabled="busy" @click="record.steps.splice(index,1)">移除步骤</NButton></div>
+      <NEmpty v-if="!record.steps.length" description="暂无处置步骤"/>
+      <div v-else class="scene-timeline">
+        <div class="scene-timeline-lanes"><span>现场</span><span>ECC（H楼）</span></div>
+        <div class="scene-timeline-track">
+        <article v-for="(step,index) in record.steps" :id="'eop-step-'+step.key" :key="step.key"
+          class="eop-step scene-step" :data-side="step.side"
+          @paste.stop="pastePictures($event,step.key)" @dragover="overStep(step.key,$event)" @dragleave="leaveStep(step.key,$event)" @drop.stop="dropPicture(step.key,$event)">
+          <h3 tabindex="-1" :aria-label="'第 '+(index+1)+' 步'">{{ index+1 }}</h3>
+          <div class="scene-step-card" :class="{'scene-step-drop':dropStep===step.key}">
+            <select v-if="editing" v-model="step.side" class="scene-step-role" :aria-label="'第 '+(index+1)+' 步执行方'" :disabled="busy">
+              <option v-for="(label, side) in sideLabels" :key="side" :value="side">{{ label }}</option>
+            </select>
+            <span v-else class="scene-step-role">{{ sideLabels[step.side] }}</span>
+            <NInput v-if="editing" v-model:value="step.text" type="textarea" :maxlength="16000" :input-props="{'aria-label':'步骤 '+(index+1)}" :disabled="busy"/>
+            <p v-else class="scene-prose">{{ step.text }}</p>
+            <div v-if="step.images.length" class="scene-gallery">
+              <figure v-for="photo in stepPictures(step)" :key="photo.token">
+                <button type="button" :aria-label="'预览 '+photo.name" :draggable="editing"
+                  @dragstart="startPictureDrag(photo.token,$event)" @dragend="clearPictureDrag" @click="openPreview(photo,stepPictures(step),'步骤 '+(index+1),$event)">
+                  <img v-if="!broken.has(photo.token)" :src="photo.url" :alt="photo.name" loading="lazy" decoding="async" @error="broken.add(photo.token)">
+                  <span v-else>打开原图</span>
+                </button>
+                <figcaption v-if="editing"><NButton text size="tiny" :disabled="busy" @click="step.images=step.images.filter(token=>token!==photo.token)">移回待分配</NButton></figcaption>
+              </figure>
+            </div>
+            <div v-if="editing" class="serenity-actions"><NButton size="small" :disabled="busy || record.images.length >= 100" @click="choosePictures(step.key)">加图片</NButton>
+              <NButton size="small" :disabled="busy||index===0" @click="moveStep(index,-1)">上移</NButton><NButton size="small" :disabled="busy||index===record.steps.length-1" @click="moveStep(index,1)">下移</NButton>
+              <NButton size="small" type="error" secondary :disabled="busy" @click="record.steps.splice(index,1)">移除步骤</NButton></div>
+          </div>
+        </article>
         </div>
-      </article>
+      </div>
     </section>
     <section v-if="editing||unassigned.length" class="serenity-panel" @paste="pastePictures($event,'')" @dragover="overFiles" @drop="dropFiles($event,'')">
       <header class="serenity-heading"><h2 ref="poolHeading" tabindex="-1">待分配图片 · {{ unassigned.length }}</h2><NButton v-if="editing" :disabled="busy" @click="choosePictures('')">添加图片</NButton></header>
@@ -82,7 +100,7 @@
   </template>
   <NModal :show="!!preview" preset="card" class="scene-lightbox" :title="previewTitle" @update:show="v=>{if(!v)closePreview()}" @after-leave="restorePreviewFocus">
     <figure v-if="preview" style="margin:0">
-      <img v-if="!previewError" :src="preview.url" :alt="preview.name" @error="previewError=true">
+      <img v-if="!previewError" :key="preview.token" :src="preview.ticket ? preview.url : preview.url + '?original=1'" :alt="preview.name" @error="previewError=true">
       <p v-else role="status">图片未能加载</p>
       <figcaption class="serenity-actions" style="margin-top:8px">
         <span style="flex:1 1 8rem;min-width:0;overflow-wrap:anywhere">{{ preview.name }}</span>

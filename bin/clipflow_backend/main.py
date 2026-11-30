@@ -10760,7 +10760,10 @@ class FastAPIPortalController:
             "Content-Type": str(entry.get("content_type") or "application/octet-stream"),
             "ETag": str(entry.get("etag") or ""),
             "Cache-Control": "no-store" if html or resolved.suffix.lower() == ".html" or resolved.name == "entry.json"
-                             else "no-cache" if resolved.name in {"page-navigation.css", "usage-pages.js"} else "public, max-age=86400",
+                             else "no-cache" if resolved.name in {"page-navigation.css", "usage-pages.js"}
+                             else "public, max-age=31536000, immutable"
+                             if re.fullmatch(r"(?:app-v2|part-v2|res-v2|a|c|i)-[\w-]{8}\.(?:js|css)", resolved.name)
+                             else "public, max-age=86400",
         }
         if str(request.headers.get("if-none-match") or "").strip() == headers["ETag"]:
             return Response(status_code=304, headers=headers)

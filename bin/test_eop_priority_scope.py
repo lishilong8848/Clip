@@ -1,7 +1,10 @@
 import copy
 import json
 import tempfile
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -89,14 +92,148 @@ class EopPriorityTests(unittest.TestCase):
             {'text': '通知值班人员', 'images': []},
         ]
         saved = self.editor.save('recHigh', 'admin', body)['record']
-        expected = [step | {'text': step['text'].replace('\r\n', '\n')} for step in body['steps']]
+        expected = [step | {'text': step['text'].replace('\r\n', '\n'), 'side': 'unassigned'} for step in body['steps']]
         self.assertEqual(saved['steps'], expected)
         self.assertEqual(self.editor.detail('recHigh', 'admin', True)['steps'], expected)
         self.assertTrue(self.cloud.rows['recHigh'][STEPS].startswith('1、检查设备\n1. 记录读数'))
         self.assertEqual(json.loads(self.cloud.rows['recHigh'][LINK])['step_lines'], [5, 1])
         self.cloud.rows['recHigh'][STEPS] = '1、云端更正\n2、核对现场'
         self.assertEqual(self.editor.detail('recHigh', 'admin', True)['steps'],
-                         [{'text': '云端更正', 'images': []}, {'text': '核对现场', 'images': []}])
+                         [{'text': '云端更正', 'images': [], 'side': 'unassigned'},
+                          {'text': '核对现场', 'images': [], 'side': 'unassigned'}])
+
+    def test_step_sides_infer_markers_and_persist_overrides_with_images_and_order(self):
+        self.cloud.rows['recHigh'][STEPS] = '1、【现场】核对\n2、H楼：登记\n3、ECC值班员确认\n4、记录结果'
+        detail = self.editor.cached_detail('recHigh', 'admin', True)
+        self.assertEqual([step['side'] for step in detail['steps']], ['field', 'ecc', 'ecc', 'unassigned'])
+        body = {key: detail[key] for key in ('fields', 'images', 'revision')}
+        first, second, third, fourth = detail['steps']
+        fourth.update(side='field', images=['photo1'])
+        body['steps'] = [fourth, first, second, third]
+        reviewed = self.editor.save('recHigh', 'admin', body)['record']
+        self.assertEqual(reviewed['steps'], body['steps'])
+        self.assertEqual(self.editor.cached_detail('recHigh', 'admin', True)['steps'], body['steps'])
+        self.assertEqual(self.editor.detail('recHigh', 'admin', True)['steps'], body['steps'])
+
+    def test_slow_save_does_not_block_cached_reads(self):
+        detail = self.editor.cached_detail('recHigh', 'admin', True)
+        body = {key: detail[key] for key in ('fields', 'images', 'steps', 'revision')}
+        body['fields']['场景名称'] = '保存后场景'
+        blocked, release = threading.Event(), threading.Event()
+        read = self.editor.read
+
+        def delayed_read(rid):
+            blocked.set()
+            if not release.wait(5):
+                raise TimeoutError('test save gate')
+            return read(rid)
+
+        with patch.object(self.editor, 'read', side_effect=delayed_read), ThreadPoolExecutor(max_workers=2) as pool:
+            save = pool.submit(self.editor.save, 'recHigh', 'admin', body)
+            try:
+                self.assertTrue(blocked.wait(2))
+                cached = pool.submit(self.editor.cached_detail, 'recHigh', 'reader', False).result(timeout=1)
+                self.assertEqual(cached['fields']['场景名称'], 'recHigh')
+            finally:
+                release.set()
+            self.assertTrue(save.result(timeout=2)['saved'])
+        self.assertEqual(self.editor.cached_list()['items'][0]['fields']['场景名称'], '保存后场景')
+
+    def test_overlapping_refresh_cannot_overwrite_confirmed_save(self):
+        detail = self.editor.cached_detail('recHigh', 'admin', True)
+        body = {key: detail[key] for key in ('fields', 'images', 'steps', 'revision')}
+        body['fields']['场景名称'] = '保留已确认的保存'
+        captured = self.editor.list()
+
+        def stale_search():
+            self.editor.save('recHigh', 'admin', body)
+            return captured
+
+        with patch.object(self.editor, 'list', side_effect=stale_search):
+            self.assertIsNone(self.editor.refresh_cache())
+        self.assertEqual(self.editor.cached_list()['items'][0]['fields']['场景名称'], '保留已确认的保存')
+
+    def test_refresh_returns_snapshot_and_coalesces_while_cloud_is_blocked(self):
+        self.editor.refresh_cache()
+        self.cloud.rows['recHigh']['场景名称'] = '飞书最新场景'
+        blocked, release = threading.Event(), threading.Event()
+        fetch = self.editor.list
+
+        def slow_fetch():
+            blocked.set()
+            if not release.wait(10):
+                raise TimeoutError('test refresh gate')
+            return fetch()
+
+        controller = SimpleNamespace(_current_session=lambda _: {'user': {'open_id': 'fixture'}})
+        runtime = SimpleNamespace(state_store=self.store, auth_manager=SimpleNamespace(is_admin=lambda _: True))
+        app = FastAPI()
+        install_eop_scenario_routes(app, controller, runtime)
+        base = '/api/eop-scenarios'
+        with (patch('lan_bitable_template_portal.eop_scenario_editor.EopEditor', return_value=self.editor),
+              patch('lan_bitable_template_portal.eop_scenario_editor.allowed_modules', return_value={'eop_scenarios'}),
+              patch.object(self.editor, 'list', side_effect=slow_fetch) as cloud_fetch,
+              TestClient(app) as client):
+            try:
+                self.assertTrue(blocked.wait(2))
+                started = time.monotonic()
+                for _ in range(2):
+                    data = client.get(base + '?refresh=1').json()['data']
+                    self.assertEqual(data['sync_status'], 'syncing')
+                    self.assertEqual(data['items'][0]['fields']['场景名称'], 'recHigh')
+                self.assertLess(time.monotonic() - started, 2)
+                self.assertEqual(client.get(base + '/recHigh').json()['data']['fields']['场景名称'], 'recHigh')
+                self.assertEqual(cloud_fetch.call_count, 1)
+            finally:
+                release.set()
+            deadline = time.monotonic() + 2
+            while client.get(base).json()['data']['sync_status'] == 'syncing' and time.monotonic() < deadline:
+                time.sleep(.02)
+            data = client.get(base).json()['data']
+            self.assertEqual(data['sync_status'], 'idle')
+            self.assertEqual(data['items'][0]['fields']['场景名称'], '飞书最新场景')
+            self.cloud.rows['recHigh']['场景名称'] = '详情更新'
+            self.assertEqual(client.get(base + '/recHigh?refresh=1').json()['data']['fields']['场景名称'], '详情更新')
+            self.assertEqual(client.get(base + '/recHigh').json()['data']['fields']['场景名称'], '详情更新')
+            self.assertEqual(cloud_fetch.call_count, 1)
+
+    def test_cold_cache_returns_sync_state_and_recovers_after_failed_pull(self):
+        blocked, release = threading.Event(), threading.Event()
+        fetch = self.editor.list
+
+        def initial_failure():
+            blocked.set()
+            release.wait(5)
+            raise RiskError('模拟飞书读取超时', 503)
+
+        controller = SimpleNamespace(_current_session=lambda _: {'user': {'open_id': 'fixture'}})
+        runtime = SimpleNamespace(state_store=self.store, auth_manager=SimpleNamespace(is_admin=lambda _: True))
+        app = FastAPI()
+        install_eop_scenario_routes(app, controller, runtime)
+        base = '/api/eop-scenarios'
+        with (patch('lan_bitable_template_portal.eop_scenario_editor.EopEditor', return_value=self.editor),
+              patch('lan_bitable_template_portal.eop_scenario_editor.allowed_modules', return_value={'eop_scenarios'}),
+              patch.object(self.editor, 'list', side_effect=initial_failure) as source,
+              self.assertLogs(level='ERROR'), TestClient(app) as client):
+            try:
+                self.assertTrue(blocked.wait(2))
+                data = client.get(base).json()['data']
+                self.assertEqual((data['sync_status'], data['items']), ('syncing', []))
+                self.assertIsNone(data['updated_at'])
+            finally:
+                release.set()
+            deadline = time.monotonic() + 2
+            while client.get(base).json()['data']['sync_status'] == 'syncing' and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertEqual(client.get(base).json()['data']['sync_status'], 'failed')
+            source.side_effect = fetch
+            client.get(base + '?refresh=1').raise_for_status()
+            deadline = time.monotonic() + 2
+            while client.get(base).json()['data']['sync_status'] == 'syncing' and time.monotonic() < deadline:
+                time.sleep(.02)
+            data = client.get(base).json()['data']
+            self.assertEqual(data['sync_status'], 'idle')
+            self.assertEqual([row['id'] for row in data['items']], ['recHigh'])
 
     def test_cards_keep_long_text_and_order_within_feishu_limits(self):
         content = '确认状态\n' + '观察数据' * 4000
