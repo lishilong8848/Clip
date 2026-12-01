@@ -164,27 +164,34 @@ class CalendarReads:
     def __init__(self):
         self.cache = {}
         self.pending = {}
+        self.forced_at = {}
 
-    def refresh(self, key, loader):
+    def refresh(self, key, loader, *, force=False):
         cached = self.cache.get(key)
-        if cached and cached[0] > time.monotonic():
+        now = time.monotonic()
+        if key in self.pending:
+            return self.pending[key]
+        force = force and now - self.forced_at.get(key, float('-inf')) >= 5
+        if cached and cached[0] > now and not force:
             return
-        if key not in self.pending:
-            self.pending[key] = asyncio.create_task(self._read(key, loader))
+        if force:
+            self.forced_at[key] = now
+        self.pending[key] = asyncio.create_task(self._read(key, loader))
         return self.pending[key]
 
-    async def read(self, key, loader, *, timeout=4):
-        task = self.refresh(key, loader)
+    async def read(self, key, loader, *, timeout=4, cached_wait=0, force=False):
+        task = self.refresh(key, loader, force=force)
         cached = self.cache.get(key)
         if not task:
             return cached[1], cached[2]
-        if cached and cached[1] is not None:
-            return cached[1], False
+        previous = cached[1] if cached else None
+        if previous is not None and not cached_wait:
+            return previous, False
         try:
-            result = await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
-            return result, result is not None
+            result = await asyncio.wait_for(asyncio.shield(task), timeout=cached_wait if previous is not None else timeout)
+            return (result, True) if result is not None else (previous, False)
         except TimeoutError:
-            return None, False
+            return previous, False
 
     async def _read(self, key, loader):
         result = None
@@ -196,7 +203,9 @@ class CalendarReads:
             self.pending.pop(key, None)
         previous = self.cache.pop(key, None)
         if len(self.cache) >= 36:
-            self.cache.pop(next(iter(self.cache)))
+            oldest = next(iter(self.cache))
+            self.cache.pop(oldest)
+            self.forced_at.pop(oldest, None)
         self.cache[key] = (time.monotonic() + (60 if result is not None else 15),
                            previous[1] if result is None and previous else result, result is not None)
         return result
@@ -548,10 +557,12 @@ def install_workbench_calendar(app, controller, runtime):
                 'roster_pending':key in reads.pending and today.isoformat() not in covered}},
                 headers={'Cache-Control':'private, no-store'})
         year = month[:4]
+        retry_seals = request.query_params.get('retry') == 'seal'
+        seal_wait = {'cached_wait': 3 if retry_seals else 1.5, 'force': retry_seals}
         if seal_configured:
-            seal_read = reads.read(('seals', sealing_app, sealing_table), lambda: (read_seals(service, sealing_app, sealing_table), True))
+            seal_read = reads.read(('seals', sealing_app, sealing_table), lambda: (read_seals(service, sealing_app, sealing_table), True), **seal_wait)
         else:
-            seal_read = reads.read(('seals', 'panorama', year), lambda: read_panorama_seals(service, year))
+            seal_read = reads.read(('seals', 'panorama', year), lambda: read_panorama_seals(service, year), **seal_wait)
         staff_data, seal_result, change_result = await asyncio.gather(
             asyncio.to_thread(read_roster, service, month, today, cached_only=True),
             seal_read,
@@ -615,7 +626,9 @@ def install_workbench_calendar(app, controller, runtime):
                 raise ValueError('天气预警数据待更新。')
             return weather['display_warnings']
 
-        latest, latest_fresh = await reads.read(('天气预警',), read_alerts, timeout=2)
+        retry = request.query_params.get('retry') == '1'
+        latest, latest_fresh = await reads.read(('天气预警',), read_alerts,
+                                               timeout=4 if retry else 2, cached_wait=3 if retry else 1.5, force=retry)
         display = latest if latest is not None else snapshot.get('display_warnings') if snapshot.get('source_state') == 'fresh' else None
         warning_ready = isinstance(display, list)
         alerts = [{key: row[key] for key in ('id','title','guard_level','color') if key in row}

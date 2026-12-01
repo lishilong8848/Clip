@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import io
 import logging
 import threading
 from urllib.parse import quote, urlsplit
@@ -14,7 +15,7 @@ from openclaw_service.assistant.lighthouse_ai import AssistantError
 from .notice_history import NoticeHistory
 
 
-def install_notice_history_routes(app, controller, runtime):
+def install_notice_history_routes(app, controller, runtime, *, timeline=False):
     manager = None
     lock = threading.Lock()
 
@@ -22,7 +23,11 @@ def install_notice_history_routes(app, controller, runtime):
         nonlocal manager
         with lock:
             if manager is None:
-                manager = NoticeHistory(controller, runtime)
+                if timeline:
+                    from .notice_timeline import NoticeTimeline
+                    manager = NoticeTimeline(controller, runtime)
+                else:
+                    manager = NoticeHistory(controller, runtime)
         return manager
 
     async def endpoint(request: Request):
@@ -55,6 +60,10 @@ def install_notice_history_routes(app, controller, runtime):
                 if not fresh or (fresh.get('user') or {}).get('open_id') != (session.get('user') or {}).get('open_id'):
                     return controller._auth_required_response()
                 await asyncio.to_thread(service._user, fresh, query.get('work_type', ''))
+                if timeline and query.get('preview') in {'1', 'full'}:
+                    image = await asyncio.to_thread(_photo_preview, content, query.get('preview') == 'full')
+                    return Response(image, media_type='image/jpeg', headers={
+                        'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'})
                 return Response(content, media_type='application/octet-stream', headers={
                     'Content-Disposition': "attachment; filename*=UTF-8''" + quote(name, safe=''),
                     'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'})
@@ -72,9 +81,12 @@ def install_notice_history_routes(app, controller, runtime):
                     page, page_size = int(query.get('page', 1)), int(query.get('page_size', 20))
                 except ValueError:
                     raise AssistantError('分页参数无效。') from None
-                data = await asyncio.to_thread(service.list, session, month=query.get('month', ''),
+                filters = ({'date_from': query.get('from', '')[:10], 'date_to': query.get('to', '')[:10],
+                            'profession': query.get('profession', '')[:40], 'missing': query.get('missing') == '1'}
+                           if timeline else {'month': query.get('month', '')})
+                data = await asyncio.to_thread(service.list, session,
                     scope=query.get('scope', 'ALL'), work_type=query.get('work_type', 'all'),
-                    q=query.get('q', '')[:200], page=page, page_size=page_size)
+                    q=query.get('q', '')[:200], page=page, page_size=page_size, **filters)
             return JSONResponse({'ok': True, 'data': data}, headers={'Cache-Control': 'private, no-store'})
         except AssistantError as exc:
             return JSONResponse({'ok': False, 'error': str(exc)}, status_code=exc.status,
@@ -86,7 +98,24 @@ def install_notice_history_routes(app, controller, runtime):
             logging.getLogger(__name__).exception('Notice history request failed')
             return JSONResponse({'ok': False, 'error': '历史通告处理未完成，请重试原操作。'}, status_code=503)
 
+    prefix = '/api/notice-timeline' if timeline else '/api/notice-history'
     for path in ('', '/detail', '/attachment'):
-        app.add_api_route('/api/notice-history' + path, endpoint, methods=['GET'])
+        app.add_api_route(prefix + path, endpoint, methods=['GET'])
     for path in ('/save', '/operations/{operation_id}/retry', '/operations/{operation_id}/abandon'):
-        app.add_api_route('/api/notice-history' + path, endpoint, methods=['POST'])
+        app.add_api_route(prefix + path, endpoint, methods=['POST'])
+
+
+def _photo_preview(content, full=False):
+    from PIL import Image, ImageOps
+
+    try:
+        with Image.open(io.BytesIO(content)) as photo:
+            if photo.width * photo.height > 32_000_000:
+                raise ValueError()
+            photo.thumbnail((2400, 2400) if full else (384, 384))
+            image = ImageOps.exif_transpose(photo).convert('RGB')
+            output = io.BytesIO()
+            image.save(output, 'JPEG', quality=86 if full else 76)
+            return output.getvalue()
+    except (OSError, ValueError, Image.DecompressionBombError):
+        raise AssistantError('此附件暂无法预览，可以下载原文件。', 415) from None

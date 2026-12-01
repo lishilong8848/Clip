@@ -1,0 +1,516 @@
+"""Time-only view and corrections for the notice and repair ledgers."""
+import datetime as dt
+import re
+from collections import defaultdict
+
+from openclaw_service.assistant.lighthouse_ai import AssistantError
+from upload_event_module.config import EVENT_NOTICE_FIELDS
+
+from . import portal_service as portal
+from .module_access import allowed_modules, engineer_professions, profession_codes, profession_visible, record_profession
+from .notice_history import BUILDING_FIELDS, NoticeHistory, SCOPES, ZONE, digest, normalize_edit
+from .notice_history_relations import _Relations
+from .workbench_lite import NOTICE_TYPE_BY_WORK_TYPE, WORK_TYPE_LABELS
+
+VIEW = 'notice_timeline'
+EDIT = 'notice_time_edit'
+LABELS = {'event': '事件', **WORK_TYPE_LABELS, 'repair_project': '维修项目', 'repair_followup': '维修跟进'}
+REPAIR_TYPES = {'repair_project', 'repair_followup'}
+REPAIR_END = portal.REPAIR_EVENT_STATUS_FIELDS[portal.EVENT_REPAIR_COMPLETION_FIELD_NAME][0]
+EVENT_END = portal.EVENT_REPAIR_COMPLETION_FIELD_NAME
+EVENT_LINK = '关联事件单'
+TIME_NAME = re.compile(r'时间|日期|耗时|用时|时长|截止|有效期')
+STAMP_NAME = re.compile(r'时间|日期|截止')
+
+
+def time_field(field):
+    return field['type'] in {5, 1001, 1002} or bool(TIME_NAME.search(field['field_name']))
+
+
+def datetime_text(value, *, seconds=False):
+    if value is None:
+        return ''
+    return dt.datetime.fromtimestamp(value / 1000, ZONE).strftime('%Y-%m-%d %H:%M:%S' if seconds else '%Y-%m-%d %H:%M')
+
+
+def readonly(field):
+    return any(part.get(flag) is True for part in (field, field.get('property') or {})
+               for flag in ('is_computed', 'is_readonly', 'is_read_only', 'read_only'))
+
+
+class NoticeTimeline(NoticeHistory):
+    operation_kind = 'timeline'
+
+    @staticmethod
+    def _module(work):
+        return 'repair_management' if work in REPAIR_TYPES else work
+
+    def _user(self, session, work='all'):
+        from .cabinet_guest import is_cabinet_guest
+        user = (session or {}).get('user') or {}
+        if not user.get('open_id') or is_cabinet_guest(session) or session.get('is_guest') or session.get('temporary'):
+            raise AssistantError('请使用正式账号登录。', 401)
+        modules = set(allowed_modules(self.auth, session))
+        if VIEW not in modules:
+            raise AssistantError('当前账号没有通告时间台账权限。', 403)
+        types = [kind for kind in LABELS if self._module(kind) in modules]
+        if work != 'all':
+            if work not in types:
+                raise AssistantError('当前账号没有该类型的查看权限。', 403)
+            types = [work]
+        if not types:
+            raise AssistantError('当前账号没有可查看的业务类型。', 403)
+        return str(user['open_id']), types, {scope for scope in SCOPES if self.auth.scope_allowed(session, scope)}
+
+    def _write_access(self, session):
+        self._user(session)
+        if EDIT not in allowed_modules(self.auth, session) or session.get('impersonation'):
+            raise AssistantError('当前账号没有通告时间更正权限。', 403)
+
+    def _config_identity(self):
+        event = getattr(portal.config, 'table_id_shijian', '')
+        return digest([super()._config_identity(), event, portal.REPAIR_SOURCE_APP_TOKEN,
+                       portal.REPAIR_MANAGEMENT_TABLE_ID, portal.REPAIR_FOLLOWUP_TABLE_ID])
+
+    def _target(self, work):
+        if work == 'event':
+            try:
+                base, table, _ = self.service._event_source_config()
+            except portal.PortalError as exc:
+                raise AssistantError(str(exc), 503) from exc
+            source = portal.REPAIR_SNAPSHOT_SOURCE_EVENTS
+        elif work in REPAIR_TYPES:
+            base = portal.REPAIR_SOURCE_APP_TOKEN
+            table, source = (portal.REPAIR_MANAGEMENT_TABLE_ID, portal.REPAIR_SNAPSHOT_SOURCE_PROJECTS) if work == 'repair_project' else (
+                portal.REPAIR_FOLLOWUP_TABLE_ID, portal.REPAIR_SNAPSHOT_SOURCE_FOLLOWUPS)
+        else:
+            return super()._target(work)
+        return {'key': 'target', 'label': LABELS[work], 'base_token': base, 'table_id': table,
+                'notice_type': LABELS[work], 'work_type': work, 'record_kind': work, 'snapshot_key': source}
+
+    def _work_mapping(self, work):
+        if work == 'event':
+            return {'start_time': EVENT_NOTICE_FIELDS['occurrence_time'], 'end_time': EVENT_NOTICE_FIELDS['end_time'],
+                    'status': EVENT_NOTICE_FIELDS.get('status'), 'building': EVENT_NOTICE_FIELDS['building']}
+        if work in REPAIR_TYPES:
+            table = self._target(work)['table_id']
+            physical = lambda name: self.service._repair_physical_field_name(table, name)
+            return {'actual_start': physical('维修开始时间'),
+                    'actual_end': REPAIR_END if work == 'repair_project' else physical('维修结束时间'),
+                    'status': physical('当前维修进度' if work == 'repair_project' else '状态')}
+        return super()._work_mapping(work)
+
+    def _normalized(self, group, raw, fields):
+        if group['work_type'] in {'event', *REPAIR_TYPES}:
+            return {'record_id': raw['record_id'], 'raw_fields': raw['fields']}
+        return super()._normalized(group, raw, fields)
+
+    def _codes(self, fields, work):
+        if work not in {'event', *REPAIR_TYPES}:
+            return super()._codes(fields, work)
+        return {code for name in (*BUILDING_FIELDS, EVENT_NOTICE_FIELDS['building'])
+                for code in self.service._building_codes_from_value(fields.get(name))} & set(SCOPES)
+
+    @staticmethod
+    def _profession(fields):
+        return record_profession({key.removesuffix('-L'): value for key, value in fields.items()})
+
+    def _profile_professions(self, session):
+        return engineer_professions(self.auth.account_profile(session['user']['open_id']))
+
+    def _authorize_group(self, session, work, group, fields, *, inherited=None):
+        kind = group.get('record_kind', work)
+        self._user(session, kind)
+        if kind == 'repair_followup' and not self._codes(fields, kind):
+            parent = self._parent_id(fields)
+            if not parent:
+                raise AssistantError('维修跟进的所属楼栋尚未核对。', 403)
+            _, project = self._read('repair_project', parent)
+            inherited = self._authorize_group(session, work, {'record_kind': 'repair_project'}, project['fields'])
+        codes = self._authorize_record(session, kind, fields, inherited=inherited)
+        if not profession_visible(self._profile_professions(session), self._profession(fields)):
+            raise AssistantError('当前账号没有该专业记录的查看权限。', 403)
+        return codes
+
+    def _parent_id(self, fields):
+        name = self.service._repair_physical_field_name(portal.REPAIR_FOLLOWUP_TABLE_ID,
+                                                        portal.REPAIR_FOLLOWUP_PARENT_ID_FIELD_NAME)
+        try:
+            ids = _Relations.ids(fields.get(name) or fields.get(portal.REPAIR_FOLLOWUP_PARENT_ID_FIELD_NAME))
+        except ValueError:
+            return ''
+        return ids[0] if len(ids) == 1 else ''
+
+    def _read(self, work, record_id):
+        with self._remote(self._target(work)) as remote:
+            fields, row = remote.fields(), remote.get(record_id)
+        if not row or row.get('record_id') != record_id:
+            raise AssistantError('关联记录已不存在，请核对原关联。', 409)
+        return fields, row
+
+    def _summary(self, work, record):
+        fields = record.get('raw_fields') or record.get('display_fields') or {}
+        stamp = self.service._repair_management_datetime_ms
+        mapping = self._work_mapping(work)
+        start = stamp(self._value(fields, mapping.get('actual_start') or mapping.get('start_time')))
+        end = stamp(self._value(fields, mapping.get('actual_end') or mapping.get('end_time')))
+        if work == 'repair_followup' and end is None:
+            end = stamp(self._value(fields, '结束时间'))
+        if work in WORK_TYPE_LABELS:
+            summary = super()._summary(work, record)
+        else:
+            names = ('告警描述', '事件名称', '名称', '维修名称', '维修项目名称', '故障描述', '维修概况', '本次维修内容')
+            text = self.service._repair_management_plain_text
+            title = next((text(value) for name in names if (value := self._value(fields, name))), '')
+            scopes = self._codes(fields, work) or set(record.get('_timeline_scopes') or ())
+            status = text(self._value(fields, mapping.get('status'))) or ('已结束' if end is not None else '待核对')
+            summary = {'record_id': record['record_id'], 'work_type': work, 'notice_type': LABELS[work],
+                       'title': title or record['record_id'], 'building': '、'.join(self.auth.scope_label(s) for s in sorted(scopes)),
+                       'status': status}
+        summary['start_time'], summary['end_time'] = datetime_text(start), datetime_text(end)
+        summary['profession'] = '、'.join(sorted(profession_codes(self._profession(fields))))
+        summary['sent_at'] = record.get('_timeline_sent_at', '')
+        summary['photo_count'] = sum(1 for value in fields.values() if isinstance(value, list)
+                                     for item in value if isinstance(item, dict) and item.get('file_token'))
+        return summary
+
+    def _snapshots(self, work):
+        if work in WORK_TYPE_LABELS:
+            key = self.service._notice_target_snapshot_source_key(work)
+        else:
+            key = self._target(work)['snapshot_key']
+        data = self.store.get_repair_snapshot(key)
+        return data.get('records') or [], bool(data.get('exists')), data.get('status')
+
+    def _event_receipts(self, record_ids):
+        from .event_notice_delivery import NS, OPS
+        targets = {}
+        for document in self.store.list_documents(NS):
+            row = document.get('payload') or {}
+            target = row.get('target_record_id')
+            if target in record_ids:
+                targets[row.get('event_id')] = target
+        if not targets:
+            return {}
+        receipts = defaultdict(dict)
+        actions = {'start': '开始', 'update': '更新', 'end': '结束'}
+        for document in self.store.list_documents(OPS):
+            op = document.get('payload') or {}
+            intent = op.get('intent') or {}
+            record_id = targets.get(intent.get('event_id'))
+            action = intent.get('action')
+            if not record_id or action not in actions:
+                continue
+            for key, receipt in (op.get('receipts') or {}).items():
+                channel = {'feishu': '飞书', 'dingtalk': '钉钉'}.get(key.split(':', 1)[0])
+                value = receipt.get('sent_at') if receipt.get('state') == 'sent' else None
+                if channel and isinstance(value, (float, int)) and 0 < value <= 4133980800:
+                    group = receipts[record_id]
+                    label = channel + actions[action]
+                    group[label] = max(value, group.get(label, 0)) if action == 'update' else min(value, group.get(label, value))
+        return {key: [{'label': label, 'at': datetime_text(int(value*1000), seconds=True)}
+                      for label, value in values.items()] for key, values in receipts.items()}
+
+    def list(self, session, *, scope='ALL', work_type='all', q='', page=1, page_size=20, **filters):
+        _, kinds, allowed = self._user(session, work_type)
+        if scope not in allowed | {'ALL', 'CAMPUS'}:
+            raise AssistantError('无权查看所选楼栋。', 403)
+        permitted = allowed & set('ABCDE') if scope == 'CAMPUS' else allowed if scope == 'ALL' else {scope}
+        start, end = (filters.get(key) or '' for key in ('date_from', 'date_to'))
+        try:
+            for value in (start, end):
+                if value:
+                    dt.date.fromisoformat(value)
+            if start and end and end < start:
+                raise ValueError()
+        except ValueError:
+            raise AssistantError('请选择有效的日期范围。') from None
+        rows, warnings, options = [], [], set()
+        role = self._profile_professions(session)
+        page, page_size = max(1, page), min(50, max(1, page_size))
+        snapshots = {}
+        for kind in set(kinds) | ({'repair_project'} if 'repair_followup' in kinds else set()):
+            try:
+                snapshots[kind] = self._snapshots(kind)
+            except Exception:
+                snapshots[kind] = [], False, 'failed'
+        parent_scopes = {}
+        if 'repair_followup' in kinds:
+            parents, parent_exists, _ = snapshots['repair_project']
+            if not parent_exists and 'repair_project' not in kinds:
+                warnings.append('维修跟进的关联项目数据待更新')
+            for record in parents:
+                fields = record.get('raw_fields') or record.get('display_fields') or {}
+                parent_scopes[record['record_id']] = self._codes(fields, 'repair_project'), self._profession(fields)
+        for work in kinds:
+            records, exists, status = snapshots[work]
+            if not exists or status != 'active':
+                warnings.append(LABELS[work] + '数据待更新')
+            for record in records:
+                fields = record.get('raw_fields') or record.get('display_fields') or {}
+                codes, profession = self._codes(fields, work), self._profession(fields)
+                if work == 'repair_followup' and not codes:
+                    codes, inherited = parent_scopes.get(self._parent_id(fields), (set(), ''))
+                    profession = profession or inherited
+                if not codes or codes - allowed or not codes & permitted or not profession_visible(role, profession):
+                    continue
+                professions = profession_codes(profession)
+                options.update(professions)
+                if filters.get('profession') and filters['profession'] not in professions:
+                    continue
+                row = self._summary(work, {**record, '_timeline_scopes': sorted(codes)})
+                row['profession'] = '、'.join(sorted(professions))
+                if q:
+                    number = self.service._repair_management_plain_text
+                    search = [row['title'], row['building'], row['record_id'], row['profession']]
+                    search.extend(number(value) for key, value in fields.items() if '编号' in key or '工单号' in key)
+                    if q.casefold() not in ' '.join(search).casefold():
+                        continue
+                if filters.get('missing') and row['start_time'] and row['end_time']:
+                    continue
+                date = (row['start_time'] or row['end_time'])[:10]
+                if (start or end) and (not date or start and date < start or end and date > end):
+                    continue
+                rows.append(row)
+        rows.sort(key=lambda row: (row['start_time'] or row['end_time'], row['record_id']), reverse=True)
+        items = rows[(page-1)*page_size:page*page_size]
+        ids = {row['record_id'] for row in items if row['work_type'] == 'event'}
+        receipts = self._event_receipts(ids) if ids else {}
+        for row in items:
+            work = row['work_type']
+            sent = (receipts.get(row['record_id'], []) if work == 'event' else
+                    self._notice_receipts(row['record_id']) if work in WORK_TYPE_LABELS else [])
+            row['sent_at'] = min((item['at'] for item in sent if item['label'].endswith('开始')), default='')
+        _, all_types, _ = self._user(session)
+        return {'items': items, 'total': len(rows), 'page': page, 'page_size': page_size, 'warnings': warnings,
+                'types': [{'label': '全部类型', 'value': 'all'}, *({'label': LABELS[k], 'value': k} for k in all_types)],
+                'scope_options': [{'label': '全部有权楼栋', 'value': 'ALL'},
+                                  *([{'label': '园区', 'value': 'CAMPUS'}] if allowed & set('ABCDE') else []),
+                                  *({'label': self.auth.scope_label(s), 'value': s} for s in SCOPES if s in allowed)],
+                'profession_options': [{'label': s, 'value': s} for s in sorted(options)]}
+
+    def _repair_owners(self, event_id):
+        _, schema = self.service._load_table_fields(app_token=portal.REPAIR_SOURCE_APP_TOKEN,
+                                                    table_id=portal.REPAIR_MANAGEMENT_TABLE_ID)
+        meta = schema.get(EVENT_LINK)
+        if meta is None or meta.field_type != 1:
+            raise AssistantError('维修项目的事件关联字段尚未核对。', 409)
+        return self.service._search_table_records(
+            app_token=portal.REPAIR_SOURCE_APP_TOKEN, table_id=portal.REPAIR_MANAGEMENT_TABLE_ID,
+            meta_by_name=schema, work_type='repair', notice_type=NOTICE_TYPE_BY_WORK_TYPE['repair'],
+            field_names=[EVENT_LINK], limit=2, filter_payload={'conjunction': 'and', 'conditions': [
+                {'field_name': EVENT_LINK, 'operator': 'is', 'value': [event_id]}]})
+
+    def _add_related(self, session, work, resolver, kind, record_id, mappings=(), constraints=(), target_constraints=()):
+        target = self._target(kind)
+        schema, raw = self._read(kind, record_id)
+        self._authorize_group(session, work, target, raw['fields'])
+        descriptor = resolver.add(kind, LABELS[kind], target['base_token'], target['table_id'], raw, schema,
+                                  dict(mappings), constraints, target_constraints=target_constraints,
+                                  snapshot_key=target.get('snapshot_key', ''))
+        descriptor['record_kind'] = kind
+        return descriptor
+
+    @staticmethod
+    def _field_name(fields, name):
+        return next((key for key in (name, name.removesuffix('-L'), name + '-L') if key in fields), name)
+
+    @classmethod
+    def _value(cls, fields, name):
+        return fields.get(cls._field_name(fields, name)) if name else None
+
+    def _link_project_event(self, session, work, resolver, project, source_field, project_descriptor=None):
+        fields = project['fields']
+        link = self.service._repair_physical_field_name(portal.REPAIR_MANAGEMENT_TABLE_ID, EVENT_LINK)
+        link = self._field_name(fields, link)
+        value = fields.get(link)
+        if not value:
+            return
+        ids = resolver.ids(value)
+        if len(ids) != 1:
+            raise AssistantError('维修项目关联的事件不唯一。', 409)
+        event_id, = ids
+        if [row['record_id'] for row in self._repair_owners(event_id)] != [project['record_id']]:
+            raise AssistantError('同一事件关联多张维修项目，请先核对。', 409)
+        constraint = dict(field=link, value=value, allow_desired=False)
+        if project_descriptor is not None:
+            project_descriptor.setdefault('constraints', []).append(constraint)
+        self._add_related(session, work, resolver, 'event', event_id, {source_field: EVENT_END},
+                          target_constraints=[constraint] if project_descriptor is None else [])
+
+    def _block(self, work, raw, field, reason):
+        return {**self._target(work), 'record_id': raw['record_id'], 'blocked_mappings': {field: reason}}
+
+    def _relations(self, session, work, raw, fields, identity):
+        resolver = _Relations(self.service, self.store, work, raw, fields, identity)
+        snapshot = raw['fields']
+        if work in WORK_TYPE_LABELS:
+            related, warnings = super()._relations(session, work, raw, fields, identity)
+            for item in related:
+                key = item['key']
+                kind = ('maintenance' if key == 'paired_maintenance' else 'event' if key == 'repair_event' else
+                        'repair_project' if key == 'repair_project' else 'repair_followup' if key.startswith('repair_followup:') else work)
+                if key == 'source_plan':
+                    kind = 'change' if item['table_id'] == portal.CHANGE_SOURCE_TABLE_ID else 'maintenance'
+                try:
+                    codes = self._codes(snapshot, work)
+                    self._authorize_group(session, work, {'record_kind': kind}, item['raw_record']['fields'], inherited=codes)
+                except AssistantError:
+                    if item.get('mappings'):
+                        warnings.append('存在需由有权限人员核对的关联记录。')
+                    continue
+                item['record_kind'] = kind
+                if kind == 'repair_followup':
+                    # Preserve the independent record's dates. Only explicit project/notice times are mirrored.
+                    item['mappings'] = {}
+                if kind == 'event':
+                    continue  # The project adapter below applies the exact completion-time edge once.
+                resolver.descriptors.append(item)
+            resolver.warnings.extend(warnings)
+            project = next((item for item in resolver.descriptors if item['key'] == 'repair_project'), None)
+            if project and '实际结束时间' in project['mappings']:
+                try:
+                    self._link_project_event(session, work, resolver, project['raw_record'], '实际结束时间', project)
+                except (AssistantError, ValueError):
+                    resolver.descriptors.append(self._block(work, raw, '实际结束时间', '关联事件待核对。'))
+            return resolver.descriptors, resolver.warnings
+
+        if work == 'repair_followup':
+            parent = self._parent_id(snapshot)
+            if parent:
+                physical = self.service._repair_physical_field_name(portal.REPAIR_FOLLOWUP_TABLE_ID,
+                                                                    portal.REPAIR_FOLLOWUP_PARENT_ID_FIELD_NAME)
+                physical = self._field_name(snapshot, physical)
+                self._add_related(session, work, resolver, 'repair_project', parent,
+                                  target_constraints=[dict(field=physical, value=snapshot[physical], allow_desired=False)])
+        elif work == 'repair_project':
+            end = self._field_name(resolver.fields, REPAIR_END)
+            try:
+                self._link_project_event(session, work, resolver, raw, end)
+            except (AssistantError, ValueError):
+                resolver.descriptors.append(self._block(work, raw, end, '关联事件待核对。'))
+        elif EVENT_END in resolver.fields:
+            try:
+                self._user(session, 'repair_project')
+                owners = self._repair_owners(raw['record_id'])
+                if len(owners) != 1:
+                    raise AssistantError('未找到唯一的关联维修项目。', 409)
+                project_id = owners[0]['record_id']
+                schema, project = self._read('repair_project', project_id)
+                link = self.service._repair_physical_field_name(portal.REPAIR_MANAGEMENT_TABLE_ID, EVENT_LINK)
+                link = self._field_name(project['fields'], link)
+                if resolver.ids(project['fields'].get(link)) != [raw['record_id']]:
+                    raise AssistantError('维修项目的事件关联已变化。', 409)
+                end = self._field_name({f['field_name']: f for f in schema}, REPAIR_END)
+                if not self.service._repair_management_datetime_ms(project['fields'].get(end)):
+                    raise AssistantError('维修项目尚未记录实际结束时间。', 409)
+                self._add_related(session, work, resolver, 'repair_project', project_id, {EVENT_END: end},
+                                  [dict(field=link, value=project['fields'][link])])
+            except (AssistantError, ValueError):
+                resolver.descriptors.append(self._block(work, raw, EVENT_END, '请先核对唯一已结束的关联维修项目。'))
+        return resolver.descriptors, resolver.warnings
+
+    def _editable(self, field, work):
+        name = field['field_name']
+        if not time_field(field) or readonly(field) or not (field['type'] == 5 or field['type'] == 1 and STAMP_NAME.search(name)):
+            return False, '系统时间或计算字段'
+        return super()._editable(field, work)
+
+    def _normalize_edit(self, field, value):
+        if value is None:
+            return None
+        if type(value) is int and 0 <= value <= 4133980800000:
+            return datetime_text(value, seconds=True) if field['type'] == 1 and STAMP_NAME.search(field['field_name']) else normalize_edit(field, value)
+        if (field['type'] in {1, 5} and isinstance(value, str)
+                and re.fullmatch(r'\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?', value)):
+            try:
+                parsed = dt.datetime.fromisoformat(value).replace(tzinfo=ZONE)
+            except ValueError:
+                parsed = None
+            if parsed is not None and 0 <= (stamp := int(parsed.timestamp()*1000)) <= 4133980800000:
+                return stamp if field['type'] == 5 else parsed.isoformat(sep=' ').split('+')[0]
+        raise AssistantError(f'“{field["field_name"]}”的时间格式无效，请使用北京时间。')
+
+    def _validate_times(self, work, raw, patch):
+        super()._validate_times(work, raw, patch)
+        if work == 'event':
+            fields = raw | patch
+            occurrence = EVENT_NOTICE_FIELDS['occurrence_time']
+            recovered = EVENT_NOTICE_FIELDS['recover_time']
+            closed = EVENT_NOTICE_FIELDS['end_time']
+            if occurrence in patch and patch[occurrence] is None:
+                raise AssistantError('事件发生时间不能为空。')
+            if EVENT_END in patch and patch[EVENT_END] is None:
+                raise AssistantError('请通过维修项目的回退流程清空检修完成时间。')
+            response = EVENT_NOTICE_FIELDS['response_time']
+            for first, second in ((occurrence, response), (occurrence, recovered), (occurrence, closed), (recovered, closed)):
+                if {first, second}.isdisjoint(patch):
+                    continue
+                left, right = map(self.service._repair_management_datetime_ms, (fields.get(first), fields.get(second)))
+                if left is not None and right is not None and right < left:
+                    raise AssistantError(f'“{second}”不能早于“{first}”。')
+    def _verify_sync_destinations(self, operation):
+        project = next((step for step in operation['steps'] if step['record_kind'] == 'repair_project' and REPAIR_END in step['fields']), None)
+        event = next((step for step in operation['steps'] if step['record_kind'] == 'event' and EVENT_END in step['fields']), None)
+        if not project or not event:
+            return
+        if [row['record_id'] for row in self._repair_owners(event['record_id'])] != [project['record_id']]:
+            raise AssistantError('事件与维修项目的唯一关联已变化，已暂停同步。', 409)
+
+    def _validate_linked_changes(self, groups, steps):
+        for group, step in zip(groups[1:], steps[1:]):
+            if step['record_kind'] == 'repair_project' and step['fields']:
+                self._validate_times('repair_project', group['raw']['fields'], step['fields'])
+
+    def _check_step(self, session, operation, step, remote):
+        row = super()._check_step(session, operation, step, remote)
+        if step['record_kind'] == 'repair_project' and step['fields']:
+            try:
+                self._validate_times('repair_project', row['fields'], step['fields'])
+            except AssistantError as exc:
+                raise AssistantError(str(exc), 409) from exc
+        return row
+
+    def _notice_receipts(self, record_id):
+        actions = {'start': '开始', 'update': '更新', 'end': '结束'}
+        times = {}
+        for op in self.store.list_notice_remote_operations_for_target(record_id, limit=100):
+            action = (op.get('request') or {}).get('action') or op.get('operation_type')
+            if action not in actions:
+                continue
+            result = op.get('result') or {}
+            for channel, stamp in (('钉钉', result.get('dingtalk_first_sent_at')), ('飞书', result.get('robot_sent_at'))):
+                if isinstance(stamp, (float, int)) and 0 < stamp <= 4133980800:
+                    label = channel + actions[action]
+                    times[label] = max(stamp, times.get(label, 0)) if action == 'update' else min(stamp, times.get(label, stamp))
+        return [{'label': label, 'at': datetime_text(int(stamp*1000), seconds=True)} for label, stamp in times.items()]
+
+    def _public(self, session, work, groups, normalized, revision, warnings):
+        data = super()._public(session, work, groups, normalized, revision, warnings)
+        try:
+            self._write_access(session)
+        except AssistantError:
+            data.update(editable=False, pending_operation=None)
+        for group, source in zip(data['groups'], groups):
+            selected = {}
+            for field in source['schema']:
+                if time_field(field) or field['type'] == 17:
+                    selected[field['field_id']] = field
+            group['fields'] = [field for field in group['fields'] if field['id'] in selected]
+            for field in group['fields']:
+                field['editable'] = data['editable'] and field['editable']
+                name = field['name']
+                if field['editable'] and field['type'] == 1:
+                    stamp = self.service._repair_management_datetime_ms(field['value'])
+                    field['value'] = stamp if stamp is not None else None
+                    field['type'] = 5
+                field['affects'] = [f"{item['label']} · {destination}" for item in groups[1:]
+                                    for mapped in [item.get('mappings', {}).get(name, [])]
+                                    for destination in ([mapped] if isinstance(mapped, str) else mapped)] if group['key'] == 'target' else []
+                for attachment in field['attachments']:
+                    attachment['url'] = attachment['url'].replace('/api/notice-history/', '/api/notice-timeline/', 1)
+                    if re.search(r'\.(?:png|jpe?g|webp|gif|bmp|heic|heif|tiff?)$', attachment['name'], re.I):
+                        attachment['preview_url'] = attachment['url'] + '&preview=1'
+        record_id = normalized['record_id']
+        data['deliveries'] = self._event_receipts({record_id}).get(record_id, []) if work == 'event' else self._notice_receipts(record_id) if work in WORK_TYPE_LABELS else []
+        return data

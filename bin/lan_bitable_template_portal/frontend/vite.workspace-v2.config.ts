@@ -172,5 +172,9 @@ export default defineConfig({
   }],
   build: { outDir: outputDir, emptyOutDir: true, cssCodeSplit: true,
     // Fresh names prevent older installers from pruning this generation on their first upgrade.
-    rollupOptions: { input: root + 'src/workspace-v2/main.ts', output: { entryFileNames: 'app-v2-[hash].js', chunkFileNames: 'part-v2-[hash].js', assetFileNames: 'res-v2-[hash][extname]' } } },
+    rollupOptions: { input: root + 'src/workspace-v2/main.ts', output: {
+      entryFileNames: 'app-v2-[hash].js', chunkFileNames: 'part-v2-[hash].js', assetFileNames: 'res-v2-[hash][extname]',
+      // Merge small shared chunks without putting every business page in the shell.
+      experimentalMinChunkSize: 16_000,
+    } } },
 });

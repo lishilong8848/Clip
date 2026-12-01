@@ -154,18 +154,26 @@ class PortalAccessBoundaries(unittest.TestCase):
         response = client.get('/api/health')
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()['data']['runtime'], {'fixture_private_runtime': 'not public'})
+        self.assertEqual(response.headers['X-ClipFlow-Instance'], response.json()['instance_id'])
 
     def test_registered_business_api_routes_deny_anonymous_requests(self):
         checked = 0
         public_auth = {'/api/auth/login', '/api/auth/feishu/callback', '/api/auth/logout',
                        '/api/auth/status', '/api/auth/guest', '/api/auth/password/people',
                        '/api/auth/password/login', '/api/auth/password/reset'}
+        public_status_and_signed_scan = {
+            ('GET', '/api/assistant/health'),
+            ('GET', '/api/alarm-scan/health'),
+            ('POST', '/api/alarm-scan/events'),
+        }
         for route in self.app.routes:
             path = getattr(route, 'path', '')
             if not path.startswith('/api/') or path in public_auth:
                 continue
             path = re.sub(r'\{[^}]+\}', 'fixture', path)
             for method in sorted(getattr(route, 'methods', set()) - {'HEAD', 'OPTIONS'}):
+                if (method, path) in public_status_and_signed_scan:
+                    continue
                 with self.subTest(method=method, path=path):
                     response = self.client.request(method, path, json={} if method != 'GET' else None)
                     if 'text/event-stream' in response.headers.get('content-type', ''):

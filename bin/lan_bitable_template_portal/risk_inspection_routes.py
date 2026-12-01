@@ -420,6 +420,9 @@ def install_risk_inspection_routes(app, controller, runtime):
             return not stop.is_set() and send_interactive_to_open_ids(
                 card, [open_id], message_uuid=message_uuid)[0]
 
+        def deliver_reminder(open_id, card, message_uuid):
+            return not stop.is_set() and send_result_card(open_id, card, message_uuid)
+
         def review_link(scope, session_id, asset_id):
             url = reminder_link(scope)
             return url + '&' + urlencode({'tool_session': session_id, 'tool_asset': asset_id}) if url else ''
@@ -433,7 +436,8 @@ def install_risk_inspection_routes(app, controller, runtime):
                 if getattr(runtime, 'state_store', None) and getattr(runtime, 'service', None):
                     run_tool_jobs(get_tool_checks(), stop, deliver_review=deliver_review,
                                   review_link=review_link, resolve_leader=actor_for,
-                                  scrap_review_link=scrap_review_link, deliver_result=send_result_card)
+                                  scrap_review_link=scrap_review_link, deliver_result=send_result_card,
+                                  deliver_reminder=deliver_reminder, reminder_link=reminder_link)
                     return
             except Exception:
                 logging.exception('Tool management initialization deferred')

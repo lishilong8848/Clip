@@ -1703,3 +1703,24 @@ class WorkspaceTests(unittest.TestCase):
         run_tool_jobs(service, stop)
         self.assertEqual(calls, ['workspace'])
 
+    def test_background_loop_routes_reminders_to_private_sender_without_blocking_workspace(self):
+        from bin.lan_bitable_template_portal.tool_management_cloud import run_tool_jobs
+        stop, workspace_updated = Event(), Event()
+        deliver = Mock(return_value=True)
+        link = Mock(return_value='https://lighthouse.example/tools')
+        overlap = []
+
+        def remind(sender, *, link_for_scope):
+            try:
+                overlap.append(workspace_updated.wait(2))
+                sender('ou_fixture', {'link': link_for_scope('A')}, 'stable-fixture-uuid')
+                return {'failed': []}
+            finally:
+                stop.set()
+
+        service = SimpleNamespace(refresh=lambda: None, sync_one=lambda: False,
+                                  workspace_sync_one=workspace_updated.set, send_building_reminders=remind)
+        run_tool_jobs(service, stop, deliver_reminder=deliver, reminder_link=link)
+        self.assertEqual(overlap, [True])
+        deliver.assert_called_once_with('ou_fixture', {'link': 'https://lighthouse.example/tools'}, 'stable-fixture-uuid')
+

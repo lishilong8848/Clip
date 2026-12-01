@@ -69,7 +69,8 @@ export function plannedNoticeTodo(row:Dict, scope:string, month:string):TodoRow|
     status:type==='repair'?(ongoing?'进行中':'待发检修'):plan,planMonth:type==='maintenance'?month:undefined,
     time:noticeWindow.start,dueAt:dueAt!==undefined&&/^\d{4}-\d{2}-\d{2}$/.test(noticeWindow.end)?dueAt+86399999:dueAt,
     noticeWindow,ongoing,referencedScopes,sourceKey:type+':'+id,specialty:noticeListSpecialty(row),
-    url:link('/workbench-lite',{scope,month,work_type:type,[activeId?'active_item_id':'record_id']:activeId||id})};
+    url:link('/workbench-lite',{scope,month,work_type:type,[activeId?'active_item_id':'record_id']:activeId||id,
+      target_record_id:linked?.target_record_id})};
 }
 
 export function todoSources(kind:TodoKind,ctx:TodoContext,get:TodoRead):TodoSource[] {
@@ -97,7 +98,8 @@ export function todoSources(kind:TodoKind,ctx:TodoContext,get:TodoRead):TodoSour
       result.push({...ownership(row),key:`notice:${type}:active:${id}`,kind,module:'notices',title:title(row),scope:text(row.building||row.scope||row.building_codes)||ctx.scope,
         status,time:text(row.start_time||row.time||row.updated_at),detail:noticeTypeLabels[type],noticeWindow:{...window,end:window.end||text(row.end_time)},referencedScopes,
         ongoing:true,sourceKey:sourceId?type+':'+sourceId:undefined,dueAt:todoTimestamp(row.deadline),specialty:noticeListSpecialty(row),
-        url:link('/workbench-lite',{scope:ctx.scope,work_type:type,month,[row.active_item_id?'active_item_id':'record_id']:id})});
+        url:link('/workbench-lite',{scope:ctx.scope,work_type:type,month,[row.active_item_id?'active_item_id':'record_id']:id,
+          target_record_id:row.target_record_id})});
     }
     return {rows:result,more:!ctx.home&&page<number(data.ongoing_pagination?.total_pages),partial,note:'进行中的通告'};
   }));

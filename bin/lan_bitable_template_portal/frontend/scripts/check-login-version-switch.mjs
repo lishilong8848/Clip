@@ -76,6 +76,7 @@ try{
       if(url.origin!==origin)return route.abort();
       if(!url.pathname.startsWith('/api/'))return route.continue();
       if(url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'login-version-fixture'}});
+      if(url.pathname==='/api/usage/events')return route.fulfill({json:{ok:true,data:{accepted:request.postDataJSON().events.length}}});
       if(request.method()!=='GET')writes.push(url.pathname);
       const data=url.pathname==='/api/auth/status'
         ? {logged_in:signedIn,user:signedIn?{open_id:'ou_default_entry',name:'入口验收',role:'building',level:'L4',home_scope:'A',modules:[]}: {},scope_options:signedIn?[{value:'A',label:'A楼'}]:[],login_url:'/api/auth/login?next='+encodeURIComponent(url.searchParams.get('next')||'/')}

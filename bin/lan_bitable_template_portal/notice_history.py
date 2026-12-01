@@ -89,6 +89,7 @@ def normalize_edit(field, value):
 
 
 class NoticeHistory:
+    operation_kind = 'history'
     def __init__(self, controller, runtime):
         self.controller, self.runtime = controller, runtime
         self.service, self.store, self.auth = runtime.service, runtime.state_store, runtime.auth_manager
@@ -213,7 +214,7 @@ class NoticeHistory:
                     *({'value': key, 'label': WORK_TYPE_LABELS[key]} for key in self._user(session)[1])]}
 
     def _editable(self, field, work):
-        mapping = get_field_config(NOTICE_TYPE_BY_WORK_TYPE[work])
+        mapping = self._work_mapping(work)
         protected = {*BUILDING_FIELDS, *(mapping.get(key) for key in ('status', 'building', 'building_codes'))}
         name = field['field_name']
         if name in protected or re.search(r'记录ID|记录编号|重要操作H楼确认|H楼确认', name, re.I):
@@ -221,6 +222,30 @@ class NoticeHistory:
         if field.get('type') not in WRITABLE or field.get('is_computed'):
             return False, '系统计算、人员、附件或关联字段只读；关联计算值由源字段自动更新。'
         return True, ''
+
+    def _work_mapping(self, work):
+        return get_field_config(NOTICE_TYPE_BY_WORK_TYPE[work])
+
+    def _relations(self, session, work, raw, fields, identity):
+        from .notice_history_relations import related_records
+        return related_records(self.service, self.store, work, raw, fields, identity)
+
+    def _authorize_group(self, session, work, group, fields, *, inherited=None):
+        return self._authorize_record(session, work, fields, inherited=inherited)
+
+    def _write_access(self, session):
+        pass
+
+    def _operation_access(self, session, operation):
+        if operation.get('kind', 'history') != self.operation_kind:
+            raise AssistantError('请在原入口继续本次操作。', 403)
+        self._write_access(session)
+
+    def _normalize_edit(self, field, value):
+        return normalize_edit(field, value)
+
+    def _validate_linked_changes(self, groups, steps):
+        pass
 
     def _snapshot(self, session, work, record_id):
         self._user(session, work)
@@ -231,16 +256,15 @@ class NoticeHistory:
             fields, raw = remote.fields(), remote.get(record_id)
         if raw is None:
             raise AssistantError('该通告已被删除，请重新读取列表。', 404)
-        codes = self._authorize_record(session, work, raw['fields'])
+        codes = self._authorize_group(session, work, group, raw['fields'])
         normalized = self._normalized(group, raw, fields)
         group.update(raw=raw, schema=fields)
-        mapping = get_field_config(NOTICE_TYPE_BY_WORK_TYPE[work])
+        mapping = self._work_mapping(work)
         protected = {*BUILDING_FIELDS, *(mapping.get(key) for key in ('status', 'building', 'building_codes'))}
         group['constraints'] = [{'field': name, 'value': copy.deepcopy(raw['fields'].get(name))}
             for name in protected if name]
         identity = self.store.resolve_notice_identity(work_type=work, target_record_id=record_id) or {}
-        from .notice_history_relations import related_records
-        descriptors, warnings = related_records(self.service, self.store, work, raw, fields, identity)
+        descriptors, warnings = self._relations(session, work, raw, fields, identity)
         groups = [group]
         seen = {(group['base_token'], group['table_id'], record_id): group}
         for descriptor in descriptors:
@@ -261,7 +285,7 @@ class NoticeHistory:
                 schema, item = remote.fields(), remote.get(related['record_id'])
             if item is None:
                 raise AssistantError('关联记录已不存在，未准备历史修改。', 409)
-            self._authorize_record(session, work, item['fields'], inherited=codes)
+            self._authorize_group(session, work, related, item['fields'], inherited=codes)
             for condition in related.get('constraints', []):
                 if item['fields'].get(condition['field']) != condition['value']:
                     raise AssistantError('原通告关联关系已变化，请重新核对。', 409)
@@ -277,7 +301,7 @@ class NoticeHistory:
     def _public(self, session, work, groups, normalized, revision, warnings):
         public = []
         blocked_fields = {name: reason for group in groups for name, reason in group.get('blocked_mappings', {}).items()}
-        mapping = get_field_config(NOTICE_TYPE_BY_WORK_TYPE[work])
+        mapping = self._work_mapping(work)
         actual_end = mapping.get('actual_end') or mapping.get('end_time')
         for group in groups:
             values = group['raw']['fields']
@@ -307,7 +331,8 @@ class NoticeHistory:
         pointer = self.store.get_document(NAMESPACE, 'record:' + work + ':' + normalized['record_id']) or {}
         operation = self.store.get_document(NAMESPACE, 'operation:' + pointer.get('operation_id', '')) or {}
         owner = self._user(session, work)[0]
-        pending = self._result(operation) if operation.get('acting') == self._acting_identity(owner) and operation.get('status') not in {'completed', 'abandoned'} else None
+        pending = self._result(operation) if (operation.get('kind', 'history') == self.operation_kind
+            and operation.get('acting') == self._acting_identity(owner) and operation.get('status') not in {'completed', 'abandoned'}) else None
         blocked = bool(operation and operation.get('status') not in {'completed', 'abandoned'} and not pending)
         if blocked:
             warnings = [*warnings, '此记录还有其它办理身份的保存任务待核验，请由原办理人继续或停止剩余同步。']
@@ -337,7 +362,7 @@ class NoticeHistory:
                 'operator': grant.get('operator_open_id') or owner}
 
     def _validate_times(self, work, raw, patch):
-        mapping = get_field_config(NOTICE_TYPE_BY_WORK_TYPE[work])
+        mapping = self._work_mapping(work)
         start = mapping.get('actual_start') or mapping.get('start_time')
         end = mapping.get('actual_end') or mapping.get('end_time')
         title = mapping.get('title') or mapping.get('name')
@@ -354,6 +379,7 @@ class NoticeHistory:
             raise AssistantError('实际结束时间不能早于实际开始时间。')
 
     def save(self, session, payload):
+        self._write_access(session)
         if not isinstance(payload, dict) or set(payload) - {'scope', 'work_type', 'record_id', 'operation_id', 'expected_revision', 'changes', 'reason'}:
             raise AssistantError('历史修改参数无效。')
         work, record_id, operation_id = payload.get('work_type'), payload.get('record_id'), payload.get('operation_id')
@@ -366,6 +392,7 @@ class NoticeHistory:
             fingerprint = digest(payload)
             acting = self._acting_identity(owner)
             if original:
+                self._operation_access(session, original)
                 if original.get('fingerprint') != fingerprint or original.get('acting') != acting:
                     raise AssistantError('该操作标识已对应其它内容或办理身份，未重复保存。', 409)
                 return self._execute(session, original)
@@ -388,7 +415,7 @@ class NoticeHistory:
                 field = by_id.get(identity)
                 if not field or not self._editable(field, work)[0]:
                     raise AssistantError('提交包含不存在或只读的字段。')
-                value = normalize_edit(field, value)
+                value = self._normalize_edit(field, value)
                 if comparable(field, value) != comparable(field, groups[0]['raw']['fields'].get(field['field_name'])):
                     patch[field['field_name']] = value
             if not patch:
@@ -408,15 +435,16 @@ class NoticeHistory:
                     field = schema.get(name)
                     if not field or field.get('is_computed') or field.get('type') not in WRITABLE:
                         raise AssistantError(f'关联字段“{name}”不可直接更新，未修改任何记录。', 409)
-                    normalized_fields[name] = normalize_edit(field, value)
+                    normalized_fields[name] = self._normalize_edit(field, value)
                 steps.append({key: copy.deepcopy(group[key]) for key in ('key', 'label', 'base_token', 'table_id', 'record_id')}
                     | {'fields': normalized_fields, 'before': {name: group['raw']['fields'].get(name) for name in normalized_fields},
                        'schema': {name: schema[name] for name in normalized_fields}, 'constraints': group.get('constraints', []),
                        'snapshot_key': group.get('snapshot_key', ''), 'snapshot_kind': group.get('snapshot_kind', 'repair'),
-                       'status': 'pending'})
+                       'record_kind': group.get('record_kind', work), 'status': 'pending'})
+            self._validate_linked_changes(groups, steps)
             if self._config_identity() != config_identity:
                 raise AssistantError('飞书应用或目标表配置已变化，请重新读取后保存。', 409)
-            operation = {'operation_id': operation_id, 'owner': owner, 'acting': acting, 'fingerprint': fingerprint,
+            operation = {'operation_id': operation_id, 'kind': self.operation_kind, 'owner': owner, 'acting': acting, 'fingerprint': fingerprint,
                 'work_type': work, 'record_id': record_id, 'scope': payload.get('scope') or 'ALL',
                 'scopes': sorted(codes), 'configuration': config_identity, 'steps': steps, 'status': 'pending',
                 'identity_revision': self._identity_revision(work, record_id),
@@ -433,6 +461,7 @@ class NoticeHistory:
         operation = self.store.get_document(NAMESPACE, 'operation:' + operation_id)
         if not operation:
             raise AssistantError('未找到原保存任务。', 404)
+        self._operation_access(session, operation)
         owner = self._user(session, operation['work_type'])[0]
         if operation.get('acting') != self._acting_identity(owner):
             raise AssistantError('该保存任务属于另一办理身份。', 403)
@@ -441,6 +470,7 @@ class NoticeHistory:
             return self._execute(session, self.store.get_document(NAMESPACE, 'operation:' + operation_id))
 
     def _check_operation(self, session, operation):
+        self._operation_access(session, operation)
         for key, owner in getattr(self.local, 'leases', []):
             if not self.store.renew_notice_operation_lock(key, owner):
                 raise AssistantError('原通告办理锁已失效，请继续原保存任务重新核验。', 409)
@@ -460,7 +490,7 @@ class NoticeHistory:
         self._check_operation(session, operation)
         if not record or record.get('record_id') != step['record_id']:
             raise AssistantError('待保存的原记录已被删除，未新增替代记录。', 409)
-        self._authorize_record(session, operation['work_type'], record['fields'], inherited=operation['scopes'])
+        self._authorize_group(session, operation['work_type'], step, record['fields'], inherited=operation['scopes'])
         for condition in step.get('constraints', []):
             name = condition['field']
             actual = record['fields'].get(name)
@@ -480,6 +510,9 @@ class NoticeHistory:
                 raise AssistantError(f'“{name}”已被其它操作修改，未覆盖新内容。', 409)
         return record
 
+    def _verify_sync_destinations(self, operation):
+        pass
+
     def _execute(self, session, operation):
         if operation['status'] in {'completed', 'abandoned'}:
             return self._result(operation)
@@ -491,6 +524,8 @@ class NoticeHistory:
         try:
             keys = {operation['work_type'] + ':target:' + operation['record_id']}
             keys.update('maintenance:target:' + step['record_id'] for step in operation['steps'] if step['key'] == 'paired_maintenance')
+            keys.update('history:record:' + digest([step['base_token'], step['table_id'], step['record_id']])
+                        for step in operation['steps'] if step['fields'])
             for key in sorted(keys):
                 acquired, owner = self.store.acquire_notice_operation_lock(key, owner=uuid.uuid4().hex,
                     action='历史字段更正', ttl_seconds=180)
@@ -503,6 +538,7 @@ class NoticeHistory:
             for step in operation['steps']:
                 with self._remote(step) as remote:
                     self._check_step(session, operation, step, remote)
+            self._verify_sync_destinations(operation)
             for step in operation['steps']:
                 # Recheck the upstream edges immediately before a dependent
                 # write, without repeatedly reading all sibling follow-ups.
@@ -564,6 +600,7 @@ class NoticeHistory:
         operation = self.store.get_document(NAMESPACE, 'operation:' + str(operation_id))
         if not operation:
             raise AssistantError('未找到原保存任务。', 404)
+        self._operation_access(session, operation)
         owner = self._user(session, operation['work_type'])[0]
         if operation.get('acting') != self._acting_identity(owner):
             raise AssistantError('只有原办理身份可以停止剩余同步。', 403)

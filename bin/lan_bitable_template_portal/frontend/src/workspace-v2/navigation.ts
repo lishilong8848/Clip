@@ -1,21 +1,17 @@
 import { logicalUrl, workspaceUrl, WORKSPACE_ENTRY } from './version';
 import { moduleForRoute, modules, NOTICE_IDS, zhihangDataModule } from './modules';
 import { currentEmbedded } from './embeddedContext';
+import { loadResource, reloadWithFreshAssets } from '../pageResources';
 export type NavigateOptions = { replace?: boolean; hard?: boolean; bypassGuard?: boolean; legacy?: boolean };
 const pagePaths = new Set(['/', '/admin/settings', '/admin/history-memory', '/signature', '/signature-management',
   '/engineer/mop', '/repair-management', '/repair-status', '/learning', '/plan-convergence', '/life-guide',
   '/link-directory', '/knowledge-base', '/document-library', '/daily-tasks', '/daily-tasks/morning-meeting/print', '/daily-inspection', '/cold-source-monitor', '/water-management', '/work-handover',
   '/critical-guard', '/risk-inspections', '/cabinet-power', '/cabinet-power/batches', '/drill-management', '/drill-management/print', '/eop-scenarios',
-  '/workbench-lite', '/polling-work-order', '/polling-work-order/steps', zhihangDataModule.path]);
+  '/workbench-lite', '/notice-timeline', '/polling-work-order', '/polling-work-order/steps', zhihangDataModule.path]);
 type NavigationGuard=(target:string,proceed:()=>void)=>boolean;
 const guards=new Set<NavigationGuard>();
 const guardOwners=new Map<NavigationGuard,string>();
 let stable = window.location.href;
-const initialDocument = stable;
-let interacted = false;
-for (const event of ['pointerdown', 'keydown', 'input', 'click']) {
-  window.addEventListener(event, () => { interacted = true; }, { capture:true, once:true });
-}
 for (const type of ['pageswap', 'pagereveal']) window.addEventListener(type, event => {
   const transition = (event as Event & { viewTransition?: Partial<Record<'ready'|'finished'|'updateCallbackDone',Promise<void>>> }).viewTransition;
   for(const state of ['ready','finished','updateCallbackDone'] as const)void transition?.[state]?.catch(() => undefined);
@@ -90,21 +86,15 @@ export function navigateBack(fallback = '/', hardFallback = false) {
   if(target)navigate(target, { replace: !hardFallback, hard: hardFallback });
 }
 export function replaceRoute(target: string | URL) { navigate(target, { replace: true }); }
-function replaceWithFreshDocument() {
-  const url = new URL(window.location.href);
-  url.searchParams.set('__reload', String(Date.now()));
-  window.location.replace(url.href);
+export function canReloadPage() {
+  return !guards.size && window.location.pathname === WORKSPACE_ENTRY;
 }
-export function tryInitialResourceReload(error: Error): boolean {
-  if (interacted || guards.size || !navigator.onLine || window.location.href !== initialDocument
-      || history.state?.workspaceResourceReloaded ||
-      !/failed to fetch dynamically imported module|importing a module script failed|error loading dynamically imported module|unable to preload css/i.test(error.message)) return false;
-  replaceWithFreshDocument();
-  return true;
+export function loadPageResource<T>(load: () => Promise<T>): Promise<T> {
+  return loadResource(load, canReloadPage);
 }
 export function requestPageReload(confirm: (proceed: () => void) => void) {
-  if (!guards.size) confirm(replaceWithFreshDocument);
-  else if (allowNavigation(toAbsoluteUrl(window.location.href), replaceWithFreshDocument)) replaceWithFreshDocument();
+  if (!guards.size) confirm(reloadWithFreshAssets);
+  else if (allowNavigation(toAbsoluteUrl(window.location.href), reloadWithFreshAssets)) reloadWithFreshAssets();
 }
 window.addEventListener('popstate', event => {
   const next = window.location.href;

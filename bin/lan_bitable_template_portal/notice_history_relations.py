@@ -51,20 +51,21 @@ class _Relations:
         self.descriptors, self.warnings = [], []
         self.schemas = {}
 
-    def ids(self, value):
+    @staticmethod
+    def ids(value):
         if value in (None, "", [], {}):
             return []
         if isinstance(value, dict):
             for key in ("record_ids", "link_record_ids", "record_id", "id", "text"):
                 if key in value:
-                    return self.ids(value[key])
+                    return _Relations.ids(value[key])
             raise ValueError("关联字段不是明确记录 ID")
         if isinstance(value, list):
-            return list(dict.fromkeys(item for part in value for item in self.ids(part)))
+            return list(dict.fromkeys(item for part in value for item in _Relations.ids(part)))
         text = _text(value)
         if text.startswith(("[", "{")):
             try:
-                return self.ids(json.loads(text))
+                return _Relations.ids(json.loads(text))
             except (ValueError, TypeError):
                 raise ValueError("关联字段的记录 ID 列表无效") from None
         ids = re.split(r"[\s,，、;；]+", text)

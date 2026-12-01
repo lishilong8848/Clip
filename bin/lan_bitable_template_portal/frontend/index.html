@@ -6,6 +6,32 @@
     <meta name="portal-usage-entry" content="/assets/usage-pages.js" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <script>
+      const retryUrl = new URL(location.href);
+      const retryMarker = retryUrl.searchParams.get('__reload');
+      const resourceRetries = Number(retryMarker?.match(/^([12])-\d+$/)?.[1] || 0);
+      if (retryMarker !== null || history.state?.workspaceResourceRetries) {
+        retryUrl.searchParams.delete('__reload');
+        history.replaceState({ ...history.state, workspaceResourceRetries: resourceRetries }, '', retryUrl.href);
+      }
+      function restartPortalEntry(attempt = 0) {
+        const url = new URL(location.href);
+        url.searchParams.set('__reload', `${attempt}-${Date.now()}`);
+        location.replace(url.href);
+      }
+      window.addEventListener('error', event => {
+        if (!(event.target instanceof HTMLScriptElement) || event.target.type !== 'module') return;
+        const status = document.getElementById('portal-entry-status');
+        if (!status) return;
+        if (resourceRetries < 2 && navigator.onLine) {
+          status.textContent = '正在重新连接灯塔…';
+          setTimeout(() => { if (status.isConnected) restartPortalEntry(resourceRetries + 1); }, resourceRetries ? 1200 : 400);
+          return;
+        }
+        status.textContent = '页面暂时无法打开。';
+        const retry = document.getElementById('portal-entry-retry');
+        retry.hidden = false;
+        retry.onclick = () => restartPortalEntry();
+      }, true);
       window.addEventListener('unhandledrejection', event => {
         const reason = event.reason;
         if (reason instanceof DOMException && ((reason.name === 'AbortError' && reason.message === 'Transition was skipped') || (reason.name === 'InvalidStateError' && reason.message === 'Transition was aborted because of invalid state. ViewTransition opt-in disabled'))) event.preventDefault();
@@ -17,10 +43,13 @@
     <link rel="icon" type="image/svg+xml" href="/assets/clipflow-favicon.svg" />
     <link rel="stylesheet" href="/assets/page-navigation.css" />
     <title>南通基地-运维灯塔工作台</title>
-    <script src="/assets/connection-guard.js" defer></script>
+    <script src="/assets/connection-guard.js?v=4" defer></script>
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app"><main style="margin:3rem auto;text-align:center">
+      <p id="portal-entry-status" role="status">正在打开灯塔…</p>
+      <button id="portal-entry-retry" type="button" hidden>重新加载</button>
+    </main></div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

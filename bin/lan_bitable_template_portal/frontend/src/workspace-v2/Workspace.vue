@@ -126,7 +126,7 @@ import { mopBuildingOptions } from '../mopSelectionUtils';
 import { personaFor } from './persona';
 import { sidebarGroups, sidebarRole } from './sidebarSections';
 import { logicalUrl, saveVersion, workspaceUrl, loginVersionUrl } from './version';
-import { navigate, navigateBack, registerNavigationGuard, runNavigationAction, tryInitialResourceReload } from './navigation';
+import { navigate, navigateBack, registerNavigationGuard, runNavigationAction, loadPageResource } from './navigation';
 import { theme,nightTheme,nightMode,loadNightMode,loadPalette } from './theme';
 import vnetLogo from '../assets/vnet-logo-transparent.png?inline';
 import NavThemePicker from './NavThemePicker.vue';
@@ -145,15 +145,15 @@ import { LighthouseAssistant } from '../lighthouseEntry';
 import ImpersonationBanner, { impersonationIdentity } from '../components/ImpersonationBanner.vue';
 import AsyncPageState from '../components/AsyncPageState.vue';
 import AccountSignature from '../components/AccountSignature.vue';
-const lazy = (load: () => Promise<any>) => defineAsyncComponent({
-  loader: load, loadingComponent: AsyncPageState, errorComponent: AsyncPageState, delay: 100, timeout: 30000,
-  onError(error, _retry, fail) { if (!tryInitialResourceReload(error)) fail(); },
+const lazy = (load: () => Promise<any>, page = true) => defineAsyncComponent({
+  loader: page ? () => loadPageResource(load) : load,
+  loadingComponent: AsyncPageState, errorComponent: AsyncPageState, delay: 100, timeout: page ? undefined : 30000,
 });
 const AccountHome=lazy(()=>import('./AccountHome.vue'));
 const HomePage = lazy(() => import('./HomePage.vue'));
 const WorkbenchHome = lazy(() => import('./workbench/WorkbenchHome.vue'));
-const WorkbenchWeather = lazy(() => import('./workbench/WorkbenchWeather.vue'));
-const HandoverReviewDialog = lazy(() => import('./workbench/HandoverReviewDialog.vue'));
+const WorkbenchWeather = lazy(() => import('./workbench/WorkbenchWeather.vue'), false);
+const HandoverReviewDialog = lazy(() => import('./workbench/HandoverReviewDialog.vue'), false);
 const WorkOrderWorkspace = lazy(() => import('./WorkOrderWorkspace.vue'));
 const NoticeWorkspace = lazy(() => import('./NoticeWorkspace.vue'));
 const NoticeSopManager = lazy(() => import('./NoticeSopManager.vue'));
@@ -162,6 +162,7 @@ const AccessRequest = lazy(() => import('./AccessRequest.vue'));
 const AccountCertificate = lazy(() => import('./AccountCertificate.vue'));
 const pages: Record<string, any> = {
   event: lazy(() => import('../components/EventManagementPage.vue')),
+  notice_timeline: lazy(() => import('./NoticeTimeline.vue')),
   engineer_mop: lazy(() => import('./MopWorkspace.vue')),
   work_handover: lazy(() => import('../components/WorkHandoverPage.vue')),
   repair_management: lazy(() => import('./RepairWorkspace.vue')),
@@ -451,6 +452,7 @@ const componentProps = computed(() => {
     case 'tool_management': return {scope:p.get('scope')||'',toolView:p.get('tool_view')||'',
       toolSession:p.get('tool_session')||'',toolAsset:p.get('tool_asset')||'',toolOrder:p.get('tool_order')||''};
     case 'event': return {...common, refreshNonce:0, focusRecordId:p.get('event_id')||''};
+    case 'notice_timeline': return {...common, user:user.value};
     case 'water': return {...common, initialView:p.get('water_view')==='records'?'records':'overview'};
     case 'repair_status':
     case 'repair_management': return {...common, userId:String(user.value.open_id || ''), canDelete:user.value.can_delete_business === true, focusRecordId:p.get('record_id') || '', focusFollowups:p.get('workspace_tab')==='followups', initialInProgress:p.get('state')==='in_progress'};

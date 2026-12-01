@@ -8,7 +8,7 @@ from unittest.mock import patch
 from bin.lan_bitable_template_portal.risk_inspection import RiskError, RiskInspections
 from bin.lan_bitable_template_portal.tool_management import ToolManagement
 from bin.lan_bitable_template_portal.tool_management_lifecycle import (
-    AUDIT_LIMIT, HISTORY_LIMIT, building_reminder_uuid,
+    AUDIT_LIMIT, HISTORY_LIMIT, _reminder_card, building_reminder_uuid,
 )
 from bin.lan_bitable_template_portal.tool_self_check import TZ, dumps
 from bin.test_tool_self_check import actor
@@ -22,15 +22,21 @@ class ToolManagementLifecycleTest(TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.inspection = RiskInspections(Path(tmp.name) / 'tools.db', lambda _: {})
-        self.service = ToolManagement(self.inspection, None)
         self.a = actor() | {'name': 'A 楼长'}
-        self.b = actor('B', 'leader_b') | {'name': 'B 楼长'}
+        self.b = actor('B', 'leaderb') | {'name': 'B 楼长'}
+        self.reminder_people = {entry['id']: entry | {'category': 'supervisor'} for entry in (self.a, self.b)}
+        self.service = self.with_reminder_directory()
         with self.service.connect(True) as db:
             self.service.set_state(db, 'leaders', dumps({'A': [self.a['open_id']], 'B': [self.b['open_id']]}))
             self.service.set_state(db, 'inventory_at', 'legacy')
         clock = patch('bin.lan_bitable_template_portal.tool_management.clock', return_value=NOW)
         clock.start()
         self.addCleanup(clock.stop)
+
+    def with_reminder_directory(self):
+        return ToolManagement(self.inspection, None, people=lambda: [
+            person | {'record_id': person['id'], 'scopes': [person['home_scope']], 'selectable': True}
+            for person in self.reminder_people.values()], directory_actor=lambda row: self.reminder_people[row['record_id']])
 
     def asset(self, name, scope='A', **fields):
         asset = {'id': name, 'name': name, 'scope': scope, 'location': 'fixture', 'model': 'fixture',
@@ -176,52 +182,69 @@ class ToolManagementLifecycleTest(TestCase):
         self.asset('retired-H', 'H', self_cycle='', external_cycle='一年', retired=True)
         calls = {}
 
-        def deliver(scope, day, card):
+        def deliver(recipient, card, identity):
+            scope = {self.a['open_id']: 'A', self.b['open_id']: 'B'}[recipient]
+            self.assertEqual(identity, building_reminder_uuid(scope, '2026-11-15', recipient))
             self.assertNotIn(scope, calls)
-            calls[scope] = (day, '\n'.join(item['text']['content'] for item in card['body']['elements']))
+            calls[scope] = '\n'.join(item['text']['content'] for item in card['body']['elements'])
             return True, 'confirmed'
 
         utc = NOW.astimezone(dt.timezone.utc)
         self.assertEqual(self.service.send_building_reminders(deliver, utc - dt.timedelta(seconds=1))['sent'], [])
         self.assertEqual(self.service.send_building_reminders(deliver, utc)['sent'], ['A', 'B'])
-        self.assertEqual(calls['A'][0], '2026-11-15')
-        self.assertIn('carryover-A', calls['A'][1])
-        self.assertIn('证书到期', calls['A'][1])
-        self.assertIn('expired-A（2026-10-03）', calls['A'][1])
-        self.assertNotIn('cancelled-A', calls['A'][1])
-        self.assertNotIn('legacy-only', calls['A'][1])
-        self.assertIn('waiting-B', calls['B'][1])
-        self.assertIn('due-seven-B', calls['B'][1])
+        self.assertIn('carryover-A', calls['A'])
+        self.assertIn('证书到期', calls['A'])
+        self.assertIn('expired-A（2026-10-03）', calls['A'])
+        self.assertNotIn('cancelled-A', calls['A'])
+        self.assertNotIn('legacy-only', calls['A'])
+        self.assertIn('waiting-B', calls['B'])
+        self.assertIn('due-seven-B', calls['B'])
         self.assertEqual(self.service.send_building_reminders(deliver, utc)['sent'], [])
-        self.assertEqual(ToolManagement(self.inspection, None).send_building_reminders(deliver, utc)['sent'], [])
+        self.assertEqual(self.with_reminder_directory().send_building_reminders(deliver, utc)['sent'], [])
         with self.service.connect() as db:
             self.assertEqual(self.service.state(db, 'inventory_at'), 'legacy')
+
+    def test_reminder_card_caps_total_details_while_retaining_all_counts(self):
+        sections = {kind: [('2026-11-20', f'{name:02d}号工具' * 8) for name in range(12)]
+                    for kind in ('late', 'retest', 'review', 'certificate', 'self_draft', 'external')}
+        sections['late'].append(sections['late'][0])
+        card = _reminder_card('A', '2026-11-21', sections)
+        summary, detail = [part['text']['content'] for part in card['body']['elements']]
+        self.assertEqual(summary.splitlines(), ['逾期 13 · 待复检 12 · 待审核 12', '证书到期 12 · 自检待填 12 · 送检待填 12'])
+        rows = detail.splitlines()
+        self.assertEqual(len(rows), 5)
+        self.assertTrue(all(row.startswith('逾期｜') and '…（' in row for row in rows[:4]))
+        self.assertTrue(rows[0].endswith('×2'))
+        self.assertEqual(rows[-1], '另有 68 项，去灯塔查看')
 
     def test_failed_delivery_retries_same_payload_and_uuid_with_active_lease(self):
         asset = self.asset('late-original')
         self.order(asset, 'late', '2026-10', '2026-10-31', workspace=True)
         attempted, overlaps = [], []
 
-        def fail(scope, day, card):
-            attempted.append((building_reminder_uuid(scope, day), dumps(card)))
+        def fail(recipient, card, identity):
+            attempted.append((identity, dumps(card)))
             overlaps.append(self.service.send_building_reminders(lambda *_: True, NOW))
             return False, 'unconfirmed'
 
         self.assertEqual(self.service.send_building_reminders(fail, NOW), {'sent': [], 'failed': ['A']})
         self.assertEqual(overlaps, [{'sent': [], 'failed': []}])
         retry = NOW + dt.timedelta(seconds=60)
-        restarted = ToolManagement(self.inspection, None)
+        restarted = self.with_reminder_directory()
         self.assertEqual(restarted.send_building_reminders(fail, retry - dt.timedelta(seconds=1))['failed'], [])
 
-        def succeed(scope, day, card):
-            attempted.append((building_reminder_uuid(scope, day), dumps(card)))
+        def succeed(recipient, card, identity):
+            attempted.append((identity, dumps(card)))
             return True
 
         self.assertEqual(restarted.send_building_reminders(succeed, retry)['sent'], ['A'])
         self.assertEqual(len(attempted), 2)
         self.assertEqual(attempted[0], attempted[1])
-        self.assertNotEqual(building_reminder_uuid('A', '2026-11-15'), building_reminder_uuid('A', '2026-11-16'))
-        self.assertNotEqual(building_reminder_uuid('A', '2026-11-15'), building_reminder_uuid('B', '2026-11-15'))
+        recipient = self.a['open_id']
+        self.assertEqual(attempted[0][0], building_reminder_uuid('A', '2026-11-15', recipient))
+        self.assertNotEqual(attempted[0][0], building_reminder_uuid('A', '2026-11-16', recipient))
+        self.assertNotEqual(attempted[0][0], building_reminder_uuid('B', '2026-11-15', recipient))
+        self.assertNotEqual(attempted[0][0], building_reminder_uuid('A', '2026-11-15', self.b['open_id']))
         self.assertEqual(restarted.send_building_reminders(succeed, retry)['sent'], [])
 
     def test_submitted_or_missing_orders_are_silent_and_pending_link_is_card_v2(self):
@@ -229,15 +252,17 @@ class ToolManagementLifecycleTest(TestCase):
         self.asset('inventory-only', 'D', self_cycle='', external_cycle='一年')
         self.order(submitted, 'done', '2026-11', '2026-11-01', kind='external',
                    workspace=True, submitted_at='2026-11-02T09:00:00+08:00', actual='2026-11-02')
+        self.reminder_people['leaderd'] = actor('D', 'leaderd') | {'category': 'supervisor'}
+        self.reminder_people['leadere'] = actor('E', 'leadere') | {'category': 'supervisor'}
         calls = []
-        deliver = lambda scope, _, card: calls.append((scope, card)) or True
+        deliver = lambda recipient, card, _: calls.append((recipient, card)) or True
         self.assertEqual(self.service.send_building_reminders(deliver, NOW)['sent'], [])
         pending = self.asset('pending-E', 'E', self_cycle='', external_cycle='一年')
         self.order(pending, 'pending', '2026-11', '2026-11-01', kind='external', workspace=True)
         link = 'https://portal.example/risk-inspections?view=tool-self-check&scope=E'
         self.assertEqual(self.service.send_building_reminders(deliver, NOW, link_for_scope=lambda _: link)['sent'], ['E'])
-        scope, card = calls[0]
-        self.assertEqual((scope, card['schema']), ('E', '2.0'))
+        recipient, card = calls[0]
+        self.assertEqual((recipient, card['schema']), ('ou_leadere', '2.0'))
         self.assertEqual(card['body']['elements'][-1]['behaviors'], [{'type': 'open_url', 'default_url': link}])
         self.assertNotIn('inventory-only', dumps(card))
 
@@ -251,3 +276,39 @@ class ToolManagementLifecycleTest(TestCase):
         retry = NOW + dt.timedelta(seconds=60)
         self.assertEqual(self.service.send_building_reminders(lambda *_: self.fail('sent closed order'), retry),
                          {'sent': [], 'failed': []})
+
+    def test_private_cards_filter_by_recipient_specialty_building_and_grants_before_delivery(self):
+        for name, profession in [('测试供配电仪表', '强电'), ('测试冷媒仪表', '暖通'), ('测试待归类仪表', '')]:
+            self.order(self.asset(name, profession=profession), name, '2026-10', '2026-10-31', workspace=True)
+
+        def person(identity, category, specialties, scope='A', **overrides):
+            self.reminder_people[identity] = actor(scope, identity) | {
+                'category': category, 'specialties': specialties, **overrides}
+
+        person('electric', 'engineer', ['电气'])
+        person('hvacLead', 'supervisor', ['暖通'])
+        person('other', 'engineer', ['弱电'])
+        person('otherBuilding', 'engineer', ['电气'], 'B')
+        person('removedGrant', 'engineer', ['电气'], modules=[])
+        person('staleDirectory', 'engineer', ['电气'], scope_rules=['B'])
+        person('disabled', 'engineer', ['电气'], enabled=False)
+        attempts = []
+
+        def deliver(recipient, card, uuid):
+            attempts.append((recipient, dumps(card), uuid))
+            return recipient != 'ou_electric'
+
+        self.assertEqual(self.service.send_building_reminders(deliver, NOW), {'sent': ['A'], 'failed': ['A']})
+        by_person = {recipient: card for recipient, card, _ in attempts}
+        self.assertEqual(set(by_person), {self.a['open_id'], 'ou_electric', 'ou_hvacLead'})
+        self.assertEqual(len({uuid for _, _, uuid in attempts}), 3)
+        self.assertIn('测试供配电仪表', by_person['ou_electric'])
+        self.assertNotIn('测试冷媒仪表', by_person['ou_electric'])
+        self.assertNotIn('测试待归类仪表', by_person['ou_electric'])
+        self.assertIn('测试冷媒仪表', by_person['ou_hvacLead'])
+        self.assertNotIn('测试供配电仪表', by_person['ou_hvacLead'])
+        self.assertIn('测试待归类仪表', by_person[self.a['open_id']])
+        self.reminder_people['electric']['enabled'] = False
+        self.assertEqual(self.with_reminder_directory().send_building_reminders(deliver, NOW + dt.timedelta(minutes=1)),
+                         {'sent': [], 'failed': []})
+        self.assertEqual(len(attempts), 3)

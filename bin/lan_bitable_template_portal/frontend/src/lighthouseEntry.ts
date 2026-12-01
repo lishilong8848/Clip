@@ -1,14 +1,12 @@
 import { defineAsyncComponent } from 'vue';
 import LighthouseLauncherFallback from './components/LighthouseLauncherFallback.vue';
+import { canReloadPage } from './navigation';
+import { loadResource } from './pageResources';
 
 export const LighthouseAssistant = defineAsyncComponent({
-  loader: () => import('./components/LighthouseAssistant.vue'),
+  loader: () => loadResource(() => import('./components/LighthouseAssistant.vue'),
+    () => new URLSearchParams(location.search).get('view') === 'assistant' && canReloadPage()),
   loadingComponent: LighthouseLauncherFallback,
   errorComponent: LighthouseLauncherFallback,
   delay: 0,
-  timeout: 30000,
-  onError(_error, retry, fail, attempts) {
-    if (attempts <= 2) window.setTimeout(retry, attempts * 1000);
-    else fail();
-  },
 });

@@ -304,7 +304,8 @@ import NoticeHistory from './components/NoticeHistory.vue';
 import { AUTH_EXPIRED_EVENT, ApiError, requestJson, setReadCacheIdentity, setImpersonationContext, preferredLoginUrl, rememberLoginMethod, waitWithSignal } from "./api/client";
 import { setModulePermissions } from "./api/modulePermissions";
 import { settingsPermissions } from "./adminToolsUtils";
-import { navigate, navigateHard, registerNavigationGuard } from "./navigation";
+import { canReloadPage, navigate, navigateHard, registerNavigationGuard } from "./navigation";
+import { loadResource } from './pageResources';
 import { clearOverview, overviewKey, readOverview, saveOverview } from './homeOverviewCache';
 import { usePageReadRefresh } from './api/usePageReadRefresh';
 import type { LooseDict, ScopeOption } from "./types";
@@ -312,11 +313,10 @@ import RepairModulePage from './components/RepairModulePage.vue';
 
 function asyncPage(loader: () => Promise<unknown>) {
   return defineAsyncComponent({
-    loader: loader as () => Promise<never>,
+    loader: () => loadResource(loader, canReloadPage) as Promise<never>,
     loadingComponent: AsyncPageState,
     errorComponent: AsyncPageState,
     delay: 120,
-    timeout: 30000,
   });
 }
 

@@ -10,8 +10,12 @@ import ConfirmDialog from './ConfirmDialog.vue';
 const open = ref(false);
 let pending: (() => void) | undefined;
 
-function request(): void {
-  requestPageReload(proceed => { pending = proceed; open.value = true; });
+function request(resourceFailure = false): void {
+  requestPageReload(proceed => {
+    if(resourceFailure === true){proceed();return;}
+    pending = proceed;
+    open.value = true;
+  }, resourceFailure);
 }
 
 function resolve(confirmed: boolean): void {

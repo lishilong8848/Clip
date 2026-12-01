@@ -1,0 +1,237 @@
+import copy
+import datetime as dt
+import io
+import sys
+import tempfile
+import unittest
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from openclaw_service.assistant.lighthouse_ai import AssistantError
+from lan_bitable_template_portal import portal_service as portal
+from lan_bitable_template_portal.event_notice_delivery import NS, OPS
+from lan_bitable_template_portal.notice_history import ZONE
+from lan_bitable_template_portal.notice_history_routes import _photo_preview
+from lan_bitable_template_portal.notice_timeline import EDIT, EVENT_END, EVENT_LINK, REPAIR_END, VIEW, NoticeTimeline
+from lan_bitable_template_portal.state_store import LanPortalStateStore
+from upload_event_module.config import EVENT_NOTICE_FIELDS
+from PIL import Image
+
+
+def stamp(hour):
+    return int(dt.datetime(2026, 12, 1, hour, tzinfo=ZONE).timestamp() * 1000)
+
+
+def field(name, kind, field_id=None):
+    return {'field_name': name, 'type': kind, 'field_id': field_id or name}
+
+
+class FixtureService(portal.MaintenancePortalService):
+    def __init__(self, store):
+        super().__init__()
+        self._state_store = store
+        self.event_owners = ['recProject']
+
+    def _event_source_config(self):
+        return 'eventbook', 'eventtable', 'event_notice'
+
+    def _load_table_fields(self, **kwargs):
+        return [], {EVENT_LINK: SimpleNamespace(field_type=1)}
+
+    def _search_table_records(self, **kwargs):
+        if kwargs['filter_payload']['conditions'][0]['value'] != ['recEvent']:
+            return []
+        return [{'record_id': rid} for rid in self.event_owners]
+
+
+class Remote:
+    def __init__(self, backend, table):
+        self.backend, self.table = backend, table
+
+    def fields(self):
+        return self.backend.schemas[self.table]
+
+    def get(self, record_id):
+        return copy.deepcopy(self.backend.records[self.table].get(record_id))
+
+    def download(self, token, *, record_id, field_id):
+        return self.backend.photos[self.table, record_id, field_id, token]
+
+    def update(self, record_id, patch):
+        if self.table == self.backend.blocked_table:
+            raise TimeoutError('fixture write timeout')
+        self.backend.writes.append((self.table, record_id, patch.copy()))
+        self.backend.records[self.table][record_id]['fields'].update(patch)
+
+
+class FixtureTimeline(NoticeTimeline):
+    def _remote(self, group):
+        return nullcontext(Remote(self.runtime, group['table_id']))
+
+
+class TimelineTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = LanPortalStateStore(Path(self.temp.name) / 'timeline.sqlite3')
+        self.session = {'user': {'open_id': 'fixture-admin', 'name': '测试审批人'}}
+        self.profile = {'modules': [VIEW, EDIT, 'event', 'repair_management'], 'level': 'L0'}
+        auth = SimpleNamespace(account_profile=lambda _: self.profile, scope_allowed=lambda _, code: code == 'A',
+                               is_admin=lambda _: False, scope_label=lambda code: code + '楼')
+        self.runtime = SimpleNamespace(service=FixtureService(self.store), state_store=self.store, auth_manager=auth,
+                                       schemas={}, records={}, photos={}, writes=[], blocked_table='')
+        self.page = FixtureTimeline(None, self.runtime)
+        self.project_table = portal.REPAIR_MANAGEMENT_TABLE_ID
+        self.event = EVENT_NOTICE_FIELDS
+        self.link = self.runtime.service._repair_physical_field_name(self.project_table, EVENT_LINK)
+        self.start = self.page._work_mapping('repair_project')['actual_start']
+        self.seed('event', 'recEvent', [
+            field(self.event['building'], 1), field('告警描述', 1), field('专业', 1),
+            field(self.event['occurrence_time'], 5, 'occur'), field(self.event['end_time'], 5, 'ended'),
+            field(EVENT_END, 5, 'maintenance-end'), field('建立时间', 1001), field('事件截图', 17, 'photo'),
+        ], {self.event['building']: 'A楼', '告警描述': '空调告警', '专业': '暖通', self.event['occurrence_time']: stamp(9),
+            self.event['end_time']: stamp(11), EVENT_END: stamp(11),
+            '事件截图': [{'file_token': 'testfile', 'name': '照片.png'}]})
+        self.seed('repair_project', 'recProject', [
+            field('楼栋', 1), field('专业', 1), field(self.link, 1), field(self.start, 5),
+            field(REPAIR_END, 5, 'project-end'), field('维修名称', 1), field('维修单编号', 1),
+        ], {'楼栋': 'A楼', '专业': '暖通', self.link: 'recEvent', self.start: stamp(10), REPAIR_END: stamp(11),
+            '维修名称': '空调恢复检查', '维修单编号': 'REPAIR-037'})
+
+    def seed(self, kind, record_id, schema, fields):
+        target = self.page._target(kind)
+        table = target['table_id']
+        self.runtime.records.setdefault(table, {})[record_id] = {'record_id': record_id, 'fields': fields}
+        self.runtime.schemas[table] = schema
+        self.store.replace_repair_snapshot(target['snapshot_key'], records=[
+            {'record_id': rid, 'raw_fields': row['fields']} for rid, row in self.runtime.records[table].items()])
+
+    def request(self, kind, record, field_id, value, operation):
+        details = self.page.detail(self.session, work_type=kind, record_id=record)
+        return {'work_type': kind, 'scope': 'A', 'record_id': record, 'operation_id': operation,
+                'expected_revision': details['revision'], 'changes': {'target': {field_id: value}}, 'reason': '隔离核验'}
+
+    def test_event_and_project_sync_in_both_directions(self):
+        project = self.request('repair_project', 'recProject', 'project-end', '2026-12-01T12:00', 'timeline-project-change')
+        result = self.page.save(self.session, project)
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertEqual(self.runtime.records['eventtable']['recEvent']['fields'][EVENT_END], stamp(12))
+        event = self.request('event', 'recEvent', 'maintenance-end', '2026-12-01T13:00', 'timeline-event-change')
+        result = self.page.save(self.session, event)
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertEqual(self.runtime.records[self.project_table]['recProject']['fields'][REPAIR_END], stamp(13))
+        self.assertEqual(len(self.runtime.writes), 4)
+        self.page.save(self.session, event)
+        self.assertEqual(len(self.runtime.writes), 4)
+
+    def test_bound_maintenance_updates_exact_plan_and_preserves_send_receipts(self):
+        self.profile['modules'].append('maintenance')
+        service = self.runtime.service
+        service.app_token, service.table_id = 'sourcebase', 'sourcetable'
+        with patch.object(portal.config, 'app_token', 'targetbase'), patch.object(portal.config, 'table_id_weibao', 'targettable'):
+            target = self.page._target('maintenance')
+            table = target['table_id']
+            main = {'楼栋': 'A楼', '名称': '隔离冷机维保', '专业': '暖通', '维保周期': '月度',
+                    '计划开始时间': stamp(9), '计划结束时间': stamp(15), '实际开始时间': stamp(10), '实际结束时间': stamp(12)}
+            source = {'楼栋': 'A楼', '专业类别': '暖通', '计划维护月份': '12月', '维护周期': '月度',
+                      '计划开始维护时间': stamp(9), '计划结束维护时间': stamp(15),
+                      '实际开始时间': stamp(10), '实际结束时间': stamp(12)}
+            for name, rid, fields in ((table, 'recNotice', main), ('sourcetable', 'recPlan', source)):
+                self.runtime.records[name] = {rid: {'record_id': rid, 'fields': fields}}
+                self.runtime.schemas[name] = [field(k, 5 if '时间' in k else 1) for k in fields]
+            self.store.upsert_notice_identity({
+                'work_type': 'maintenance', 'source_work_type': 'maintenance', 'target_record_id': 'recNotice',
+                'target_app_token': 'targetbase', 'target_table_id': table, 'source_record_id': 'recPlan',
+                'source_app_token': 'sourcebase', 'source_table_id': 'sourcetable', 'start_time': stamp(9),
+                'plan_month': '12月', 'maintenance_cycle': '月度',
+            })
+            self.store.begin_notice_remote_operation(operation_id='fixture-notice-start', operation_type='start',
+                request={'action': 'start'}, target_record_id='recNotice')
+            self.store.mark_notice_remote_operation('fixture-notice-start', status='completed',
+                result={'robot_sent_at': stamp(10)/1000, 'dingtalk_first_sent_at': stamp(10)/1000+5})
+            with patch.object(service, '_request_json', side_effect=lambda route, *, app_token, table_id:
+                    {'data': {'record': copy.deepcopy(self.runtime.records[table_id][route.split('/')[-1]])}}), \
+                    patch.object(service, '_load_raw_table_fields', side_effect=lambda *, app_token, table_id: self.runtime.schemas[table_id]):
+                details = self.page.detail(self.session, work_type='maintenance', record_id='recNotice')
+                self.assertFalse(details['warnings'], details)
+                self.assertEqual({receipt['label'] for receipt in details['deliveries']}, {'飞书开始', '钉钉开始'})
+                request = self.request('maintenance', 'recNotice', '实际结束时间', stamp(13), 'timeline-plan-and-notice')
+                result = self.page.save(self.session, request)
+                self.assertEqual(result['status'], 'completed', result)
+                self.assertEqual(source['实际结束时间'], stamp(13))
+                self.assertEqual(source['计划结束维护时间'], stamp(15))
+                self.assertEqual(main['实际结束时间'], stamp(13))
+                self.assertEqual(len(self.runtime.writes), 2)
+
+    def test_partial_write_recovers_after_restart_and_checks_unique_binding(self):
+        self.runtime.blocked_table = 'eventtable'
+        project = self.request('repair_project', 'recProject', 'project-end', stamp(12), 'timeline-project-retry')
+        result = self.page.save(self.session, project)
+        self.assertEqual(result['status'], 'pending', result)
+        self.assertEqual(len(self.runtime.writes), 1)
+        restarted = FixtureTimeline(None, self.runtime)
+        self.runtime.blocked_table = ''
+        self.runtime.service.event_owners.append('recSecondProject')
+        result = restarted.retry(self.session, project['operation_id'])
+        self.assertEqual(result['status'], 'conflict', result)
+        self.assertEqual(len(self.runtime.writes), 1)
+        self.runtime.service.event_owners.pop()
+        result = restarted.retry(self.session, project['operation_id'])
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertEqual(len(self.runtime.writes), 2)
+
+    def test_scope_and_profession_restrict_list_detail_and_save(self):
+        self.profile.update(level='L2', category='engineer', specialties=['电气'], modules=[VIEW, 'event', 'repair_management'])
+        self.assertEqual(self.page.list(self.session)['items'], [])
+        with self.assertRaisesRegex(AssistantError, '专业'):
+            self.page.detail(self.session, work_type='event', record_id='recEvent')
+        self.profile['specialties'] = ['暖通']
+        data = self.page.list(self.session, scope='A', q='REPAIR-037', profession='暖通')
+        self.assertEqual([item['record_id'] for item in data['items']], ['recProject'])
+        self.assertEqual(data['items'][0]['end_time'], '2026-12-01 11:00')
+        with self.assertRaisesRegex(AssistantError, '楼栋'):
+            self.page.list(self.session, scope='B')
+        details = self.page.detail(self.session, work_type='event', record_id='recEvent')
+        self.assertFalse(details['editable'])
+        with self.assertRaisesRegex(AssistantError, '更正权限'):
+            self.page.save(self.session, {})
+
+    def test_stale_revision_readonly_and_chronology_are_rejected(self):
+        request = self.request('event', 'recEvent', 'occur', stamp(8), 'timeline-event-stale')
+        self.runtime.records['eventtable']['recEvent']['fields'][self.event['occurrence_time']] = stamp(10)
+        with self.assertRaisesRegex(AssistantError, '字段已变化'):
+            self.page.save(self.session, request)
+        request = self.request('event', 'recEvent', '建立时间', stamp(8), 'timeline-event-readonly')
+        with self.assertRaisesRegex(AssistantError, '只读'):
+            self.page.save(self.session, request)
+        request = self.request('event', 'recEvent', 'maintenance-end', stamp(8), 'timeline-event-early')
+        with self.assertRaisesRegex(AssistantError, '不能早于'):
+            self.page.save(self.session, request)
+        self.assertEqual(self.runtime.writes, [])
+
+    def test_receipt_and_exact_attachment_are_independent_from_business_times(self):
+        self.store.put_document(NS, 'local', {'event_id': 'local', 'target_record_id': 'recEvent'})
+        self.store.put_document(OPS, 'dispatch', {'intent': {'event_id': 'local', 'action': 'start'},
+            'receipts': {'feishu:group': {'state': 'sent', 'sent_at': stamp(10)/1000},
+                         'dingtalk:group': {'state': 'failed', 'sent_at': stamp(11)/1000}}})
+        row, = self.page.list(self.session, work_type='event')['items']
+        self.assertEqual(row['sent_at'], '2026-12-01 10:00:00')
+        self.assertEqual(row['start_time'], '2026-12-01 09:00')
+        image = io.BytesIO()
+        Image.new('RGB', (1000, 500)).save(image, 'PNG')
+        self.runtime.photos['eventtable', 'recEvent', 'photo', 'testfile'] = image.getvalue()
+        kwargs = {'work_type': 'event', 'record_id': 'recEvent', 'group': 'target', 'field_id': 'photo'}
+        content, name = self.page.attachment(self.session, **kwargs, file_token='testfile')
+        self.assertEqual((content, name), (image.getvalue(), '照片.png'))
+        with Image.open(io.BytesIO(_photo_preview(content))) as preview:
+            self.assertEqual((preview.format, preview.size), ('JPEG', (384, 192)))
+        with self.assertRaisesRegex(AssistantError, '不属于'):
+            self.page.attachment(self.session, **kwargs, file_token='otherfile')
+
+
+if __name__ == '__main__':
+    unittest.main()

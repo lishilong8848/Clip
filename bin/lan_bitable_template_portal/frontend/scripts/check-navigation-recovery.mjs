@@ -23,6 +23,7 @@ try {
         return route.continue();
       }
       if(!url.pathname.startsWith('/api/'))return route.continue();
+      if(url.pathname==='/api/usage/events')return route.fulfill({json:{ok:true,data:{accepted:request.postDataJSON().events.length}}});
       calls.push(url.pathname);
       assert.equal(request.method(),'GET','navigation does not write business data');
       if(url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend'}});
@@ -66,7 +67,9 @@ try {
     await page.locator('.v2-shell').waitFor();
     await checkPolicy();await rejectedTransition();
     for(let round=0;round<2;round++) {
-      await page.getByRole('button',{name:'切换旧版',exact:true}).click();
+      await page.getByRole('navigation',{name:'手机导航'}).getByRole('button',{name:'我的',exact:true}).click();
+      await page.getByRole('button',{name:'账户菜单：导航验收',exact:true}).click();
+      await page.getByRole('menuitem',{name:'切换旧版',exact:true}).click();
       await page.locator('.home-shell').waitFor();
       await checkPolicy();
       const legacyRejections=await page.evaluate(()=>['AbortError','InvalidStateError'].map(name=>{
@@ -74,7 +77,7 @@ try {
           reason:new DOMException(name==='AbortError'?'Transition was skipped':'Transition was aborted because of invalid state. ViewTransition opt-in disabled',name)});
         dispatchEvent(event);return event.defaultPrevented;
       }));
-      assert.deepEqual(legacyRejections,[true,false],'legacy handles only the exact browser cancellation, not application errors');
+      assert.deepEqual(legacyRejections,[true,true],'legacy handles both known browser cancellations');
       await page.getByRole('button',{name:'切换新版',exact:true}).click();
       await page.locator('.v2-shell').waitFor();
       await checkPolicy();
@@ -88,7 +91,7 @@ try {
     assert.deepEqual(errors,[],'cancelled transition promises do not become page errors');
     const unhandled=await page.evaluate(()=>{
       const event=new PromiseRejectionEvent('unhandledrejection',{cancelable:true,promise:Promise.resolve(),
-        reason:new DOMException('Transition was aborted because of invalid state. ViewTransition opt-in disabled','InvalidStateError')});
+        reason:new DOMException('Unrelated application error','InvalidStateError')});
       dispatchEvent(event);return event.defaultPrevented;
     });
     assert.equal(unhandled,false,'unrelated rejections are not suppressed globally');

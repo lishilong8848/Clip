@@ -35,6 +35,7 @@ class FrontendDeliveryTests(unittest.TestCase):
             for name, media, cache in (
                 ('index.html', 'text/html', 'no-store'),
                 ('entry.json', 'application/json', 'no-store'),
+                ('connection-guard.js', 'text/javascript', 'no-cache'),
                 ('app-test.js', 'text/javascript', 'public, max-age=86400'),
                 ('res-test.css', 'text/css', 'public, max-age=86400'),
                 ('app-v2-1234Ab_c.js', 'text/javascript', 'public, max-age=31536000, immutable'),
@@ -50,6 +51,9 @@ class FrontendDeliveryTests(unittest.TestCase):
                     again = controller._static_file_response(Mock(headers={'if-none-match': response.headers['etag']}), path)
                     self.assertEqual(again.status_code, 304)
                     self.assertEqual(again.headers['cache-control'], cache)
+            missing = controller._static_file_response(Mock(headers={}), Path(temp) / 'part-v2-missing1.js')
+            self.assertEqual(missing.status_code, 404)
+            self.assertEqual(missing.headers['cache-control'], 'no-store')
 
     def test_v2_upgrade_rotates_names_away_from_the_old_flat_generation(self):
         source = (Path(__file__).parent / 'lan_bitable_template_portal/frontend/vite.workspace-v2.config.ts').read_text(encoding='utf-8')

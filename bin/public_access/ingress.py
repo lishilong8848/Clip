@@ -20,7 +20,7 @@ API_ROOTS = frozenset(('auth assistant admin bootstrap scope-overview records wo
     'capacity cabinet-power critical-guard drills daily-tasks daily-inspection learning plan-convergence '
     'link-directory pre-shift-checks pre-shift notice-panel notice-alert-tags notice-memory '
     'notice-attachments notice-image-drafts notice-images notice-undo notice-target-candidates '
-    'notice-identity ongoing-items polling-sops polling-work-orders change-confirmations '
+    'notice-identity notice-timeline ongoing-items polling-sops polling-work-orders change-confirmations '
     'change-target-candidates jobs qt-active-items handover-links handover-links-auth '
     'handover-password-reset generate send-generated message-delivery workspace-layouts').split())
 # Business modules share LAN authorization; internal and anonymous guards stay separate.
@@ -29,6 +29,10 @@ API_ROOTS |= frozenset(prefix.split('/')[2] for prefix, _ in PREFIXES
 API_ROOTS |= {'alarm-scan'}
 WORKBENCH_READS = {('GET', '/api/personal-calendar'), ('GET', '/api/personal-calendar/weather')}
 USAGE_VISIT = ('POST', '/api/usage/events')
+RESOURCE_SLOTS = 24
+RESOURCE_WAITERS = 64
+PROBE_SLOTS = 4
+PROBE_TIMEOUT = 4
 # Only these two endpoints bypass portal login. Event submission validates the QR signature.
 ALARM_SCAN_PUBLIC = {('GET', '/api/alarm-scan/health'), ('POST', '/api/alarm-scan/events')}
 ANONYMOUS = {
@@ -66,6 +70,8 @@ async def reject(scope, receive, send, status, message):
             {'ok': False, 'error': message, **({'auth_required': True} if status == 401 else {})},
             status_code=status, media_type='application/json; charset=utf-8', headers={'Cache-Control': 'no-store'},
         )
+    if status == 503:
+        response.headers['Retry-After'] = '2'
     await response(scope, receive, send)
 
 
@@ -157,6 +163,10 @@ class StreamingIngress:
     def __init__(self, upstream, token, settings, client=None):
         self.upstream, self.token, self.settings = upstream, token, settings
         self.client, self.active, self.uploads = client, 0, 0
+        self.resources = asyncio.Semaphore(RESOURCE_SLOTS)
+        self.resource_waiters = self.probes = 0
+        self.upstream_limit = settings.max_requests + RESOURCE_SLOTS + PROBE_SLOTS
+        self.connection_limit = self.upstream_limit + RESOURCE_WAITERS + 8
 
     async def __call__(self, scope, receive, send):
         import httpx
@@ -174,15 +184,34 @@ class StreamingIngress:
                 raise ValueError()
         except ValueError:
             return await reject(scope, receive, send, 413, '上传内容超过公网入口限制。')
-        upload = length > 1024 ** 2 or b'multipart/' in dict(headers).get(b'content-type', b'')
-        if self.active >= self.settings.max_requests or upload and self.uploads >= 2:
-            return await reject(scope, receive, send, 503, '公网访问繁忙，请稍后继续原任务。')
-        if self.client is None:
-            self.client = httpx.AsyncClient(trust_env=False, follow_redirects=False,
-                timeout=httpx.Timeout(300, connect=5, pool=5),
-                limits=httpx.Limits(max_connections=self.settings.max_requests, max_keepalive_connections=8))
-        self.active += 1
-        self.uploads += int(upload)
+        values = dict(headers)
+        upload = length > 1024 ** 2 or b'multipart/' in values.get(b'content-type', b'')
+        path = scope['path']
+        reading = scope['method'] in {'GET', 'HEAD'} and not length and not upload
+        probe = reading and path == '/api/health'
+        resource = reading and (path.startswith('/assets/') or path == '/api/auth/status'
+                                or not path.startswith('/api/') and b'text/html' in values.get(b'accept', b''))
+        busy_message = '公网访问繁忙，请稍后继续原任务。'
+        if probe:
+            if self.probes >= PROBE_SLOTS:
+                return await reject(scope, receive, send, 503, busy_message)
+            self.probes += 1
+        elif resource:
+            # A burst of page assets shares a bounded wait, separate from business calls.
+            if self.resource_waiters >= RESOURCE_WAITERS:
+                return await reject(scope, receive, send, 503, busy_message)
+            self.resource_waiters += 1
+            try:
+                await asyncio.wait_for(self.resources.acquire(), timeout=4)
+            except TimeoutError:
+                return await reject(scope, receive, send, 503, busy_message)
+            finally:
+                self.resource_waiters -= 1
+        elif self.active >= self.settings.max_requests or upload and self.uploads >= 2:
+            return await reject(scope, receive, send, 503, busy_message)
+        else:
+            self.active += 1
+            self.uploads += int(upload)
         response, started = None, False
 
         async def body():
@@ -193,29 +222,50 @@ class StreamingIngress:
                     raise ValueError('Public upload limit exceeded.')
                 yield chunk
         try:
+            if self.client is None:
+                self.client = httpx.AsyncClient(trust_env=False, follow_redirects=False,
+                    timeout=httpx.Timeout(300, connect=5, pool=5),
+                    limits=httpx.Limits(max_connections=self.upstream_limit, max_keepalive_connections=16))
             raw_path = scope.get('raw_path') or scope['path'].encode('utf-8')
             raw_path += b'?' + scope['query_string'] if scope.get('query_string') else b''
             url = httpx.URL(self.upstream).copy_with(raw_path=raw_path)
             forwarded = clean_headers(headers) + [(MARKER, self.token.encode())]
             # Do not use build_request: a shared client's cookie jar must never mix users.
             request = httpx.Request(scope['method'], url, headers=forwarded, content=body())
-            response = await self.client.send(request, stream=True)
+            if probe:
+                # Keep a stalled backend from holding every probe slot through the upload timeout.
+                async with asyncio.timeout(PROBE_TIMEOUT):
+                    response = await self.client.send(request, stream=True)
+                    probe_body = b''.join([chunk async for chunk in response.aiter_raw()])
+            else:
+                response = await self.client.send(request, stream=True)
             await send({'type': 'http.response.start', 'status': response.status_code,
                         'headers': clean_headers(response.headers.raw)})
             started = True
-            async for chunk in response.aiter_raw():
-                await send({'type': 'http.response.body', 'body': chunk, 'more_body': True})
-            await send({'type': 'http.response.body', 'body': b'', 'more_body': False})
-        except (httpx.HTTPError, ValueError, OSError):
+            if probe:
+                await send({'type': 'http.response.body', 'body': probe_body, 'more_body': False})
+            else:
+                async for chunk in response.aiter_raw():
+                    await send({'type': 'http.response.body', 'body': chunk, 'more_body': True})
+                await send({'type': 'http.response.body', 'body': b'', 'more_body': False})
+        except (httpx.HTTPError, ValueError, OSError, TimeoutError):
             if not started:
-                await reject(scope, receive, send, 502, '公网连接中断；提交结果可能尚未确认，请查询原任务，勿重复新增。')
+                message = '公网探测未及时返回。' if probe else '公网连接中断；提交结果可能尚未确认，请查询原任务，勿重复新增。'
+                await reject(scope, receive, send, 502, message)
             else:
                 raise
         finally:
-            self.active -= 1
-            self.uploads -= int(upload)
-            if response:
-                await response.aclose()
+            try:
+                if response:
+                    await response.aclose()
+            finally:
+                if probe:
+                    self.probes -= 1
+                elif resource:
+                    self.resources.release()
+                else:
+                    self.active -= 1
+                    self.uploads -= int(upload)
 
     async def close(self):
         if self.client:

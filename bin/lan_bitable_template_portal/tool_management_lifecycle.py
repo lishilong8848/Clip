@@ -1,8 +1,9 @@
-"""Read-only tool history and a durable, building-scoped reminder outbox."""
+"""Read-only tool history and durable, scoped personal reminders."""
 
 import datetime as dt
 import json
 import logging
+import re
 import time
 import uuid
 from collections import Counter, defaultdict
@@ -13,15 +14,14 @@ from .tool_self_check import BUILDINGS, TZ, dumps
 
 HISTORY_LIMIT = 50
 AUDIT_LIMIT = 20
-CARD_LIMIT = 10
+CARD_LIMIT = 4
 RETRY_SECONDS = 60
 LEASE_SECONDS = 300
-REMINDER_PREFIX = 'tool_building_reminder:'
+REMINDER_PREFIX = 'tool_staff_reminder:'
 
 
-def building_reminder_uuid(scope, day):
-    """Stable transport idempotency key; day is the Beijing ISO calendar date."""
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, f'tool-management-reminder:{scope}:{day}'))
+def building_reminder_uuid(scope, day, open_id):
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f'tool-management-reminder:{scope}:{day}:{open_id}'))
 
 
 def _date(value):
@@ -149,22 +149,27 @@ def _legacy_workspace_history(service, db, actor, asset_id):
 
 
 def _reminder_card(scope, day, sections):
-    labels = {'review': '待审核', 'late': '逾期未办结（含往月）', 'self_draft': '自检待填写', 'external': '送检待填写',
-              'certificate': '送检证书到期（7 天内或已逾期）', 'retest': '检测不合格，待复检'}
-    elements = []
-    for kind, label in labels.items():
-        rows = sections.get(kind, [])
-        if not rows:
-            continue
-        lines = [f'{label} · {len(rows)} 张']
-        grouped = Counter(rows)
-        for (due, name), count in sorted(grouped.items())[:CARD_LIMIT]:
-            clean_name = ' '.join(name.split())[:100] or '未命名工具'
-            lines.append(f'• {clean_name}' + (f'（{due}）' if due else '') + (f' × {count} 张' if count > 1 else ''))
-        omitted = sum(count for _, count in sorted(grouped.items())[CARD_LIMIT:])
-        if omitted:
-            lines.append(f'另有 {omitted} 张，请在工具管理查看。')
-        elements.append({'tag': 'div', 'text': {'tag': 'plain_text', 'content': '\n'.join(lines)}})
+    labels = {'late': '逾期', 'retest': '待复检', 'review': '待审核', 'certificate': '证书到期',
+              'self_draft': '自检待填', 'external': '送检待填'}
+    groups = [(label, sections[kind]) for kind, label in labels.items() if sections.get(kind)]
+    counts = [f'{label} {len(rows)}' for label, rows in groups]
+    summary = [' · '.join(counts[index:index+3]) for index in range(0, len(counts), 3)]
+    lines, shown = [], 0
+    for label, rows in groups:
+        if len(lines) >= CARD_LIMIT:
+            break
+        for (due, name), count in sorted(Counter(rows).items())[:CARD_LIMIT-len(lines)]:
+            clean_name = ' '.join(name.split()) or '未命名工具'
+            if len(clean_name) > 18:
+                clean_name = clean_name[:17] + '…'
+            lines.append(f'{label}｜{clean_name}' + (f'（{due}）' if due else '') +
+                         (f' ×{count}' if count > 1 else ''))
+            shown += count
+    omitted = sum(len(rows) for _, rows in groups) - shown
+    if omitted:
+        lines.append(f'另有 {omitted} 项，去灯塔查看')
+    elements = [{'tag': 'div', 'text': {'tag': 'plain_text', 'content': '\n'.join(block)}}
+                for block in (summary, lines) if block]
     return {'schema': '2.0', 'header': {'title': {'tag': 'plain_text', 'content': f'{scope}楼工具管理提醒 · {day}'},
                        'template': 'blue'}, 'body': {'elements': elements}}
 
@@ -309,24 +314,29 @@ class ToolManagementLifecycle:
             return {'asset': {key: asset.get(key) for key in ('id', 'scope', 'name', 'location', 'model', 'profession', 'quantity')},
                     'orders': orders[:HISTORY_LIMIT], 'has_more': len(visible) + len(legacy) > HISTORY_LIMIT, **lifecycle}
 
-    def _building_reminder_cards(self, db, today):
-        pending = defaultdict(lambda: defaultdict(list))
+    def _building_reminder_rows(self, db, today):
+        from .module_access import profession_codes
+
+        pending = defaultdict(list)
         day = today.isoformat()
         limit = (today + dt.timedelta(days=7)).isoformat()
         for row in db.execute('''SELECT work.scope,work.kind,work.due,work.asset,work.workspace_direct,review.status AS review_status
             FROM tool_work_orders work LEFT JOIN tool_work_reviews review ON review.order_id=work.id
-            WHERE work.submitted_at IS NULL AND work.outcome=''
-            AND EXISTS (SELECT 1 FROM tool_workspace_items item WHERE item.order_id=work.id)
+            WHERE work.submitted_at IS NULL AND work.outcome='' AND work.ledger_deleted_at=''
+            AND EXISTS (SELECT 1 FROM tool_workspace_items item WHERE item.order_id=work.id AND item.deleted_at='')
             AND (review.status='pending' OR (work.due<>'' AND
                 (work.due<? OR (work.kind='external' AND work.due<=?))))''', (day, limit)):
             if row['scope'] not in BUILDINGS:
                 continue
             group = ('review' if row['review_status'] == 'pending' else
                      'external' if row['kind'] == 'external' else 'self_draft' if row['workspace_direct'] else 'late')
-            pending[row['scope']][group].append((row['due'], json.loads(row['asset']).get('name') or ''))
+            asset = json.loads(row['asset'])
+            pending[row['scope']].append((group, row['due'], asset.get('name') or '',
+                                          profession_codes(self._tool_profession(db, asset))))
         for asset, due, unqualified in self._due_external_assets(db, today):
-            pending[asset['scope']]['retest' if unqualified else 'certificate'].append((due, asset['name']))
-        return {scope: _reminder_card(scope, day, groups) for scope, groups in pending.items()}
+            pending[asset['scope']].append(('retest' if unqualified else 'certificate', due, asset['name'],
+                                            profession_codes(asset.get('profession'))))
+        return pending
 
     def _due_external_assets(self, db, today):
         from .tool_management import configured_kind
@@ -357,13 +367,59 @@ class ToolManagementLifecycle:
             if due and due <= limit:
                 yield asset, due, certificate.get('validity') == 'unqualified'
 
-    def send_building_reminders(self, deliver, current=None, *, link_for_scope=None):
-        """Call deliver(scope, Beijing ISO day, Feishu card); bool or (bool, message) receipt.
+    def _staff_reminder_cards(self, rows, day, states, now, link_for_scope):
+        from .module_access import profession_codes
+        from .tool_management import can_scope
 
-        Use building_reminder_uuid in the delivery adapter. An unconfirmed attempt
-        retries with the same UUID while the building still has actionable orders. Claim and receipt
-        writes are local and the callback runs outside any database transaction.
-        """
+        links = {scope: link_for_scope(scope) if link_for_scope else '' for scope in rows}
+        for person in self.workspace_directory() if self.workspace_directory else []:
+            open_id = str(person.get('open_id') or '')
+            if (not person.get('selectable') or person.get('departed') or not re.fullmatch(r'ou_[A-Za-z0-9]+', open_id)):
+                continue
+            scopes = rows.keys() & set(person.get('scopes') or ())
+            ready = {}
+            for scope in sorted(scopes):
+                key = f'{REMINDER_PREFIX}{day}:{scope}:{open_id}'
+                state = states.get(key, {})
+                if (not state.get('sent') and max(state.get('lease_until', 0), state.get('retry_at', 0)) <= now
+                        and (not link_for_scope or links[scope])):
+                    ready[scope] = key
+            if not ready:
+                continue
+            try:
+                actor = self.directory_actor(person)
+            except RiskError as exc:
+                if exc.status >= 500 or exc.status == 429:
+                    raise
+                continue
+            if (actor.get('id') != person.get('record_id') or actor.get('open_id') != open_id
+                    or actor.get('enabled') is False or actor.get('inactive') or actor.get('explicit_disabled')
+                    or not self.available_to(actor)):
+                continue
+            category = actor.get('category')
+            if category not in {'engineer', 'supervisor'}:
+                continue
+            professions = profession_codes(actor.get('specialties'))
+            for scope, key in ready.items():
+                if not can_scope(actor, scope):
+                    continue
+                groups = defaultdict(list)
+                for group, due, name, codes in rows[scope]:
+                    # Unclassified tools go to supervisors for follow-up.
+                    if professions & codes or (category == 'supervisor' and (not professions or not codes)):
+                        groups[group].append((due, name))
+                if not groups:
+                    continue
+                card = _reminder_card(scope, day, groups)
+                if links[scope]:
+                    card['body']['elements'].append({
+                        'tag': 'button', 'text': {'tag': 'plain_text', 'content': '去灯塔办理'}, 'type': 'primary',
+                        'behaviors': [{'type': 'open_url', 'default_url': links[scope]}],
+                    })
+                yield scope, open_id, key, card
+
+    def send_building_reminders(self, deliver, current=None, *, link_for_scope=None):
+        """Deliver one private card per building and person per Beijing day."""
         from .tool_management import clock
 
         live_clock = current is None
@@ -373,26 +429,14 @@ class ToolManagementLifecycle:
         if current.hour < 9:
             return result
         day = current.date().isoformat()
-        keys = {scope: f'{REMINDER_PREFIX}{day}:{scope}' for scope in BUILDINGS}
         with self.connect() as db:
             db.execute('BEGIN')
-            states = {scope: json.loads(self.state(db, key) or '{}') for scope, key in keys.items()}
-            cards = self._building_reminder_cards(db, current.date()) if any(not state.get('sent') for state in states.values()) else {}
-        if link_for_scope:
-            for scope, card in list(cards.items()):
-                if states[scope].get('sent'):
-                    continue
-                url = link_for_scope(scope)
-                if not url:
-                    del cards[scope]
-                    continue
-                card['body']['elements'].append({
-                    'tag': 'button', 'text': {'tag': 'plain_text', 'content': '去灯塔办理'}, 'type': 'primary',
-                    'behaviors': [{'type': 'open_url', 'default_url': url}],
-                })
-        for scope, key in keys.items():
-            if scope not in cards or states[scope].get('sent'):
-                continue
+            rows = self._building_reminder_rows(db, current.date())
+            if not rows:
+                return result
+            states = {key: json.loads(value) for key, value in db.execute(
+                'SELECT key,value FROM tool_management_state WHERE key GLOB ?', (f'{REMINDER_PREFIX}{day}:*',))}
+        for scope, open_id, key, card in self._staff_reminder_cards(rows, day, states, current.timestamp(), link_for_scope):
             attempt = clock() if live_clock else current
             if attempt.date() != current.date():
                 break
@@ -402,12 +446,9 @@ class ToolManagementLifecycle:
                 state = json.loads(self.state(db, key) or '{}')
                 if state.get('sent') or max(state.get('lease_until', 0), state.get('retry_at', 0)) > now:
                     continue
-                card = cards.get(scope)
-                if not card:
-                    continue
                 self.set_state(db, key, dumps({'card': card, 'lease': lease, 'lease_until': now + LEASE_SECONDS}))
             try:
-                receipt = deliver(scope, day, card)
+                receipt = deliver(open_id, card, building_reminder_uuid(scope, day, open_id))
                 ok = (receipt[0] if isinstance(receipt, tuple) and receipt else receipt) is True
             except Exception:
                 ok = False
@@ -417,5 +458,7 @@ class ToolManagementLifecycle:
                     self.set_state(db, key, dumps({'sent': True} if ok else {
                         'card': state['card'], 'retry_at': now + RETRY_SECONDS,
                     }))
-            result['sent' if ok else 'failed'].append(scope)
+            scopes = result['sent' if ok else 'failed']
+            if scope not in scopes:
+                scopes.append(scope)
         return result

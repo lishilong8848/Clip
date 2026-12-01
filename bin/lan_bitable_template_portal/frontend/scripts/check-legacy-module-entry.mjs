@@ -19,7 +19,7 @@ const special=[
   {id:'plan_convergence',label:'计划收敛审查',path:'/plan-convergence',api:'/api/plan-convergence',surface:'.pc-page'},
 ];
 const toolLabels=['共享知识库','南通文件','每日任务清单','上/下电通告','设备轮巡','设备调整','交接班审核页'];
-const fullModules=['maintenance','critical_guard','daily','knowledge','power','polling','adjust','handover',...special.map(item=>item.id)];
+const fullModules=['maintenance','critical_guard','daily','knowledge','documents','power','polling','adjust','handover','pre_shift',...special.map(item=>item.id)];
 const viewports=[{width:1440,height:900},{width:402,height:874},{width:440,height:956}];
 const scopeOptions=['A','B'].map(value=>({value,label:value+'楼'}));
 let page,modules=fullModules,category='supervisor';
@@ -68,12 +68,13 @@ try{
     if(url.pathname==='/assets/connection-guard.js')return route.fulfill({body:'',contentType:'application/javascript'});
     if(url.pathname==='/assets/vnet-logo.png')return route.fulfill({body:await readFile(path.join(root,'public/assets/vnet-logo.png')),contentType:'image/png'});
     if(!url.pathname.startsWith('/api/'))return route.continue();
+    if(url.pathname==='/api/usage/events')return route.fulfill({json:{ok:true,data:{accepted:req.postDataJSON().events.length}}});
     if(req.method()!=='GET'){writes.push(req.url());return route.abort();}
     reads.push(url.pathname);
     const ok=data=>route.fulfill({json:{ok:true,data}});
     if(url.pathname==='/api/auth/status')return ok({logged_in:true,user:{open_id:'ou_entry_fixture',name:'隔离测试',role:'building',level:category==='supervisor'?'L3':'L4',category,home_scope:'A',scope_rules:['A','B'],modules},scope_options:scopeOptions,default_scope:'A'});
     if(url.pathname.startsWith('/api/workspace-layouts/'))return ok({revision:0,value:null});
-    if(url.pathname==='/api/pre-shift-checks')return ok({server_time:'2026-10-21T09:00:00+08:00',scope:url.searchParams.get('scope'),scopes:['A','B'],definition:{version:1,items:[]},tasks:[],roster_ready:true,can_manage:false});
+    if(url.pathname==='/api/pre-shift-checks')return ok({server_time:'2026-10-21T09:00:00+08:00',scope:url.searchParams.get('scope'),scopes:['A','B'],definition:{version:1,items:[]},tasks:[],roster_ready:true,viewer_on_roster:true,can_manage:false});
     if(url.pathname==='/api/handover-links')return ok({links:{}});
     if(url.pathname==='/api/scope-overview')return ok({scopes:{A:{},B:{}},source_snapshot_ready:true});
     if(url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'entry-fixture'}});
@@ -89,13 +90,16 @@ try{
   });
   page=await context.newPage();page.on('pageerror',error=>errors.push(error.message));
   for(const viewport of viewports){
-    const {width}=viewport;modules=fullModules;category='supervisor';
+    const {width}=viewport;modules=fullModules;category='operator';
     await page.setViewportSize(viewport);
     await page.goto(origin+'/?frontend=legacy');
     await page.locator('.module-pre_shift').waitFor();
     assert(await page.locator('.module-card').first().evaluate(node=>node.classList.contains('module-pre_shift')),'checklist is the first authorized home card');
     await fitAndCapture('home-'+width);
+    category='supervisor';
+    await page.reload();
     const card=page.locator('.module-risk');await card.waitFor();
+    assert.equal(await page.locator('.module-pre_shift').count(),0,'supervisor does not get the operator checklist on the home page');
     assert.equal(await card.getByRole('button').count(),1,'risk has one homepage entry, not a separate inspection shortcut');
     await card.getByRole('button',{name:'进入风险管理',exact:true}).click();
     await page.getByRole('button',{name:'选择重保管理',exact:true}).waitFor();
@@ -184,7 +188,9 @@ try{
       assert.equal(await page.locator('.tool-card').count(),allowed.includes('critical_guard')?1:0,caseName+': direct risk menu cannot expose another module');
       await page.goto(origin+'/?entry=tools&frontend=legacy');
       await page.getByRole('heading',{name:'选择其它功能入口',exact:true}).waitFor();
-      assert.deepEqual(await page.locator('.tool-card').evaluateAll(nodes=>nodes.map(node=>node.getAttribute('aria-label'))),allowed.includes('knowledge')?['选择共享知识库','选择南通文件','选择每日任务清单']:[],caseName+': other-tools grants stay separate');
+      const expectedTools=[['knowledge','选择共享知识库'],['documents','选择南通文件'],['daily','选择每日任务清单']]
+        .filter(([id])=>allowed.includes(id)).map(([,label])=>label);
+      assert.deepEqual(await page.locator('.tool-card').evaluateAll(nodes=>nodes.map(node=>node.getAttribute('aria-label'))),expectedTools,caseName+': other-tools grants stay separate');
       await page.goto(v2Url('/?view=functions'));
       await assertV2Groups();
       await fitAndCapture('v2-permission-'+caseName+'-'+width);

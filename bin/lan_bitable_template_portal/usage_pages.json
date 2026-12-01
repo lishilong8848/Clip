@@ -287,6 +287,12 @@
       "main": "历史记忆"
     }
   },
+  "notice_timeline": {
+    "label": "通告时间台账",
+    "pages": {
+      "main": "通告时间台账"
+    }
+  },
   "pre_shift": {
     "label": "班前检查",
     "pages": {

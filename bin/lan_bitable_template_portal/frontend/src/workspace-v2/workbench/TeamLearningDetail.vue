@@ -32,7 +32,7 @@ watch([scope, revision, () => props.from, () => props.to], async (_, __, cleanup
   rows.value = []; error.value = ''; loading.value = true;
   try {
     const query = new URLSearchParams({ scope: scope.value || 'ALL', from: props.from, to: props.to, people: '1' });
-    const data = await readWorkbenchRequest('/api/learning/workbench-summary?' + query, request.signal);
+    const data = await readWorkbenchRequest('/api/learning/workbench-summary?' + query, request.signal, true);
     if (request.signal.aborted) return;
     if (data.from !== props.from || data.to !== props.to || !Array.isArray(data.scopes) || !data.scopes.length ||
         !data.scopes.every((b: string) => props.allowed.has(b) && (!scope.value || b === scope.value)) ||

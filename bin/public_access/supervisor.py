@@ -177,7 +177,7 @@ class PublicAccess:
             self.server = uvicorn.Server(uvicorn.Config(self.proxy, host='127.0.0.1',
                 port=self.settings.ingress_port, lifespan='off', proxy_headers=False,
                 access_log=False, log_level='warning', log_config=None, ws='none',
-                limit_concurrency=self.settings.max_requests + 8, timeout_keep_alive=5,
+                limit_concurrency=self.proxy.connection_limit, timeout_keep_alive=5,
                 timeout_graceful_shutdown=2))
             server_thread = threading.Thread(target=self._serve, args=(sock,), name='ClipFlowPublicIngress', daemon=True)
             server_thread.start()

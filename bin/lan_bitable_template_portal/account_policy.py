@@ -61,6 +61,7 @@ def default_modules(level):
     level = str(level or "").strip()
     allowed = set(ordered)
     if level not in {"L0", "L1"}:
+        allowed.discard("notice_time_edit")
         allowed -= SYSTEM_MODULES
     if level == "L4":
         allowed.discard("accounts")

@@ -3349,37 +3349,40 @@ def _build_playwright_script(url: str, session_id: str) -> str:
           const pageTitle = await page.title().catch(() => '');
           await assertConnectionGuard();
           async function assertConnectionGuard() {{
-          // Separate page: expected failed health probes must not pollute app diagnostics.
           const guardPage = await context.newPage();
-          let guardHealthy = true;
-          let guardInstance = 'smoke-instance-1';
-          await guardPage.route('**/api/health?probe=1', route => route.fulfill({{
-            status: guardHealthy ? 200 : 503,
-            contentType: 'application/json',
-            body: JSON.stringify({{ ok: guardHealthy, service: 'clipflow_backend', instance_id: guardInstance }}),
-          }}));
+          let probes = 0;
+          guardPage.on('request', request => {{
+            if (new URL(request.url()).pathname === '/api/health') probes++;
+          }});
           await guardPage.goto(cfg.url, {{ waitUntil: 'networkidle' }});
           await guardPage.waitForFunction(() => Boolean(window.ClipFlowConnectionGuard));
           if (await guardPage.locator('#clipflow-connection-guard').count()) throw new Error('healthy page incorrectly hidden');
-          // A business API failure does not mean the local backend is offline.
-          await guardPage.evaluate(async () => {{
+          await guardPage.evaluate(() => {{
             window.dispatchEvent(new Event('clipflow-api-offline'));
-            await window.ClipFlowConnectionGuard.check();
+            window.dispatchEvent(new Event('pageshow'));
           }});
           if (await guardPage.locator('#clipflow-connection-guard').count()) throw new Error('Feishu error incorrectly hid business page');
-          guardHealthy = false;
-          await guardPage.evaluate(() => window.ClipFlowConnectionGuard.check());
-          await guardPage.evaluate(() => window.ClipFlowConnectionGuard.check());
+          await guardPage.evaluate(() => {{
+            Object.defineProperty(navigator, 'onLine', {{configurable:true,value:false}});
+            window.dispatchEvent(new Event('offline'));
+          }});
           await guardPage.locator('#clipflow-connection-warning').waitFor();
           if (!(await guardPage.locator('#app').isVisible())) throw new Error('temporary disconnection hid the current page');
           if (await guardPage.locator('#clipflow-connection-guard').count()) throw new Error('temporary disconnection blocked the current page');
-          guardHealthy = true;
-          await guardPage.locator('#clipflow-connection-warning').getByRole('button', {{ name: '重新检测' }}).click();
+          await guardPage.evaluate(() => {{
+            delete navigator.onLine;
+            window.dispatchEvent(new Event('online'));
+          }});
           await guardPage.locator('#clipflow-connection-warning').waitFor({{ state: 'hidden' }});
           if (!(await guardPage.locator('#app').isVisible())) throw new Error('recovered page did not retain its state');
-          guardInstance = 'smoke-instance-2';
-          await guardPage.evaluate(() => window.ClipFlowConnectionGuard.check());
-          await guardPage.getByText('当前程序已重启，原页面状态可能已失效，请刷新后继续。', {{ exact: true }}).waitFor();
+          await guardPage.evaluate(async () => {{
+            const response = await fetch('/api/auth/status', {{ cache: 'no-store' }});
+            const instance = response.headers.get('X-ClipFlow-Instance');
+            if (!instance) throw new Error('regular LAN response did not identify the backend');
+            window.ClipFlowConnectionGuard.reachable(instance);
+            window.ClipFlowConnectionGuard.reachable(instance + '-fixture');
+          }});
+          await guardPage.getByRole('heading', {{ name: '灯塔已重启' }}).waitFor();
           const connectionMobile = await inspectMobileSurface(guardPage, 'connection-lost');
           if (connectionMobile.horizontalOverflow || connectionMobile.overflow.length || connectionMobile.smallTargets.length) throw new Error(`connection guard mobile layout issues: ${{JSON.stringify(connectionMobile)}}`);
           if (await guardPage.locator('#app').isVisible()) throw new Error('restarted backend left stale page visible');
@@ -3387,6 +3390,7 @@ def _build_playwright_script(url: str, session_id: str) -> str:
           await guardPage.getByRole('button', {{ name: '刷新页面', exact: true }}).click();
           await guardPage.waitForLoadState('networkidle');
           if (!(await guardPage.locator('#app').isVisible())) throw new Error('refresh did not restore healthy page');
+          if (probes) throw new Error('browser performed a public health probe');
           await guardPage.close();
           }}
           await browser.close();

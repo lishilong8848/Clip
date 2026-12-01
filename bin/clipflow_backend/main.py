@@ -818,6 +818,7 @@ class FastAPIPortalController:
         install_notice_panel_routes(app, self, PortalRuntime)
         from lan_bitable_template_portal.notice_history_routes import install_notice_history_routes
         install_notice_history_routes(app, self, PortalRuntime)
+        install_notice_history_routes(app, self, PortalRuntime, timeline=True)
 
         @app.api_route("/api/notice-cards/{legacy_path:path}", methods=["GET", "POST", "PUT", "DELETE"])
         async def retired_notice_cards(legacy_path: str):
@@ -879,6 +880,9 @@ class FastAPIPortalController:
                     )
             try:
                 response = await call_next(request)
+                if (request.url.path.startswith('/api/') and response.status_code < 400
+                        and not getattr(request.state, 'clipflow_public_ingress', False)):
+                    response.headers['X-ClipFlow-Instance'] = BACKEND_INSTANCE_ID
                 return response
             finally:
                 self._record_endpoint_perf(
@@ -1370,6 +1374,12 @@ class FastAPIPortalController:
         @app.get("/repair-management/")
         async def repair_management_page(request: Request):
             return await asyncio.to_thread(self._static_file_response, request, portal_index_file(), html=True)
+
+        @app.get("/notice-timeline")
+        @app.get("/notice-timeline/")
+        async def notice_timeline_page(request: Request):
+            return RedirectResponse("/assets/workspace-v2/index.html?" + urlencode(
+                {**dict(request.query_params), "__page": "/notice-timeline"}), status_code=302)
 
         @app.get("/repair-status")
         @app.get("/repair-status/")
@@ -10720,10 +10730,8 @@ class FastAPIPortalController:
                 break
             except ValueError:
                 continue
-        if not allowed:
-            return JSONResponse({"ok": False, "error": "Not Found"}, status_code=404)
-        if not resolved.is_file():
-            return JSONResponse({"ok": False, "error": "Not Found"}, status_code=404)
+        if not allowed or not resolved.is_file():
+            return JSONResponse({"ok": False, "error": "Not Found"}, status_code=404, headers={"Cache-Control": "no-store"})
         stat = resolved.stat()
         cache_key = str(resolved)
         now = time.monotonic()
@@ -10760,7 +10768,7 @@ class FastAPIPortalController:
             "Content-Type": str(entry.get("content_type") or "application/octet-stream"),
             "ETag": str(entry.get("etag") or ""),
             "Cache-Control": "no-store" if html or resolved.suffix.lower() == ".html" or resolved.name == "entry.json"
-                             else "no-cache" if resolved.name in {"page-navigation.css", "usage-pages.js"}
+                             else "no-cache" if resolved.name in {"page-navigation.css", "usage-pages.js", "connection-guard.js"}
                              else "public, max-age=31536000, immutable"
                              if re.fullmatch(r"(?:app-v2|part-v2|res-v2|a|c|i)-[\w-]{8}\.(?:js|css)", resolved.name)
                              else "public, max-age=86400",

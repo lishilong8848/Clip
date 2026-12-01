@@ -19,7 +19,7 @@ import ReloadPageConfirmation from "./ReloadPageConfirmation.vue";
 defineProps<{ error?: Error }>();
 const confirmation = ref<InstanceType<typeof ReloadPageConfirmation> | null>(null);
 function reload(): void {
-  confirmation.value?.request();
+  confirmation.value?.request(true);
 }
 </script>
 

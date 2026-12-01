@@ -20,7 +20,7 @@ const sections = {
     { key: 'handover', label: '交接办理', entries: ['work_handover'] },
   ] },
   notices: { label: '通告中心', icon: ClipboardList, branches: [
-    { key: 'notice', label: '', entries: ['plan_convergence', 'notices'] },
+    { key: 'notice', label: '', entries: ['plan_convergence', 'notices', 'notice_timeline'] },
   ] },
   repairs: { label: '维修跟进', icon: Wrench, branches: [
     { key: 'repairs', label: '', entries: ['repair_management'] },

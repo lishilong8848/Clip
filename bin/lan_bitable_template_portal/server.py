@@ -9564,7 +9564,8 @@ class PortalRuntime:
                         raise RuntimeError(result.get("last_robot_error") or "群消息未确认发送成功。")
                     cls._mark_notice_remote_operation(
                         operation_id, status=None,
-                        result={**result, "robot_delivery_state": "sent" if result.get("robot_sent") else "skipped"},
+                        result={**result, "robot_delivery_state": "sent" if result.get("robot_sent") else "skipped",
+                                **({"robot_sent_at": time.time()} if result.get("robot_sent") else {})},
                     )
                     if operation_id.startswith('notice_action:'):
                         cls.service.set_notice_followup(operation_id.removeprefix('notice_action:'),

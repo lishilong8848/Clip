@@ -1,71 +1,86 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { readFile, mkdir } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
+import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright';
 
 const script = await readFile(new URL('../public/assets/connection-guard.js', import.meta.url), 'utf8');
-const output = new URL('../../../../output/playwright/connection-guard/', import.meta.url);
-await mkdir(output, { recursive: true });
+let probes = 0, instance = 'first';
 const server = http.createServer((req, res) => {
+  if (req.url.startsWith('/api/health')) {
+    probes++;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end('{"ok":true,"service":"clipflow_backend"}');
+  }
+  if (req.url === '/api/records') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'X-ClipFlow-Instance': instance });
+    return res.end('{"ok":true,"data":[]}');
+  }
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  res.end(req.url.startsWith('/child')
-    ? '<input value="Child filling"><script>' + script + '</script>'
-    : '<input id="draft" value="Retained filling"><button id="action">Local action</button><script'+(req.url.startsWith('/workspace')?' data-workspace-v2="1"':'')+'>' + script + '</script>');
+  res.end('<input id="draft" value="Retained filling"><button id="action">Local action</button><script>' + script + '</script>');
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const base = 'http://127.0.0.1:' + server.address().port;
-const browser = await chromium.launch({ headless: true });
+const browser = await chromium.launch();
+
+async function businessRequest(page) {
+  await page.evaluate(async () => {
+    const response = await fetch('/api/records');
+    const payload = await response.json();
+    if (!payload.ok) throw new Error('Unexpected fixture error');
+    window.dispatchEvent(new CustomEvent('clipflow-api-reachable', {
+      detail: { instance: response.headers.get('X-ClipFlow-Instance') }
+    }));
+  });
+}
 try {
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const tabs = await Promise.all(Array.from({ length: 5 }, () => context.newPage()));
+  const [page] = tabs;
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
-  let instance = 'first', fail = false, probes = 0;
-  await page.route(base + '/api/health**', route => {
-    probes++;
-    return fail ? route.abort('failed') : route.fulfill({ json: { ok: true, service: 'clipflow_backend', instance_id: instance } });
-  });
-  await page.goto(base);
-  await page.waitForFunction(() => !!window.ClipFlowConnectionGuard);
-  await page.waitForTimeout(100);
-  await page.locator('#draft').fill('User edits remain intact');
-  fail = true;
-  await page.evaluate(() => window.ClipFlowConnectionGuard.check());
-  await page.evaluate(() => window.ClipFlowConnectionGuard.check());
-  await page.locator('#clipflow-connection-warning').waitFor();
-  assert(await page.locator('#action').isVisible(), 'transient loss must not hide the business page');
-  assert.equal(await page.locator('#draft').inputValue(), 'User edits remain intact');
-  assert.equal(await page.locator('#clipflow-connection-guard').count(), 0);
-  await page.screenshot({ path: fileURLToPath(new URL('retained-page.png', output)) });
-  fail = false;
-  await page.evaluate(() => window.ClipFlowConnectionGuard.check());
-  assert.equal(await page.locator('#clipflow-connection-warning').count(), 0, 'same instance recovery is automatic');
+  await Promise.all(tabs.map(async tab => {
+    await tab.clock.install();
+    await tab.goto(base);
+    await tab.waitForFunction(() => !!window.ClipFlowConnectionGuard);
+    await tab.evaluate(() => {
+      window.dispatchEvent(new Event('pageshow'));
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('clipflow-api-offline'));
+    });
+    await tab.clock.runFor(120000);
+  }));
+  assert.equal(probes, 0, 'opening, switching and leaving tabs idle must not probe');
 
-  const before = probes;
-  await page.evaluate(() => { const frame = document.createElement('iframe'); frame.src = '/child?_assistant_frame=1'; document.body.append(frame); });
+  const warning = page.locator('#clipflow-connection-warning');
+  await page.locator('#draft').fill('User edits remain intact');
+  await businessRequest(page);
+  await context.setOffline(true);
+  await page.getByText(/当前设备已断网/).waitFor();
+  assert(await page.locator('#action').isVisible());
+  assert.equal(await page.locator('#draft').inputValue(), 'User edits remain intact');
+  assert.equal(await warning.evaluate(el => el.getBoundingClientRect().right <= innerWidth), true);
+  await context.setOffline(false);
+  await warning.waitFor({ state: 'hidden' });
+  assert.equal(probes, 0, 'browser network events must not probe');
+
+  await page.evaluate(() => {
+    const frame = document.createElement('iframe');
+    frame.src = '/child?_assistant_frame=1';
+    document.body.append(frame);
+  });
   await page.frameLocator('iframe').locator('input').waitFor();
-  assert.equal(probes, before, 'embedded notices share the parent probe');
   assert(await page.locator('iframe').evaluate(el => el.contentWindow.ClipFlowConnectionGuard === window.ClipFlowConnectionGuard));
-  await page.locator('iframe').evaluate(el => el.contentWindow.dispatchEvent(new Event('clipflow-api-offline')));
-  await page.waitForTimeout(100);
-  assert.equal(probes, before + 1, 'embedded errors trigger exactly one parent probe');
+  assert.equal(probes, 0, 'embedded notices must not probe');
 
   instance = 'restarted';
-  await page.evaluate(() => window.ClipFlowConnectionGuard.check());
-  await page.locator('#clipflow-connection-guard').waitFor();
-  assert((await page.locator('#clipflow-connection-guard').innerText()).includes('已重启'));
+  await businessRequest(page);
+  await page.getByRole('heading', { name: '灯塔已重启' }).waitFor();
   assert.equal(await page.locator('#draft').inputValue(), 'User edits remain intact');
+  await page.getByRole('button', { name: '刷新页面' }).click();
+  await page.locator('#action').waitFor();
+  assert.equal(probes, 0);
   assert.deepEqual(errors, []);
-  const workspace=await browser.newPage();
-  await workspace.clock.install();
-  await workspace.addInitScript(()=>{window.fetch=(_url,options)=>new Promise((resolve,reject)=>{window.probeSignal=options.signal;window.finishProbe=()=>resolve(new Response(JSON.stringify({ok:true,service:'clipflow_backend',instance_id:'slow-fixture'}),{headers:{'content-type':'application/json'}}));options.signal.addEventListener('abort',()=>reject(new DOMException('Aborted','AbortError')));});});
-  await workspace.goto(base+'/workspace');await workspace.waitForFunction(()=>!!window.probeSignal);
-  await workspace.clock.fastForward(6000);assert.equal(await workspace.evaluate(()=>window.probeSignal.aborted),false,'a busy but running V2 backend is not rejected at five seconds');
-  await workspace.evaluate(()=>window.finishProbe());await workspace.waitForTimeout(20);assert.equal(await workspace.locator('#clipflow-connection-warning').count(),0);
-  await workspace.evaluate(()=>{void window.ClipFlowConnectionGuard.check();});await workspace.clock.fastForward(15001);await workspace.clock.fastForward(16001);await workspace.locator('#clipflow-connection-warning').waitFor();
-  assert.match(await workspace.locator('#clipflow-connection-warning').innerText(),/暂忙或网络暂不可达/);assert.equal(await workspace.locator('#draft').inputValue(),'Retained filling');
-  await workspace.close();
-  console.log('[ConnectionGuardBrowser] OK: transient loss retains input, recovery removes warning, shared iframe probe, restart still requires refresh.');
+  console.log('[ConnectionGuardBrowser] OK: five tabs, zero health requests, offline/online feedback, embedded notices, confirmed restart from ordinary responses.');
 } finally {
   await browser.close();
   await new Promise(resolve => server.close(resolve));

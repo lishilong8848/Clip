@@ -471,8 +471,18 @@ async function openRecord(row:Dict|null,initial=false,desiredAction='',parsedHtm
     const activeId=row.active_item_id||row.target_record_id;
     q.set(activeId?'active_item_id':'record_id',activeId||rowKey(row));
   }else if(initial){for(const key of ['active_item_id','record_id','prefill_context_id','prefill_source_record_id','prefill_target_record_id','prefill_action'])if(params.value.has(key))q.set(key,params.value.get(key)!);}else q.set('manual','1');
+  const draftPath=(scope:string,type:string,id:string,operation:string)=>'/api/workbench/draft?'+new URLSearchParams({
+    scope,work_type:type,target_record_id:id,action:operation,
+  });
+  const knownTarget=row?.target_record_id||(initial&&params.value.get('target_record_id'));
+  const expectedAction=desiredAction||'update';
+  const earlyPath=props.recordOnly&&knownTarget&&NOTICE_IDS.includes(work)&&['update','end'].includes(expectedAction)
+    ? draftPath(q.get('scope')||props.scope,work,knownTarget,expectedAction) : '';
+  const readDraft=(path:string)=>requestJson(path,{signal:c.signal,cache:'no-store'});
+  const detailRead=parsedHtml?Promise.resolve({fragments:{detail:parsedHtml}}):requestJson('/api/workbench/lite-detail?'+q,{signal:c.signal,cache:'no-store'});
+  const earlyDraft=earlyPath?readDraft(earlyPath).catch(()=>undefined):undefined;
   try{
-    const result=parsedHtml?{fragments:{detail:parsedHtml}}:await requestJson('/api/workbench/lite-detail?'+q,{signal:c.signal,cache:'no-store'});if(c.signal.aborted)return;
+    const result=await detailRead;if(c.signal.aborted)return;
     const next=parseNoticeForm(result.fragments?.detail||'');
     next.values.dingtalk_robot_ids=[];
     if(!NOTICE_IDS.includes(next.values.work_type)||!(props.user.modules||[]).includes(next.values.work_type))throw new Error('无权办理此类通告。');
@@ -484,7 +494,10 @@ async function openRecord(row:Dict|null,initial=false,desiredAction='',parsedHtm
     originalFields.value={...next.values};attentionKeys.value=next.fields.filter(f=>f.required&&!String(next.values[f.key]??'').trim()).map(f=>f.key);
     sop.value={sop_version:0,scope:sopScope.value,exempt:next.values.polling_work_order_exempt===true};sopField.value={notice_scope:sopScope.value,work_type:next.values.work_type};
     if(next.values.target_record_id){
-      const draft=await requestJson('/api/workbench/draft?'+new URLSearchParams({scope:next.values.scope||q.get('scope')||props.scope,work_type:next.values.work_type,target_record_id:next.values.target_record_id,action:action.value}),{signal:c.signal,cache:'no-store'});
+      const path=draftPath(next.values.scope||q.get('scope')||props.scope,next.values.work_type,next.values.target_record_id,action.value);
+      const prefetched=path===earlyPath?await earlyDraft:undefined;
+      if(c.signal.aborted)return;
+      const draft=prefetched??await readDraft(path);
       if(c.signal.aborted)return;
       draftWarning.value=draft.warning||'';
       draftVersion=Number((draft.draft||draft.draft_base)?.version)||0;

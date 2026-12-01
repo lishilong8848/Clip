@@ -260,10 +260,35 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('<a href="">重试</a>', response.text)
         response = await self.client.get('/api/learning/bootstrap')
         self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.headers['retry-after'], '2')
         self.assertEqual(response.headers['content-type'], 'application/json; charset=utf-8')
         self.assertEqual(response.json()['error'], message)
         self.proxy.active = 0
         self.assertEqual((await self.client.get('/api/workbench')).status_code, 200)
+
+    async def test_page_load_and_health_survive_full_business_lane(self):
+        active_resources = max_resources = 0
+
+        async def serve(request):
+            nonlocal active_resources, max_resources
+            if request.url.path.startswith('/assets/'):
+                active_resources += 1
+                max_resources = max(max_resources, active_resources)
+                await asyncio.sleep(0.03)
+                active_resources -= 1
+            return httpx.Response(200, stream=httpx.ByteStream(b'fixture'))
+
+        await self.proxy.client.aclose()
+        self.proxy.client = httpx.AsyncClient(transport=httpx.MockTransport(serve))
+        self.proxy.active = SETTINGS.max_requests
+        resources = [self.client.get(f'/assets/part-{index}.js') for index in range(50)]
+        responses = await asyncio.gather(*resources, self.client.get('/api/auth/status'),
+                                         self.client.get('/api/health'),
+                                         self.client.get('/learning', headers={'Accept': 'text/html'}),
+                                         self.client.get('/api/workbench'))
+        self.assertEqual([response.status_code for response in responses], [200] * 53 + [503])
+        self.assertEqual(max_resources, 24)
+        self.assertEqual((self.proxy.resource_waiters, self.proxy.probes), (0, 0))
 
     async def test_network_error_does_not_replay_submission(self):
         calls = []
@@ -276,6 +301,32 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 502)
         self.assertEqual(len(calls), 1)
         self.assertEqual(self.proxy.active, 0)
+
+    async def test_stalled_probes_release_slots_while_business_remains_available(self):
+        probe_limit = 4
+        stalled = asyncio.Event()
+        all_probes_started = asyncio.Event()
+        calls = []
+
+        async def serve(request):
+            calls.append(request.url.path)
+            if request.url.path == '/api/health' and len(calls) <= probe_limit:
+                if len(calls) == probe_limit:
+                    all_probes_started.set()
+                await stalled.wait()
+            return httpx.Response(200, stream=httpx.ByteStream(b'ok'))
+
+        await self.proxy.client.aclose()
+        self.proxy.client = httpx.AsyncClient(transport=httpx.MockTransport(serve))
+        with patch('public_access.ingress.PROBE_TIMEOUT', 0.2):
+            probes = [asyncio.create_task(self.client.get('/api/health?probe=1')) for _ in range(probe_limit)]
+            await asyncio.wait_for(all_probes_started.wait(), timeout=2)
+            busy = await self.client.get('/api/health?probe=1')
+            self.assertEqual((busy.status_code, busy.headers['retry-after']), (503, '2'))
+            self.assertEqual((await self.client.get('/api/workbench')).text, 'ok')
+            self.assertEqual([response.status_code for response in await asyncio.gather(*probes)], [502] * probe_limit)
+            self.assertEqual(self.proxy.probes, 0)
+            self.assertEqual((await self.client.get('/api/health?probe=1')).text, 'ok')
 
 
 class ConfigAndDistributionTests(unittest.TestCase):

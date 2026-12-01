@@ -13,6 +13,7 @@ import PreShiftCheck from '../dashboard/PreShiftCheck.vue';
 import PeriodOverview, { type OverviewFilter, type OverviewMetric } from './PeriodOverview.vue';
 import WorkbenchDailyLayout from './WorkbenchDailyLayout.vue';
 import WorkbenchTaskRows from './WorkbenchTaskRows.vue';
+import ModuleWidget from '../ModuleWidget.vue';
 import RecordViewSwitch from '../../components/RecordViewSwitch.vue';
 import AsyncPageState from '../../components/AsyncPageState.vue';
 import { recipes, workbenchModules, workbenchRole, workbenchScopes, type ScopeOption } from './recipes';
@@ -84,7 +85,6 @@ const lazy=(loader:()=>Promise<any>)=>defineAsyncComponent({loader,loadingCompon
 const NoticeWorkspace=lazy(()=>import('../NoticeWorkspace.vue'));
 const EventNoticeBoard=lazy(()=>import('../../components/EventNoticeBoard.vue'));
 const NoticeChangeConfirmations=lazy(()=>import('../NoticeChangeConfirmations.vue'));
-const ModuleWidget=lazy(()=>import('../ModuleWidget.vue'));
 type OpenCase={item:WorkItem;mode:'read'|'module'|'notice'|'event'|'change'|'pre_shift';scope:string;url:string;focusId?:string;widget?:Widget};
 const activeCase=ref<OpenCase>();
 const learningRevision=ref(0);

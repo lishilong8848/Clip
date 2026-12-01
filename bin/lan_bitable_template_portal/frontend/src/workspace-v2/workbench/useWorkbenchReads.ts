@@ -6,11 +6,8 @@ import type { Source, SourceId, SourceResult } from './sources';
 type State = { status:'loading'|'ok'|'stale'|'down'|'deny'; result?:SourceResult; pages?:number };
 const statusOf = (error: unknown) => (error as {status?:number})?.status;
 
-export async function readWorkbenchRequest(path: string, signal: AbortSignal) {
-  const priority=/^\/api\/(?:personal-calendar\?|pre-shift-checks\?|daily-inspection\/status\?)/.test(path)
-    ||path.startsWith('/api/workbench?')&&path.includes('sections=ongoing');
-  const background=!priority;
-  const read=()=>requestJson(path,{signal,cache:'no-store',timeoutMs:18000,queueTimeoutMs:JSON_REQUEST_TIMEOUT_MS,background});
+export async function readWorkbenchRequest(path: string, signal: AbortSignal, foreground = false) {
+  const read=()=>requestJson(path,{signal,cache:'no-store',timeoutMs:18000,queueTimeoutMs:JSON_REQUEST_TIMEOUT_MS,background:!foreground});
   try {
     return await read();
   } catch (error) {

@@ -812,7 +812,7 @@ class ToolCloud:
 
 
 def run_tool_jobs(service, stop, *, deliver_review=None, review_link=None, resolve_leader=None, scrap_review_link=None,
-                  deliver_result=None):
+                  deliver_result=None, deliver_reminder=None, reminder_link=None):
     from .tool_review_cards import send_scrap_review_one
     from .tool_result_notices import result_notice_one
 
@@ -821,11 +821,23 @@ def run_tool_jobs(service, stop, *, deliver_review=None, review_link=None, resol
             if stop.is_set() or not service.sync_one():
                 break
 
-    with ThreadPoolExecutor(max_workers=2) as archives:
-        next_inventory = next_ledger_check = 0
+    def send_reminders():
+        try:
+            result = service.send_building_reminders(deliver_reminder, link_for_scope=reminder_link)
+            if result['failed']:
+                logging.warning('Tool reminder delivery deferred for buildings: %s', ', '.join(result['failed']))
+        except Exception:
+            logging.exception('Tool reminder scan deferred')
+
+    with ThreadPoolExecutor(max_workers=2) as archives, ThreadPoolExecutor(max_workers=1) as reminders:
+        next_inventory = next_ledger_check = next_reminder = 0
+        reminder = None
         while not stop.is_set():
             now = time.monotonic()
             try:
+                if deliver_reminder and now >= next_reminder and (reminder is None or reminder.done()):
+                    next_reminder = now + 60
+                    reminder = reminders.submit(send_reminders)
                 if deliver_review and review_link and resolve_leader:
                     for _ in range(4):
                         if stop.is_set() or not service.workspace_review_notice_one(deliver_review, review_link, resolve_leader):

@@ -5,10 +5,11 @@ import ts from "typescript";
 
 async function loadSource(name) {
   let source = await readFile(new URL(`../src/${name}`, import.meta.url), "utf8");
-  if (name === 'api/client.ts') {
-    const cache = await readFile(new URL('../src/api/readCache.ts', import.meta.url), 'utf8');
-    const compiled = ts.transpileModule(cache, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.ESNext } }).outputText;
-    source = source.replace("from './readCache'", `from 'data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}'`);
+  const dependency = { 'api/client.ts': ['api/readCache.ts', 'readCache'], 'navigation.ts': ['pageResources.ts', 'pageResources'] }[name];
+  if (dependency) {
+    const content = await readFile(new URL(`../src/${dependency[0]}`, import.meta.url), 'utf8');
+    const compiled = ts.transpileModule(content, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.ESNext } }).outputText;
+    source = source.replace(`from './${dependency[1]}'`, `from 'data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}'`);
   }
   const { outputText } = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.ESNext } });
   return import(`data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`);
@@ -18,7 +19,7 @@ globalThis.window = {
   setTimeout, clearTimeout,
   dispatchEvent: event => events.push(event.type),
   addEventListener: () => {},
-  location: { pathname: "/test", search: "", href: "http://localhost/test", assign: () => {}, reload: () => events.push("reload") },
+  location: { pathname: "/test", search: "", href: "http://localhost/test", origin: "http://localhost", assign: () => {}, reload: () => events.push("reload") },
 };
 globalThis.document = { body: { style: { overflow: "scroll" } } };
 const { requestJson, requestBinaryJson, downloadFile, uploadJson, ApiError, NETWORK_ERROR_MESSAGE } = await loadSource("api/client.ts");
@@ -140,6 +141,12 @@ try {
     attempts = 0;
     await assert.rejects(requestJson(url, {method:'POST',body:'{}'}), error => error.status === 503);
     assert.equal(attempts, 1, 'business writes must never gain automatic retries');
+    const beforeReachable=events.filter(event=>event==='clipflow-api-reachable').length;
+    await assert.rejects(requestJson('/api/fixture', {cache:'no-store'}), error => error.status===503);
+    globalThis.fetch=async ()=>new Response('{"ok":true,"data":{"id":1}}');
+    assert.deepEqual(await requestJson('/api/fixture', {cache:'no-store'}), {id:1});
+    await requestJson('/api/usage/events', {cache:'no-store'});
+    assert.equal(events.filter(event=>event==='clipflow-api-reachable').length,beforeReachable+1);
   } finally { globalThis.fetch = nativeFetch; }
   const nativeXhr = globalThis.XMLHttpRequest;
   try {

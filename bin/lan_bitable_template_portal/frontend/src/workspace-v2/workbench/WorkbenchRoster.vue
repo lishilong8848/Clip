@@ -174,8 +174,11 @@ function chatLink(person:RosterPerson) {
 .roster-compact .roster-row:not(.roster-columns) .current-shift{background:color-mix(in srgb,var(--desk-blue-wash) 45%,transparent);color:var(--desk-ink)}
 .roster-compact .roster-columns .current-shift{background:transparent;color:inherit}
 .roster-compact .building-label{justify-self:start;min-width:42px;min-height:22px;padding:1px 5px}
-.roster-compact .roster-names{justify-content:center}
-.roster-compact .person-key{font-size:.85rem;line-height:1.25;max-inline-size:100%}
+.roster-compact .shift-line{display:block}
+.roster-compact .roster-names{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,4.35rem),1fr));gap:2px}
+.roster-compact .roster-names>small{grid-column:1/-1;text-align:center}
+.roster-compact .person-key{position:relative;min-width:0;font-size:.85rem;line-height:1.25;padding-inline:8px}
+.roster-compact .leader-mark{position:absolute;inset-inline-start:0;width:9px}
 @media(max-width:520px){
   .roster-compact .roster-row{grid-template-columns:42px repeat(2,minmax(0,1fr));gap:0 12px}
   .roster-compact .roster-arrow{width:12px;inset-inline-end:-12px}

@@ -1,3 +1,5 @@
+import { reloadWithFreshAssets } from './pageResources';
+
 export type NavigateOptions = {
   replace?: boolean;
   hard?: boolean;
@@ -66,10 +68,14 @@ export function navigateHard(target: string | URL): void {
   navigate(target, { hard: true });
 }
 
-export function requestPageReload(confirm: (proceed: () => void) => void): void {
-  const proceed = () => window.location.reload();
+export function requestPageReload(confirm: (proceed: () => void) => void, resourceFailure = false): void {
+  const proceed = resourceFailure ? reloadWithFreshAssets : () => window.location.reload();
   if (!navigationGuard) confirm(proceed);
   else if (navigationGuard(window.location.href, proceed)) proceed();
+}
+
+export function canReloadPage(): boolean {
+  return !navigationGuard;
 }
 
 export function replaceRoute(target: string | URL): void {

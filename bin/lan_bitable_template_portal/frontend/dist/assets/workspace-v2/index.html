@@ -1,16 +1,15 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><script>
   const retryUrl = new URL(window.location.href);
-  const resourceReloaded = retryUrl.searchParams.has('__reload');
-  if (resourceReloaded) {
+  const retryMarker = retryUrl.searchParams.get('__reload');
+  const resourceRetries = Number(retryMarker?.match(/^([12])-\d+$/)?.[1] || 0);
+  if (retryMarker !== null || history.state?.workspaceResourceRetries) {
     retryUrl.searchParams.delete('__reload');
-    history.replaceState({ ...history.state, workspaceResourceReloaded: true }, '', retryUrl.href);
-  } else if (history.state?.workspaceResourceReloaded) {
-    history.replaceState({ ...history.state, workspaceResourceReloaded: false }, '');
+    history.replaceState({ ...history.state, workspaceResourceRetries: resourceRetries }, '', retryUrl.href);
   }
-  function restartWorkspaceDocument() {
+  function restartWorkspaceDocument(attempt = 0) {
     const url = new URL(window.location.href);
-    url.searchParams.set('__reload', String(Date.now()));
+    url.searchParams.set('__reload', `${attempt}-${Date.now()}`);
     window.location.replace(url.href);
   }
   window.addEventListener('unhandledrejection', event => {
@@ -20,13 +19,13 @@
   for (const type of ['pageswap', 'pagereveal']) window.addEventListener(type, event => {
     for (const state of ['ready', 'finished', 'updateCallbackDone']) event.viewTransition?.[state]?.catch(() => {});
   });
-</script><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"><title>灯塔 · 个人工作台</title><link rel="icon" href="/assets/clipflow-favicon.svg"><link rel="stylesheet" href="/assets/page-navigation.css"><script src="/assets/connection-guard.js" data-workspace-v2="1" defer></script>
+</script><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"><title>灯塔 · 个人工作台</title><link rel="icon" href="/assets/clipflow-favicon.svg"><link rel="stylesheet" href="/assets/page-navigation.css"><script src="/assets/connection-guard.js?v=4" defer></script>
 <style>body{margin:0;background:#f4f5f6;color:#2d3748;font:14px system-ui,sans-serif}.entry-loading{min-height:80vh;display:grid;place-content:center;gap:16px;text-align:center;padding:20px}.entry-loading a{color:#146541}.entry-loading button{justify-self:center;min-height:44px;padding:0 20px;border:0;border-radius:8px;background:#146541;color:#fff;font:inherit;cursor:pointer}.entry-loading button[hidden]{display:none}.entry-loading strong{max-width:32em;line-height:1.7}.entry-spinner{width:24px;height:24px;border:3px solid #e5e5ea;border-top-color:#146541;border-radius:50%;animation:spin 1s linear infinite;margin:auto}@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.entry-spinner{animation:none}}</style></head>
 <body><div id="app"><div class="entry-loading" role="status" aria-live="polite"><span class="entry-spinner"></span><strong id="entry-status">正在打开新版工作台</strong><button id="entry-retry" type="button" hidden>重新加载新版</button><a href="/?frontend=legacy">返回旧版</a></div></div>
 
 <script type="module">
   const base = '/assets/workspace-v2/';
-  let manifest = {"entry":"app-v2-Dryx4bWO.js","css":["res-v2-aFSymHws.css"]};
+  let manifest = {"entry":"app-v2-Blz_0asw.js","css":["res-v2-B94MWm8P.css"]};
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15000);
   try {
@@ -56,16 +55,18 @@
   } catch (error) {
     console.error('Workspace resources did not load', error);
     const status = document.getElementById('entry-status');
-    if (status && !resourceReloaded && navigator.onLine) {
+    if (status && resourceRetries < 2 && navigator.onLine) {
       status.textContent = '正在重新连接灯塔…';
-      setTimeout(() => { if (status.isConnected) restartWorkspaceDocument(); }, 400);
+      setTimeout(() => {
+        if (status.isConnected) restartWorkspaceDocument(resourceRetries + 1);
+      }, resourceRetries === 0 ? 400 : 1200);
     } else {
       if (status) status.textContent = '新版页面未能完整加载。请重新加载，或返回旧版继续办理。';
       document.querySelector('.entry-spinner')?.remove();
       const retry = document.getElementById('entry-retry');
       if (retry) {
         retry.hidden = false;
-        retry.onclick = restartWorkspaceDocument;
+        retry.onclick = () => restartWorkspaceDocument();
       }
     }
   } finally {

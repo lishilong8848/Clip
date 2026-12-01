@@ -310,6 +310,7 @@ async function saveAutomatically() {
   }
 }
 function useState(next:State,discardPrevious=false) {
+  if (!Array.isArray(next?.history)) throw new Error('巡检状态数据不完整，请刷新重试。');
   const nextKey=next.active?.draft_key || '';
   if (draftKey!==nextKey) {
     window.clearTimeout(autoTimer);

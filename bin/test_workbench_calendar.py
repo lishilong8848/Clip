@@ -146,7 +146,8 @@ class WorkbenchCalendarTests(unittest.IsolatedAsyncioTestCase):
         app = FastAPI()
         http = SimpleNamespace(request_json=Mock(side_effect=[
             {'sealings': self.seals, 'total': 1, 'sourceStatus': 'stale'},
-            {'sealings': self.seals, 'total': 2, 'sourceStatus': 'fresh'},
+            {'sealings': self.seals, 'total': 1, 'sourceStatus': 'fresh'},
+            OSError('fixture unavailable'),
         ]))
         service = SimpleNamespace(_critical_guard_weather_http_client=http)
         install_workbench_calendar(app, controller, SimpleNamespace(auth_manager=auth, service=service))
@@ -166,6 +167,12 @@ class WorkbenchCalendarTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(same_year['seal_status'],'stale')
                 http.request_json.assert_called_once()
                 self.assertTrue(http.request_json.call_args.args[1].endswith('/api/sealing-info/2026'))
+                refreshed=(await client.get(endpoint+'&scope=A&retry=seal')).json()['data']
+                self.assertEqual(refreshed['seal_status'],'ready')
+                self.assertEqual(http.request_json.call_count,2)
+                repeated=(await client.get(endpoint+'&scope=A&retry=seal')).json()['data']
+                self.assertEqual(repeated['seal_status'],'ready')
+                self.assertEqual(http.request_json.call_count,2)
                 incomplete=(await client.get('/api/personal-calendar?month=2027-01&scope=A')).json()['data']
                 self.assertEqual(incomplete['seal_status'],'failed')
                 self.assertEqual(incomplete['seal_windows'],[])
@@ -320,11 +327,15 @@ class WorkbenchCalendarTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(snapshot['fresh_for_publish'])
         controller = SimpleNamespace(_current_session=lambda _request: {'user':{'open_id':'isolated'}})
         store = SimpleNamespace(get_critical_guard_weather_state=lambda: {'current_warnings': [], 'current_guard_level': ''})
-        service = SimpleNamespace(_state_store=store, _fetch_critical_guard_weather_snapshot=lambda: snapshot)
+        fetch = Mock(side_effect=[{'source_state':'stale'}, snapshot])
+        service = SimpleNamespace(_state_store=store, _fetch_critical_guard_weather_snapshot=fetch)
         app = FastAPI()
         install_workbench_calendar(app, controller, SimpleNamespace(service=service))
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
             data = (await client.get('/api/personal-calendar/weather')).json()['data']
+            self.assertFalse(data['warning_ready'])
+            data = (await client.get('/api/personal-calendar/weather?retry=1')).json()['data']
+            self.assertEqual(fetch.call_count, 2)
             self.assertEqual(data['alerts'][0]['title'], payload['warnings'][0]['title'])
             self.assertTrue(data['warning_ready'])
             self.assertFalse(data['warning_stale'])

@@ -18,6 +18,7 @@ MODULE_OPTIONS = [{"value": key, "label": label} for key, label in (
     ("pre_shift", "班前检查"), ("zhihang_data", "智航数据拉取"), ("dingtalk_settings", "钉钉推送"),
     ("handover_settings", "交接班链接配置"), ("mop_settings", "MOP 配置"), ("feishu_settings", "飞书智能体配置"),
     ("release_journal", "开发问题与更新记录"), ("notice_history", "通告历史记忆"),
+    ("notice_timeline", "通告时间台账"), ("notice_time_edit", "通告时间更正"),
     ("backend_status", "后台状态"), ("backend_diagnostics", "高级诊断"),
 )]
 SETTINGS_MODULES = {
@@ -164,6 +165,8 @@ def required_modules(path, work_type="", *, view="", tab="", method="GET"):
         return frozenset({"backend_status", *NOTICE_MODULES, "event"})
     if path == "/admin/history-memory" or path.startswith("/api/admin/notice-memory/"):
         return frozenset({"notice_history"})
+    if path == "/notice-timeline" or path == "/api/notice-timeline" or path.startswith("/api/notice-timeline/"):
+        return frozenset({"notice_timeline"})
     if path == "/signature-management":
         return frozenset({"signatures"})
     if path == "/api/signatures/management/refresh":

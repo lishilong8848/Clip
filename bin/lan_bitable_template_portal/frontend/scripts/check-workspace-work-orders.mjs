@@ -23,6 +23,7 @@ try{
   if(url.pathname==='/legacy-work-order')return route.fulfill({contentType:'text/html',body:legacy.stdout});
   if(url.pathname.startsWith('/polling-work-order'))return route.fulfill({contentType:'text/html',body:legacy.stdout});
   if(!url.pathname.startsWith('/api/'))return route.continue();
+  if(url.pathname==='/api/usage/events')return route.fulfill({json:{ok:true,data:{accepted:req.postDataJSON().events.length}}});
   const ok=data=>route.fulfill({json:{ok:true,data}});
   if(url.pathname==='/api/auth/status')return ok({logged_in:false,user:{},scope_options:[]});
   if(url.pathname.startsWith('/api/polling-work-orders/photos/file'))

@@ -68,6 +68,11 @@ export type ApiRequestOptions = RequestInit & {
 };
 
 export const AUTH_EXPIRED_EVENT = "clipflow-auth-expired";
+function signalApiReachable(path: string, instance?: string | null) {
+  if (path.startsWith('/api/') && !path.startsWith('/api/usage/')) {
+    window.dispatchEvent(new CustomEvent('clipflow-api-reachable', { detail: { instance } }));
+  }
+}
 export const JSON_REQUEST_TIMEOUT_MS = 45_000;
 const AUTH_REDIRECT_FLAG = "__clipflowAuthRedirecting";
 let loginMethod = 'feishu';
@@ -321,6 +326,7 @@ async function requestResponseJson(
     if (invalidPayload) {
       throw new ApiError("服务器响应格式异常，当前输入已保留，请重试。", { status: response.status });
     }
+    if (!response.redirected) signalApiReachable(path, response.headers.get('X-ClipFlow-Instance'));
     hooks.onOnline?.();
     return Object.prototype.hasOwnProperty.call(payload, "data") ? payload.data : payload;
   } catch (error: unknown) {
@@ -362,6 +368,7 @@ export async function requestFile(path: string, options: ApiRequestOptions = {})
     if (!blob.size) throw new ApiError("下载文件为空，请重试。");
     const encodedName = /filename\*=UTF-8''([^;]+)/i.exec(response.headers.get("Content-Disposition") || "")?.[1];
     const fileName = encodedName ? decodeURIComponent(encodedName) : "下载文件";
+    if (!response.redirected) signalApiReachable(path, response.headers.get('X-ClipFlow-Instance'));
     return new File([blob], fileName, { type: blob.type });
   } catch (error) {
     if (requestSignal.signal.aborted) {
@@ -570,6 +577,7 @@ export async function uploadJson(path: string, body: FormData, options: UploadJs
           reject(new ApiError("服务器响应格式异常，当前输入已保留，请重试。", { status: xhr.status }));
           return;
         }
+        signalApiReachable(path, xhr.getResponseHeader?.('X-ClipFlow-Instance'));
         hooks.onOnline?.();
         resolve(Object.prototype.hasOwnProperty.call(payload, "data") ? payload.data : payload);
       };

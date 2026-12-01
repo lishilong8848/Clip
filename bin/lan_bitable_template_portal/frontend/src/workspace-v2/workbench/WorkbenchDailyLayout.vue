@@ -123,6 +123,12 @@ function separateTasks(day:string){
 }
 const calendarNotice=ref(''), calendarBusy=ref(false);
 const calendarRevision=ref(0), calendarFailed=ref(false);
+let retrySealRevision=-1;
+function retrySeals(){
+  if(calendarBusy.value)return;
+  retrySealRevision=calendarRevision.value+1;
+  calendarRevision.value++;
+}
 let calendarReadAt=0;
 let plannerActive=true;
 let calendarRequest:AbortController|undefined;
@@ -151,16 +157,17 @@ function scheduleTime(value?:string){
   const stamp=todoTimestamp(value);
   return stamp===undefined?'—':dayTime(stamp);
 }
-async function readCalendar(month:string,scope:string,signal:AbortSignal,rosterOnly=false):Promise<CalendarResponse>{
+async function readCalendar(month:string,scope:string,signal:AbortSignal,rosterOnly=false,retrySeal=false):Promise<CalendarResponse>{
   const query=new URLSearchParams({month,scope});
   if(rosterOnly)query.set('view','roster');
-  const data=await readWorkbenchRequest('/api/personal-calendar?'+query,signal);
+  if(retrySeal)query.set('retry','seal');
+  const data=await readWorkbenchRequest('/api/personal-calendar?'+query,signal,retrySeal);
   if(data.month!==month||!data.days||!Array.isArray(data.unavailable))throw new Error('日程未完整返回');
   return data as CalendarResponse;
 }
-watch([month,calendarScope,()=>props.calendarIdentity,calendarRevision],async([activeMonth,scope,identity],old,onCleanup)=>{
+watch([month,calendarScope,()=>props.calendarIdentity,calendarRevision],async([activeMonth,scope,identity,revision],old,onCleanup)=>{
   if(!old || activeMonth!==old[0] || scope!==old[1] || identity!==old[2]){calendarDays.value={};calendarReadAt=0;}
-  if(!old || scope!==old[1] || identity!==old[2]){sealStatus.value=undefined;seals.value=[];}
+  if(!old || scope!==old[1] || identity!==old[2] || activeMonth.slice(0,4)!==old[0]?.slice(0,4)){sealStatus.value=undefined;seals.value=[];}
   calendarNotice.value='';
   calendarFailed.value=false;
   calendarBusy.value=false;
@@ -169,12 +176,22 @@ watch([month,calendarScope,()=>props.calendarIdentity,calendarRevision],async([a
   calendarBusy.value=true;
   onCleanup(()=>controller.abort());
   try {
-    const data=await readCalendar(activeMonth,scope,controller.signal);
+    const retrySeal=revision===retrySealRevision;
+    retrySealRevision=-1;
+    const data=await readCalendar(activeMonth,scope,controller.signal,false,retrySeal);
     if(controller.signal.aborted)return;
     const other=data.unavailable.filter(label=>label!=='封网');
     const hasPrevious=Object.keys(calendarDays.value).length>0;
+    const status=data.seal_status ?? (data.unavailable.includes('封网')?'failed':'ready');
     if(!other.length||!hasPrevious)calendarDays.value=data.days;
-    sealStatus.value=data.seal_status ?? (data.unavailable.includes('封网')?'failed':'ready');
+    else if(status!=='failed'){
+      calendarDays.value=Object.fromEntries(Object.entries(data.days).map(([day,entry])=>{
+        const previous=calendarDays.value[day]||entry;
+        return [day,{...previous,items:[...previous.items.filter(item=>item.kind!=='封网'),
+          ...entry.items.filter(item=>item.kind==='封网')]}];
+      }));
+    }
+    sealStatus.value=status;
     seals.value=data.seal_windows||[];
     calendarFailed.value=other.length>0;
     calendarNotice.value=calendarFailed.value?other.join('、')+(hasPrevious?'待更新 · 显示上次核验结果':'尚未读全'):'';
@@ -182,6 +199,7 @@ watch([month,calendarScope,()=>props.calendarIdentity,calendarRevision],async([a
     if(!controller.signal.aborted){
       const denied=[401,403].includes((error as {status?:number})?.status||0);
       if(denied){calendarDays.value={};sealStatus.value=undefined;seals.value=[];}
+      else if(sealStatus.value==='ready')sealStatus.value='stale';
       calendarNotice.value=Object.keys(calendarDays.value).length?'日程待更新 · 显示上次核验结果':'日程暂未读全';
       calendarFailed.value=true;
     }
@@ -239,7 +257,7 @@ async function loadCalendarWeather(force=false){
   calendarWeatherBusy.value=true;
   const request=calendarWeatherRequest=new AbortController();
   try{
-    const data=await readWorkbenchRequest('/api/personal-calendar/weather',request.signal) as CalendarWeather & {guard_read_failed?:boolean};
+    const data=await readWorkbenchRequest('/api/personal-calendar/weather'+(force?'?retry=1':''),request.signal,force) as CalendarWeather & {guard_read_failed?:boolean};
     if(!request.signal.aborted){
       const previous=calendarWeather.value;
       calendarWeather.value=data.guard_read_failed&&previous
@@ -410,13 +428,15 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
             <div class="agenda-scroll"><WorkbenchAgendaList :entries="itinerary" :view="agendaView" @task="openAgendaTask" /></div>
           </NModal>
           <div v-if="calendarNotice" class="retry-note" role="status">{{ calendarNotice }} <button class="text-key" @click="calendarRevision++">重试日程</button></div>
-          <div v-if="sealStatus==='stale'" class="retry-note" role="status">封网待更新 · 显示最近核验结果 <button class="text-key" @click="calendarRevision++">重试封网</button></div>
-          <div v-else-if="sealStatus==='failed'" class="retry-note" role="status">封网读取失败 <button class="text-key" @click="calendarRevision++">重试封网</button></div>
+          <div v-if="sealStatus==='stale'||sealStatus==='failed'" class="retry-note" role="status">
+            {{ sealStatus==='stale'?'封网待更新 · 显示最近核验结果':'封网读取失败' }}
+            <button class="text-key" :disabled="calendarBusy" @click="retrySeals">{{ calendarBusy?'核验中…':'重试封网' }}</button>
+          </div>
           <p v-else-if="sealStatus==='ready'&&!calendarDay?.items.some(item=>item.kind==='封网')" class="retry-note muted">当日无封网</p>
         </section>
         </div>
         <section class="weather-guard rail-module" aria-label="天气预警与戒备" data-v2-inline-feedback>
-          <div class="line-head"><h3><ShieldCheck :size="16" /> 今日预警与戒备</h3><button v-if="guardFailed||calendarWeather?.warning_stale" class="text-key" :disabled="calendarWeatherBusy" @click="loadCalendarWeather(true)">重试</button></div>
+          <div class="line-head"><h3><ShieldCheck :size="16" aria-hidden="true" /> 今日预警与戒备</h3><button v-if="guardFailed||calendarWeather&&(!calendarWeather.warning_ready||calendarWeather.warning_stale)" class="text-key" :disabled="calendarWeatherBusy" @click="loadCalendarWeather(true)">{{ calendarWeatherBusy?'核验中…':'重试' }}</button></div>
           <div class="guard-summary" role="status">
             <CircleCheck v-if="calendarWeather?.warning_ready&&!calendarWeather.warning_stale&&!calendarWeather.alerts?.length&&!calendarWeather.guard_level&&!guardFailed" class="guard-clear" :size="17" aria-hidden="true"/>
             <span v-if="!calendarWeather && calendarWeatherBusy">读取中…</span>

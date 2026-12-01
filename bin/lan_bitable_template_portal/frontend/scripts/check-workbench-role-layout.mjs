@@ -62,6 +62,7 @@ try {
   let checkFixture=false, checkSubmitted=false, calendarFailure=false, planFixture=false, inspectionOnDuty=false, ownRepair='';
   let personalAssigned=30, pendingLearning=false, learningSaved=false, failLearningSave=false, denseRoster=false;
   let fixtureAccount, delegatedCalendar=false, checkRosterChanged=false, answerFixture=false, answerSaved=false;
+  let sealFresh=false, warningFresh=false;
   const learningPaper=()=>({id:'desk-paper',person_id:'self',scope:'A',date:'2026-11-18',mode:'daily',
     status:answerSaved?'completed':'pending',version:answerSaved?2:1,stats:{answered:Number(answerSaved),total:1},
     questions:[{id:'desk-question',version:'1',stem:'隔离工作台答题',type:'single',bank:'written',options:[{id:'yes',text:'隔离选项'}],
@@ -120,13 +121,22 @@ try {
     }
     if(url.pathname==='/api/repair-management/followups')return ok({fields:[],records:[],total:0,shared_fields:{}});
     if (url.pathname==='/api/assistant/icon-weather') return ok({available:false});
-    if (url.pathname==='/api/personal-calendar/weather') return calendarFailure?route.fulfill({status:503,json:{ok:false,error:'fixture unavailable'}}):
-      ok({warning_ready:true,alerts:[],guard_level:'一级',guard_actions:[]});
+    if (url.pathname==='/api/personal-calendar/weather') {
+      if(calendarFailure)return route.fulfill({status:503,json:{ok:false,error:'fixture unavailable'}});
+      if(referenceOnly){
+        if(url.searchParams.get('retry')==='1')warningFresh=true;
+        return ok({warning_ready:true,warning_stale:!warningFresh,guard_ready:true,guard_level:'',guard_actions:[],
+          alerts:warningFresh?[{id:'cold',title:'隔离寒潮蓝色预警',color:'blue'}]:[]});
+      }
+      return ok({warning_ready:true,alerts:[],guard_level:'一级',guard_actions:[]});
+    }
+    if(url.pathname==='/api/personal-calendar'&&url.searchParams.get('retry')==='seal')sealFresh=true;
     if (url.pathname==='/api/personal-calendar') return calendarFailure?route.fulfill({status:503,json:{ok:false,error:'fixture unavailable'}}):
       ok({month:url.searchParams.get('month'),days:{'2026-11-18':{items:delegatedCalendar?[{
         key:'delegated-plan',title:'隔离代登录维保日程',kind:'maintenance',scope,
       }]:[],staff:[]}},
         roster_dates:['2026-11-18'],unavailable:[],
+        ...(referenceOnly?{seal_status:sealFresh?'ready':'stale',seal_windows:[]}:{}),
         handover:{current:{date:'2026-11-18',shift:'白',end:'2026-11-18T17:50:00+08:00',verified:true,staff:denseRoster?['H','A','B','C','D','E','110'].map(building=>({
           scope:building,people:referenceOnly&&building==='110'?[{name:'单独实习人员',position:'实习生'}]:[
             {name:building+'人员甲'},{name:building+'人员乙'},{name:building+'人员丙'},
@@ -136,7 +146,9 @@ try {
           {name:scope+'楼排班测试',position:'运维值班员',system_position:'值班长'},{name:'刘冉',system_position:'值班长'},{name:'薛小明',position:'运维实习生',duty_kind:'长白'},
         ]}]},...(referenceOnly?{incoming:{date:'2026-11-18',shift:'夜',verified:true,staff:['H','A','B','C','D','E'].map(scope=>({
           scope,people:[{name:scope+'接班甲'},{name:scope+'接班乙'},
-            ...(scope==='A'?[{name:'夜班实习人员',system_position:'运维实习生'}]:[])],
+            ...(scope==='A'?[{name:'夜班实习人员',system_position:'运维实习生'}]:[])]
+            .map((person,index)=>index===1&&scope==='H'?{...person,name:'王甲'}:person)
+            .filter((_person,index)=>scope!=='B'||index===0),
         }))}}:{})}});
     if (url.pathname.startsWith('/api/workspace-layouts/')) return ok({revision:1,value:{version:1,widgets:[
       {kind:'shortcuts',links:['accounts','learning','event','learning','cabinet']},
@@ -175,7 +187,7 @@ try {
       return ok({total,records:truncatedRepairPage?records.slice(0,1):records});
     }
     if (url.pathname==='/api/workbench') return ok({scope,ongoing:empty?[]:Array.from({length:noticeSize},(_,i)=>
-      noticeSize===1?{active_item_id:'change-live',work_type:'change',title:'隔离变更只读项',scope,status:'开始'}
+      noticeSize===1?{active_item_id:'change-live',target_record_id:'target-change-live',work_type:'change',title:'隔离变更只读项',scope,status:'开始'}
       :{active_item_id:'notice-live-'+i,source_record_id:i?'source-'+i:'maintenance-plan',work_type:'maintenance',title:i?'隔离进行中通告 '+i:'隔离维保计划',scope,status:'开始'}),
       records:empty?[]:Array.from({length:planFixture?23:noticeSize},(_,i)=>({record_id:i?'plan-'+i:'maintenance-plan',work_type:'maintenance',title:'隔离维保计划'+(i?' '+i:'')+(planFixture&&i===19?' · '+'长通告名称用于核对单行省略效果'.repeat(12):''),source_progress:'未开始',
         ...(planFixture?{building_codes:[scope],plan_start_time:'2026-11-18',plan_end_time:i===20?'2026-11-23':i===21?'2026-11-17':i===22?'':'2026-11-19'}:{})})),
@@ -241,6 +253,13 @@ try {
     denseRoster=true;delegatedCalendar=true;planFixture=true;noticeSize=5;
     await set(actor('reference-layout','manager',full,{testScopes:['H','A','B','C','D','E']}));
     await page.evaluate(()=>window.setScope('CAMPUS'));
+    await page.getByRole('button',{name:'重试封网',exact:true}).click();
+    await page.getByText('当日无封网',{exact:true}).waitFor();
+    const warnings=page.getByRole('region',{name:'天气预警与戒备'});
+    await warnings.getByRole('button',{name:'重试',exact:true}).click();
+    await warnings.getByText('隔离寒潮蓝色预警',{exact:true}).waitFor();
+    await warnings.getByText('当前无戒备',{exact:true}).waitFor();
+    assert(sealFresh&&warningFresh);
     const roster=page.getByRole('region',{name:'交接班人员',exact:true});
     await roster.getByText('H接班甲',{exact:true}).waitFor();
     await roster.getByText('E接班乙',{exact:true}).waitFor();
@@ -257,10 +276,22 @@ try {
         const grid=document.querySelector('.overview-first.working-grid');
         const rail=grid.querySelector('.day-planner').getBoundingClientRect();
         const status=grid.querySelector('.desk-supplement').getBoundingClientRect();
-        return {ratio:rail.width/(status.width+rail.width),stacked:rail.top>=status.bottom,
+        const incoming=Array.from(grid.querySelectorAll('.roster-compact .roster-row:not(.roster-columns) .roster-shift:last-child')).slice(0,3);
+        const nameSlots=incoming.map(cell=>Array.from(cell.querySelectorAll('.person-key')).map(button=>{
+          const {x,width}=button.getBoundingClientRect();
+          const range=document.createRange();
+          range.selectNodeContents(button.querySelector('span'));
+          const name=range.getBoundingClientRect();
+          return {x,width,centered:Math.abs(name.x+name.width/2-x-width/2)<1};
+        }));
+        return {ratio:rail.width/(status.width+rail.width),stacked:rail.top>=status.bottom,nameSlots,
                 overflow:document.documentElement.scrollWidth>innerWidth+1};
       });
       assert.equal(layout.overflow,false);
+      assert.deepEqual(layout.nameSlots.map(row=>row.length),[2,2,1]);
+      const slot=layout.nameSlots[0][0];
+      assert(layout.nameSlots.flat().every(name=>Math.abs(name.width-slot.width)<.1&&name.centered),JSON.stringify(layout.nameSlots));
+      assert(layout.nameSlots.every(row=>row[0].x===slot.x),JSON.stringify(layout.nameSlots));
       if(width===1568)assert(layout.ratio>=.29&&layout.ratio<=.32&&!layout.stacked,JSON.stringify(layout));
       else assert(layout.stacked);
       await page.screenshot({path:path.join(output,`workbench-reference-${width}.png`),fullPage:true,animations:'disabled'});
@@ -270,8 +301,50 @@ try {
     for(const name of hiddenInterns)await details.getByText(name,{exact:true}).waitFor();
     await details.locator('.n-card-header__close').click();
     await details.waitFor({state:'hidden'});
+    let releaseDetail;
+    const detailGate=new Promise(resolve=>{releaseDetail=resolve;});
+    await page.route('**/api/workbench/lite-detail?*',async route=>{
+      assert.equal(new URL(route.request().url()).searchParams.get('active_item_id'),'change-live');
+      await detailGate;
+      await route.fulfill({json:{ok:true,data:{fragments:{detail:`
+        <form id="lite-notice-form" data-action="update">
+        <input type="hidden" name="scope" value="A">
+        <input type="hidden" name="work_type" value="change">
+        <input type="hidden" name="active_item_id" value="change-live">
+        <input type="hidden" name="target_record_id" value="target-change-live">
+        <input type="checkbox" name="building_codes" value="A" checked>
+        <label><span>名称</span><input name="title" value="隔离变更只读项" required></label>
+        <label><span>进度</span><textarea name="progress" required>旧进度</textarea></label>
+        <button name="submit_action" value="update"></button></form>`}}}});
+    });
+    await page.route('**/api/workbench/draft?*',route=>route.fulfill({json:{
+      ok:true,data:{draft:{version:1,fields:{progress:'隔离草稿已恢复'}}},
+    }}));
+    noticeSize=1;
+    await set(actor('reference-drawer','duty',full));
+    await page.locator('details.work-queue-drawer > summary').click();
+    await page.locator('.wb-task-tile[data-group="notices:变更"]').click();
+    const action=page.getByRole('button',{name:'更新／结束 隔离变更只读项',exact:true});
+    await action.waitFor();
+    const draftRequests=[];
+    page.on('request',req=>{if(new URL(req.url()).pathname==='/api/workbench/draft')draftRequests.push(req);});
+    try {
+      const [draftRead]=await Promise.all([
+        page.waitForRequest(req=>new URL(req.url()).pathname==='/api/workbench/draft',{timeout:8000}),
+        action.click(),
+      ]);
+      const draftQuery=new URL(draftRead.url()).searchParams;
+      assert.equal(draftQuery.get('target_record_id'),'target-change-live');
+      assert.equal(draftQuery.get('scope'),'A');
+      assert.equal(draftQuery.get('action'),'update');
+    } finally {releaseDetail();}
+    const drawer=page.getByRole('dialog',{name:'待办办理窗口'});
+    await page.waitForFunction(()=>[...document.querySelectorAll('.task-dialog textarea')].some(input=>input.value==='隔离草稿已恢复'));
+    assert.equal(draftRequests.length,1,'详情被阻塞时草稿已开始读取，解锁后复用该响应');
+    await drawer.getByRole('button',{name:'关闭待办办理'}).click();
+    await drawer.waitFor({state:'hidden'});
     assert.deepEqual(errors,[]);
-    console.log('工作台比例、六楼交接班列、负责人及实习人员仅在详情显示：通过');
+    console.log('工作台比例、六楼交接班列、负责人、实习人员仅在详情显示及记录草稿并行读取：通过');
   } else {
   const todo=page.getByRole('region',{name:'待办办理',exact:true});
   const queue=todo.getByRole('list',{name:'待办模块',exact:true});

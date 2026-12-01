@@ -16,6 +16,7 @@ export default defineConfig({
         entryFileNames: chunk => chunk.name === 'usage' ? 'assets/usage-pages.js' : 'assets/index-[hash].js',
         chunkFileNames: "assets/c-[hash].js",
         assetFileNames: "assets/a-[hash][extname]",
+        experimentalMinChunkSize: 16_000,
       },
     },
   },

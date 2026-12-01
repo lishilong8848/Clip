@@ -202,6 +202,9 @@ async function refresh(quiet = false, page = historyPage.value) {
   try {
     const data = await read('?history_page=' + page, controller.signal) as Dashboard;
     if (controller.signal.aborted) return;
+    if (!data?.auth || !Array.isArray(data.tasks) || !Array.isArray(data.history)) {
+      throw new Error('智航概览数据不完整，请刷新重试。');
+    }
     dashboard.value = data;
     for (const task of data.tasks) {
       if (previews[task.kind] && previews[task.kind] === task.last_preview?.id) delete previews[task.kind];
