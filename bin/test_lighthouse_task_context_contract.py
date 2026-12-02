@@ -192,12 +192,17 @@ class TaskContractTests(unittest.TestCase):
         question = '今天进行中的变更有几个?'
         current = turn(question)
         self.assertEqual(current['_task_context'], {
-            'version': 1, 'owner': ACTOR['id'], 'topic_id': '', 'scopes': ['C', 'D'],
+            'version': 1, 'owner': ACTOR['id'], 'topic_id': '', 'execution_lane': '', 'scopes': ['C', 'D'],
             'modules': ['assistant', 'notices'], 'query': question, 'domains': ['notices'],
             'continued': False, 'record_refs': [], 'conditions': {'dates': ['今天'], 'states': ['进行中']}})
-        followup = turn('分别是哪些？', previous=current)
-        self.assertEqual(task_question(followup, ACTOR), question + '\n本次条件:分别是哪些?')
-        self.assertEqual(task_contract_hint(followup, ACTOR), '')
+        legacy = copy.deepcopy(current)
+        del legacy['execution_lane'], legacy['_task_context']['execution_lane']
+        for saved in (current, legacy):
+            followup = turn('分别是哪些？', previous=saved)
+            self.assertEqual(task_question(followup, ACTOR), question + '\n本次条件:分别是哪些?')
+            self.assertEqual(task_contract_hint(followup, ACTOR), '')
+            scheduled = {**ACTOR, '_scheduled_task': 'ab' * 16}
+            self.assertFalse(turn('分别是哪些？', actor=scheduled, previous=saved)['_task_context']['continued'])
         generic = turn('Compare two sorting strategies')
         self.assertFalse(turn('再详细一点', previous=generic)['_task_context']['continued'])
 

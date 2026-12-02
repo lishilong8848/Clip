@@ -1,7 +1,9 @@
 import { nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, shallowRef, watch, type Ref } from 'vue';
-import { JSON_REQUEST_TIMEOUT_MS, requestJson, waitWithSignal, type Dict } from '../client';
+import { ApiError, invalidateReadCache, JSON_REQUEST_TIMEOUT_MS, requestJson, waitWithSignal, type Dict } from '../client';
+import { requestJson as requestSourceJson } from '../../api/client';
 import { layoutKey } from '../dashboard/layout';
-import { cachedRead, invalidateReadKey, readCacheGeneration, saveRead } from '../../api/readCache';
+import { cachedRead, invalidateReadKey, readCacheGeneration, readIdentityVersion, saveRead } from '../../api/readCache';
+import { affectsScope, BUSINESS_COMMITTED, NOTICE_ACCEPTED, nextNoticeCheck, type BusinessChange } from '../../api/businessChanges';
 import { beijingDate } from '../eventPeriod';
 import type { Source, SourceId, SourceResult } from './sources';
 
@@ -10,10 +12,80 @@ const reusableSources=new Set<SourceId>(['notices','notice_plans','events','repa
 const statusOf = (error: unknown) => (error as {status?:number})?.status;
 // Only the first network request of a cold, visible task source gets priority.
 const firstTaskReads = new WeakSet<AbortSignal>();
+const sourceReads = new WeakSet<AbortSignal>();
+let lastDenied = -Infinity;
+let runningSources = 0;
+const queuedSources: (()=>void)[] = [];
+const TASK_SOURCE_LIMIT = 6;
+
+function readTaskSource(path:string,signal:AbortSignal):Promise<Dict> {
+  const identity = readIdentityVersion();
+  return new Promise((resolve,reject)=>{
+    const detach=()=>{
+      clearTimeout(timer);
+      signal.removeEventListener('abort',cancel);
+    };
+    const remove=(error:unknown)=>{
+      const index=queuedSources.indexOf(start);
+      if(index>=0)queuedSources.splice(index,1);
+      detach();
+      reject(error);
+    };
+    const cancel=()=>remove(signal.reason);
+    const release=()=>{
+      runningSources--;
+      queuedSources.shift()?.();
+    };
+    const start=()=>{
+      detach();
+      if(signal.aborted||identity!==readIdentityVersion()){
+        reject(new DOMException('读取已取消','AbortError'));
+        queuedSources.shift()?.();
+        return;
+      }
+      runningSources++;
+      requestSourceJson(path,{signal,cache:'no-store',timeoutMs:18000}).then(data=>{
+        release();
+        if(signal.aborted||identity!==readIdentityVersion())reject(new DOMException('读取已取消','AbortError'));
+        else resolve(data);
+      },error=>{
+        release();
+        reject(error);
+      });
+    };
+    if(signal.aborted){reject(signal.reason);return;}
+    const timer=setTimeout(()=>remove(new ApiError('待办读取排队超时，请重试。')),JSON_REQUEST_TIMEOUT_MS);
+    signal.addEventListener('abort',cancel,{once:true});
+    // Bulk tasks have a bounded lane; calendar, roster and interactive reads keep the workspace queue.
+    if(runningSources<TASK_SOURCE_LIMIT)start();
+    else queuedSources.push(start);
+  });
+}
+
+function revokeDeskReads() {
+  invalidateReadCache();
+  const now=performance.now();
+  if(now-lastDenied>=5000){
+    lastDenied=now;
+    window.dispatchEvent(new Event('workspace-permissions-stale'));
+  }
+}
 
 export async function readWorkbenchRequest(path: string, signal: AbortSignal, foreground = false) {
   const firstTask=firstTaskReads.delete(signal);
-  const read=(priority:boolean)=>requestJson(path,{signal,cache:'no-store',timeoutMs:18000,queueTimeoutMs:JSON_REQUEST_TIMEOUT_MS,background:!priority});
+  const read=async(priority:boolean)=>{
+    const bulk=sourceReads.has(signal)&&!priority;
+    const data=await (bulk?readTaskSource(path,signal):
+      requestJson(path,{signal,cache:'no-store',timeoutMs:18000,queueTimeoutMs:JSON_REQUEST_TIMEOUT_MS,background:!priority}))
+      .catch(error=>{
+        if(bulk&&!signal.aborted&&statusOf(error)===403)revokeDeskReads();
+        throw error;
+      });
+    signal.throwIfAborted();
+    if(path.startsWith('/api/workbench/desk?')
+      && Object.values<Dict>(data.partitions||{}).some(part=>part?.status===403))revokeDeskReads();
+    return data;
+  };
   try {
     return await read(foreground||firstTask);
   } catch (error) {
@@ -53,14 +125,45 @@ export function useLearningBootstrap(context: Ref<string>) {
   };
 }
 
-export function useWorkbenchReads(context: Ref<string>, sources: Ref<Source[]>) {
+export function useWorkbenchReads(context: Ref<string>, sources: Ref<Source[]>, scope:Ref<string>, authorized:()=>string[]) {
   const states = shallowRef<Partial<Record<SourceId,State>>>({});
   const active = new Map<SourceId,AbortController>();
   const wanted = new Set<SourceId>();
   const checkedAt = new Map<SourceId,number>();
   const dirty = new Set<SourceId>();
+  let refreshTimer: number | undefined;
   let visible=true;
+  let receiptTimer:number|undefined;
+  let receiptRead:AbortController|undefined;
+  let receiptIds:string[]=[];
+  function scheduleReceipts(resume=false){
+    window.clearTimeout(receiptTimer);receiptTimer=undefined;
+    if(!visible||document.hidden||receiptRead)return;
+    const plan=nextNoticeCheck(scope.value,authorized(),resume);
+    if(!plan)return;
+    receiptTimer=window.setTimeout(async()=>{
+      receiptTimer=undefined;
+      if(!visible||document.hidden)return;
+      const ids=plan.take();
+      if(!ids.length){scheduleReceipts();return;}
+      const controller=receiptRead=new AbortController();
+      receiptIds=ids;
+      try{await requestSourceJson('/api/jobs/batch?ids='+encodeURIComponent(ids.join(',')),{signal:controller.signal,cache:'no-store'});}
+      catch{/* The original accepted task remains available for another status check. */}
+      finally{if(receiptRead===controller){receiptRead=undefined;receiptIds=[];scheduleReceipts();}}
+    },plan.delay);
+  }
+  function wakeReceipts(event:Event){
+    if(document.hidden || receiptIds.includes((event as CustomEvent).detail?.editorJob))stopReceiptRead();
+    if(!document.hidden)scheduleReceipts(true);
+  }
+  function stopReceiptRead(){
+    window.clearTimeout(receiptTimer);receiptTimer=undefined;
+    receiptRead?.abort();receiptRead=undefined;receiptIds=[];
+  }
   function reset() {
+    stopReceiptRead();
+    window.clearTimeout(refreshTimer); refreshTimer=undefined;
     for (const controller of active.values()) controller.abort();
     active.clear();
     wanted.clear();
@@ -75,7 +178,8 @@ export function useWorkbenchReads(context: Ref<string>, sources: Ref<Source[]>) 
     wanted.add(id);
     if (!visible || (!retry&&states.value[id]) || active.has(id)) return;
     dirty.delete(id);
-    const controller=new AbortController(), key=context.value, old=states.value[id];
+    const controller=new AbortController(), key=context.value, identity=readIdentityVersion(), old=states.value[id];
+    sourceReads.add(controller.signal);
     // Only reuse previously successful list rows, in the same live login, permission scope and business day.
     const cacheKey=reusableSources.has(id)?JSON.stringify(['desk-rows',key,beijingDate(Date.now()),id,source.url]):'';
     const stamp=readCacheGeneration(cacheKey);
@@ -86,10 +190,14 @@ export function useWorkbenchReads(context: Ref<string>, sources: Ref<Source[]>) 
     const pages=(previousPages??1)+(more?1:0);
     active.set(id,controller);
     update(id,{status:'loading',result:previous,pages:previousPages});
-    const current=()=>!controller.signal.aborted&&active.get(id)===controller&&key===context.value;
+    const current=()=>!controller.signal.aborted&&active.get(id)===controller&&key===context.value&&identity===readIdentityVersion();
+    const progressive=firstScreen||id==='notices'||id==='notice_plans';
     try {
       const result=await source.load(controller.signal,pages,partial=>{
-        if (current()&&((partial.rows.length&&!previous?.rows.length)||partial.restricted)) {
+        const shown=states.value[id]?.result;
+        // Paint the first usable partition, then apply the complete source in one update.
+        // A newly denied partition still drops the previous result immediately.
+        if (current()&&((progressive&&partial.rows.length&&!shown?.rows.length)||(partial.restricted&&!shown?.restricted))) {
           if(partial.restricted){previous=undefined;invalidateReadKey(cacheKey);}
           update(id,{status:'loading',result:partial,pages:previousPages});
         }
@@ -115,10 +223,28 @@ export function useWorkbenchReads(context: Ref<string>, sources: Ref<Source[]>) 
   function refresh(ids?:SourceId[]) {
     for (const id of ids||wanted) if (wanted.has(id)) {
       dirty.add(id);
+      active.get(id)?.abort();
+      active.delete(id);
       if (visible&&!document.hidden) void load(id,true);
     }
   }
   const refreshAll=()=>refresh();
+  function committed(event:Event) {
+    const change=(event as CustomEvent<BusinessChange>).detail;
+    if(!change || change.identity!==readIdentityVersion() || !affectsScope(change.scopes,scope.value,authorized()))return;
+    for(const id of change.sources){
+      if(!wanted.has(id))continue;
+      dirty.add(id);
+      // A pre-commit result must not paint, even if its transport ignores abort.
+      active.get(id)?.abort();
+      active.delete(id);
+    }
+    if(!visible || document.hidden || !dirty.size || refreshTimer!==undefined)return;
+    refreshTimer=window.setTimeout(()=>{
+      refreshTimer=undefined;
+      if(visible&&!document.hidden)refresh([...dirty]);
+    },50);
+  }
   function refreshExpired() {
     if (!visible||document.hidden) return;
     for (const id of wanted) {
@@ -128,18 +254,26 @@ export function useWorkbenchReads(context: Ref<string>, sources: Ref<Source[]>) 
       else if (dirty.has(id)||(status!=='deny'&&age>=(status==='ok'?120000:30000))) void load(id,true);
     }
   }
-  watch(context,reset,{flush:'sync'});
-  onActivated(()=>{visible=true;refreshExpired();});
+  watch(context,()=>{reset();scheduleReceipts(true);},{flush:'sync'});
+  onActivated(()=>{visible=true;refreshExpired();scheduleReceipts(true);});
   onDeactivated(()=>{
     visible=false;
+    stopReceiptRead();
     for(const [id,controller] of active){dirty.add(id);controller.abort();}
     active.clear();
   });
   window.addEventListener('clipflow-business-changed',refreshAll);
+  window.addEventListener(BUSINESS_COMMITTED,committed);
+  window.addEventListener(NOTICE_ACCEPTED,wakeReceipts);
+  document.addEventListener('visibilitychange',wakeReceipts);
+  scheduleReceipts(true);
   document.addEventListener('visibilitychange',refreshExpired);
   onBeforeUnmount(()=>{
     reset();
     window.removeEventListener('clipflow-business-changed',refreshAll);
+    window.removeEventListener(BUSINESS_COMMITTED,committed);
+    window.removeEventListener(NOTICE_ACCEPTED,wakeReceipts);
+    document.removeEventListener('visibilitychange',wakeReceipts);
     document.removeEventListener('visibilitychange',refreshExpired);
   });
   return {states,load,refresh,refreshExpired};

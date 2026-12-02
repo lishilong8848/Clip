@@ -11,10 +11,10 @@
       </div>
     </section>
   </main>
-<section v-else class="rd-desk drd-screen drill-page" aria-label="演练管理" @vue:before-mount="import('../workspace-v2/drillRiskDesk.css')">
+<section v-else class="rd-desk drd-screen drill-page" aria-label="演练记录处理" @vue:before-mount="import('../workspace-v2/drillRiskDesk.css')">
 
     <header class="rd-header rd-hero">
-      <div class="rd-heading"><span class="rd-title-icon"><ListChecks :size="21" /></span><div><h1 data-v2-module-title>演练管理</h1><small>{{ pageTitle }}</small></div></div>
+      <div class="rd-heading"><span class="rd-title-icon"><ListChecks :size="21" /></span><div><h1 data-v2-module-title>演练记录处理</h1><small>{{ pageTitle }}</small></div></div>
       <div class="rd-toolbar">
         <label v-if="viewMode!=='landing' && !showHDrill" class="drd-inline">月份<input v-model="selectedMonth" type="month" aria-label="演练月份" :disabled="busy" @change="viewMode==='admin'?changeAdminMonth():changeMonth()"></label>
         <label v-if="viewMode==='building' && authorizedBuildingScopes.length>1" class="drd-inline">楼栋<select :value="activeScope" aria-label="演练楼栋" :disabled="busy" @change="changeScope"><option v-for="s in authorizedBuildingScopes" :key="s.value" :value="s.value">{{ s.label }}</option></select></label>
@@ -24,7 +24,7 @@
         <button v-else-if="!showHDrill" class="rd-btn" :disabled="saving || uploading || generating" @click="leavePage">返回</button>
         <button v-if="!showHDrill" class="rd-btn" aria-label="刷新演练数据" :disabled="busy" @click="reloadCurrent"><RefreshCw :size="15" />刷新</button>
         <button v-if="isAdmin && viewMode!=='admin'" class="rd-btn" :disabled="busy" @click="requestDiscardChanges('进入管理入口会离开当前填写。',openAdmin)"><Settings2 :size="15" />管理员入口</button>
-        <div v-if="viewMode==='admin' && isAdmin && currentUser.modules?.includes('accounts') && !currentUser.impersonation" class="rd-toolbar" role="group" aria-label="演练管理分区">
+        <div v-if="viewMode==='admin' && isAdmin && currentUser.modules?.includes('accounts') && !currentUser.impersonation" class="rd-toolbar" role="group" aria-label="演练记录处理分区">
           <button type="button" class="rd-btn" :aria-pressed="!showHDrill" :disabled="busy" @click="showHDrill=false">演练模板</button>
           <button type="button" class="rd-btn" :aria-pressed="showHDrill" :disabled="busy" @click="!showHDrill && requestDiscardChanges('切换页面会离开当前配置。',()=>showHDrill=true)">H楼值班演练</button>
         </div>

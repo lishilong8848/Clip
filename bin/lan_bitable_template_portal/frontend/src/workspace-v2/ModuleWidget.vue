@@ -8,7 +8,7 @@
     <NResult v-else-if="unsupported" status="info" title="当前楼栋尚未接入此业务" />
     <NoticeWorkspace v-else-if="moduleId==='notices'" :url="route.pathname+route.search" :active="true" :scope="localScope" :scopes="scopes" :selected-scopes="selectedScopes" :user="user" />
     <NoticeSopManager v-else-if="moduleId==='sops'" :initial-scope="localScope" :initial-type="''" :scopes="viewScopeOptions.filter(scope=>['110',...'ABCDEH'].includes(scope.value))" :types="modules.filter(module=>SOP_IDS.includes(module.id)).map(module=>({value:module.id,label:module.label}))" :can-delete="user.can_delete_business===true" />
-    <NSpin v-else-if="moduleId==='handover'" :show="handoverLoading"><div class="v2-feature-grid"><NButton v-for="(url,building) in handovers" :key="building" tag="a" :href="String(url)" target="_blank" rel="noopener noreferrer">{{building}}楼审核</NButton></div><NEmpty v-if="!handoverLoading&&!Object.keys(handovers).length" description="暂无可用审核入口" /></NSpin>
+    <HandoverReviewPanel v-else-if="moduleId==='handover'" :scopes="viewScopeOptions" :scope="localScope" in-dialog @switch-scope="switchScope" />
     <AccountSignature v-else-if="pageName==='signatures'&&route.searchParams.get('self')==='1'" />
     <component v-else-if="currentPage" :is="currentPage" :key="pageKey" v-bind="pageProps" :embedded="['tool_management','daily_inspection','eop_scenarios','learning'].includes(pageName) || undefined" @switch-scope="switchScope" @status="status" @close="back" @select-tab="changeTab" @changed="changed" />
     <NEmpty v-else description="当前页面不可用，可使用独立页面查看" />
@@ -18,13 +18,13 @@
 import { provideUsage } from '../usageNavigation';
 import { usageRoute } from '../usageRoutes';
 
-import { computed,defineAsyncComponent,nextTick,provide,ref,watch } from 'vue';
-import { NAlert,NButton,NEmpty,NResult,NSpin } from 'naive-ui';
+import { computed,nextTick,provide,ref,watch } from 'vue';
+import { NAlert,NButton,NEmpty,NResult } from 'naive-ui';
 import { ArrowLeft,Maximize2 } from 'lucide-vue-next';
-import AsyncPageState from '../components/AsyncPageState.vue';
-import {requestJson,type Dict} from './client';
+import { asyncResourceComponent as lazy } from '../asyncResourceComponent';
+import type { Dict } from './client';
 import type { Widget } from './dashboard/layout';
-import { modules,navigationModules,NOTICE_IDS,SOP_IDS,moduleForRoute } from './modules';
+import { canReviewHandover,modules,navigationModules,NOTICE_IDS,SOP_IDS,moduleForRoute } from './modules';
 import { canViewInspectionHistory } from '../inspectionAccess';
 import { navigate,requestEmbeddedChange } from './navigation';
 import { embeddedContextKey } from './embeddedContext';
@@ -33,7 +33,6 @@ const props=defineProps<{item:Widget;user:Dict;scope:string;scopes:{value:string
 const emit=defineEmits<{close:[]}>();
 const headerTarget=ref<HTMLElement|null>(null);
 watch(()=>props.headerToolsId,async id=>{await nextTick();headerTarget.value=id?document.getElementById(id):null;},{immediate:true});
-const lazy=(loader:()=>Promise<any>)=>defineAsyncComponent({loader,loadingComponent:AsyncPageState,errorComponent:AsyncPageState,delay:80,timeout:30000});
 const NoticeWorkspace=lazy(()=>import('./NoticeWorkspace.vue')),NoticeSopManager=lazy(()=>import('./NoticeSopManager.vue'));
 const AccountSignature=lazy(()=>import('../components/AccountSignature.vue'));
 const pages:Record<string,any>={event:lazy(()=>import('../components/EventManagementPage.vue')),repair_management:lazy(()=>import('./RepairWorkspace.vue')),water:lazy(()=>import('./WaterWorkspace.vue')),cabinet:lazy(()=>import('../components/CabinetPowerPage.vue')),cabinet_batch:lazy(()=>import('../components/CabinetPowerBatchPage.vue')),engineer_mop:lazy(()=>import('./MopWorkspace.vue')),critical_guard:lazy(()=>import('../components/CriticalGuardPage.vue')),drills:lazy(()=>import('../components/DrillManagementPage.vue')),daily:lazy(()=>import('../components/DailyTaskChecklistPage.vue')),learning:lazy(()=>import('../components/LearningPage.vue')),knowledge:lazy(()=>import('../components/KnowledgeBasePage.vue')),links:lazy(()=>import('../components/LinkDirectoryPage.vue')),signatures:lazy(()=>import('../components/SignatureManagementPage.vue')),plan_convergence:lazy(()=>import('../components/PlanConvergencePage.vue')),life_guide:lazy(()=>import('../components/LifeGuidePage.vue')),accounts:lazy(()=>import('../components/AdminTools.vue'))};
@@ -50,7 +49,9 @@ const route=ref(initial()),history=ref<URL[]>([]),filterTarget=ref<HTMLElement|n
 let usageInteracted = false;
 function markUsageInteraction(event: Event) { if (event.isTrusted) usageInteracted = true; }
 const moduleId=computed(()=>{const id=moduleForRoute(route.value);return NOTICE_IDS.includes(id)||id==='all'?'notices':id;});
-const permitted=computed(()=>navigationModules(props.user.modules||[],props.user.tool_management_enabled===true,canViewInspectionHistory(props.user)).some(module=>module.id===props.item.module));
+const HandoverReviewPanel=lazy(()=>import('./workbench/HandoverReviewPanel.vue'));
+const permitted=computed(()=>props.item.module==='handover'?canReviewHandover(props.user):
+  navigationModules(props.user.modules||[],props.user.tool_management_enabled===true,canViewInspectionHistory(props.user)).some(module=>module.id===props.item.module));
 const localScope=computed(()=>{const scope=route.value.searchParams.get('scope')||props.scope;return props.scopes.some(item=>item.value===scope)?scope:props.scope;});
 const scopeLabel=computed(()=>props.scopes.find(scope=>scope.value===localScope.value)?.label||localScope.value);
 const viewScopeOptions=computed(()=>props.fixedScope?props.scopes.filter(option=>option.value===localScope.value):props.scopes);
@@ -76,6 +77,7 @@ function followLink(event:MouseEvent){const link=(event.target as Element)?.clos
 function status(text:string){if(/失败|异常|超时|无法/.test(text))error.value=text;}
 function changed(){if(props.item.module==='accounts')window.dispatchEvent(new Event('auth-account-changed'));}
 provide(embeddedContextKey,{id:props.item.id,route,filterTarget,go,back});
+provide('resource-recovery-target',()=>route.value.href);
 provide(pageContext,{user:computed(()=>props.user),scopes:computed(()=>viewScopeOptions.value.map(item=>item.value)),scope:localScope,module:moduleId});
 const pageProps=computed(()=>{
   const p=route.value.searchParams,admin=props.user.role==='admin';
@@ -103,8 +105,6 @@ watch(()=>JSON.stringify([props.scope,props.selectedScopes]),()=>{
   for(const key of ['record_id','active_item_id','batch_id','notice_key','notice_action','records_page','pending_page','ongoing_page'])next.searchParams.delete(key);
   route.value=next;history.value=[];error.value='';
 });
-const handovers=ref<Dict>({}),handoverLoading=ref(false);
-watch(moduleId,async (id,_previous,onCleanup)=>{handovers.value={};if(id!=='handover'||!permitted.value)return;const controller=new AbortController();onCleanup(()=>controller.abort());handoverLoading.value=true;try{const data=await requestJson('/api/handover-links',{signal:controller.signal});if(!controller.signal.aborted)handovers.value=data.links||{};}catch(e){if(!controller.signal.aborted)error.value=e instanceof Error?e.message:'审核入口读取失败';}finally{if(!controller.signal.aborted)handoverLoading.value=false;}},{immediate:true});
 
 provideUsage('web_v2', () => {
   if (!permitted.value || unsupported.value) return '';

@@ -8,6 +8,20 @@ from openclaw_service.assistant.lighthouse_queries import query_result_state
 
 
 class ReadonlyIntegrityTests(unittest.TestCase):
+    def test_stale_or_missing_snapshot_cannot_establish_zero(self):
+        from openclaw_service.assistant.lighthouse_queries import query_has_pending_pages
+        raw = {'complete': True, 'total': 0, 'items': [], 'query_completeness': {'complete': True,
+               'lists': {'items': {'complete': True, 'count': 0, 'declared_total': 0, 'loaded_count': 0}}}}
+        for flags, state in (({'stale': True}, 'partial'), ({'source_snapshot_ready': False}, 'unavailable'),
+                             ({'complete': False}, 'partial'), ({'list_complete': False}, 'partial'),
+                             ({'warnings': ['部分楼栋未返回']}, 'partial'), ({}, 'empty')):
+            with self.subTest(flags=flags):
+                self.assertEqual(query_result_state({'ok': True, 'data': {**raw, **flags}})[0], state)
+        self.assertFalse(query_has_pending_pages('GET /api/learning/papers',
+                         {'ok': True, 'data': {'items': [], 'total': 2, 'stale': True}}))
+        self.assertEqual(query_result_state({'ok': True, 'data': {'records': [], 'ongoing': [{'id': 'r'}],
+                         'ongoing_pagination': {'total': 0}}})[0], 'partial')
+
     def test_nonempty_page_is_partial_when_more_rows_are_known(self):
         for metadata in ({'has_more': True}, {'total': 55}, {'truncated': True},
                          {'page': 2, 'total': 1}, {'remaining': 54}, {'next_offset': 1}):

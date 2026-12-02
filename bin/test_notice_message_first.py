@@ -228,13 +228,19 @@ class NoticeMessageFirstTests(unittest.TestCase):
         self.assertEqual(matcher.call_count, 2)
 
     def test_personal_send_precedes_archive_and_restart_does_not_resend(self):
+        executor = fixtures.ManualExecutor()
+        self.runtime.action_executor = executor
+        self.runtime.action_worker_stop = False
         self.stage()
+        self.assertEqual(len(executor.calls), 1)
         self.store.upsert_runtime_queue_item('message', 'job-end')
         self.runtime.process_notice_robot_messages = Mock()
         self.runtime._release_message_scope = Mock()
         with patch('lan_bitable_template_portal.portal_service.send_text_to_open_ids', side_effect=self.fixture.send_ok) as send:
             self.assertEqual(self.runtime._dequeue_runtime_job('message'), 'job-end')
             self.runtime._process_initial_message_job('job-end')
+            executor.run()
+            executor.calls[0][0].result()
             self.assertEqual(send.call_count, 2)
             self.assertEqual(self.store.list_runtime_queue_items('message', statuses=('done',))[0]['job_id'], 'job-end')
             original = self.store.get_document('notice_personal_delivery', 'job-end')

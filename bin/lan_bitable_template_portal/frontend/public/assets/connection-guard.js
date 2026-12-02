@@ -17,6 +17,7 @@
     #clipflow-connection-guard h1{font-size:25px;margin:10px 0;color:#a92d42}#clipflow-connection-guard p{color:#637b98}
     #clipflow-connection-guard button{font:inherit;margin:12px 10px 0 0;padding:11px 22px;border-radius:10px;border:1px solid #1763d8;color:white;background:#1763d8;cursor:pointer}
     #clipflow-connection-guard button:focus-visible{outline:3px solid #8ab7fa;outline-offset:3px}
+    #clipflow-connection-guard a{display:inline-block;padding:8px 0;color:#174ea6}
     #clipflow-connection-warning{position:fixed;bottom:16px;left:16px;z-index:2147483646;max-width:480px;padding:12px 16px;border:1px solid #e5c587;border-radius:8px;background:#fff8e8;color:#76531d;font:13px/1.6 'Microsoft YaHei',Arial,sans-serif;box-shadow:0 4px 20px #213b5d18}
     @media(max-width:760px){#clipflow-connection-warning{bottom:calc(70px + env(safe-area-inset-bottom, 0px));left:12px;right:12px}}`;
   document.head.append(style);
@@ -33,14 +34,17 @@
     panel.setAttribute('role', 'alertdialog');
     panel.setAttribute('aria-modal', 'true');
     panel.setAttribute('aria-labelledby', 'clipflow-connection-title');
-    panel.innerHTML = '<section><h1 id="clipflow-connection-title">灯塔已重启</h1><p>请刷新页面后继续。已提交的事项请先核对办理结果。</p><button type="button" data-reload>刷新页面</button></section>';
+    panel.innerHTML = '<section><h1 id="clipflow-connection-title">灯塔已重启</h1><p>可在新标签页继续，当前填写会保留。已提交的事项请先核对办理结果。</p><a target="_blank" rel="noopener">在新标签页打开</a><br><button type="button" data-reload>刷新当前页面</button></section>';
     document.body.append(panel);
+    panel.querySelector('a').href = location.href;
     const reload = panel.querySelector('[data-reload]');
-    reload.onclick = () => location.reload();
-    reload.focus();
+    reload.onclick = () => {
+      if (window.confirm('刷新会丢失尚未保存的填写。确定刷新当前页面？')) location.reload();
+    };
+    panel.querySelector('a').focus();
   }
   function reachable(evidence) {
-    removeWarning();
+    if (navigator.onLine) removeWarning();
     if (blocked) return;
     const confirmed = typeof evidence === 'string' ? evidence : evidence?.detail?.instance;
     if (!confirmed) return;

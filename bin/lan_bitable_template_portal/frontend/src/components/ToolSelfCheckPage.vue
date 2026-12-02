@@ -271,7 +271,8 @@
 <script setup lang="ts">
 import { useUsagePage } from '../usageNavigation';
 
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import { asyncResourceComponent } from '../asyncResourceComponent';
 import { NAlert, NButton, NEmpty, NInput, NModal, NPagination, NPopconfirm, NRadioButton, NRadioGroup, NSelect, NSpin, NTag } from 'naive-ui';
 import { ArrowLeft, ClipboardList, Download, FileText, Plus, RefreshCw, Search, Trash2, Upload, Wrench } from 'lucide-vue-next';
 import { ApiError, downloadFile, requestBinaryJson, requestJson } from '../api/client';
@@ -281,7 +282,7 @@ import ToolAssetHistory from './ToolAssetHistory.vue';
 import ToolWorkspace from './ToolWorkspace.vue';
 import { toolProfessionOptions } from './tool-profession';
 import {defaultProfessionView,professionChoices,professionMatches,useProfessionUser} from '../workspace-v2/professionBrowse';
-const ToolManagementSettings = defineAsyncComponent(() => import('./ToolManagementSettings.vue'));
+const ToolManagementSettings = asyncResourceComponent(() => import('./ToolManagementSettings.vue'));
 
 const props = defineProps<{ scope?: string; embedded?: boolean; toolView?: string; toolSession?: string; toolAsset?: string; toolOrder?: string }>();
 const api = '/api/tool-self-check';

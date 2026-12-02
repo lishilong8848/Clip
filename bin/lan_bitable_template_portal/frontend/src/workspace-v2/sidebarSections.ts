@@ -1,4 +1,4 @@
-import { BookOpen, ClipboardList, House, ListChecks, Radio, Server, Settings, ShieldCheck, Wrench } from 'lucide-vue-next';
+import { BookOpen, ClipboardList, House, Radio, Server, Settings, ShieldCheck } from 'lucide-vue-next';
 import type { Component } from 'vue';
 import { personaFor, type Persona } from './persona';
 import { workbenchRole, type ScopeOption } from './workbench/recipes';
@@ -15,21 +15,14 @@ export type SidebarGroup = Entry & {
 
 const sections = {
   operations: { label: '运行值守', icon: Radio, branches: [
-    { key: 'shift', label: '当班任务', entries: ['daily', 'daily_inspection'] },
+    { key: 'shift', label: '当班任务', entries: ['daily_inspection', 'drills'] },
     { key: 'readings', label: '运行记录', entries: ['cold_source', 'water'] },
-    { key: 'handover', label: '交接办理', entries: ['work_handover'] },
-  ] },
-  notices: { label: '通告中心', icon: ClipboardList, branches: [
-    { key: 'notice', label: '', entries: ['plan_convergence', 'notices', 'notice_timeline'] },
-  ] },
-  repairs: { label: '维修跟进', icon: Wrench, branches: [
-    { key: 'repairs', label: '', entries: ['repair_management'] },
-  ] },
-  maintenance: { label: '作业规程', icon: ListChecks, branches: [
-    { key: 'orders', label: '', entries: ['engineer_mop', 'sops', 'eop_scenarios'] },
+    { key: 'handover', label: '交接办理', entries: ['handover', 'work_handover', 'settings:handover'] },
+    { key: 'notice', label: '通告中心', entries: ['notices', 'notice_timeline'] },
   ] },
   safety: { label: '应急保障', icon: ShieldCheck, branches: [
-    { key: 'events', label: '事件与演练', entries: ['event', 'drills', 'dingtalk_sync'] },
+    { key: 'events', label: '事件处理', entries: ['event', 'dingtalk_sync'] },
+    { key: 'repairs', label: '', entries: ['repair_management'] },
     { key: 'risk', label: '风险与保障', entries: ['risk_inspection', 'critical_guard'] },
   ] },
   inventory: { label: '库存管理', icon: ClipboardList, branches: [
@@ -41,12 +34,14 @@ const sections = {
   learning: { label: '知识中心', icon: BookOpen, branches: [
     { key: 'study', label: '学习成长', entries: ['learning', 'life_guide'] },
     { key: 'library', label: '资料查询', entries: ['knowledge', 'documents', 'links'] },
+    { key: 'orders', label: '作业规程', entries: ['engineer_mop', 'sops', 'eop_scenarios'] },
   ] },
   administration: { label: '平台运维', icon: Settings, branches: [
     { key: 'permissions', label: '人员与权限', entries: ['settings:permissions', 'signatures'] },
-    { key: 'configuration', label: '业务配置', entries: ['settings:handover', 'settings:mop'] },
+    { key: 'configuration', label: '业务配置', entries: ['settings:mop'] },
     { key: 'channels', label: '消息渠道', entries: ['settings:feishu', 'settings:dingtalk'] },
     { key: 'system', label: '系统运维', entries: ['settings:status', 'zhihang_data', 'notice_history', 'settings:development', 'settings:pressure'] },
+    { key: 'retiring', label: '待下架功能', entries: ['plan_convergence', 'daily'] },
   ] },
 } satisfies Record<string, Section>;
 
@@ -54,10 +49,10 @@ type SectionKey = keyof typeof sections;
 // Append the remaining sections in their standard order after the role's priorities.
 const priorities: Record<SidebarRole, SectionKey[]> = {
   global: [],
-  duty: ['operations', 'notices', 'safety'],
-  engineer: ['repairs', 'maintenance', 'safety', 'notices'],
-  supervisor: ['safety', 'operations', 'repairs', 'resources'],
-  manager: ['safety', 'repairs', 'notices'],
+  duty: ['operations', 'safety'],
+  engineer: ['safety', 'learning'],
+  supervisor: ['safety', 'operations', 'resources'],
+  manager: ['safety'],
   administrator: ['resources', 'administration'],
   personal: ['operations', 'learning'],
 };
@@ -81,9 +76,9 @@ export function sidebarGroups(entries: Entry[], role: SidebarRole): SidebarGroup
       entries: branch.entries.flatMap(id => available.has(id) ? [available.get(id)!] : []),
     })).filter(branch => branch.entries.length);
     if (!visible.length) continue;
-    if (key !== 'inventory' && visible.length === 1 && visible[0].entries.length === 1) {
+    if (key !== 'inventory' && visible.length === 1 && visible[0].entries.length === 1 && visible[0].key !== 'retiring') {
       const entry = visible[0].entries[0];
-      groups.push({ key, label, icon, direct: key === 'repairs' ? { ...entry, label } : entry });
+      groups.push({ key, label, icon, direct: entry });
     } else {
       groups.push({ key, label, icon, branches: visible });
     }

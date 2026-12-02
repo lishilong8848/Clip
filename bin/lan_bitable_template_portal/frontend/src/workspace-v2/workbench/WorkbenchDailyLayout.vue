@@ -7,7 +7,8 @@ import { ArrowRight, Bell, CalendarDays, ChevronLeft, ChevronRight, CircleCheck,
 import { todoTimestamp } from '../businessTodos';
 import { waitWithSignal } from '../client';
 import { readWorkbenchRequest } from './useWorkbenchReads';
-import { cachedRead, invalidateReadKey, readCacheGeneration, saveRead } from '../../api/readCache';
+import { cachedRead, invalidateReadKey, readCacheGeneration, readIdentityVersion, saveRead } from '../../api/readCache';
+import { affectsScope, BUSINESS_COMMITTED, type BusinessChange } from '../../api/businessChanges';
 import type { WorkItem } from './sources';
 import RecordViewSwitch from '../../components/RecordViewSwitch.vue';
 import WorkbenchAgendaList from './WorkbenchAgendaList.vue';
@@ -339,10 +340,20 @@ function businessChanged(){
   calendarDirty=rosterDirty=true;
   refreshDirty();
 }
+function calendarCommitted(event:Event){
+  const change=(event as CustomEvent<BusinessChange>).detail;
+  if(change.identity!==readIdentityVersion() || !affectsScope(change.scopes,calendarScope.value) ||
+      !change.sources.some(id=>['notices','notice_plans','event_notices','drills'].includes(id)))return;
+  calendarRequest?.abort();
+  calendarBusy.value=false;
+  calendarDirty=true;
+  refreshDirty();
+}
 onMounted(()=>{
   document.addEventListener('pointerdown',outside);
   document.addEventListener('visibilitychange',refreshDirty);
   window.addEventListener('clipflow-business-changed',businessChanged);
+  window.addEventListener(BUSINESS_COMMITTED,calendarCommitted);
   if(!props.guest)void loadCalendarWeather();
 });
 function pausePlanner() {
@@ -369,6 +380,7 @@ onBeforeUnmount(()=>{
   document.removeEventListener('pointerdown',outside);
   document.removeEventListener('visibilitychange',refreshDirty);
   window.removeEventListener('clipflow-business-changed',businessChanged);
+  window.removeEventListener(BUSINESS_COMMITTED,calendarCommitted);
 });
 
 
@@ -400,9 +412,11 @@ onMounted(()=>{
     // Subtract the rows currently on screen. The one-week baseline is the same
     // before and after switching weeks and never includes a stretched grid track.
     const extra=last.top-first.top;
-    const base=planner.getBoundingClientRect().height+guard.getBoundingClientRect().height-extra;
+    const railGap=parseFloat(getComputedStyle(rail).rowGap)||0;
+    const base=planner.getBoundingClientRect().height+guard.getBoundingClientRect().height+2*railGap-extra;
     const style=getComputedStyle(roster);
-    const natural=table.getBoundingClientRect().height+parseFloat(style.paddingBlockStart)+parseFloat(style.borderBlockStartWidth);
+    const natural=table.getBoundingClientRect().height+parseFloat(style.paddingBlockStart)+parseFloat(style.paddingBlockEnd)
+      +parseFloat(style.borderBlockStartWidth)+parseFloat(style.borderBlockEndWidth);
     const weeks=Math.max(1,Math.min(3,1+Math.floor((left-base-natural+0.5)/step)));
     autoWeeks.value=weeks;
     const available=Math.max(128,Math.ceil(left-base-(monthExpanded.value?extra:(weeks-1)*step)));
@@ -500,7 +514,8 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
           </div></div>
           <div class="month-grid">
             <span v-for="weekday in ['一','二','三','四','五','六','日']" :key="weekday" class="weekday">{{ weekday }}</span>
-            <NPopover v-for="cell in visibleDates" :key="cell.key" :disabled="!noticesByDay.get(cell.key)?.length" trigger="hover" placement="top" :duration="100">
+            <NPopover v-for="cell in visibleDates" :key="cell.key" :disabled="!noticesByDay.get(cell.key)?.length" trigger="hover" placement="top"
+              :keep-alive-on-hover="false" style="pointer-events:none" :duration="100">
               <template #trigger><button class="day-cell" :class="{adjacent:!cell.inMonth,current:cell.key===today}" :aria-pressed="cell.key===selected"
                 :aria-current="cell.key===today?'date':undefined" :aria-label="cell.key+'，已载入 '+dayCount(cell.key)+' 项日程'" @click="selectDay(cell.key)">
                 {{ cell.number }}<i v-if="dayCount(cell.key)" aria-hidden="true" />
@@ -641,11 +656,11 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
 .overview-first.working-grid { grid-template-areas:"supplement" "agenda" "tasks" "shortcuts";gap:16px }
 .overview-first .desk-supplement { display:contents }
 .overview-scroll { grid-area:supplement;min-width:0 }
-.overview-first .day-planner { gap:0 }
-.overview-first .rail-module { padding:12px 0;border:0;border-radius:0;background:transparent;box-shadow:none }
-.overview-first .rail-module+.rail-module { border-top:1px solid var(--desk-line) }
-.overview-first .planner-module { padding-top:0 }
-.overview-first .roster-module { padding:8px 0 0 }
+.overview-first .day-planner { gap:8px }
+.overview-first .rail-module { padding:9px 10px;border:1px solid var(--desk-line);border-inline-start:3px solid var(--rail-accent,var(--desk-blue));border-radius:7px;background:var(--desk-paper);box-shadow:none }
+.overview-first .planner-module { --rail-accent:var(--desk-primary) }
+.overview-first .weather-guard { --rail-accent:#927432 }
+.overview-first .roster-module { --rail-accent:#268478 }
 .overview-first .month-tools { display:grid;grid-template-columns:auto minmax(0,1fr) auto;column-gap:6px }
 .overview-first .month-mode { justify-self:center }
 .overview-first .month-tools>div { margin-inline-start:0 }
@@ -673,7 +688,6 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
   .day-planner { grid-template-columns:repeat(2,minmax(0,1fr)) }
   .planner-module { grid-row:span 2 }
   .overview-first .day-planner { column-gap:16px }
-  .overview-first .rail-module+.rail-module { border-top:0 }
 }
 @media(max-width:700px) {
   .daily-desk { gap:9px }

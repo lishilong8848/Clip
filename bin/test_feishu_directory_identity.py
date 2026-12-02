@@ -215,7 +215,7 @@ class FeishuDirectoryIdentityTests(_TempDirTestCase):
                 snapshot = self.load([self.row("recShared" + str(i), oid) for i in range(9)])
                 self.assertEqual(len(snapshot["people"]), 9)
                 self.assertTrue(all(not person["selectable"] for person in snapshot["people"].values()))
-                self.grant(oid, scopes=[scope], modules=["assistant"],
+                self.grant(oid, scopes=[scope], modules=["assistant"], module_grants_version=2,
                            role="admin" if scope == "H" or oid == LI_SHILONG_OPEN_ID else "building",
                            level="L0" if oid == LI_SHILONG_OPEN_ID else "L1" if scope == "H" else "L4")
                 saved = copy.deepcopy(self.auth._state_store.get_auth_permissions())

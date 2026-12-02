@@ -49,6 +49,7 @@ async function client(owner='alice',width=1440,modules=allModules,buildings=['A'
     if(p==='/assets/vnet-logo.png')return route.fulfill({contentType:'image/png',body:await readFile(path.join(root,'public/assets/vnet-logo.png'))});
     if(!p.startsWith('/api/'))return route.continue();
     const ok=data=>route.fulfill({json:{ok:true,data}});
+    if(p==='/api/usage/events' && req.method()==='POST')return ok({});
     if(p.startsWith('/api/workspace-layouts/')){if(state.failSave&&req.method()==='PUT')return route.fulfill({status:503,json:{ok:false,error:'隔离测试：保存暂不可用'}});if(await layouts.handle(route,owner))return;}
     reads.push({path:p,query:Object.fromEntries(u.searchParams),method:req.method(),owner});
     const scope=u.searchParams.get('scope');
@@ -138,7 +139,7 @@ async function client(owner='alice',width=1440,modules=allModules,buildings=['A'
         attempt();
         if(state.failOnce.delete('water'))return reject(route,'隔离测试：水表读数未保存');
         state.doneWater=true;
-        return ok({record_id:record.record_id,warnings:[]});
+        return ok({record_id:record.record_id,saved:true,remote_written:true,warnings:[]});
       }
       return ok({...record,meter_value:state.doneWater?123:null,version:'v1',photos:[{image_id:'photo-1',name:'现场.png'}],edit_policy:{is_admin:true,can_edit:true},previous_value_text:'100'});
     }
@@ -382,7 +383,20 @@ async function checkHomeFlow(){
   console.log('PASS: home → exact notice / repair / critical guard / water records, failed submissions retained, retries complete and return clears tasks, scope and account isolation, desktop/mobile and shared theme. Screenshots: '+shots);
 }
 try{
-  if(homeFlow)await checkHomeFlow();
+  if(process.argv.includes('--water-receipt')){
+    const fixture=await client('water-receipt',390,['water']);
+    page=fixture.page;
+    const row=group(page,'水耗填写').getByRole('button',{name:/A楼水表待填写/});
+    await row.click();
+    await page.getByLabel('本次水表读数',{exact:true}).fill('123');
+    await page.getByRole('button',{name:'保存记录',exact:true}).click();
+    await row.waitFor({state:'detached',timeout:2000});
+    assert.equal(fixture.state.doneWater,true);
+    assert.equal(writes.filter(w=>w.path==='/api/capacity/water/records/water-1').length,1);
+    assert(await page.locator('.v2-todo-handler').isVisible(),'list updated while the handler is still open');
+    assert.deepEqual(errors,[]);
+    console.log('PASS mobile standalone task list refreshed on confirmed water write with handler still open.');
+  }else if(homeFlow)await checkHomeFlow();
   else {
   const a=await client();page=a.page;
   for(const name of rowNames)await page.locator('.v2-todo-row').filter({hasText:name}).waitFor();

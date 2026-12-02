@@ -3,6 +3,8 @@ import {createRoot} from 'react-dom/client';
 import {WAREHOUSE_BUILDINGS,type WarehouseBuilding} from '@shared/inventory-management.interface';
 import {PrincipalContext,type StocktakePrincipal} from './access/AccessProvider';
 import {PortalHost} from './components/PortalHost';
+import {Button} from './components/ui/button';
+import {Input} from './components/ui/input';
 import {stocktakeHttp} from './runtime';
 import {canUseStocktakeAction} from './pages/InventoryManagement/stocktake-action-access';
 import InventoryStocktakePage from './pages/InventoryManagement/InventoryStocktakePage';
@@ -15,7 +17,7 @@ export interface StocktakeHostOptions {
   navigate:(url:string,replace?:boolean)=>void;
   onBack:()=>void;
 }
-interface Session {principal:StocktakePrincipal; allowedBuildings:WarehouseBuilding[]; mode:string; readOnlyReason?:string}
+interface Session {principal:StocktakePrincipal; allowedBuildings:WarehouseBuilding[]; mode:string; readOnlyReason?:string; historyMissing?:boolean; canImportHistory?:boolean}
 function sessionData(value:Session):Session {
   const principal=value?.principal;
   if (!principal?.accountId || !principal.role || !principal.effectiveAuthorization ||
@@ -26,7 +28,59 @@ function sessionData(value:Session):Session {
   if (!allowedBuildings.length) throw new Error('当前账号没有可盘点的楼栋');
   const {mode,readOnlyReason}=value;
   const stocktakeReadOnly=(mode!=='active' && mode!=='fixture') || readOnlyReason==='unverified-ledger';
-  return {principal:{...principal,stocktakeReadOnly},allowedBuildings,mode,readOnlyReason};
+  return {principal:{...principal,stocktakeReadOnly},allowedBuildings,mode,readOnlyReason,
+    historyMissing:value.historyMissing===true,canImportHistory:mode==='readonly' && value.canImportHistory===true};
+}
+function HistoryStandby({canImport,reload}:{canImport:boolean;reload:(clear?:boolean)=>Promise<void>}) {
+  const [file,setFile]=useState<File|null>(null);
+  const [error,setError]=useState('');
+  const [uploading,setUploading]=useState(false);
+  const upload=useRef<AbortController|null>(null);
+  useEffect(()=>()=>upload.current?.abort(),[]);
+
+  async function confirmUpload() {
+    if(!canImport || !file || upload.current)return;
+    const controller=new AbortController();
+    upload.current=controller;
+    setUploading(true);
+    setError('');
+    try {
+      await stocktakeHttp.post('/api/inventory-management/stocktake/history-snapshot',file,{
+        headers:{'Content-Type':'application/octet-stream'},signal:controller.signal,timeout:90_000,
+      });
+      if(!controller.signal.aborted)await reload(true);
+    } catch(cause) {
+      if(controller.signal.aborted)return;
+      const response=(cause as {response?:{data?:{message?:unknown};status?:number}})?.response;
+      const message=response?.data?.message;
+      setError(typeof message==='string' && message ? message : '未能确认上传结果，请刷新状态后重试');
+      if(response?.status===403)await reload();
+    } finally {
+      upload.current=null;
+      if(!controller.signal.aborted)setUploading(false);
+    }
+  }
+
+  return <section className="space-y-3 rounded-lg border bg-white p-4">
+    <h2 className="font-semibold">盘点历史快照尚未安装</h2>
+    {canImport ? <>
+      <label className="block space-y-1 text-sm">
+        <span>选择未经压缩的原始 JSON 快照（原名 inventory-stocktake-ledger.json）</span>
+        <Input type="file" accept=".json,application/json" disabled={uploading} onChange={event=>{
+          setFile(event.currentTarget.files?.[0]??null);
+          setError('');
+        }}/>
+      </label>
+      <p className="text-sm text-muted-foreground">仅接受与全景停写时核验结果一致的快照。</p>
+    </> : <p className="text-sm text-muted-foreground">管理员安装后，请刷新查看盘点记录。</p>}
+    {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+    <div className="flex flex-wrap gap-2">
+      {canImport && <Button type="button" size="sm" disabled={!file || uploading} onClick={confirmUpload}>
+        {uploading?'正在上传…':'上传历史快照'}
+      </Button>}
+      <Button type="button" size="sm" variant="outline" disabled={uploading} onClick={()=>void reload()}>刷新状态</Button>
+    </div>
+  </section>;
 }
 function Workspace({options,session}:{options:StocktakeHostOptions;session:Session}) {
   const [href,setHref]=useState(options.readUrl);
@@ -115,6 +169,7 @@ function App({options}:{options:StocktakeHostOptions}){
     {error||'正在核对盘点权限…'} {error&&<button type="button" className="ml-2 text-blue-700" onClick={()=>void reload(true)}>重新读取</button>}
   </div>;
   const identity=stocktakeDraftJournalIdentity(session.principal)+JSON.stringify([session.allowedBuildings,session.principal.stocktakeReadOnly]);
+  if(session.historyMissing)return <HistoryStandby key={identity+session.canImportHistory} canImport={session.canImportHistory===true} reload={reload}/>;
   return <Workspace key={identity} options={options} session={session}/>;
 }
 export function mountStocktake(host:HTMLElement,options:StocktakeHostOptions):()=>void {

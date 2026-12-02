@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { resolve } from 'node:path';
 import { chromium } from 'playwright';
 
-const html = await readFile(new URL('../dist/assets/workspace-v2/index.html', import.meta.url), 'utf8');
+const override = process.env.CLIPFLOW_STARTUP_TEST_DIST;
+const entry = override ? resolve(override,'assets/workspace-v2/index.html') : new URL('../dist/assets/workspace-v2/index.html', import.meta.url);
+const html = (await readFile(entry,'utf8')).replace(/let manifest = [^\r\n]+/, 'let manifest = null');
 let mode = 'missing', scripts = 0;
 const server = createServer((request, response) => {
   const path = new URL(request.url, 'http://localhost').pathname;
@@ -27,7 +30,7 @@ try {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   await page.addInitScript(() => { AbortSignal.timeout = undefined; });
   await page.goto(origin + '/assets/workspace-v2/index.html');
-  await page.getByText('新版资源未完整加载。', { exact: false }).waitFor();
+  await page.getByText('新版页面未能完整加载。', { exact: false }).waitFor();
   const retry = page.getByRole('button', { name: '重新加载新版' });
   assert.ok((await retry.boundingBox()).height >= 44);
   assert.equal(await page.getByRole('link', { name: '返回旧版' }).getAttribute('href'), '/?frontend=legacy');

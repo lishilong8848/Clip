@@ -251,6 +251,44 @@ class WorkbenchCalendarTests(unittest.IsolatedAsyncioTestCase):
             changes.assert_not_called()
         await app.router.shutdown()
 
+    async def test_calendar_reads_independent_sources_together_then_deduplicates(self):
+        auth = SimpleNamespace(session_scopes=lambda _: ['A'], account_profile=lambda _: {'level': 'L1'})
+        controller = SimpleNamespace(_current_session=lambda _: {'user': {'open_id': 'fixture'}})
+        app = FastAPI()
+        install_workbench_calendar(app, controller, SimpleNamespace(auth_manager=auth, service=object()))
+        both_started = threading.Barrier(2, timeout=2)
+        native = {**self.changes[0], 'source_id': 'source-a', 'order_number': 'same'}
+
+        def changes(_service):
+            both_started.wait()
+            return [native]
+
+        def zhihang(_service, _month, scopes, modules, native_numbers, *, professions):
+            both_started.wait()
+            self.assertEqual(scopes, {'A'})
+            self.assertEqual(modules, {'change'})
+            self.assertIsNone(native_numbers)
+            self.assertIsNone(professions)
+            return {'2026-11-18': [{'title': '智航重复项', '_native_number': 'same'},
+                                    {'title': '智航独立项', '_native_number': 'other'}]}
+
+        patch_root = 'lan_bitable_template_portal.workbench_calendar.'
+        with patch(patch_root+'allowed_modules', return_value={'change'}), \
+             patch(patch_root+'read_roster', return_value=([], [])), \
+             patch(patch_root+'read_panorama_seals', return_value=([], True)), \
+             patch(patch_root+'read_changes', side_effect=changes), \
+             patch(patch_root+'read_zhihang_schedule', side_effect=zhihang), \
+             patch.dict(os.environ, {'CLIPFLOW_CALENDAR_SEALING_APP_TOKEN': '', 'CLIPFLOW_CALENDAR_SEALING_TABLE_ID': ''}):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+                response = await client.get('/api/personal-calendar?month=2026-11&scope=A')
+        await app.router.shutdown()
+        self.assertEqual(response.status_code, 200)
+        data = response.json()['data']
+        self.assertEqual(data['unavailable'], [])
+        items = data['days']['2026-11-18']['items']
+        self.assertEqual([item['title'] for item in items], ['A楼窗口', '智航独立项'])
+        self.assertNotIn('_native_number', response.text)
+
     def test_zhihang_uses_successful_local_rows_with_grants_and_exact_buildings(self):
         documents = {
             'run:success':{'id':'success','kind':'risk','status':'success','created_at':'2026-11-19'},

@@ -155,9 +155,9 @@ def bind_query_intent(turn, actor, intent) -> dict:
     Caller must use the validated server resolver result, never raw model JSON.
     """
     from copy import deepcopy
-    from .lighthouse_ai import AssistantError, safe_text
+    from .lighthouse_ai import AssistantError
     from .lighthouse_queries import business_domains
-    from .lighthouse_query_intent import _constraints
+    from .lighthouse_query_intent import _constraints, _text
     context = turn.get('_task_context')
     if not _task_contract_allowed(context, turn, actor):
         raise AssistantError('任务上下文不属于当前账号、话题或可访问范围。', 403)
@@ -166,8 +166,10 @@ def bind_query_intent(turn, actor, intent) -> dict:
         raise AssistantError('查询意图无效。')
 
     def text(value, *, required=False):
-        if (not isinstance(value, str) or len(value) > 2000 or required and not value.strip()
-                or safe_text(value, limit=None) != value):
+        if value == '' and not required:
+            return ''
+        # Use the classifier's privacy check, which accepts ordinary full-width punctuation.
+        if not isinstance(value, str) or not value or _text(value) != value:
             raise AssistantError('查询意图必须为有效且不含凭据的有界文本。')
         return value
 
@@ -233,17 +235,23 @@ def _stable_record_refs(rows):
 def task_context(question, previous, actor, *, topic_id='', scopes=None):
     """Remember query conditions, never historic form values or granted authority."""
     from .lighthouse_ai import explicit_general_question, safe_text
-    from .lighthouse_queries import DATE_TOKEN, PENDING, DOMAINS, business_domains, effective_question, past_action_question
+    from .lighthouse_queries import (DATE_TOKEN, PENDING, DOMAINS, business_domains, effective_question,
+                                     past_action_question, read_filter, replace_read_filter)
     from .lighthouse_sources import codes
     scopes = sorted(scopes if scopes is not None else actor.get('scopes', []))
     domains = business_domains(question)
+    filters = read_filter(question)
     continuing = bool(previous and task_followup(question) and not explicit_general_question(question)
         and not previous.get('display_only') and not previous.get('_private_request')
         and previous.get('owner', actor['id']) == actor['id']
         and previous.get('execution_lane', '') == execution_lane(actor)
         and previous.get('feishu_topic', '') == topic_id
-        and set(previous.get('access_scopes', previous.get('scopes', []))) <= set(actor.get('scopes', []))
+        and set(previous.get('access_scopes', previous.get('scopes', []))) <= (
+            set(actor.get('scopes', [])) & set(actor.get('allowed_scopes', actor.get('scopes', []))))
         and set(previous.get('access_modules', [])) <= set(actor.get('modules', [])))
+    if filters and continuing and any(previous.get(key) for key in
+            ('plan', 'commands', 'file_ids', 'attachments', '_clarification_reply')):
+        continuing = False
     prior = previous.get('_task_context') or {} if continuing else {}
     if prior and not _task_contract_allowed(prior, previous, actor):
         prior = {}
@@ -260,14 +268,16 @@ def task_context(question, previous, actor, *, topic_id='', scopes=None):
             r'(?:把|将).{0,100}(?:改成|改为|设为|修改|更新|填写|绑定|删除|发送)'
             r'|(?:进度|备注|位置|内容|影响|原因|执行方)\s*(?:改成|改为|填|写|设|[：:])', base)
         if editing and not past_action_question(base):
-            base = '上轮业务对象：' + '、'.join(label for key, _, label, _ in DOMAINS if key in prior_domains)
+            base = '' if filters else '上轮业务对象：' + '、'.join(label for key, _, label, _ in DOMAINS if key in prior_domains)
     if base:
         # Later conditions replace earlier ones instead of accumulating contradictions.
         if DATE_TOKEN.search(question):
             base = DATE_TOKEN.sub('', base)
         if re.search(r'已结束|已闭环|已完成|未结束|未闭环|未完成|未开始|进行中|处理中|待发|未发|已发送', question):
             base = re.sub(r'已结束|已闭环|已完成|已发送', '', PENDING.sub('', base))
-        if codes(question) or re.search(r'全部楼|所有楼|全楼|园区', question):
+        if filters:
+            base = replace_read_filter(base, filters)
+        elif codes(question) or re.search(r'全部楼|所有楼|全楼|园区', question):
             base = re.sub(r'110\s*(?:站|楼)|[ABCDEH]\s*[楼栋]', '', base, flags=re.I)
         if len(base) > 1500:
             base = base[-1500:]
@@ -278,10 +288,10 @@ def task_context(question, previous, actor, *, topic_id='', scopes=None):
               'domains': sorted(business_domains(query)), 'continued': bool(base), 'record_refs': [],
               'conditions': {'dates': DATE_TOKEN.findall(query)[-2:],
                              'states': re.findall(r'已结束|已闭环|已完成|已发送|未结束|未闭环|未完成|未开始|进行中|处理中|待发|未发', query)[-2:]}}
-    if base and contract:
+    if base and contract and not filters:
         result.update(previous_contract=contract, contract_lane=execution_lane(actor),
                       contract_query_key=hashlib.sha256(question.encode()).hexdigest())
-    if base and set(previous.get('scopes', [])) == set(scopes):
+    if base and not filters and set(previous.get('scopes', [])) == set(scopes):
         # Stable identities explain a selection; status and editable values must be reread.
         from .lighthouse_model import evidence_summary
         rows = [row for group in evidence_summary(previous.get('sources') or []) for row in group.get('items', [])]
@@ -293,8 +303,9 @@ def task_question(turn, actor):
     from .lighthouse_queries import effective_question
     context = turn.get('_task_context') or {}
     if (not turn.get('_clarification_reply') and _task_contract_allowed(context, turn, actor)
-            and (context.get('semantic_query_key') == hashlib.sha256(turn['question'].encode()).hexdigest()
-                 or 'semantic_query_key' not in context and context.get('continued'))):
+            and (context.get('continued') if 'semantic_query_key' not in context else
+                 isinstance(turn.get('question'), str)
+                 and context['semantic_query_key'] == hashlib.sha256(turn['question'].encode()).hexdigest())):
         return context['query']
     return effective_question(turn)
 

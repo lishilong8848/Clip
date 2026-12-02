@@ -165,9 +165,10 @@ class PanelTestBase(unittest.TestCase):
     def set_time(self, at):
         self._mock_now.return_value = at
 
-    def _build_items(self, service, scope, work, ongoing, current=None):
+    def _build_items(self, service, scope, work, ongoing, current=None, *, selected_keys=None):
         self.controller.build_calls += 1
-        return copy.deepcopy(self.build_impl(service, scope, work, ongoing, current))
+        rows = self.build_impl(service, scope, work, ongoing, current)
+        return copy.deepcopy([row for row in rows if selected_keys is None or row["key"] in selected_keys])
 
     def _default_build_items(self, service, scope, work, ongoing, current=None):
         return [self._item("a", scope), self._item("b", scope)]

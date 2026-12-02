@@ -133,7 +133,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, reactive, ref, watch } from "vue";
+import { computed, reactive, ref, watch } from "vue";
+import { asyncResourceComponent } from '../asyncResourceComponent';
 import { ArrowLeft } from 'lucide-vue-next';
 import { requestJson } from "../api/client";
 import {
@@ -154,8 +155,8 @@ import AdminStatusPane from "./AdminStatusPane.vue";
 import AdminWorkspaceChrome from "./AdminWorkspaceChrome.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import MessageBanner from "./MessageBanner.vue";
-const DingTalkNoticeSettings=defineAsyncComponent(()=>import('./DingTalkNoticeSettings.vue'));
-const ReleaseJournalPage = defineAsyncComponent(() => import('./ReleaseJournalPage.vue'));
+const DingTalkNoticeSettings=asyncResourceComponent(()=>import('./DingTalkNoticeSettings.vue'));
+const ReleaseJournalPage = asyncResourceComponent(() => import('./ReleaseJournalPage.vue'));
 
 type Dict = Record<string, any>;
 type MopSettingsKey = "mop_app_token" | "mop_table_id" | "mop_view_id" | "mop_title_field" | "mop_attachment_field";
@@ -289,7 +290,7 @@ const adminTabs = computed(() => {
     },
     {
       key: "handover" as AdminTabKey,
-      label: "交接班链接",
+      label: "交接班链接配置",
       description: "",
       badge: "",
     },
@@ -797,7 +798,7 @@ async function loadHandover(): Promise<void> {
   message.value = "";
   busy.value = true;
   try {
-    const data = await api("/api/handover-links");
+    const data = await api("/api/handover-links?view=config");
     for (const item of buildingScopes) handoverLinks[item.value] = String(data.links?.[item.value] || "");
   } catch (error: any) {
     message.value = error?.message || "交接班链接加载失败";

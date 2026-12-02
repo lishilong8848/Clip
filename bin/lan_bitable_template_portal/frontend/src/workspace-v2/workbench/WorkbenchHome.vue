@@ -23,7 +23,7 @@ import { todoTimestamp } from '../businessTodos';
 import { eventLevelTone } from '../../eventManagementUtils';
 import { isMopBuilding } from '../../mopSelectionUtils';
 import { beijingDate, eventPeriodRange } from '../eventPeriod';
-import { noticeTileLabel, statusTone, taskStatus, taskTileKey, taskTilePriority, taskTileStyle } from './taskTiles';
+import { noticeTileLabel, statusTone, taskDeadline, taskIsRunning, taskStart, taskStatus, taskTileKey, taskTilePriority, taskTileStyle } from './taskTiles';
 
 const props=withDefaults(defineProps<{user:Dict;scopes:ScopeOption[];scope:string;explicitScope?:boolean;toolbar?:HTMLElement}>(),{explicitScope:true});
 const emit=defineEmits<{open:[url:string]}>();
@@ -79,7 +79,7 @@ const readScopes=computed(()=>composite(dataScope.value)&&concreteScopes.value.l
   ?concreteScopes.value.map(option=>option.value):undefined);
 const context=computed(()=>JSON.stringify([accessKey.value,dataScope.value]));
 const readBootstrap=useLearningBootstrap(context);
-const overviewFilter=ref<OverviewFilter>('all');
+const overviewFilter=ref<OverviewFilter>('today');
 const lazy=(loader:()=>Promise<any>)=>defineAsyncComponent({loader,loadingComponent:AsyncPageState,errorComponent:AsyncPageState,delay:80,timeout:30000});
 const PreShiftCheck=lazy(()=>import('../dashboard/PreShiftCheck.vue'));
 const ModuleWidget=lazy(()=>import('../ModuleWidget.vue'));
@@ -159,7 +159,7 @@ const sources=computed<Source[]>(()=>[
     },
   }]:[]),
 ]);
-const {states,load,refresh,refreshExpired}=useWorkbenchReads(context,sources);
+const {states,load,refresh,refreshExpired}=useWorkbenchReads(context,sources,dataScope,()=>concreteScopes.value.map(s=>s.value));
 watch(()=>states.value.pre_shift,state=>{
   if(state?.result?.snapshot)readDuty(state.result.snapshot);
   else if(state?.status==='deny')readDuty({});
@@ -242,19 +242,18 @@ const dayStart=computed(()=>{
   const date=new Date(clock.value+8*3600000).toISOString().slice(0,10);
   return Date.parse(date+'T00:00:00+08:00');
 });
-const startsAt=(row:WorkItem)=>todoTimestamp(row.noticeWindow?.start||row.scheduledAt||row.time);
-const onDeskDay=(time:number|undefined)=>time!==undefined&&time>=dayStart.value&&time<dayStart.value+86400000;
+const dayEnd=computed(()=>dayStart.value+86400000);
+const onDeskDay=(time:number|undefined)=>time!==undefined&&time>=dayStart.value&&time<dayEnd.value;
+function scheduledToday(row:WorkItem) {
+  const start=taskStart(row), end=taskDeadline(row);
+  return onDeskDay(start)||onDeskDay(end)||(start!==undefined&&start<dayStart.value&&end!==undefined&&end>dayStart.value);
+}
 function isTodayTask(row:WorkItem) {
-  if (row.kind==='notices'&&row.ongoing) {
-    const actualStart=todoTimestamp(row.time)||todoTimestamp(row.noticeWindow?.start);
-    return actualStart===undefined||actualStart<dayStart.value+86400000;
-  }
-  const start=startsAt(row), end=todoTimestamp(row.noticeWindow?.end);
-  return onDeskDay(start)||onDeskDay(row.dueAt)||(start!==undefined&&start<dayStart.value&&end!==undefined&&end>dayStart.value);
+  return taskIsRunning(row)||scheduledToday(row);
 }
 function isPreviousRepair(row:WorkItem) {
-  const start=startsAt(row);
-  return row.kind==='repair_management'&&!isTodayTask(row)&&start!==undefined&&start<dayStart.value;
+  const start=taskStart(row);
+  return row.kind==='repair_management'&&!scheduledToday(row)&&start!==undefined&&start<dayStart.value;
 }
 const hasPreviousRepairs=computed(()=>queueTasks.value.some(isPreviousRepair)||states.value.repair_management?.result?.more);
 const taskScopeLabel=(scope:string)=>/^[A-EH]$/.test(scope)?scope+'楼':scope==='110'?'110站':scope==='ALL'||scope==='CAMPUS'?'园区':scope;
@@ -458,12 +457,12 @@ function openItem(item:WorkItem){
   }
 }
 function refreshClosedCase(current:OpenCase){
-  if(current.mode==='read')return;
+  // Notice and repair adapters publish their verified writes even if the drawer has already closed.
+  if(current.mode==='read'||current.mode==='notice'||current.item.kind==='repair_management')return;
   if(current.item.kind==='learning')learningRevision.value++;
   if(current.mode==='event')refresh(['event_notices','events']);
-  else if(current.mode==='notice')refresh(['notices','notice_plans','engineer_mop','repair_management']);
   else if(current.mode==='change')refresh(['ali_confirmation','notices','notice_plans']);
-  else refresh(current.item.kind==='repair_management'?['repair_management','notices']:[current.item.kind]);
+  else refresh([current.item.kind]);
 }
 function changeCase(next?:OpenCase){
   const current=activeCase.value,identity=context.value;
@@ -517,7 +516,7 @@ function restoreFocus(){
 watch([context,selectedScope],()=>{
   activeCase.value=undefined;caseListOpen.value=false;caseSearch.value='';trigger=null;
   taskView.value='all'; activeGroup.value='';tileTrigger=null; allShortcuts.value=false;
-  overviewFilter.value='all';
+  overviewFilter.value='today';
 },{flush:'sync'});
 
 function readDuty(data:Dict){
@@ -576,7 +575,7 @@ const overviewReadNote=computed(()=>{
   return '';
 });
 const metricItems:{id:OverviewMetric;label:string}[]=[
-  {id:'today',label:'今日待办'},{id:'late',label:'逾期'},{id:'soon',label:'今明截止'},
+  {id:'today',label:'今日待办'},{id:'late',label:'逾期'},{id:'soon',label:'今日截止'},
   {id:'running',label:'进行中'},{id:'repairs',label:'未完维修'},
 ];
 const viewButtons=computed<{view:TaskView;label:string;count?:number}[]>(()=>[
@@ -692,7 +691,8 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
 
     <NModal :show="!!activeCase" :mask-closable="false" :close-on-esc="!caseListOpen" :auto-focus="false" @update:show="visible=>!visible&&closeCase()">
       <div v-if="activeCase" class="task-dialog" :data-case="activeCase.mode" role="dialog" aria-modal="true" aria-label="待办办理窗口">
-        <section ref="casePanel" class="case-panel" tabindex="-1" :aria-label="(activeCase.mode==='read'?'查看 ':'办理 ')+activeCase.item.title" @keydown.esc="escapeCaseList">
+        <section ref="casePanel" class="case-panel" :class="{'choosing-case':caseListOpen}" tabindex="-1" :aria-label="(activeCase.mode==='read'?'查看 ':'办理 ')+activeCase.item.title" @keydown.esc="escapeCaseList">
+          <div class="case-pick-anchor">
           <header class="case-header">
             <div class="case-title"><small>{{ [taskModuleLabel(activeCase.item.kind),taskScopeLabel(activeCase.item.scope||activeCase.scope)].filter(Boolean).join(' · ') }}</small><h2 :title="activeCase.item.title">{{ activeCase.item.title }}</h2></div>
             <div id="workbench-task-header-tools" class="case-tools" />
@@ -702,11 +702,13 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
           <section v-if="caseListOpen" id="workbench-case-list" class="case-list" aria-label="选择另一条待办">
             <label class="case-search"><Search :size="16" aria-hidden="true" /><input v-model="caseSearch" type="search" aria-label="搜索可切换待办" placeholder="搜索名称、楼栋或模块"></label>
             <ul><li v-for="item in switchableCases" :key="item.key"><button type="button" @click="caseListOpen=false;openItem(item)">
-              <small>{{ [taskModuleLabel(item.kind),taskScopeLabel(item.scope)].filter(Boolean).join(' · ') }}<template v-if="taskStatus(item)"> · <span :data-wb-state="statusTone(taskStatus(item))">{{ taskStatus(item) }}</span></template></small><strong>{{ item.title }}</strong><ChevronRight :size="15" aria-hidden="true" />
+              <strong>{{ item.title }}</strong><small><span>{{ taskModuleLabel(item.kind) }}</span><span>{{ taskScopeLabel(item.scope) }}</span><span v-if="taskStatus(item)" :data-wb-state="statusTone(taskStatus(item))">{{ taskStatus(item) }}</span></small><ChevronRight :size="15" aria-hidden="true" />
             </button></li></ul>
             <p v-if="!switchableCases.length" role="status">{{ caseSearch?'没有匹配的待办':'当前楼栋暂无其他待办' }}</p>
           </section>
-          <div v-show="!caseListOpen" ref="caseBody" class="case-body" :key="activeCase.item.key">
+          </div>
+          <button v-if="caseListOpen" type="button" class="case-picker-backdrop" tabindex="-1" aria-label="收起切换待办" @click="openCaseList"/>
+          <div :inert="caseListOpen" ref="caseBody" class="case-body" :key="activeCase.item.key">
             <PreShiftCheck v-if="activeCase.mode==='pre_shift'" ref="checkPanel" :user="checkUser" :fixed-scope="activeCase.scope"
               :initial-task-id="activeCase.focusId" :show-history="!activeCase.focusId" workbench @snapshot="readDuty" />
             <ModuleWidget v-else-if="activeCase.widget" :key="activeCase.url" :item="activeCase.widget" :user="user" :scope="activeCase.scope" :scopes="authorizedScopes"
@@ -781,7 +783,7 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
 .task-desk .wb-task-tile {
   display:grid;grid-template-columns:1fr auto;align-items:center;align-content:space-between;gap:7px 4px;
   width:100%;min-height:72px;padding:9px 11px;text-align:left;border-radius:13px;
-  border:1px solid color-mix(in srgb,var(--tile-accent) 26%,var(--desk-line));background:var(--tile-tint);color:var(--tile-accent)
+  border:1px solid color-mix(in srgb,var(--tile-accent) 26%,var(--desk-line));border-inline-start:3px solid var(--tile-accent);background:var(--tile-tint);color:var(--tile-accent)
 }
 .wb-task-tile:hover,.wb-task-tile[aria-expanded=true] { outline:2px solid var(--tile-accent);outline-offset:-2px }
 .tile-count { font-size:18px;line-height:1;font-variant-numeric:tabular-nums }
@@ -868,14 +870,18 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
 .case-tools:empty { display:none }
 .case-panel .case-switch { display:flex;align-items:center;gap:6px;color:var(--v2-blue,#175e52);font-weight:650 }
 .case-switch[aria-expanded=true] { background:var(--soft-sky,#dcecf2);border-color:currentColor }
-.case-list { flex:none;display:grid;grid-template-rows:auto minmax(0,1fr);max-height:min(40dvh,360px);padding:9px 14px;gap:6px;border-bottom:1px solid var(--soft-edge,#bacac8) }
+.case-panel.choosing-case{position:relative;min-height:min(62dvh,490px)}
+.case-pick-anchor{position:relative;flex:none}
+.choosing-case .case-pick-anchor{z-index:2}
+.case-picker-backdrop{position:absolute;inset:0;z-index:1;border:0;background:rgb(23 40 60 / 12%)}
+.case-list { position:absolute;inset-inline-end:8px;top:calc(100% + 4px);width:min(460px,calc(100% - 16px));display:grid;grid-template-rows:auto minmax(0,1fr);max-height:min(42dvh,365px);padding:10px;gap:8px;border:1px solid var(--soft-edge,#bacac8);border-radius:10px;background:var(--desk-paper,var(--soft-face,#fff));box-shadow:0 8px 26px rgb(19 38 63 / 18%) }
 .case-search { display:flex;align-items:center;gap:8px;border:1px solid var(--soft-edge,#aebdc1);border-radius:8px;padding-inline:9px;background:var(--soft-field,#edf2f3) }
 .case-search input { width:100%;min-width:0;min-height:37px;font:inherit;color:inherit;background:transparent;border:0 }
 .case-list ul { list-style:none;margin:0;padding:0;overflow:auto;overscroll-behavior:contain }
 .case-list li + li { border-top:1px solid var(--soft-edge,#bacac8) }
 .case-list li button { display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:2px 8px;width:100%;padding:6px 8px;text-align:start;border:0;border-radius:6px;background:transparent;color:inherit;font:inherit }
 .case-list li button:hover,.case-list li button:focus-visible { background:var(--soft-field,#edf2f3) }
-.case-list li small { color:var(--v2-muted,#496064);font-size:11px }
+.case-list li small { display:flex;flex-wrap:wrap;align-items:center;gap:3px 10px;grid-column:1;grid-row:2;color:var(--v2-muted,#496064);font-size:12px }
 .case-list li strong { grid-column:1;min-width:0;overflow-wrap:anywhere;font-size:13px;font-weight:650 }
 .case-list li svg { grid-column:2;grid-row:1/span 2 }
 .case-list p { margin:0;padding:8px;font-size:13px;color:var(--v2-muted,#496064) }

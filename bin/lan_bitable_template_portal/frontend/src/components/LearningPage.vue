@@ -74,12 +74,14 @@
             <div v-if="startWarning" class="alert warning" role="status">{{ startWarning }}<button type="button" @click="markStarted">重试同步</button></div>
             <div v-if="current.attachments?.length" class="attachments"><button v-for="a in current.attachments.filter((a: Dict) => a.kind !== 'answer')" :key="a.id" @click="showAttachment(a)"><Eye :size="15" />{{ a.name }}<small>{{ attachmentLabels[a.kind] }}</small></button></div>
             <fieldset v-if="current.type !== 'interview'" class="options" :disabled="locked || busy"><legend class="sr-only">选择答案</legend><label v-for="(option, n) in current.options" :key="option.id" :class="{ checked: draft.option_ids.includes(option.id), correct: current.answer?.correct_option_ids?.includes(option.id), incorrect: !practice && displayedAttempt?.wrong?.includes(option.id) }"><input :type="current.type === 'single' ? 'radio' : 'checkbox'" :name="`answer-${questionId(current)}`" :checked="draft.option_ids.includes(option.id)" :value="option.id" @change="chooseOption(option.id)" /><b>{{ String.fromCharCode(65 + Number(n)) }}</b><span>{{ option.text }}</span><span class="option-result"><template v-if="current.answer?.correct_option_ids?.includes(option.id)"><Check :size="17" aria-hidden="true" /><span class="sr-only">正确选项</span></template><template v-else-if="!practice && displayedAttempt?.wrong?.includes(option.id)"><X :size="17" aria-hidden="true" /><span class="sr-only">错选</span></template></span></label></fieldset>
-            <div v-else class="interview-answer"><label>我的回答<textarea v-model="draft.answer_text" rows="6" maxlength="12000" :disabled="locked || busy" @input="draft.operation_id = uid()" /></label><label class="rating">掌握程度<VnetSelect input-id="learning-select-2" :model-value="ratingLabels[draft.self_rating] || ''" :options="Object.values(ratingLabels)" label="掌握程度" placeholder="请选择自评" :disabled="locked || busy" @update:model-value="draft.self_rating = keyFor(ratingLabels, $event); draft.operation_id = uid()" /></label></div>
+            <LearningAnswerImages v-else :key="draftKey()" :pictures="currentAnswerPictures" :editable="!locked" :disabled="busy || loading" @change="changeAnswerPictures">
+              <div class="interview-answer"><label>我的回答<textarea v-model="draft.answer_text" rows="6" maxlength="12000" :disabled="locked || busy" @input="draft.operation_id = uid()" /></label><label class="rating">掌握程度<VnetSelect input-id="learning-select-2" :model-value="ratingLabels[draft.self_rating] || ''" :options="Object.values(ratingLabels)" label="掌握程度" placeholder="请选择自评" :disabled="locked || busy" @update:model-value="draft.self_rating = keyFor(ratingLabels, $event); draft.operation_id = uid()" /></label></div>
+            </LearningAnswerImages>
             <div class="answer-actions actions"><span v-if="displayedAttempt && !practice" role="status" :class="['result', displayedAttempt.correct === false ? 'danger' : 'success-text']"><AlertCircle v-if="displayedAttempt.correct === false" :size="18" /><CheckCircle2 v-else :size="18" />{{ current.practice?.length ? '最近复习' : '首次作答' }}：{{ resultText(current, displayedAttempt) }}<small>{{ timeLabel(displayedAttempt.submitted_at) }}</small></span><button v-if="current.attempt && canAnswer && !current.invalid && !practice" :disabled="busy" @click="startPractice"><RotateCcw :size="16" />{{ current.type === 'interview' ? '重新练习与自评' : '再次练习' }}</button><span v-if="current.hinted || current.attempt?.assisted" class="badge warning-badge">已查看提示或答案</span></div>
             <p v-if="current.practice?.length && !practice" class="first-result">首次作答：{{ resultText(current) }} · {{ timeLabel(current.attempt?.submitted_at) }}</p>
             <div class="answer-tools actions"><button v-if="canAnswer" :disabled="busy" @click="reveal('answer')"><Eye :size="16" />查看答案与解析</button><button v-if="canAnswer && current.has_hint !== false" :disabled="busy" @click="reveal('hint')"><Lightbulb :size="16" />思路提示</button><button v-if="canAnswer" :disabled="busy" @click="openIssue()"><MessageSquare :size="16" />题目有疑问</button></div>
             <p v-if="!practice && (displayedAttempt?.missed?.length || displayedAttempt?.wrong?.length)" class="answer-feedback"><span v-if="displayedAttempt?.missed?.length">漏选：{{ answerLabels(displayedAttempt.missed) }}</span><span v-if="displayedAttempt?.wrong?.length">错选：{{ answerLabels(displayedAttempt.wrong) }}</span></p>
-            <details v-if="current.attempt" class="attempt-records"><summary>作答记录<template v-if="attemptRecords(current).length">· {{ attemptRecords(current).length }} 次</template></summary><ol><li v-for="(rec, n) in attemptRecords(current)" :key="n"><strong>{{ rec.label }}</strong><time>{{ timeLabel(rec.submitted_at) }}</time><span :class="rec.correct === false ? 'danger' : 'success-text'">{{ rec.resultText }}</span><span v-if="rec.selectedText" class="record-answer">{{ rec.selectedText }}</span></li></ol></details>
+            <details v-if="current.attempt" class="attempt-records"><summary>作答记录<template v-if="attemptRecords(current).length">· {{ attemptRecords(current).length }} 次</template></summary><ol><li v-for="(rec, n) in attemptRecords(current)" :key="n"><strong>{{ rec.label }}</strong><time>{{ timeLabel(rec.submitted_at) }}</time><span :class="rec.correct === false ? 'danger' : 'success-text'">{{ rec.resultText }}</span><span v-if="rec.selectedText" class="record-answer">{{ rec.selectedText }}</span><LearningAnswerImages v-if="rec.pictures.length" class="record-answer" :pictures="rec.pictures" /></li></ol></details>
             <section v-if="current.answer" class="answer-reference" aria-label="参考答案">
               <h3>参考答案</h3><p v-if="current.answer.correct_option_ids?.length"><strong>{{ answerLabels(current.answer.correct_option_ids) }}</strong></p><p v-if="current.answer.answer_text" class="prewrap">{{ current.answer.answer_text }}</p>
               <template v-if="current.answer.analysis"><h3>解析</h3><p class="prewrap">{{ current.answer.analysis }}</p></template><template v-if="current.answer.hint"><h3>提示</h3><p class="prewrap">{{ current.answer.hint }}</p></template>
@@ -470,6 +472,8 @@ import ConfirmDialog from "./ConfirmDialog.vue";
 import LearningDashboard from "./LearningDashboard.vue";
 import LearningHome from "./LearningHome.vue";
 import LearningSharing from "./LearningSharing.vue";
+import LearningAnswerImages from "./LearningAnswerImages.vue";
+import { readAnswerImages, stageAnswerPictures, type AnswerPicture } from '../learningAnswerImages';
 import LearningCompletion from "./LearningCompletion.vue";
 import LearningPendingQuestions from "./LearningPendingQuestions.vue";
 
@@ -643,8 +647,8 @@ function resultText(q: Dict, attempt: Dict | null = q.attempt): string {
   if (q.type === "interview") return ratingLabels[attempt.self_rating] || "已提交";
   return attempt.correct === true ? "回答正确" : "回答错误";
 }
-function attemptRecords(q: Dict): Array<{ label: string; submitted_at: unknown; correct: boolean | null | undefined; resultText: string; selectedText: string }> {
-  const records: Array<{ label: string; submitted_at: unknown; correct: boolean | null | undefined; resultText: string; selectedText: string }> = [];
+function attemptRecords(q: Dict) {
+  const records = [];
   const selectedText = (a: Dict): string => {
     if (q.type === "interview") return String(a.answer_text || "");
     return answerLabels(a.option_ids || [], q);
@@ -656,6 +660,7 @@ function attemptRecords(q: Dict): Array<{ label: string; submitted_at: unknown; 
       correct: q.attempt.correct,
       resultText: resultText(q),
       selectedText: selectedText(q.attempt),
+      pictures: readAnswerImages(q.attempt.answer_images).map(attachment => ({ attachment })),
     });
   }
   const practice = Array.isArray(q.practice) ? q.practice : [];
@@ -666,6 +671,7 @@ function attemptRecords(q: Dict): Array<{ label: string; submitted_at: unknown; 
       correct: a.correct,
       resultText: q.type === "interview" ? ratingLabels[a.self_rating] || "已提交" : (a.correct === true ? "回答正确" : "回答错误"),
       selectedText: selectedText(a),
+      pictures: readAnswerImages(a.answer_images).map(attachment => ({ attachment })),
     });
   });
   return records;
@@ -710,24 +716,42 @@ const draftKeyOf = (q: Dict | null | undefined, p: Dict | null | undefined): str
   return user && q && p ? `learning:draft:${encodeURIComponent(user)}:${encodeURIComponent(p.person_id || "legacy")}:${encodeURIComponent(p.id)}:${encodeURIComponent(questionId(q))}` : "";
 };
 function draftKey(q = current.value, p = paper.value): string { return draftKeyOf(q, p); }
+const answerPictureDrafts = reactive(new Map<string, AnswerPicture[]>());
+function pictureKey(q = current.value, p = paper.value): string {
+  const key = draftKey(q, p);
+  return key && q ? JSON.stringify([key, q.version, q.attempt?.submitted_at || '']) : '';
+}
+const currentAnswerPictures = computed<AnswerPicture[]>(() => locked.value
+  ? readAnswerImages(displayedAttempt.value?.answer_images).map(attachment => ({ attachment }))
+  : answerPictureDrafts.get(pictureKey()) || []);
+function changeAnswerPictures(pictures: AnswerPicture[]): void {
+  const key = pictureKey();
+  if (!key || locked.value || busy.value || loading.value || current.value?.type !== 'interview') return;
+  if (pictures.length) answerPictureDrafts.set(key, pictures);
+  else answerPictureDrafts.delete(key);
+  draft.operation_id = uid();
+  if (pictures.length) void markStarted();
+}
 // A draft exists only while it still differs from the server-confirmed answer for this paper version.
 function hasUnsavedDraft(q: Dict | null = current.value, p: Dict | null = paper.value): boolean {
   if (!q || !p || q.invalid) return false;
+  if (answerPictureDrafts.get(pictureKey(q, p))?.length) return true;
   const saved = localDraft("read", draftKeyOf(q, p));
   if (!saved || String(saved.version) !== String(q.version)) return false;
   if (q.attempt) {
     if (saved.practice !== true || saved.attempt_submitted_at !== q.attempt.submitted_at) return false;
     const base = q.practice?.at(-1) || q.attempt;
     const sameOptions = JSON.stringify([...(saved.option_ids || [])].sort()) === JSON.stringify([...(base?.option_ids || [])].sort());
-    return !sameOptions || String(saved.answer_text || "") !== String(base?.answer_text || "") || String(saved.self_rating || "") !== String(base?.self_rating || "");
+    return !sameOptions || !!readAnswerImages(saved.answer_images).length || String(saved.answer_text || "") !== String(base?.answer_text || "") || String(saved.self_rating || "") !== String(base?.self_rating || "");
   }
-  return !!(saved.option_ids?.length || String(saved.answer_text || "").trim());
+  return !!(saved.option_ids?.length || String(saved.answer_text || "").trim() || readAnswerImages(saved.answer_images).length);
 }
 function unsavedDraftText(): string {
   if (!canAnswer.value) return "";
   const pending = (paper.value?.questions || []).flatMap((q: Dict, n: number) => hasUnsavedDraft(q, paper.value) ? [n + 1] : []);
   if (pending.length === 1) return `第 ${pending[0]} 题已填写、未提交`;
   if (pending.length > 1) return `还有 ${pending.length} 题已填写、未提交`;
+  if (answerPictureDrafts.size) return '仍有未提交的作答图片';
   return storageWarning.value && !locked.value && (draft.option_ids.length || draft.answer_text.trim()) ? "本题答案未提交，浏览器无法保存草稿" : "";
 }
 function nextUnsubmittedIndex(): number {
@@ -743,19 +767,37 @@ async function submitAnswer(): Promise<void> {
   if (!current.value || !paper.value || locked.value || busy.value || loading.value) return;
   // A later review never resubmits a first attempt, and nothing is ever queued automatically.
   const reviewing = practice.value || !!current.value.attempt;
-  if (current.value.type === "interview" ? !draft.answer_text.trim() || !draft.self_rating : !draft.option_ids.length) { error.value = current.value.type === "interview" ? "请填写面试回答并选择自评。" : "请选择答案。"; return; }
-  const qid = questionId(current.value), key = draftKey();
+  const subjective = current.value.type === 'interview';
+  const pictures = subjective ? currentAnswerPictures.value : [];
+  if (subjective ? (!draft.answer_text.trim() && !pictures.length) || !draft.self_rating : !draft.option_ids.length) { error.value = subjective ? '请填写文字或添加作答图片，并选择自评。' : '请选择答案。'; return; }
+  const qid = questionId(current.value), key = draftKey(), imageKey = pictureKey(), questionVersion = String(current.value.version);
   const paperId = paper.value.id, personId = learner.value!.id, version = paper.value.version;
   const payload = { person_id: personId, question_id: qid, ...copy(draft), version, practice: reviewing };
   const pendingNote = noteDirty.value ? note.value : null;
   let confirmed = false, advance = false;
+  let imageIds: string[] = [];
+  const sameQuestion = () => !disposed && paper.value?.id === paperId && learner.value?.id === personId && questionId(current.value || {}) === qid;
+  const imagesConfirmed = (attempt: Dict | undefined) => !imageIds.length ||
+    JSON.stringify(readAnswerImages(attempt?.answer_images).map(image => image.id)) === JSON.stringify(imageIds);
   await perform(async () => {
     try {
-      const updated = await requestLearning(learningOptions, `/papers/${encodeURIComponent(paperId)}/answer`, "POST", payload);
-      if (paper.value?.id !== paperId || learner.value?.id !== personId || disposed) return;
+      if (pictures.length) {
+        imageIds = await stageAnswerPictures(pictures, { paper_id: paperId, person_id: personId, question_id: qid, question_version: questionVersion }, staged => {
+          if (!sameQuestion() || pictureKey() !== imageKey) return;
+          answerPictureDrafts.set(imageKey, staged);
+          saveDraft();
+        }, lifetime.signal);
+      }
+      if (!sameQuestion() || pictureKey() !== imageKey) return;
+      const updated = await requestLearning(learningOptions, `/papers/${encodeURIComponent(paperId)}/answer`, "POST", {
+        ...payload, ...(imageIds.length ? { answer_image_ids: imageIds } : {}),
+      });
+      if (!sameQuestion()) return;
       if (updated.id !== paperId || updated.person_id !== personId) throw new Error("本题回执与当前题单不匹配，草稿已保留，请重试。");
       const submitted = (updated.questions || []).find((q: Dict) => questionId(q) === qid);
       if (!reviewing && !submitted?.attempt) throw new Error("本题提交尚未确认，草稿已保留，请重试。");
+      if (!imagesConfirmed(reviewing ? submitted?.practice?.at(-1) : submitted?.attempt)) throw new Error('作答图片尚未回读确认，草稿已保留，请重试。');
+      answerPictureDrafts.delete(imageKey);
       paper.value = updated; localDraft("remove", key); confirmed = true;
       if (!reviewing) advance = true;
       const progress = `已提交 ${answered.value} / ${validCount.value} 题，正确 ${correctCount.value} 题。`;
@@ -765,11 +807,22 @@ async function submitAnswer(): Promise<void> {
       if (e instanceof ApiError && e.status === 409) {
         const updated = await requestLearning(learningOptions, `/papers/${encodeURIComponent(paperId)}`);
         if (paper.value?.id !== paperId || learner.value?.id !== personId || disposed) return;
-        paper.value = updated;
         const latest = (updated.questions || []).find((q: Dict) => questionId(q) === qid) || null;
-        if (latest?.attempt && !latest.needs_review && !reviewing) { confirmed = true; advance = true; notice.value = "该题已有已确认作答，已显示最新记录。"; }
+        if (latest?.attempt && !latest.needs_review && !reviewing && pictures.length && (!imageIds.length || !imagesConfirmed(latest.attempt))) {
+          error.value = '该题已在其他页面提交，本次图片草稿仍保留。'; return;
+        }
+        const retained = answerPictureDrafts.get(imageKey);
+        paper.value = updated;
+        if (latest?.attempt && !latest.needs_review && !reviewing) { answerPictureDrafts.delete(imageKey); confirmed = true; advance = true; notice.value = "该题已有已确认作答，已显示最新记录。"; }
         else if (latest?.invalid) { notice.value = "此题已失效，原草稿已停止使用。"; }
-        else { error.value = "题单已更新，输入保留，请核对后重试。"; }
+        else {
+          if (retained && pictureKey() !== imageKey) {
+            // Image tokens are tied to the version used for the upload.
+            const local = retained.flatMap(({file}) => file ? [{file}] : []);
+            if (local.length === retained.length && pictureKey()) { answerPictureDrafts.delete(imageKey); answerPictureDrafts.set(pictureKey(), local); }
+          }
+          error.value = "题单已更新，输入保留，请核对后重试。"; saveDraft();
+        }
       } else throw e;
     }
   });
@@ -795,7 +848,9 @@ function localDraft(action: "read" | "write" | "remove", key: string, value?: Di
 }
 function saveDraft(): void {
   if (draftLoading || !current.value || !canAnswer.value) return;
-  localDraft("write", draftKey(), { version: current.value.version, ...((!current.value.attempt || practice.value) && !current.value.invalid ? copy(draft) : {}), practice: practice.value, attempt_submitted_at: current.value.attempt?.submitted_at || null, note: note.value, saved_note: noteSaved.value });
+  const editable = (!current.value.attempt || practice.value) && !current.value.invalid;
+  const images = editable ? (answerPictureDrafts.get(pictureKey()) || []).flatMap(item => item.attachment ? [item.attachment] : []) : [];
+  localDraft("write", draftKey(), { version: current.value.version, ...(editable ? copy(draft) : {}), ...(images.length ? { answer_images: images } : {}), practice: practice.value, attempt_submitted_at: current.value.attempt?.submitted_at || null, note: note.value, saved_note: noteSaved.value });
 }
 const startRequests = new Set<string>();
 const startWarning = ref('');
@@ -827,7 +882,9 @@ function hydrateQuestion(): void {
       practice.value = !!savedPractice;
       draft.option_ids = Array.isArray(saved.option_ids) ? saved.option_ids.filter((id: string) => q.options?.some((o: Dict) => o.id === id)) : [];
       draft.answer_text = String(saved.answer_text || ""); draft.self_rating = String(saved.self_rating || ""); draft.operation_id = saved.operation_id || uid();
-      draftRestored.value = !!(draft.option_ids.length || draft.answer_text);
+      const images = readAnswerImages(saved.answer_images), key = pictureKey();
+      if (q.type === 'interview' && images.length && key && !answerPictureDrafts.has(key)) answerPictureDrafts.set(key, images.map(attachment => ({ attachment })));
+      draftRestored.value = !!(draft.option_ids.length || draft.answer_text || answerPictureDrafts.get(key)?.length);
     }
     if (saved.saved_note === noteSaved.value && typeof saved.note === "string") note.value = saved.note;
   } else if (saved && q) localDraft("remove", draftKey());

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 const dialog=p=>p.getByRole('dialog').last();
+const untimed=(_label,action)=>action();
 const risk='/risk-inspections?scope=A',drill='/drill-management?scope=A',guard='/critical-guard?scope=A';
 async function riskDetail({p,go},tab){
   await go(risk);
@@ -53,7 +54,7 @@ export const detailCases={
     await click('恢复待办',completed);await p.getByText('已恢复为未完成',{exact:true}).waitFor();
     assert(await b(/^已完成 0$/).isVisible());
   },
-  async 账号权限审批({p,go,shot,b,click,device,origin}){
+  async 账号权限审批({p,go,shot,b,click,device,origin,measure=untimed}){
     const {accountFixture}=await import('./responsive-audit-account-fixtures.mjs?approval='+encodeURIComponent(device));
     const writes=[];
     await p.route(origin+'/api/auth/**',async route=>{
@@ -63,20 +64,29 @@ export const detailCases={
       if(req.method()==='POST'&&url.pathname.includes('/permission-requests/'))writes.push({path:url.pathname,body:req.postDataJSON()});
       await route.fulfill(result);
     });
-    await go('/admin/settings','.accounts');await b(/^权限申请/).click();
     const panel=p.locator('.v2-permission-review'),rows=panel.locator('tbody tr'),modal=p.locator('.v2-review-modal');
+    await go('/admin/settings','.accounts');
+    await measure('审批列表两条读齐',async()=>{
+      await b(/^权限申请/).click();await rows.nth(1).waitFor();assert.equal(await rows.count(),2);
+    });
     await shot('待审批申请',rows);assert.equal(await rows.count(),2);
     const approved=await rows.first().locator('strong').innerText();
-    await click('核对并审批',rows.first());await shot('核对完整权限',modal.locator('dl'));
+    await measure('完整权限详情',async()=>{
+      await click('核对并审批',rows.first());await modal.locator('dl').waitFor();
+    });await shot('核对完整权限',modal.locator('dl'));
     await click('取消',modal);assert.equal(writes.length,0);
-    await click('核对并审批',rows.first());await click('确认批准',modal);
-    await rows.filter({hasText:approved}).waitFor({state:'detached'});
+    await click('核对并审批',rows.first());
+    await measure('批准后待审减少',async()=>{
+      await click('确认批准',modal);await rows.filter({hasText:approved}).waitFor({state:'detached'});assert.equal(writes.length,1);
+    });
     const rejected=await rows.first().locator('strong').innerText();
     await click('拒绝',rows.first());await click('确认拒绝',modal);
     await shot('拒绝原因必填',modal.getByText('请填写拒绝原因'));assert.equal(writes.length,1);
     const reason='隔离验收：请补充申请依据';
     await modal.getByLabel('拒绝原因').fill(reason);await shot('拒绝原因与确认',modal);
-    await click('确认拒绝',modal);await panel.getByText('暂无符合条件的申请').waitFor();
+    await measure('拒绝后列表更新',async()=>{
+      await click('确认拒绝',modal);await panel.getByText('暂无符合条件的申请').waitFor();assert.equal(writes.length,2);
+    });
     assert.deepEqual(writes,[{path:'/api/auth/permission-requests/audit-request-0/approve',body:{scopes:['110'],reason:''}},
       {path:'/api/auth/permission-requests/audit-request-1/reject',body:{scopes:['110'],reason}}]);
     await panel.locator('.n-select').click();await p.locator('.n-base-select-option').filter({hasText:'全部申请'}).click();
@@ -132,19 +142,29 @@ export const detailCases={
     await click('生成表格');await shot('生成结果与打印入口',b('重新生成'));assert(await b('下载').isEnabled());await p.keyboard.press('Escape');
     await click('前一天');assert(await b('发送今日汇总').isDisabled());await shot('历史日期发送锁定',p.locator('.ops-daily-tools'));
   },
-  async 演练办理({p,go,shot,b,click,origin,device,patch}){
+  async 演练办理({p,go,shot,b,click,origin,device,patch,measure=untimed}){
     await isolatedCollab(p,origin,device,'drills');
     await patch('**/api/drills/bootstrap?*',data=>{
       data.drills[0].configuration.mapping.assessment.score_rows=[{row:9,value_cell:'C9',score_cell:'D9',score:10}];return data;
     });
-    await go(drill);await shot('楼栋执行与签名',p.locator('.execution-panel h2'));
+    await measure('楼栋演练与已填签名',async()=>{
+      await go(drill);await p.locator('.execution-panel h2').waitFor();await p.locator('#drill-commander').waitFor();
+    });await shot('楼栋执行与签名',p.locator('.execution-panel h2'));
     await click('演练评估表');await shot('评估与签名',p.locator('.assessment-fields'));
-    await p.locator('.drd-preview summary').click();await shot('工作表预览',p.locator('.drd-preview[open] table'));
+    await measure('评估表预览',async()=>{
+      await p.locator('.drd-preview summary').click();await p.locator('.drd-preview[open] table').waitFor();
+    });await shot('工作表预览',p.locator('.drd-preview[open] table'));
     await click('演练记录表');await p.locator('.execution-panel textarea').first().fill('隔离演练现场复核');
     await click('管理员入口');await shot('未保存离开确认',dialog(p));await click('继续编辑',dialog(p));
-    await click('保存草稿');await p.getByText(/最近保存/).first().waitFor();
-    await go(drill);await p.locator('.scenario-field textarea').waitFor();
-    assert.equal(await p.locator('.scenario-field textarea').inputValue(),'隔离演练现场复核');
+    await measure('草稿保存回执',async()=>{
+      const [receipt]=await Promise.all([p.waitForResponse(r=>r.request().method()==='PUT'&&new URL(r.url()).pathname.endsWith('/execution')),
+        click('保存草稿')]);
+      assert(receipt.ok());await p.getByText(/最近保存/).first().waitFor();
+    });
+    await measure('草稿重开期限及内容',async()=>{
+      await go(drill);await p.locator('.scenario-field textarea').waitFor();
+      assert.equal(await p.locator('.scenario-field textarea').inputValue(),'隔离演练现场复核');
+    });
     await click('管理员入口');await shot('演练配置与发布',p.locator('.configuration-panel'));
     await click('归档演练');await shot('演练归档确认',dialog(p));await click('取消',dialog(p));
     for(const [summary,label] of [['步骤表格映射','步骤与区域映射'],['步骤与签名人数','识别步骤'],['评分行','评分行']]){
@@ -196,9 +216,9 @@ export const detailCases={
       await click(label);await shot(label+'原因',p.locator('.risk-confirm'));assert(await b('确认',p.locator('.risk-confirm')).isDisabled());await click('取消',p.locator('.risk-confirm'));
     }
   },
-  async 排查反馈({p,go,shot,b,click,origin,device}){
+  async 排查反馈({p,go,shot,b,click,origin,device,measure=untimed}){
     await isolatedCollab(p,origin,device,'risk-inspections');
-    await riskDetail({p,go},'我的排查任务');
+    await measure('排查台账及任务详情',()=>riskDetail({p,go},'我的排查任务'));
     const actionLabel=await b(/^处理 /).first().getAttribute('aria-label');assert(actionLabel);await click(actionLabel);
     await shot('个人填写与附件',p.locator('.risk-response'));
     await click('提交审核');await shot('必填校验与定位',p.locator('.risk-missing-summary'));
@@ -207,12 +227,17 @@ export const detailCases={
     await p.locator('.risk-decision-layer').waitFor({state:'detached'});await p.locator('.risk-response button').first().focus();await p.keyboard.press('Escape');await shot('未保存反馈确认',p.getByRole('dialog',{name:'放弃修改'}));await click('继续填写',p.getByRole('dialog',{name:'放弃修改'}));
     assert.equal(await input.first().inputValue(),'已核对现场情况');
     await click('提交审核');
-    const result=p.waitForResponse(r=>r.url().endsWith('/actions')&&r.request().method()==='POST');
-    await click('确认',p.locator('.risk-confirm'));const reply=await result,payload=reply.request().postDataJSON();
-    assert.equal(payload.action,'submit');assert.equal(payload.values.f1,'已核对现场情况');assert(reply.ok());
-    const item=(await reply.json()).data.people[0].items[0];assert.equal(item.status,'submitted');assert.equal(item.id,payload.item_id);
-    await riskDetail({p,go},'我的排查任务');await click(actionLabel);
-    await shot('重开已提交反馈',p.locator('.risk-response .n-tag').getByText('待审核',{exact:true}));
+    await measure('提交反馈至待审回执',async()=>{
+      const [reply]=await Promise.all([p.waitForResponse(r=>new URL(r.url()).pathname.endsWith('/actions')&&r.request().method()==='POST'),
+        click('确认',p.locator('.risk-confirm'))]);
+      const payload=reply.request().postDataJSON();
+      assert.equal(payload.action,'submit');assert.equal(payload.values.f1,'已核对现场情况');assert(reply.ok());
+      const item=(await reply.json()).data.people[0].items[0];assert.equal(item.status,'submitted');assert.equal(item.id,payload.item_id);
+    });
+    const submitted=p.locator('.risk-response .n-tag').getByText('待审核',{exact:true});
+    await measure('已提交反馈从详情重开',async()=>{
+      await riskDetail({p,go},'我的排查任务');await click(actionLabel);await submitted.waitFor();
+    });await shot('重开已提交反馈',submitted);
     assert.equal(await b('提交审核',p.locator('.risk-response')).count(),0);
   },
   async 排查审核({p,go,shot,b,click,patch}){

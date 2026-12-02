@@ -25,6 +25,7 @@ except ModuleNotFoundError as exc:
 
 try:
     from .migrations import run_schema_migrations, schema_health
+    from .notice_undo_time import DEFAULT_UNDO_LIFETIME, undo_epoch
     from .identity_utils import (
         canonical_source_record_id,
         canonical_target_record_id,
@@ -32,6 +33,7 @@ try:
         normalize_notice_identity_payload,
     )
 except ImportError:
+    from lan_bitable_template_portal.notice_undo_time import DEFAULT_UNDO_LIFETIME, undo_epoch
     from lan_bitable_template_portal.migrations import (
         run_schema_migrations,
         schema_health,
@@ -8798,6 +8800,49 @@ class LanPortalStateStore:
             """).fetchall()
         return [dict(row) for row in rows]
 
+    def list_feishu_delivery_migrations(self, receive_id, receive_type, message_uuid):
+        """Read only migration evidence that can refer to this original delivery."""
+        if not self.db_path.exists():
+            return []
+        with self._lock, closing(self._connect()) as conn:
+            self._ensure_schema_locked(conn)
+            rows = conn.execute("""
+                SELECT key, payload_json FROM json_documents
+                WHERE namespace='feishu_public_delivery' AND json_valid(payload_json)
+                  AND json_extract(payload_json, '$.identity_migration.new_receive_id')=?
+                  AND json_extract(payload_json, '$.identity_migration.receive_type')=?
+                  AND json_extract(payload_json, '$.identity_migration.message_uuid')=?
+            """, (receive_id, receive_type, message_uuid)).fetchall()
+        return [{'key': row['key'], 'payload': self._loads(row['payload_json'], {})} for row in rows]
+
+    def list_due_notice_personal_deliveries(self, now):
+        if not self.db_path.exists():
+            return []
+        with self._lock, closing(self._connect()) as conn:
+            self._ensure_schema_locked(conn)
+            rows = conn.execute("""
+                SELECT d.payload_json FROM event_outbox o
+                JOIN json_documents d ON d.namespace='notice_personal_delivery'
+                    AND d.key=json_extract(o.payload_json, '$.job_id')
+                WHERE o.channel='notice_personal' AND o.status='deferred'
+                    AND json_valid(d.payload_json)
+                    AND json_extract(d.payload_json, '$.outbox_id')=o.id
+                    AND COALESCE(NULLIF(json_extract(d.payload_json, '$.state'), ''), 'pending') IN ('pending','verification_required')
+                    AND COALESCE(CAST(json_extract(d.payload_json, '$.next_check_at') AS REAL), 0)<=?
+                ORDER BY COALESCE(CAST(json_extract(d.payload_json, '$.next_check_at') AS REAL), 0), o.id
+            """, (now,)).fetchall()
+        return [self._loads(row['payload_json'], {}) for row in rows]
+
+    def requeue_deferred_notice_personal(self, event_id):
+        with self._lock, closing(self._connect()) as conn:
+            self._ensure_schema_locked(conn)
+            updated = conn.execute("""
+                UPDATE event_outbox SET status='pending', updated_at=?
+                WHERE id=? AND channel='notice_personal' AND status='deferred'
+            """, (time.time(), event_id)).rowcount
+            conn.commit()
+        return updated == 1
+
     def list_document_meta(
         self, namespace: str, *, key_prefix: str = ""
     ) -> list[dict[str, Any]]:
@@ -10291,8 +10336,10 @@ class LanPortalStateStore:
         if not identity_key or not action_type:
             return ""
         now = time.time()
-        created_at = float(payload.get("created_at") or now)
-        expires_at = float(payload.get("expires_at") or (created_at + 7 * 24 * 60 * 60))
+        created_at = undo_epoch(payload.get("created_at", now))
+        expires_at = undo_epoch(payload.get("expires_at", created_at + DEFAULT_UNDO_LIFETIME))
+        if not created_at or not expires_at:
+            return ""
         status = self._text(payload.get("status")) or "available"
         scope = self._text(payload.get("scope"))
         work_type = self._text(payload.get("work_type"))
@@ -10369,14 +10416,10 @@ class LanPortalStateStore:
                 "target_record_id": str(row["target_record_id"] or ""),
                 "title": str(row["title"] or ""),
                 "error": str(row["error"] or ""),
-                "created_at": float(row["created_at"] or 0),
-                "updated_at": float(row["updated_at"] or 0),
-                "applied_at": (
-                    float(row["applied_at"] or 0)
-                    if row["applied_at"] is not None
-                    else 0.0
-                ),
-                "expires_at": float(row["expires_at"] or 0),
+                "created_at": undo_epoch(row["created_at"]),
+                "updated_at": undo_epoch(row["updated_at"]),
+                "applied_at": undo_epoch(row["applied_at"]),
+                "expires_at": undo_epoch(row["expires_at"]),
             }
         )
         return payload
@@ -10460,22 +10503,23 @@ class LanPortalStateStore:
             clauses.append("json_extract(payload_json, '$.job_id') = ?")
             params.append(self._text(job_id))
         if created_after:
-            clauses.append("created_at >= ?")
-            params.append(created_after)
+            clauses.append("undo_epoch(created_at) BETWEEN ? AND ?")
+            params.extend((created_after, now))
         if not include_expired:
-            clauses.append("expires_at > ?")
+            clauses.append("undo_epoch(expires_at) > ?")
             params.append(now)
         params.append(max(1, min(1000, int(limit or 200))))
         where_sql = " AND ".join(clauses)
         with self._lock:
             with closing(self._connect()) as conn:
                 self._ensure_schema_locked(conn)
+                conn.create_function("undo_epoch", 1, undo_epoch, deterministic=True)
                 rows = conn.execute(
                     f"""
                     SELECT *
                     FROM notice_undo_actions
                     WHERE {where_sql}
-                    ORDER BY created_at DESC
+                    ORDER BY undo_epoch(created_at) DESC
                     LIMIT ?
                     """,
                     tuple(params),

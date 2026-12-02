@@ -19,7 +19,7 @@ function resetLocalRuntimeStateIfRequested(): void {
     // 清理失败时继续加载页面，后端数据仍是唯一业务状态源。
   }
   url.searchParams.delete("reset_local");
-  window.history.replaceState({}, "", url);
+  window.history.replaceState(window.history.state, "", url);
 }
 
 resetLocalRuntimeStateIfRequested();
@@ -37,6 +37,9 @@ document.addEventListener("click", (event) => {
 if (new URLSearchParams(window.location.search).get("frontend") === "legacy") {
   void import("./App.vue").then(({ default: App }) => {
     createApp(App).component("LoadingIndicator", LoadingIndicator).component("UiTransition", UiTransition).mount("#app");
+  }).catch(error => {
+    console.error('Legacy entry did not mount', error);
+    window.dispatchEvent(new Event('clipflow-legacy-entry-failed'));
   });
 } else {
   window.location.replace(workspaceUrl(window.location.href));

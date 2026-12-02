@@ -1,10 +1,14 @@
 import copy
 import datetime as dt
 import io
+import json
+import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -107,7 +111,8 @@ class TimelineTests(unittest.TestCase):
         table = target['table_id']
         self.runtime.records.setdefault(table, {})[record_id] = {'record_id': record_id, 'fields': fields}
         self.runtime.schemas[table] = schema
-        self.store.replace_repair_snapshot(target['snapshot_key'], app_token=target['base_token'], table_id=table,
+        snapshot_key = target.get('snapshot_key') or self.runtime.service._notice_target_snapshot_source_key(kind)
+        self.store.replace_repair_snapshot(snapshot_key, app_token=target['base_token'], table_id=table,
             fields=schema, records=[
             {'record_id': rid, 'raw_fields': row['fields']} for rid, row in self.runtime.records[table].items()])
 
@@ -123,6 +128,43 @@ class TimelineTests(unittest.TestCase):
         self.assertIn({'name': REPAIR_END, 'display': '2026-12-01 11:00'}, row['time_fields'])
         self.assertFalse(any(field['name'] in {'专业', '维修单编号'} for field in row['time_fields']))
         self.assertEqual(row['receipts'], [])
+
+    def test_table_and_record_reads_overlap_in_the_request_context(self):
+        self.profile['modules'].append('maintenance')
+        rendezvous = threading.Barrier(2, timeout=5)
+        request = ContextVar('fixture_request')
+        def fields(remote):
+            self.assertEqual(request.get(), 'current-session')
+            rendezvous.wait()
+            return remote.backend.schemas[remote.table]
+        read = Remote.get
+        def record(remote, identity):
+            rendezvous.wait()
+            return read(remote, identity)
+        with patch.object(portal.config, 'app_token', 'fixturebase'), patch.object(portal.config, 'table_id_weibao', 'fixturetable'):
+            self.seed('maintenance', 'recOne', [field('楼栋', 1), field('实际开始时间', 5)],
+                      {'楼栋': 'A楼', '实际开始时间': stamp(9)})
+            token = request.set('current-session')
+            try:
+                with patch.object(Remote, 'fields', fields), patch.object(Remote, 'get', record):
+                    detail = self.page.detail(self.session, work_type='maintenance', record_id='recOne')
+            finally:
+                request.reset(token)
+        self.assertEqual(detail['groups'][0]['record_id'], 'recOne')
+
+    def test_acknowledged_update_requires_matching_readback_before_completion(self):
+        self.profile['modules'].append('maintenance')
+        with patch.object(portal.config, 'app_token', 'fixturebase'), patch.object(portal.config, 'table_id_weibao', 'fixturetable'):
+            self.seed('maintenance', 'recOne', [field('楼栋', 1), field('实际开始时间', 5)],
+                      {'楼栋': 'A楼', '实际开始时间': stamp(9)})
+            body = self.request('maintenance', 'recOne', '实际开始时间', stamp(10), 'fixture-unconfirmed-update')
+            with patch.object(Remote, 'update', return_value=None):
+                pending = self.page.save(self.session, body)
+            self.assertEqual(pending['status'], 'pending')
+            completed = self.page.retry(self.session, body['operation_id'])
+            self.assertEqual(completed['status'], 'completed', completed)
+            self.assertEqual(self.page.save(self.session, body), completed)
+            self.assertEqual(self.runtime.writes, [('fixturetable', 'recOne', {'实际开始时间': stamp(10)})])
 
     def test_detail_reads_related_project_once(self):
         with patch.object(Remote, 'get', autospec=True, side_effect=Remote.get) as get:
@@ -227,6 +269,35 @@ class TimelineTests(unittest.TestCase):
         with self.assertRaisesRegex(AssistantError, '不能早于'):
             self.page.save(self.session, request)
         self.assertEqual(self.runtime.writes, [])
+
+    def test_long_notice_detail_uses_all_confirmed_receipt_times_for_exact_target(self):
+        self.profile['modules'].append('maintenance')
+        start = stamp(9) // 1000
+        rows = [('recLong', 'start', '{}', json.dumps({'dingtalk_first_sent_at': start}))]
+        rows.extend(('recLong', 'upload', '{"action":"update"}', json.dumps({'robot_sent_at': start + i}))
+                    for i in range(1, 1002))
+        rows.extend([
+            ('recLong', 'end', '{}', json.dumps({'robot_sent_at': stamp(11) / 1000})),
+            ('recLong', 'end', '{}', json.dumps({'robot_sent_at': stamp(12) / 1000})),
+            ('recOther', 'update', '{}', json.dumps({'robot_sent_at': stamp(15) / 1000})),
+            ('recLong', 'end', '{}', '{"dingtalk_first_sent_at":true}'),
+            ('recLong', 'end', '{}', 'not-json'),
+            ('recLong', 'update', '{}', '{}'),
+        ])
+        with closing(sqlite3.connect(self.store.db_path)) as db, db:
+            db.executemany('''INSERT INTO notice_remote_operations(operation_id, target_record_id, operation_type,
+                request_json, result_json, status, request_hash, created_at, updated_at)
+                VALUES(?,?,?,?,?,'completed','fixture',?,?)''',
+                [(f'op{i}', *row, i, i) for i, row in enumerate(rows)])
+        with patch.object(portal.config, 'app_token', 'fixturebase'), patch.object(portal.config, 'table_id_weibao', 'fixturetable'):
+            self.seed('maintenance', 'recLong', [field('楼栋', 1), field('实际开始时间', 5)],
+                      {'楼栋': 'A楼', '实际开始时间': stamp(8)})
+            detail = self.page.detail(self.session, work_type='maintenance', record_id='recLong')
+        self.assertEqual(detail['deliveries'], [
+            {'label': '钉钉开始', 'at': '2026-12-01 09:00:00'},
+            {'label': '飞书更新', 'at': '2026-12-01 09:16:41'},
+            {'label': '飞书结束', 'at': '2026-12-01 11:00:00'},
+        ])
 
     def test_receipt_and_exact_attachment_are_independent_from_business_times(self):
         self.store.put_document(NS, 'local', {'event_id': 'local', 'target_record_id': 'recEvent'})

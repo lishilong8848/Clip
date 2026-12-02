@@ -20,7 +20,7 @@ _DOCUMENT_FOLLOWUP = re.compile(
 )
 _TOPIC_SEPARATOR = re.compile(r'(?:的)?同时(?:又|还)?|以及|并且|还有|另外|补充问题[：:]|\band\b', re.I)
 _COMPANY_OPTOUT = re.compile(
-    r'(?:不要|不用|不需要|无需|别|禁止).{0,16}(?:知识库|公司(?:的)?(?:知识|资料|文档|文件)|内部(?:资料|文档|文件)|南通(?:资料|文档|文件))'
+    r'(?:不要|不用|不需要|无需|(?<![分特个])别|禁止)[^，,。；;？?\n]{0,16}(?:知识库|公司(?:的)?(?:知识|资料|文档|文件)|内部(?:资料|文档|文件)|南通(?:资料|文档|文件))'
     r'|(?:do\s+not|don\x27t|without|skip|avoid).{0,40}(?:knowledge\s*base|company\s+(?:knowledge|docs|documents)|internal\s+documents)', re.I)
 _RETRIEVAL_WARNING = re.compile(
     r'关键词(?:检索|结果)|当前全文结果|(?:索引.{0,16}(?:未就绪|重建|不完整|部分)|部分.{0,12}索引)'
@@ -113,10 +113,64 @@ def document_references(turn):
 
 COMPANY_QUERY_HINT = '公司资料需要主动查询。请选择「查询公司资料」，或在问题前加上“查询公司资料：”。'
 
+_INTERNAL_RULE = r'(?:本公司|公司|本站|园区|内部)(?:的)?(?:现行|在用)?(?:规程|制度|规范|规定|操作手册|SOP|EOP)'
+_USE_INTERNAL_RULE = re.compile(r'(?:^|[，,。；;？?\n]|并且|同时|分别|并)\s*(?:请|再|分别|逐条|逐项)*\s*(?:按(?:照)?|依据|根据|对照|参照|结合)\s*'
+                                + _INTERNAL_RULE, re.I)
+_SKIP_INTERNAL_RULE = re.compile(r'(?:不要|不用|不必|不需要|无需|禁止|(?<![分特个])别|不)\s*'
+                                 r'(?:(?:再|去|主动|额外|使用|读取|检索|查询|查阅|查|看|按照|依据|参考|参照|对照|根据|结合|按)\s*)*'
+                                 + _INTERNAL_RULE, re.I)
+
+
+def _outside_quotes(question):
+    return re.sub(r'“[^”]*”|「[^」]*」|‘[^’]*’|"[^"]*"|`[^`]*`', ' ', question)
+
+
+def company_lookup_declined(question):
+    instruction = _outside_quotes(question)
+    return bool(_COMPANY_OPTOUT.search(instruction) or _SKIP_INTERNAL_RULE.search(instruction))
+
+
+def requests_rule_comparison(question):
+    """Only an instruction in this question can opt a validated mixed query into using internal rules."""
+    return bool(isinstance(question, str) and _USE_INTERNAL_RULE.search(_outside_quotes(question))
+                and not company_lookup_declined(question))
+
+
+def business_evidence_state(source):
+    from .lighthouse_queries import query_result_state
+    data = source.get('data')
+    ok = data is not None and source.get('available', True) and not (isinstance(data, dict) and data.get('ok') is False)
+    return query_result_state({**source, 'ok': ok})[0]
+
+
+def _record_labels(question, packet):
+    """Keep identifiers from visible rows when the user asks for a record-by-record answer."""
+    if not packet or not re.search(r'分别|逐条|逐项|每条', question):
+        return []
+    labels = []
+    for source in packet['evidence']:
+        data = source.get('data')
+        if source['state'] in {'unavailable', 'empty_page'} or not isinstance(data, dict):
+            continue
+        for key in ('records', 'ongoing'):
+            rows = data.get(key)
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                names = tuple(row[k].strip() for k in ('title', 'name', 'record_no', 'record_id')
+                              if isinstance(row.get(k), str) and 2 <= len(row[k].strip()) <= 200)
+                if names:
+                    labels.append(names)
+    return list(dict.fromkeys(labels))
+
 
 def company_request(turn):
     """Only this message's explicit command can open the shared knowledge base."""
     question = str(turn.get('question') or '').strip()
+    if company_lookup_declined(question):
+        return None
     command = re.match(r'^/?查询公司资料(?=$|[\s:：,，])', question)
     if command:
         return question[command.end():].lstrip(' \t\r\n:：,，')
@@ -296,6 +350,16 @@ async def public_company_fallback(engine, actor, turn, reason, emit, authorize):
 
 
 async def answer_company(engine, actor, turn, question, emit, authorize, *, business_sources=None, document_query=None):
+    if business_sources:
+        # Every retry would send the business receipts again. Recheck their scope
+        # as well as the document permission before each read/generation/review.
+        from .lighthouse_query_intent import _same_authority
+        original_authorize = authorize
+        async def authorize():
+            current = await original_authorize()
+            if not _same_authority(actor, current):
+                raise AssistantError('查询权限已变化，请重新查询。', 403)
+            return current
     # Retrieval, up to three model attempts and independent review share a hard
     # ceiling, but a slow first attempt must not leave second-long retries.
     started = time.monotonic()
@@ -321,6 +385,8 @@ async def answer_company(engine, actor, turn, question, emit, authorize, *, busi
             return await read(knowledge.evidence_current, items, profile, actor=current,
                               _until=release_deadline, _budget=8)
         except AssistantError as exc:
+            if business_sources and exc.status in {401, 403}:
+                raise
             if exc.status not in {401, 403, 404, 409, 410}:
                 raise
         except asyncio.TimeoutError as exc:
@@ -346,13 +412,32 @@ async def answer_company(engine, actor, turn, question, emit, authorize, *, busi
     business_context = None
     if business_review:
         from .lighthouse_review import _review_packet
-        from .lighthouse_queries import query_result_state
         business_context = _review_packet({'question': question, 'answer': '', 'evidence': [
             {**source, 'conditions': source.get('query_conditions', {}),
              'available': source.get('available', True), 'excerpt_only': False,
-             'state': query_result_state({'ok': source.get('available', True), 'data': source.get('data')})[0]}
+             'state': business_evidence_state(source)}
             for source in business_review]})
     offset = len(business_review)
+    usable_business = {source['number'] for source in (business_context or {}).get('evidence', [])
+                       if source['state'] not in {'unavailable', 'empty_page'}}
+    sampled_business = any(not source['included'] or source['excerpt_only']
+                           for source in (business_context or {}).get('coverage', {}).get('sources', []))
+    record_labels = _record_labels(question, business_context)
+
+    def missing_records(text):
+        normalized = text.casefold()
+        def mentions(name):
+            name = name.casefold()
+            if name not in normalized:
+                return False
+            start = r'(?<![a-z0-9])' if name[0].isascii() and name[0].isalnum() else ''
+            end = r'(?![a-z0-9])' if name[-1].isascii() and name[-1].isalnum() else ''
+            return re.search(start + re.escape(name) + end, normalized) is not None
+        return [names[0] for names in record_labels if not any(mentions(name) for name in names)]
+
+    def cites_both_sides(numbers):
+        return (not offset or (any(number > offset for number in numbers)
+                               and (not usable_business or bool(usable_business.intersection(numbers)))))
     search_question = document_query or question
     from .lighthouse_review import AnswerReviewer
     reviewer = getattr(engine, 'answer_reviewer', None)
@@ -374,7 +459,7 @@ async def answer_company(engine, actor, turn, question, emit, authorize, *, busi
         return await reviewer.run(actor, review_turn, [], {'answer': candidate,
             'sources': review_sources(sources, items), 'knowledge_retrieval': {
                 'repair_rounds': repairs, 'searches': int(not reused) + len(topic_results),
-                'complete': not bool(gaps or document_reads.incomplete or found.get('warning')),
+                'complete': not bool(gaps or sampled_business or document_reads.incomplete or found.get('warning')),
                 'read_receipts': list(document_reads.receipts.values()),
                 'gaps': gaps, 'suggested_queries': requested}},
             authorize, defer_repair=defer, defer_reads=defer,
@@ -415,6 +500,8 @@ async def answer_company(engine, actor, turn, question, emit, authorize, *, busi
             await emit('status', {'label': '正在检索公司知识库'})
             found = await read(knowledge.search, current, search_question, profile=profile, prefer_local=True)
     except AssistantError as exc:
+        if business_sources and exc.status in (401, 403):
+            raise
         return await reply(str(exc))
     except asyncio.TimeoutError:
         return await reply('本次资料检索超时，尚未取得可核验的原文，请稍后重试。')
@@ -572,6 +659,8 @@ async def answer_company(engine, actor, turn, question, emit, authorize, *, busi
             '已得到支持的部分保留，依据不足的部分写入gaps；不要为省事声称缺资料。没有任何依据时answer为空。'
             'previous_candidate只是本轮未完成的候选，不是新证据；保留其中仍被当前文档支持的内容，引用按当前documents编号重建。'
             'business_evidence是本轮只读业务回执；与文档分别引用，各按用户指定的子问题条件回答。'
+            '要求逐项核对时，每条记录用原编号或名称标识，分别写明已核实的事实[业务来源]、适用条款或步骤[文档来源]和仍缺的条件。'
+            '没有匹配依据的记录保留并标明具体缺口；不把同一楼栋或相似设备当成条款已适用。'
             '仅比较确实共有的日期、设备、单位及范围；不得把文档特有的对象或条件反向套为业务过滤条件，也不能把业务状态或计数要求套给文档。'
             '不把规范当现场事实或把记录条数当人数。'
             '业务回执标为节选或不可用的，不推导全量统计或现场合规结论；不能用文档检索补造业务事实。'
@@ -663,7 +752,14 @@ async def answer_company(engine, actor, turn, question, emit, authorize, *, busi
         if answer == PRIVATE_REPLY or private_identifier(answer) or CONTACT.search(answer):
             return await reply(PRIVATE_REPLY)
         citations = [int(number) for number in re.findall(r'\[(\d{1,3})\]', answer)]
-        if answer and citations and all(1 <= number <= len(sources) for number in citations):
+        if answer and citations and all(1 <= number <= len(sources) for number in citations) and cites_both_sides(citations):
+            missing_rows = missing_records(answer)
+            if missing_rows and attempt == 0 and time.monotonic() < deadline:
+                review_feedback = ['逐条核对尚未点名以下记录，请使用回执中的原名称或编号，缺少适用依据也请标明：'
+                                   + '、'.join(missing_rows[:8])]
+                rewrites += 1
+                await emit('status', {'label': '正在核对遗漏的记录'})
+                continue
             partial, partial_sources, partial_items = answer, sources, items
             if reviewer:
                 checked = await review(answer, sources, items, defer=attempt < 2 and not retrieval_stalled)
@@ -690,6 +786,8 @@ async def answer_company(engine, actor, turn, question, emit, authorize, *, busi
             review_feedback = [*review_feedback[:5],
                 '上次答复的引用缺失或编号无效。请按本轮documents和business_evidence中的真实number重新组织答复，'
                 '每项关键结论引用对应来源，不添加不存在的编号；无依据的部分明确列入gaps。']
+            if offset:
+                review_feedback.append('业务事实引用实际可用的业务编号，规程要求另引适用文档编号；逐条说明无法匹配的记录。')
             if attempt < 2 and time.monotonic() < deadline:
                 rewrites += 1
                 await emit('status', {'label': '正在修正资料引用并重新核对'})
@@ -822,6 +920,11 @@ async def answer_company(engine, actor, turn, question, emit, authorize, *, busi
         answer += '\n\n' + found['warning']
     if document_reads.incomplete:
         answer += '\n\n本次仅依据已读取的文字节选；部分候选文档未完成原文读取或文字覆盖受限，未确认全部相关资料。'
+    if sampled_business:
+        answer += '\n\n本次规程核对仅覆盖已读取的业务明细节选。'
+    unlisted = missing_records(answer)
+    if unlisted:
+        answer += f'\n\n本轮有 {len(unlisted)} 条可见记录尚未按名称或编号单列，仍需逐条核对。'
     uncovered, covered = [], re.sub(r'\W+', '', answer.casefold())
     for gap in gaps:
         normalized = re.sub(r'\W+', '', gap.casefold())
@@ -833,6 +936,8 @@ async def answer_company(engine, actor, turn, question, emit, authorize, *, busi
     if compound and missing:
         answer += '\n\n以下主题尚未检索到公司资料依据：' + '、'.join(missing) + '。未用其他主题的流程代替。'
     cited = {int(value) for value in re.findall(r'\[(\d{1,3})\]', answer)}
+    if offset and (not cites_both_sides(cited) or any(n < 1 or n > len(sources) for n in cited)):
+        return await reply('本次未能逐项核实业务记录与规程的对应依据，请核对记录及适用条款。', business_public)
     final_sources = [source for source in sources
         if source.get('kind') != 'company_knowledge' or source['number'] in cited]
     photos = []
@@ -865,7 +970,7 @@ async def answer_company(engine, actor, turn, question, emit, authorize, *, busi
     result['knowledge_retrieval'] = {'repair_rounds': repairs, 'searches': int(not reused) + len(topic_results),
                                    'reused_document_refs': reused,
                                    'read_receipts': list(document_reads.receipts.values()),
-                                   'sources': len(sources), 'complete': not bool(gaps or unresolved_repair
+                                   'sources': len(sources), 'complete': not bool(gaps or unresolved_repair or sampled_business or unlisted
                                        or generation_problem or document_reads.incomplete or found.get('warning') or (compound and missing))
                                    and (reviewer is None or (reviewed or {}).get('status') in {'passed', 'corrected', 'limited'})}
     return result

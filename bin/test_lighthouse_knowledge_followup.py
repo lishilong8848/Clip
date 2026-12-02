@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from bin import test_lighthouse_knowledge_evidence as evidence_fixtures
 from openclaw_service.assistant.lighthouse_ai import AssistantError
 from openclaw_service.assistant.lighthouse_knowledge_answer import answer_company
+from openclaw_service.assistant import lighthouse_knowledge_evidence as evidence
 
 TEXT = evidence_fixtures.TEXT
 
@@ -72,13 +73,45 @@ class DocumentFollowup(unittest.IsolatedAsyncioTestCase):
                                           '提交申请需附凭证。[1]']
         with patch.object(self.kb, 'search', wraps=self.kb.search) as search, \
              patch.object(self.kb, 'answer_evidence', wraps=self.kb.answer_evidence) as expand, \
+             patch.object(evidence, '_current', wraps=evidence._current) as check, \
              patch('openclaw_service.assistant.lighthouse_model_health.select_task_profile', return_value=None):
             result = await self.answer([ref], '具体需要什么凭证？')
         self.assertEqual(search.call_count, 1)
         self.assertEqual(self.model.complete.call_count, 2)
-        self.assertTrue(expand.call_args_list[1].args[1][0]['_evidence_receipt'])
+        expand.assert_called_once()
+        signed = [row for call in check.call_args_list for row in call.args[2] if row.get('_evidence_receipt')]
+        self.assertTrue(signed)
+        for row in signed:
+            self.assertEqual(row['_evidence_receipt'], evidence._receipt(self.kb, self.actor, row, TEXT, None))
+        for call in self.model.complete.call_args_list:
+            packet = json.loads(call.args[0][1]['content'])
+            doc, = packet['documents']
+            self.assertIn('提交申请需附凭证', doc['text'])
+            self.assertEqual(doc['version'], ref['version'])
+            self.assertEqual(doc['read_receipt']['document_id'], ref['document_id'])
+            self.assertNotIn('_evidence_receipt', call.args[0][1]['content'])
         self.assertEqual(result['sources'][0]['data']['version'], ref['version'])
         self.assertNotIn('_evidence_receipt', json.dumps(result['sources']))
+
+    async def test_followup_retry_rechecks_managed_source_before_resending_text(self):
+        ref = self.fixture.upload('managed.txt', managed=True,
+                                  sections=[{'location': '手续', 'text': '提交申请需附凭证。'}])
+        for setting, changed in (('allowed', False), ('source_version', 2)):
+            with self.subTest(setting=setting):
+                self.fixture.allowed, self.fixture.source_version = True, 1
+                self.model.complete.reset_mock()
+
+                def fail_first(messages, **kwargs):
+                    self.assertIn('提交申请需附凭证', messages[1]['content'])
+                    setattr(self.fixture, setting, changed)
+                    raise AssistantError('bad output', 502, category='model_protocol')
+
+                self.model.complete.side_effect = fail_first
+                with patch('openclaw_service.assistant.lighthouse_model_health.select_task_profile', return_value=None):
+                    result = await self.answer([ref], '具体需要什么凭证？')
+                self.model.complete.assert_called_once()
+                self.assertEqual(result['sources'], [])
+                self.assertNotIn('提交申请需附凭证', result['answer'])
 
     async def test_changed_source_revision_never_reaches_followup_model(self):
         ref = self.fixture.upload('managed.txt', managed=True)

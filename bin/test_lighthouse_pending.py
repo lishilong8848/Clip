@@ -191,6 +191,16 @@ class PendingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("[未完成维修项目]", pending_reply(data))
         self.assertIn("| 待确认 |", pending_reply(data))
 
+    async def test_outdated_empty_notice_page_does_not_hide_other_groups(self):
+        async def stale(op):
+            if op["api_id"] == "GET /api/workbench":
+                return {"ok": True, "_raw": {"ongoing": [], "ongoing_pagination": {"total": 0}, "stale": True}}
+            return await self.invoke(op)
+        data = await collect_pending(ACTOR, "未完成工作", stale, self.cached, groups_only={"notices", "repairs"})
+        groups = {row["key"]: row for row in data["groups"]}
+        self.assertIsNone(groups["notices"]["count"])
+        self.assertEqual(groups["repairs"]["count"], 1)
+
     async def test_scope_denied_before_any_business_read(self):
         with self.assertRaises(AssistantError) as error:
             await collect_pending(ACTOR, "B楼未完成工作", self.invoke, self.cached)

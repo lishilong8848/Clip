@@ -75,6 +75,19 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(parsed['parent_id'], 'om_Card')
         self.assertEqual(parsed['root_id'], 'om_Topic')
 
+    def test_rich_text_colleague_is_retained_only_when_part_of_the_question(self):
+        raw = event(chat_type='group')
+        message = raw['event']['message']
+        message.update(message_type='post', parent_id='om_Card')
+        message['mentions'].append({'key': '@_user_2', 'id': {'open_id': 'ou_Colleague'}, 'name': '同事甲'})
+        at = {'tag': 'at', 'user_id': 'ou_Colleague'}
+        for cells, expected in (
+            ([at, {'tag': 'text', 'text': '，麻烦解释一下这张卡片'}], '麻烦解释一下这张卡片'),
+            ([{'tag': 'text', 'text': '请联系'}, at, {'tag': 'text', 'text': '核对时间'}], '请联系同事甲核对时间'),
+        ):
+            message['content'] = json.dumps({'zh_cn': {'content': [cells]}})
+            self.assertEqual(parse_message(raw, 'cliTest', 'ouBot')['question'], expected)
+
     def test_post_link_keeps_the_document_address_and_label(self):
         payload = event()
         url = 'https://vnet.feishu.cn/docx/FixtureMinutes'
@@ -890,6 +903,20 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('测试同事', result['text'])
         read.assert_awaited_once_with(actor, route)
         self.assertEqual([call.args[2] for call in self.channel._call.await_args_list], ['conversation'])
+        message['question'] = '这条提醒要怎么处理？'
+        from datetime import datetime
+        from lan_bitable_template_portal.planned_notice_deadlines import maintenance_deadline_card, ZONE
+        from lan_bitable_template_portal.feishu_workpartner import message_projection
+        current = datetime(2026, 12, 2, 8, tzinfo=ZONE)
+        item = {'id': 'example', 'scopes': ['B'], 'title': '测试维保', 'end': current.isoformat()}
+        card = maintenance_deadline_card([item], current, token='isolated', links={'example': 'https://example.invalid'})
+        read.return_value = ('interactive', message_projection(json.dumps(card))['text'])
+        self.assertIn('本月将停止提醒', (await self.channel.answer(message))['text'])
+        read.return_value = ('interactive', '工具自检待审核\n不合格·转检修\n签名并确认\n驳回')
+        self.assertIn('退给检查人', (await self.channel.answer(message))['text'])
+        read.return_value = ('interactive', '本卡维保提醒已处理')
+        self.assertIn('是否已发送', (await self.channel.answer(message))['text'])
+        self.assertTrue(all(call.args[2] == 'conversation' for call in self.channel._call.await_args_list))
         read.side_effect = AssistantError('暂无访问权限', 403)
         self.assertIn('识别到了引用', (await self.channel.answer(message))['text'])
         route = request.state.feishu_message_route = {**route, 'parent_id': '', 'root_id': ''}

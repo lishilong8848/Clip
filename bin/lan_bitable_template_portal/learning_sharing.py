@@ -655,7 +655,8 @@ class SharingExercises:
                        'version': value.get('version', attempt.get('progress_version', 0)),
                        'operation_id': value.get('operation_id', 'legacy-' + key(aid, json.dumps(fields, sort_keys=True))),
                        'submit': value.get('submit', True), 'target_page': value.get('target_page', value.get('page', 0))}
-            result = self._save_answers(conn, batch, attempt, payload, operator.get('union_id') or operator.get('open_id'))
+            result = self._save_answers(conn, batch, attempt, payload, operator.get('union_id') or operator.get('open_id'),
+                                        card_input=True)
             target = payload['target_page']
             result['card'] = exercise_card(batch, attempt, result=bool(attempt['submitted_at']), page=target)
         self.changed_batch(batch, attempt['date'], now().date().isoformat())
@@ -691,7 +692,7 @@ class SharingExercises:
             raise LearningError('单选题只能选择一项。')
         return selected
 
-    def _save_answers(self, conn, batch, attempt, payload, submitted_by):
+    def _save_answers(self, conn, batch, attempt, payload, submitted_by, *, card_input=False):
         page, fields = payload.get('page', 0), payload.get('answers')
         pages = (len(attempt['question_ids']) + 4) // 5
         op = payload.get('operation_id')
@@ -714,12 +715,35 @@ class SharingExercises:
         questions = {q['id']: q for q in batch['questions']}
         draft = dict(attempt.get('draft_answers', {}))
         for qid, raw in fields.items():
+            previous = draft.get(qid)
+            # Card inputs only carry text. Editing it must preserve images saved on the web.
+            if card_input and questions[qid]['type'] == 'interview' and isinstance(previous, dict) and isinstance(raw, str):
+                raw = {'text': raw, 'answer_image_ids': previous['answer_image_ids']}
+            if questions[qid]['type'] == 'interview' and isinstance(raw, dict):
+                from .learning_answer_images import resolve_answer_images
+                text = raw.get('text', '')
+                if not isinstance(text, str) or len(text) > 1000:
+                    raise LearningError('问答题文字最多1000字。')
+                images = resolve_answer_images(self.learning, raw.get('answer_image_ids'), conn, owner=attempt['open_id'],
+                                              question_id=qid, batch_id=batch['id'])
+                if images:
+                    draft[qid] = {'text': text.strip(), 'answer_image_ids': [image['id'] for image in images],
+                                  'answer_images': images}
+                    continue
+                raw = text.strip()
             if raw in ('', [], None) and not payload.get('submit'):
                 draft.pop(qid, None)
             else:
                 draft[qid] = self._checked_answer(questions[qid], raw)
         if payload.get('submit') and set(draft) != set(attempt['question_ids']):
             raise LearningError(f"请完成全部{len(attempt['question_ids'])}道题后再提交；此前保存的进度仍保留。")
+        if payload.get('submit'):
+            # Images on an earlier page may have gone missing since the draft was saved.
+            from .learning_answer_images import resolve_answer_images
+            for qid, answer in draft.items():
+                if qid not in fields and isinstance(answer, dict):
+                    resolve_answer_images(self.learning, answer['answer_image_ids'], conn, owner=attempt['open_id'],
+                                          question_id=qid, batch_id=batch['id'])
         attempt.update(draft_answers=draft, progress_version=attempt.get('progress_version', 0) + 1)
         operations[op] = fingerprint
         while len(operations) > 128:
@@ -841,13 +865,19 @@ def exercise_card(batch, attempt, *, reminder=False, result=False, page=None):
             target.append({'tag': 'div', 'text': {'tag': 'lark_md',
                 'content': f"[查看第{index + 1}题图片（{len(q['image_ids'])}张）]({batch['image_page_url']})"}})
         if q['type'] == 'interview':
+            written = (attempt['answers'] if result else attempt.get('draft_answers', {})).get(qid, '')
+            text = written.get('text', '') if isinstance(written, dict) else written
+            image_count = len(written.get('answer_image_ids', [])) if isinstance(written, dict) else 0
             if result:
-                raw = attempt['answers'][qid]
-                answer = raw[:200] + ('…（完整作答已保存）' if len(raw) > 200 else '')
+                answer = text[:200] + ('…（完整作答已保存）' if len(text) > 200 else '')
+                if image_count:
+                    answer += ('\n' if answer else '') + f'作答图片 {image_count} 张，已保存在灯塔答卷中。'
                 target.append({'tag': 'div', 'text': plain('你的作答：' + answer + '\n参考答案：' + q['reference_answer'] + '\n' + q['explanation'] + '\n' + ('专业经验人工题' if q.get('origin') == 'manual' else '原文依据：' + q['evidence']))})
             else:
                 target.append({'tag': 'input', 'name': qid, 'input_type': 'multiline_text', 'rows': 3,
-                               'max_length': 1000, 'required': False, 'default_value': attempt.get('draft_answers', {}).get(qid, ''), 'placeholder': plain('请输入文字答案，最多1000字')})
+                               'max_length': 1000, 'required': False, 'default_value': text, 'placeholder': plain('请输入文字答案，最多1000字')})
+                if image_count:
+                    target.append({'tag': 'div', 'text': plain(f'已保存 {image_count} 张作答图片')})
             continue
         if result:
             selected, correct = set(attempt['answers'][qid]), set(q['correct'])

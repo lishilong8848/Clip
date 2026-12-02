@@ -3,10 +3,11 @@
     <span v-if="error" class="state-mark" aria-hidden="true"></span>
     <LoadingIndicator v-else />
     <div class="state-copy">
-      <strong>{{ error ? "页面加载失败" : "正在打开页面" }}</strong>
-      <p v-if="error">页面资源未加载完整，请重新加载。</p>
+      <strong>{{ error ? (inline ? "这部分未能打开" : "页面加载失败") : (inline ? "正在加载" : "正在打开页面") }}</strong>
+      <p v-if="error">{{ inline ? "可在新标签页恢复，当前填写会保留。" : "页面资源未加载完整，请重新加载。" }}</p>
     </div>
-    <button type="button" v-if="error" class="btn blue" @click="reload">
+    <a v-if="error && inline" class="btn blue" :href="retryUrl()" target="_blank" rel="noopener" @click="refreshLink">在新标签页打开</a>
+    <button type="button" v-else-if="error" class="btn blue" @click="reload">
       重新加载
     </button>
     <ReloadPageConfirmation ref="confirmation" />
@@ -14,9 +15,15 @@
 </template>
 
 <script setup lang="ts">
-import { ref } from "vue";
+import { inject, ref } from "vue";
+import { freshResourceUrl } from '../pageResources';
 import ReloadPageConfirmation from "./ReloadPageConfirmation.vue";
-defineProps<{ error?: Error }>();
+defineProps<{ error?: Error; inline?: boolean }>();
+const recoveryTarget = inject<() => string>('resource-recovery-target', () => window.location.href);
+const retryUrl = () => freshResourceUrl(recoveryTarget(), 2);
+function refreshLink(event: MouseEvent) {
+  (event.currentTarget as HTMLAnchorElement).href = retryUrl();
+}
 const confirmation = ref<InstanceType<typeof ReloadPageConfirmation> | null>(null);
 function reload(): void {
   confirmation.value?.request(true);

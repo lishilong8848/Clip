@@ -323,6 +323,8 @@ class NoticeDeliverySourceRecoveryTests(unittest.TestCase):
             document = self.personal_doc()
             document['next_check_at'] = 0
             self.store.put_document('notice_personal_delivery', 'job-end', document)
+            self.service.get_job('job-end')
+            self.service.mark_job('job-end', _notice_personal_retry_after=0)
         else:
             for event in events:
                 key = event['payload'].get('_source_recovery_id')
@@ -1053,6 +1055,39 @@ class NoticeDeliverySourceRecoveryTests(unittest.TestCase):
         self.assertEqual(self.service.get_job('job-end')['phase'], 'success')
         self.assertTrue(self.service.get_job('job-end')['message_sent'])
         self.assertEqual(len(self.store.list_outbox_events('notice_personal', status='done')), 1)
+
+    def test_personal_queue_visits_new_recipients_before_retrying_and_preserves_receipts(self):
+        self.prepared['recipients'] = ['duty110', 'operator', 'third', 'duty110']
+        attempts = []
+
+        def send(text, recipients, **kwargs):
+            recipient, = recipients
+            identity = kwargs['message_uuid']
+            attempts.append((recipient, identity))
+            if len(attempts) == 1:
+                return False, 'rejected', [self.receipt(recipient, ok=False)]
+            if recipient == 'operator':
+                return True, 'no receipt', [self.receipt(recipient, message_id='')]
+            return self.send_ok(text, recipients, **kwargs)
+
+        self.service.send_action_personal_message(self.prepared, recipient_limit=0)
+        with patch.object(portal, 'send_text_to_open_ids', side_effect=send):
+            for expected in ('duty110', 'operator', 'third'):
+                self.assertTrue(self.runtime.process_notice_personal_messages(limit=1, recipient_limit=1))
+                self.assertEqual(attempts[-1][0], expected)
+                self.assertFalse(self.service.get_job('job-end')['message_sent'])
+            self.assertFalse(self.runtime.process_notice_personal_messages(limit=1, recipient_limit=1))
+            self.assertEqual(self.service.get_job('job-end')['message_delivery_state'], 'verification_required')
+            self.service._jobs.clear()
+            document = self.personal_doc()
+            document['next_check_at'] = 0
+            self.store.put_document('notice_personal_delivery', 'job-end', document)
+            self.service.get_job('job-end')
+            self.service.mark_job('job-end', _notice_personal_retry_after=0)
+            self.assertTrue(self.runtime.process_notice_personal_messages(limit=1, recipient_limit=1))
+            self.assertEqual(attempts, [*attempts[:3], attempts[0]])
+        self.assertFalse(self.service.get_job('job-end')['message_sent'])
+        self.assertEqual(self.personal_doc()['results']['third']['message_id'], 'message-third')
 
     def test_pending_outbox_pins_completed_job_until_followups_done(self):
         self.deliver(lambda *a, **k: (False, 'timeout', []))

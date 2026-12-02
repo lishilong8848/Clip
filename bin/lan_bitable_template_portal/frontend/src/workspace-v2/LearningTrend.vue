@@ -13,6 +13,7 @@ import {ChevronRight} from 'lucide-vue-next';
 import type {EChartsType} from 'echarts/core';
 import {chartOption} from './vipboard';
 import {nightMode} from './theme';
+import {loadResource} from '../pageResources';
 type Point={label:string;value:number|null};
 const props=defineProps<{items:Point[];unit:string;percentage?:boolean;loading?:boolean}>();
 const emit=defineEmits<{select:[item:Point]}>();
@@ -35,7 +36,7 @@ function update(){
 }
 async function initialize(){
   if(chart||disposed||starting||!host.value)return;starting=true;
-  try{const engine=await import('./chartEngine');if(disposed||!host.value)return;chart=engine.init(host.value,undefined,{renderer:'svg'});resize=new ResizeObserver(()=>{cancelAnimationFrame(frame);frame=requestAnimationFrame(()=>{if(!disposed){chart?.resize();update();}});});resize.observe(host.value);update();}catch{failed.value=true;}finally{starting=false;}
+  try{const engine=await loadResource(()=>import('./chartEngine'));if(disposed||!host.value)return;chart=engine.init(host.value,undefined,{renderer:'svg'});resize=new ResizeObserver(()=>{cancelAnimationFrame(frame);frame=requestAnimationFrame(()=>{if(!disposed){chart?.resize();update();}});});resize.observe(host.value);update();}catch{failed.value=true;}finally{starting=false;}
 }
 function move(event:PointerEvent){
   if(!pressed||!chart||!ready||!host.value||props.loading)return;

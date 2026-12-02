@@ -51,6 +51,7 @@ from upload_event_module.services.handlers.base import notice_field_text
 from upload_event_module.utils import get_data_file_path
 
 from .state_store import LanPortalStateStore
+from .notice_undo_time import DEFAULT_UNDO_LIFETIME, undo_epoch, undo_time_text
 from . import personnel_source
 from .repair_operations import RepairOperationsMixin, repair_mutation
 from . import repair_ledger
@@ -860,6 +861,12 @@ WORK_TYPE_REPAIR = "repair"
 WORK_TYPE_POWER = "power"
 WORK_TYPE_POLLING = "polling"
 WORK_TYPE_ADJUST = "adjust"
+TARGET_STATUS_FIELDS = (('status',), ('维保状态', '变更状态', '检修状态', '上电状态', '轮巡状态', '调整状态', '事件状态', '最终状态'))
+TARGET_START_FIELDS = (('actual_start', 'start_time', 'response_time', 'occurrence_time'), ('实际开始时间', '变更开始时间', '事件进展响应时间', '事件发生时间'))
+TARGET_EVENT_END_FIELDS = (('end_time',), ('事件结束时间',))
+TARGET_END_FIELDS = (('actual_end', 'end_time'), ('实际结束时间', '变更结束时间'))
+TARGET_PICKER_FIELDS = (TARGET_STATUS_FIELDS, TARGET_START_FIELDS, TARGET_END_FIELDS)
+
 BINDABLE_NOTICE_TARGET_WORK_TYPES = frozenset(
     {
         WORK_TYPE_MAINTENANCE,
@@ -4552,11 +4559,14 @@ class MaintenancePortalService(RepairOperationsMixin):
         *,
         app_token: str | None = None,
         table_id: str | None = None,
+        require_complete: bool = False,
         http_client: FeishuHttpClient | None = None,
     ) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         page_token = ""
         seen_tokens: set[str] = set()
+        seen_ids: set[str] = set()
+        total = None
         while True:
             params: dict[str, Any] = {"page_size": 500}
             if page_token:
@@ -4570,6 +4580,8 @@ class MaintenancePortalService(RepairOperationsMixin):
                 request_kwargs["http_client"] = http_client
             payload = self._request_json("fields", **request_kwargs)
             data = payload.get("data", {})
+            if require_complete:
+                total = self._check_target_page(payload, seen_ids, total, id_key="field_id")
             items.extend(
                 item for item in (data.get("items") or []) if isinstance(item, dict)
             )
@@ -5084,7 +5096,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         return records
 
     def _load_table_fields(
-        self, *, app_token: str, table_id: str
+        self, *, app_token: str, table_id: str, require_complete: bool = False
     ) -> tuple[list[FieldMeta], dict[str, FieldMeta]]:
         metas = self._repair_logical_field_metas(
             table_id,
@@ -5092,6 +5104,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                 self._load_raw_table_fields(
                     app_token=app_token,
                     table_id=table_id,
+                    **({"require_complete": True} if require_complete else {}),
                 )
             ),
         )
@@ -5148,6 +5161,32 @@ class MaintenancePortalService(RepairOperationsMixin):
             page_token = next_token
         return records
 
+    @staticmethod
+    def _check_target_page(
+        payload: dict[str, Any], seen_ids: set[str], total: int | None, *, id_key: str,
+    ) -> int | None:
+        data = payload.get("data")
+        if (payload.get("code") != 0 or not isinstance(data, dict)
+                or type(data.get("has_more")) is not bool or not isinstance(data.get("items"), list)):
+            raise PortalError("目标表分页响应不完整。")
+        for item in data["items"]:
+            identity = item.get(id_key) if isinstance(item, dict) else None
+            if not isinstance(identity, str) or not identity.strip() or identity in seen_ids:
+                raise PortalError("目标表分页缺少标识或返回了重复记录。")
+            if id_key == "record_id" and not isinstance(item.get("fields"), dict):
+                raise PortalError("目标表分页缺少记录字段。")
+            if id_key == "field_id" and not item.get("field_name"):
+                raise PortalError("目标表分页缺少字段名。")
+            seen_ids.add(identity)
+        if "total" in data:
+            reported = data["total"]
+            if type(reported) is not int or reported < 0 or total is not None and total != reported:
+                raise PortalError("目标表分页总数发生变化，请重新查询。")
+            total = reported
+        if total is not None and (len(seen_ids) > total or not data["has_more"] and len(seen_ids) != total):
+            raise PortalError("目标表分页记录数与总数不符，请重新查询。")
+        return total
+
     def _search_table_records(
         self,
         *,
@@ -5161,6 +5200,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         limit: int | None = 200,
         filter_payload: dict[str, Any] | None = None,
         http_client: FeishuHttpClient | None = None,
+        require_complete: bool = False,
         page_interval: float = 0.0,
     ) -> list[dict[str, Any]]:
         max_records = max(1, int(limit or 200)) if limit is not None else None
@@ -5188,6 +5228,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             "automatic_fields": limit is None,
             "field_names": list(dict.fromkeys(requested_field_names)),
         }
+        projected_names = frozenset(requested_field_names) if require_complete else None
         if sort_field and sort_field in meta_by_name:
             body["sort"] = [
                 {
@@ -5224,6 +5265,8 @@ class MaintenancePortalService(RepairOperationsMixin):
         records: list[dict[str, Any]] = []
         page_token = ""
         seen_tokens: set[str] = set()
+        seen_ids: set[str] = set()
+        total = None
         while max_records is None or len(records) < max_records:
             if page_token and page_interval > 0:
                 time.sleep(page_interval)
@@ -5247,9 +5290,13 @@ class MaintenancePortalService(RepairOperationsMixin):
                     f"msg={payload.get('msg') or 'unknown'}"
                 )
             data = payload.get("data") or {}
+            if require_complete:
+                total = self._check_target_page(payload, seen_ids, total, id_key="record_id")
             for item in data.get("items") or []:
                 if not isinstance(item, dict):
                     continue
+                if projected_names is not None:
+                    item = {**item, "fields": {k: v for k, v in item["fields"].items() if k in projected_names}}
                 records.append(
                     self._normalize_record(
                         item,
@@ -30987,6 +31034,8 @@ class MaintenancePortalService(RepairOperationsMixin):
         record: dict[str, Any],
         summary_by_record: dict[str, dict[str, Any]] | None = None,
         building_memory_cache: dict[str, dict[str, Any]] | None = None,
+        *,
+        include_memory: bool = True,
     ) -> dict[str, Any]:
         summary_by_record = summary_by_record or {}
         record_id = str(record.get("record_id") or "").strip()
@@ -31054,7 +31103,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             "source_table_id": str(record.get("source_table_id") or self.table_id),
             "title": title,
             "display_fields": record["display_fields"],
-            "memory": self._get_record_memory(record, building_memory_cache),
+            **({"memory": self._get_record_memory(record, building_memory_cache)} if include_memory else {}),
             "work_summary": work_summary,
             "source_progress": source_progress,
             "source_status": source_progress,
@@ -32090,7 +32139,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             "created_by": str(created_by or context.get("_auth_open_id") or ""),
             "job_id": str(job_id or ""),
             "created_at": now,
-            "expires_at": now + 7 * 24 * 60 * 60,
+            "expires_at": now + DEFAULT_UNDO_LIFETIME,
             "context": context,
             "remote": {
                 "missing": bool(remote_missing),
@@ -32163,7 +32212,8 @@ class MaintenancePortalService(RepairOperationsMixin):
 
     @staticmethod
     def _public_undo_fields(undo: dict[str, Any]) -> dict[str, Any]:
-        created_at = float((undo or {}).get("created_at") or 0)
+        created_at = undo_epoch((undo or {}).get("created_at"))
+        expires_at = undo_epoch((undo or {}).get("expires_at"))
         action_type = str((undo or {}).get("action_type") or "")
         label = MaintenancePortalService._undo_action_label(action_type)
         return {
@@ -32171,6 +32221,9 @@ class MaintenancePortalService(RepairOperationsMixin):
             "undo_id": str((undo or {}).get("undo_id") or ""),
             "undo_action_type": action_type,
             "undo_created_at": created_at,
+            "undo_created_at_text": undo_time_text(created_at),
+            "undo_expires_at": expires_at,
+            "undo_expires_at_text": undo_time_text(expires_at),
             "undo_label": f"回退上一步{label}",
         }
 
@@ -33439,13 +33492,14 @@ class MaintenancePortalService(RepairOperationsMixin):
                 fallback_names=("数量", "数量（个）"),
             ),
         }
+        logical, fallback = self._target_start_fields(work_type)
+        start_value = field_value(*logical, fallback_names=fallback)
         if work_type == WORK_TYPE_CHANGE:
             form_fields["level"] = field_value(
                 "level_ali",
                 "level_zhihang",
                 fallback_names=("等级", "变更等级", "阿里-变更等级", "智航-变更等级"),
             )
-            start_value = field_value("start_time", fallback_names=("变更开始时间",))
             end_value = field_value("end_time", fallback_names=("变更结束时间",))
         elif work_type == WORK_TYPE_REPAIR:
             form_fields["level"] = field_value(
@@ -33454,10 +33508,6 @@ class MaintenancePortalService(RepairOperationsMixin):
             )
             # The current repair form names these controls start/end, while their
             # business labels are expected-completion/fault-discovery time.
-            start_value = field_value(
-                "expected_time",
-                fallback_names=("期望完成时间",),
-            )
             end_value = field_value(
                 "fault_time",
                 fallback_names=("发生故障时间", "发现故障时间"),
@@ -33479,32 +33529,12 @@ class MaintenancePortalService(RepairOperationsMixin):
             )
             form_fields["source"] = event_source
             form_fields["event_source"] = event_source
-            start_value = field_value(
-                "occurrence_time",
-                fallback_names=("事件发生时间",),
-            )
             end_value = field_value(
                 "end_time",
                 "recover_time",
                 fallback_names=("事件结束时间", "事件恢复时间"),
             )
-        elif work_type in {WORK_TYPE_POWER, WORK_TYPE_POLLING, WORK_TYPE_ADJUST}:
-            start_value = field_value(
-                "plan_start",
-                "actual_start",
-                fallback_names=("计划开始时间", "实际开始时间"),
-            )
-            end_value = field_value(
-                "plan_end",
-                "actual_end",
-                fallback_names=("计划结束时间", "实际结束时间"),
-            )
         else:
-            start_value = field_value(
-                "plan_start",
-                "actual_start",
-                fallback_names=("计划开始时间", "实际开始时间"),
-            )
             end_value = field_value(
                 "plan_end",
                 "actual_end",
@@ -33560,41 +33590,10 @@ class MaintenancePortalService(RepairOperationsMixin):
                 return field_name, fields.get(field_name)
             return "", None
 
-        _status_field, status_value = first_field(
-            ("status",),
-            (
-                "维保状态",
-                "变更状态",
-                "检修状态",
-                "上电状态",
-                "轮巡状态",
-                "调整状态",
-                "事件状态",
-                "最终状态",
-            ),
-        )
-        _start_field, start_value = first_field(
-            ("actual_start", "start_time", "response_time", "occurrence_time"),
-            (
-                "实际开始时间",
-                "变更开始时间",
-                "事件进展响应时间",
-                "事件发生时间",
-            ),
-        )
-        if work_type == WORK_TYPE_EVENT:
-            _end_field, end_value = first_field(
-                ("end_time",),
-                ("事件结束时间",),
-            )
-        else:
-            _end_field, end_value = first_field(
-                ("actual_end", "end_time"),
-                (
-                    "实际结束时间",
-                    "变更结束时间",
-                ),
-            )
+        _status_field, status_value = first_field(*TARGET_STATUS_FIELDS)
+        _start_field, start_value = first_field(*TARGET_START_FIELDS)
+        end_fields = TARGET_EVENT_END_FIELDS if work_type == WORK_TYPE_EVENT else TARGET_END_FIELDS
+        _end_field, end_value = first_field(*end_fields)
         status = self._clean_source_text(status_value)
         started_at = self._format_source_datetime(start_value).strip()
         ended_at = self._format_source_datetime(end_value).strip()
@@ -34978,6 +34977,8 @@ class MaintenancePortalService(RepairOperationsMixin):
             source_record_id = ""
         if target_record_id and is_local_record_id(target_record_id):
             target_record_id = ""
+        if target_record_id and self._work_type_for_notice_type(notice_type) != work_type:
+            raise PortalError("目标通告类型与当前办理类型不一致，请重新选择。")
         if not (source_record_id or target_record_id or active_item_id):
             raise PortalError("缺少可绑定的源表记录、目标记录或本地进行中条目。")
 
@@ -35233,6 +35234,62 @@ class MaintenancePortalService(RepairOperationsMixin):
                 matches.append(record_id)
         return matches[0] if len(set(matches)) == 1 else ""
 
+    @staticmethod
+    def _target_start_fields(work_type: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        if work_type == WORK_TYPE_CHANGE:
+            return ("start_time",), ("变更开始时间",)
+        if work_type == WORK_TYPE_EVENT:
+            return ("occurrence_time",), ("事件发生时间",)
+        if work_type == WORK_TYPE_REPAIR:
+            return ("expected_time",), ("期望完成时间",)
+        return ("plan_start", "actual_start"), ("计划开始时间", "实际开始时间")
+
+    def _read_target_picker_records(
+        self, notice_type: str, work_type: str, field_config: dict[str, str], *, include_finished: bool,
+    ) -> list[dict[str, Any]]:
+        from .module_access import _PROFESSION_KEYS
+
+        app_token = str(config.app_token or "").strip()
+        table_id = str(config.get_table_id(notice_type) or "").strip()
+        if not app_token or not table_id:
+            raise PortalError("未配置通告目标表。")
+        _, metas = self._load_table_fields(app_token=app_token, table_id=table_id, require_complete=True)
+        names = {"名称", "名称（标题）", "楼栋", *_PROFESSION_KEYS}
+        names.update(field_config.get(k) for k in ("title", "name", "building", "building_codes", "specialty"))
+        building_field = field_config.get("building") or field_config.get("building_codes") or "楼栋"
+        if building_field not in metas:
+            raise PortalError("目标表缺少可读取的楼栋字段。")
+        lifecycle_names = set()
+        for logical, fallback in TARGET_PICKER_FIELDS:
+            lifecycle_names.update(field_config.get(k) for k in logical)
+            lifecycle_names.update(fallback)
+            if work_type == WORK_TYPE_CHANGE and logical == ("status",) and not lifecycle_names.intersection(metas):
+                raise PortalError("变更目标表缺少可读取的状态字段。")
+        if not lifecycle_names.intersection(metas):
+            raise PortalError("目标表缺少可读取的状态或实际起止时间。")
+        names.update(lifecycle_names)
+        logical, fallback = self._target_start_fields(work_type)
+        names.update(field_config.get(k) for k in logical)
+        names.update(fallback)
+        selected = [name for name in metas if name in names]
+        # Remove one known finished option at source for active-only reads. Empty
+        # statuses and all other legacy values still go through the lifecycle rules.
+        status = metas.get(field_config.get("status"))
+        query_filter = None
+        if (not include_finished and status and status.field_type == 3 and not status.has_formula
+                and not status.read_fallback_field_name):
+            finished = next((name for name in status.option_names if self._target_status_is_finished(name)), None)
+            if finished:
+                query_filter = {"conjunction": "or", "conditions": [
+                    {"field_name": status.field_name, "operator": "isNot", "value": [finished]},
+                    {"field_name": status.field_name, "operator": "isEmpty", "value": []},
+                ]}
+        return self._search_table_records(
+            app_token=app_token, table_id=table_id, meta_by_name=metas,
+            work_type=work_type, notice_type=notice_type, field_names=selected,
+            limit=None, require_complete=True, filter_payload=query_filter,
+        )
+
     def _lookup_active_target_candidates(
         self,
         *,
@@ -35241,6 +35298,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         action: str = "update",
         include_current_month_finished: bool = False,
         allow_unscoped_target: bool = False,
+        view: str = "full",
         professions: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         from .module_access import professional_record_visible
@@ -35251,14 +35309,17 @@ class MaintenancePortalService(RepairOperationsMixin):
         field_config = get_field_config(notice_type)
         title_field = field_config.get("title") or field_config.get("name") or "名称"
         try:
-            target_records = self._target_records_for_notice_type(
-                notice_type,
-                work_type,
-                force_refresh=True,
-            )
+            if view == "picker":
+                target_records = self._read_target_picker_records(
+                    notice_type, work_type, field_config, include_finished=include_current_month_finished,
+                )
+            else:
+                target_records = self._target_records_for_notice_type(
+                    notice_type, work_type, force_refresh=True,
+                )
         except Exception as exc:
             raise PortalError(f"查询{notice_type}目标表失败：{exc}") from exc
-        if self._repair_snapshots_enabled:
+        if view != "picker" and self._repair_snapshots_enabled:
             snapshot_meta = self._state_store.get_repair_snapshot_meta(
                 self._notice_target_snapshot_source_key(work_type)
             )
@@ -35273,9 +35334,9 @@ class MaintenancePortalService(RepairOperationsMixin):
         candidates: list[dict[str, Any]] = []
         today = dt.date.today()
         month_start = today.replace(day=1)
+        logical, fallback = self._target_start_fields(work_type)
+        start_fields = [field_config.get(key) for key in logical] + list(fallback)
         for target in target_records:
-            if not professional_record_visible(professions, target):
-                continue
             fields = target.get("display_fields") or {}
             lifecycle = self._target_record_lifecycle(
                 work_type=work_type,
@@ -35303,6 +35364,8 @@ class MaintenancePortalService(RepairOperationsMixin):
                     continue
             elif target_finished or not target_active:
                 continue
+            if not professional_record_visible(professions, target):
+                continue
             building_codes = self._target_record_building_codes(
                 fields,
                 field_config,
@@ -35322,42 +35385,43 @@ class MaintenancePortalService(RepairOperationsMixin):
                 or fields.get("名称（标题）")
                 or ""
             ).strip()
-            detail_fields = self._target_candidate_detail_fields(fields)
-            form_fields = self._target_record_form_fields(
-                work_type=work_type,
-                notice_type=notice_type,
-                target_record=target,
-            )
-            sort_dt = self._parse_notice_datetime(
-                recent_at
-                if target_finished
-                else str(
-                    form_fields.get("start_time")
-                    or lifecycle.get("started_at")
-                    or ""
+            if view == "picker":
+                start_time = ""
+                for key in start_fields:
+                    value = self._clean_source_text(fields.get(key))
+                    if value:
+                        start_time = self._target_form_datetime_value(value)
+                        break
+            else:
+                form_fields = self._target_record_form_fields(
+                    work_type=work_type, notice_type=notice_type, target_record=target,
                 )
-            )
-            candidates.append(
-                {
-                    "record_id": target_record_id,
-                    "target_record_id": target_record_id,
-                    "work_type": work_type,
-                    "notice_type": notice_type,
-                    "title": title or target_record_id,
-                    "building": self._building_label_from_codes(building_codes),
-                    "building_codes": building_codes,
-                    "status": str(
-                        lifecycle.get("status")
-                        or ("已结束" if target_finished else "进行中")
-                    ).strip(),
-                    "target_active": target_active,
-                    "target_finished": target_finished,
-                    "ended_at": str(recent_at or lifecycle.get("ended_at") or "").strip(),
-                    "start_time": str(
-                        form_fields.get("start_time")
-                        or lifecycle.get("started_at")
-                        or ""
-                    ).strip(),
+                start_time = form_fields.get("start_time")
+            start_time = str(start_time or lifecycle.get("started_at") or "").strip()
+            sort_dt = self._parse_notice_datetime(recent_at if target_finished else start_time)
+            candidate = {
+                "record_id": target_record_id,
+                "target_record_id": target_record_id,
+                "work_type": work_type,
+                "notice_type": notice_type,
+                "title": title or target_record_id,
+                "building": self._building_label_from_codes(building_codes),
+                "building_codes": building_codes,
+                "status": str(
+                    lifecycle.get("status")
+                    or ("已结束" if target_finished else "进行中")
+                ).strip(),
+                "target_active": target_active,
+                "target_finished": target_finished,
+                "ended_at": str(recent_at or lifecycle.get("ended_at") or "").strip(),
+                "start_time": start_time,
+                "_sort_timestamp": sort_dt.timestamp() if sort_dt else 0.0,
+            }
+            if view == "picker":
+                candidate["active_item_id"] = ""
+            else:
+                detail_fields = self._target_candidate_detail_fields(fields)
+                candidate.update({
                     "end_time": str(form_fields.get("end_time") or "").strip(),
                     "date_matched": False,
                     "title_matched": False,
@@ -35374,9 +35438,8 @@ class MaintenancePortalService(RepairOperationsMixin):
                         {"label": key, "value": value}
                         for key, value in detail_fields.items()
                     ],
-                    "_sort_timestamp": sort_dt.timestamp() if sort_dt else 0.0,
-                }
-            )
+                })
+            candidates.append(candidate)
         candidates.sort(
             key=lambda item: (
                 bool(item.get("target_finished")),
@@ -35406,6 +35469,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         work_type: str,
         scope: str,
         action: str = "update",
+        view: str = "full",
         professions: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         from .module_access import professional_record_visible
@@ -35425,43 +35489,47 @@ class MaintenancePortalService(RepairOperationsMixin):
                 item.get("target_record_status") or item.get("status")
             ):
                 continue
-            form_fields = {
-                key: copy.deepcopy(item.get(key))
-                for key in (
-                    "title",
-                    "building",
-                    "building_codes",
-                    "specialty",
-                    "level",
-                    "start_time",
-                    "end_time",
-                    "location",
-                    "content",
-                    "reason",
-                    "impact",
-                    "progress",
-                    "execution_party",
-                )
-                if item.get(key) not in (None, "", [], {})
+            candidate = {
+                "active_item_id": str(item.get("active_item_id") or "").strip(),
+                "record_id": target_record_id,
+                "target_record_id": target_record_id,
+                "work_type": work_type,
+                "notice_type": str(item.get("notice_type") or notice_type),
+                "title": str(item.get("title") or target_record_id),
+                "building": str(item.get("building") or ""),
+                "building_codes": self._clean_building_codes(
+                    item.get("building_codes")
+                ),
+                "status": str(
+                    item.get("target_record_status")
+                    or item.get("status")
+                    or "进行中"
+                ),
+                "start_time": str(item.get("start_time") or ""),
             }
-            candidates.append(
-                {
-                    "active_item_id": str(item.get("active_item_id") or "").strip(),
-                    "record_id": target_record_id,
-                    "target_record_id": target_record_id,
-                    "work_type": work_type,
-                    "notice_type": str(item.get("notice_type") or notice_type),
-                    "title": str(item.get("title") or target_record_id),
-                    "building": str(item.get("building") or ""),
-                    "building_codes": self._clean_building_codes(
-                        item.get("building_codes")
-                    ),
-                    "status": str(
-                        item.get("target_record_status")
-                        or item.get("status")
-                        or "进行中"
-                    ),
-                    "start_time": str(item.get("start_time") or ""),
+            if view == "picker":
+                candidate.update(target_active=True, target_finished=False)
+            else:
+                form_fields = {
+                    key: copy.deepcopy(item.get(key))
+                    for key in (
+                        "title",
+                        "building",
+                        "building_codes",
+                        "specialty",
+                        "level",
+                        "start_time",
+                        "end_time",
+                        "location",
+                        "content",
+                        "reason",
+                        "impact",
+                        "progress",
+                        "execution_party",
+                    )
+                    if item.get(key) not in (None, "", [], {})
+                }
+                candidate.update({
                     "end_time": str(item.get("end_time") or ""),
                     "date_matched": False,
                     "title_matched": False,
@@ -35471,8 +35539,8 @@ class MaintenancePortalService(RepairOperationsMixin):
                     "form_fields": form_fields,
                     "fields": {},
                     "field_items": [],
-                }
-            )
+                })
+            candidates.append(candidate)
         candidates.sort(
             key=lambda item: (
                 str(item.get("start_time") or ""),
@@ -35625,13 +35693,6 @@ class MaintenancePortalService(RepairOperationsMixin):
                     ],
                 }
             )
-        candidates.sort(
-            key=lambda item: (
-                0 if item.get("date_matched") else 1,
-                0 if not self._target_status_is_finished(item.get("status")) else 1,
-                str(item.get("start_time") or ""),
-            )
-        )
         candidates, result_meta = self._candidate_result_meta(candidates, limit)
         return {
             "scope": scope,
@@ -35670,6 +35731,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         all_ongoing: bool = False,
         include_current_month_finished: bool = False,
         allow_unscoped_target: bool = False,
+        view: str = "full",
         professions: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         from .module_access import professional_record_visible
@@ -35707,6 +35769,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                 work_type=work_type,
                 scope=scope,
                 action=action,
+                view=view,
                 professions=professions,
             )
         if all_active and work_type in BINDABLE_NOTICE_TARGET_WORK_TYPES:
@@ -35716,6 +35779,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                 action=action,
                 include_current_month_finished=include_current_month_finished,
                 allow_unscoped_target=allow_unscoped_target,
+                view=view,
                 professions=professions,
             )
         if work_type == WORK_TYPE_CHANGE:
@@ -35880,13 +35944,6 @@ class MaintenancePortalService(RepairOperationsMixin):
                     ],
                 }
             )
-        candidates.sort(
-            key=lambda item: (
-                0 if item.get("date_matched") else 1,
-                0 if not self._target_status_is_finished(item.get("status")) else 1,
-                str(item.get("start_time") or ""),
-            )
-        )
         candidates, result_meta = self._candidate_result_meta(candidates, limit)
         return {
             "scope": scope,
@@ -35943,6 +36000,12 @@ class MaintenancePortalService(RepairOperationsMixin):
     def _candidate_result_meta(cls, candidates: list, limit: Any) -> tuple[list, dict[str, Any]]:
         limit_value = cls._candidate_result_limit(limit)
         total_matched = len(candidates)
+        candidates.sort(key=lambda item: (
+            not item.get("date_matched"),
+            cls._target_status_is_finished(item.get("status")),
+            not item.get("title_matched"),
+            str(item.get("start_time") or ""),
+        ))
         visible = candidates[:limit_value]
         return visible, {
             "count": len(visible),
@@ -37105,6 +37168,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         ongoing_items_authoritative: bool = False,
         allowed_work_types: set[str] | frozenset[str] | None = None,
         professions: tuple[str, ...] | None = None,
+        desk_list: bool = False,
     ) -> dict[str, Any]:
         from .module_access import profession_visible, professional_record_visible
 
@@ -37117,6 +37181,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         }
         if not requested_sections:
             requested_sections = {"records", "ongoing", "stats", "zhihang"}
+        desk_list = desk_list and requested_sections in ({"records"}, {"ongoing"})
         ongoing_only = requested_sections == {"ongoing"}
         if not ongoing_only:
             self.ensure_snapshot_loaded()
@@ -37189,7 +37254,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         record_type_counts = self._pending_work_type_counts(
             scoped_records,
             merged_ongoing,
-        )
+        ) if not desk_list else {}
         filtered_records = [
             record
             for record in scoped_records
@@ -37205,10 +37270,10 @@ class MaintenancePortalService(RepairOperationsMixin):
         daily_summary = self.get_daily_summary(
             scope=scope, ongoing_items=merged_ongoing, **({'professions': professions} if professions is not None else {})
         ) if requested_sections & {"stats", "daily", "closed"} else {"stats": {}, "items": []}
-        if allowed_work_types is not None:
+        if allowed_work_types is not None and not desk_list:
             from .module_access import filter_workbench
             daily_summary = filter_workbench({"daily_summary": daily_summary, "ongoing_type_counts": self._work_type_counts(merged_ongoing)}, allowed_work_types)["daily_summary"]
-        if requested_sections & {"records", "stats", "daily", "closed"}:
+        if not desk_list and requested_sections & {"records", "stats", "daily", "closed"}:
             merged_ongoing = self._annotate_undo_items(merged_ongoing, scope=scope, professions=professions)
         if "closed" in requested_sections or "daily" in requested_sections:
             daily_summary["items"] = self._annotate_undo_items(
@@ -37216,7 +37281,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             )
         else:
             daily_summary["items"] = []
-        ongoing_type_counts = self._work_type_counts(merged_ongoing)
+        ongoing_type_counts = self._work_type_counts(merged_ongoing) if not desk_list else {}
         filtered_ongoing_for_response = [
             item
             for item in merged_ongoing
@@ -37286,6 +37351,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                     record,
                     summary_by_record,
                     building_memory_cache,
+                    **({"include_memory": False} if desk_list else {}),
                 )
                 source_record_id = str(record.get("record_id") or "").strip()
                 linked_items = ongoing_by_source.get(
@@ -37298,6 +37364,12 @@ class MaintenancePortalService(RepairOperationsMixin):
                 if len(linked_items) == 1:
                     serialized["linked_ongoing"] = copy.deepcopy(linked_items[0])
                 serialized_records.append(serialized)
+        if desk_list:
+            return {
+                "scope": scope,
+                "source_snapshot_ready": bool(scope_snapshot.get("exists")),
+                "records" if include_records else "ongoing": serialized_records if include_records else visible_ongoing,
+            }
         return {
             "maintenance_status": DEFAULT_MAINTENANCE_STATUS,
             "scope": scope,
@@ -47975,7 +48047,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             normalized["start_time"] = expected_time
         return normalized
 
-    def set_notice_followup(self, job_id: str, kind: str, state: str, warning: str) -> None:
+    def set_notice_followup(self, job_id: str, kind: str, state: str, warning: str, **fields) -> None:
         job = self.get_job(job_id) or {}
         if not job:
             return
@@ -47984,7 +48056,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         if old:
             combined = combined.replace(old, '').strip('；')
         combined = '；'.join(dict.fromkeys(item for item in (combined, warning) if item))
-        patch = {kind + '_state': state, kind + '_warning': warning, 'message_warning': combined}
+        patch = {**fields, kind + '_state': state, kind + '_warning': warning, 'message_warning': combined}
         if old and old in str(job.get('upload_message') or ''):
             patch['upload_message'] = str(job['upload_message']).replace(old, warning).strip('；')
         self.mark_job(job_id, **patch)
@@ -47998,31 +48070,43 @@ class MaintenancePortalService(RepairOperationsMixin):
             for recipient in document['recipients'])
         unknown = any(results.get(recipient, {}).get('failure_kind') in {'posting', 'uncertain'}
                       for recipient in document['recipients'])
-        state = 'sent' if complete else 'verification_required' if unknown else 'pending'
-        failed = [recipient for recipient in document['recipients'] if not results.get(recipient, {}).get('ok')]
-        reason = '；'.join(dict.fromkeys(str(results.get(recipient, {}).get('message') or '回执未完整返回') for recipient in failed))
-        warning = '' if complete else '个人消息：' + ('部分结果待核验，未盲目重发；' if unknown else '部分接收人未送达，后台仅重试明确失败者；') + reason
-        document.update(state=state, warning=warning, next_check_at=time.time() + (300 if unknown else 60))
+        rows = [results[recipient] for recipient in document['recipients']]
+        first_attempts = any(not result.get('attempted_at') and result.get('failure_kind') == 'not_sent'
+                             for result in rows)
+        state = 'sent' if complete else 'verification_required' if unknown and not first_attempts else 'pending'
+        failed = [result for result in rows
+                  if not result.get('ok') and (result.get('attempted_at') or result.get('failure_kind') in {'posting', 'uncertain'})]
+        reason = '；'.join(dict.fromkeys(str(result.get('message') or '回执未完整返回') for result in failed))
+        warning = '个人消息：' + ('部分结果待核验，未盲目重发；' if unknown else '部分接收人未送达，后台仅重试明确失败者；') + reason if failed else ''
+        next_check = 0 if complete or first_attempts else time.time() + (300 if unknown else 60)
+        document.update(state=state, warning=warning, next_check_at=next_check)
         self._state_store.put_document('notice_personal_delivery', document['job_id'], document)
-        self.mark_job(document['job_id'], recipient_results=[results[recipient] for recipient in document['recipients']],
-                      message_sent=complete, message_failed=not complete, message_failed_continue=not complete,
-                      message_error='' if complete else warning)
-        self.set_notice_followup(document['job_id'], 'message_delivery', state, warning)
+        self.set_notice_followup(document['job_id'], 'message_delivery', state, warning,
+            recipient_results=rows, message_sent=complete,
+            message_failed=bool(failed), message_failed_continue=bool(failed), message_error=warning,
+            _notice_personal_retry_after=next_check)
         if document.get('outbox_id'):
-            self._state_store.mark_outbox_event(document['outbox_id'], 'done' if complete else 'deferred',
-                                              error=warning, count_attempt=False)
+            self._state_store.mark_outbox_event(document['outbox_id'],
+                'done' if complete else 'pending' if first_attempts else 'deferred', error=warning, count_attempt=False)
         return complete, warning or 'ok'
 
-    def send_action_personal_message(self, prepared: dict[str, Any], *, recipient_limit: int | None = None) -> tuple[bool, str]:
+    def send_action_personal_message(self, prepared: dict[str, Any], *, recipient_limit: int | None = None,
+                                     from_queue=False) -> tuple[bool, str]:
+        def unavailable(reason):
+            if from_queue:
+                from .feishu_delivery import NoticePersonalUnavailable
+                raise NoticePersonalUnavailable(reason)
+            return False, reason
+
         if (prepared or {}).get("skip_personal_message"):
             return True, "无需发送个人消息"
         prepared = self._synchronize_prepared_notice_text(prepared)
         text = str((prepared or {}).get("text") or "").strip()
         recipients = list(dict.fromkeys(str(value or '').strip() for value in prepared.get('recipients', []) if str(value or '').strip()))
         if not text:
-            return False, "通告文本为空。"
+            return unavailable("通告文本为空。")
         if not recipients:
-            return False, "缺少飞书接收人。"
+            return unavailable("缺少飞书接收人。")
         job_id = str((prepared or {}).get("job_id") or "")
         message_signature = str((prepared or {}).get("message_signature") or "")
         job = self.get_job(job_id) or {}
@@ -48033,19 +48117,21 @@ class MaintenancePortalService(RepairOperationsMixin):
         prepared = {**prepared, '_notice_delivery_text': delivery_text}
         guard = external_real_write_guard()
         if guard['mock_external']:
+            if from_queue:
+                return unavailable('模拟模式保留原个人投递任务。')
             self.mark_job(job_id, recipient_results=[{'open_id': recipient, 'ok': True, 'message': 'mock external send skipped'} for recipient in recipients])
             return True, 'mock external send skipped'
         if not guard['real_write_allowed']:
-            return False, str(guard['reason'] or '真实外部写入未确认。')
+            return unavailable(str(guard['reason'] or '真实外部写入未确认。'))
         if not job_id:
-            return False, '缺少原通告任务编号，未发送个人消息。'
+            return unavailable('缺少原通告任务编号，未发送个人消息。')
         if not job:
-            return False, '原通告任务不存在，未发送个人消息。'
+            return unavailable('原通告任务不存在，未发送个人消息。')
         owner = uuid.uuid4().hex
         acquired, _ = self._state_store.acquire_notice_operation_lock('notice_personal:' + job_id,
             owner=owner, action='personal_delivery', ttl_seconds=300)
         if not acquired:
-            return False, '个人消息：原投递任务正在处理，未重复发送。'
+            return unavailable('原投递任务正在处理，未重复发送。')
         try:
             result = self._send_notice_personal_locked(prepared, text, recipients, message_signature, job, owner, recipient_limit=recipient_limit)
             if job.get('_notice_personal_staging_pending'):
@@ -48108,8 +48194,10 @@ class MaintenancePortalService(RepairOperationsMixin):
         ordered = sorted(document['recipients'], key=lambda recipient: float(document['results'][recipient].get('attempted_at') or 0)) if recipient_limit else document['recipients']
         for recipient in ordered:
             result = document['results'][recipient]
-            if result.get('ok') is True:
+            if result.get('ok') is True and result.get('message_id'):
                 continue
+            if result.get('ok') is True:
+                result.update(ok=False, failure_kind='uncertain')
             identity = result['message_uuid']
             if result.get('failure_kind') in {'posting', 'uncertain'}:
                 receipt = self._state_store.get_document('feishu_public_delivery', PublicFeishuSender.route_key(recipient, 'open_id', identity)) or {}

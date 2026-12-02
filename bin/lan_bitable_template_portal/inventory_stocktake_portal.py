@@ -8,6 +8,7 @@ import os
 import queue
 import secrets
 import subprocess
+import tempfile
 import threading
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -26,6 +27,9 @@ WRITE = {"generate":"create", "start":"update", "draft":"update", "confirm":"con
          "bulk-undo":"delete", "retry-sync":"update", "photo":"update"}
 HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
 logger = logging.getLogger(__name__)
+# Frozen after Panorama stopped its writer. This snapshot has no photo files.
+HISTORY_BYTES = 28856826
+HISTORY_SHA256 = "c39c505cfa681c8cf712468913038a10ece1268671c46d72b846ff91f11401d6"
 
 
 class StocktakeUnavailable(RuntimeError):
@@ -36,7 +40,7 @@ def error(status, message):
     return JSONResponse({"message": message}, status_code=status, headers=HEADERS)
 
 
-def session_access(controller, runtime, request, mode):
+def session_access(controller, runtime, request, mode, *, history_import=False):
     session = controller._current_session(request)
     if not session:
         return error(401, "请先登录")
@@ -80,8 +84,48 @@ def session_access(controller, runtime, request, mode):
                      "overrides": {"rules": [], "allowPages": [], "denyPages": []}}}
     if specialties is not None:
         principal["specialties"] = specialties
-    return {"principal": principal, "allowedBuildings": buildings, "actions": actions,
-            "canManage": bool(write_actions), "mode": mode}
+    access = {"principal": principal, "allowedBuildings": buildings, "actions": actions,
+              "canManage": bool(write_actions), "mode": mode}
+    if history_import:
+        access["canImportHistory"] = (mode == "readonly" and delegated is None and not session.get("impersonation")
+                                      and session.get("source") != "admin_impersonation" and auth.is_admin(session))
+    return access
+
+
+def install_frozen_history(target, content):
+    if len(content) != HISTORY_BYTES or hashlib.sha256(content).hexdigest() != HISTORY_SHA256:
+        raise ValueError("文件与全景停写时核验的盘点快照不一致")
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=target.parent, prefix=target.name + ".")
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(content)
+            output.flush()
+            os.fsync(output.fileno())
+        try:
+            if os.name == "nt":
+                temp.rename(target)  # Windows rename refuses to replace an existing file.
+            else:
+                os.link(temp, target)
+        except FileExistsError:
+            with target.open("rb") as current:
+                if hashlib.file_digest(current, "sha256").hexdigest() != HISTORY_SHA256:
+                    raise FileExistsError("此灯塔已有其他盘点账本，无法覆盖") from None
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def readonly_ledger(data_dir):
+    from upload_event_module.utils import DATA_DIR
+
+    existing = data_dir / "inventory-stocktake-ledger.json"
+    if existing.is_file() or data_dir != Path(DATA_DIR).resolve():
+        return existing
+    # A normal portable update must never distribute or overwrite business history.
+    root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share")
+    installation = hashlib.sha256(os.fsencode(os.path.normcase(str(data_dir)))).hexdigest()[:24]
+    return root / "ClipFlow" / "stocktake-history" / installation / existing.name
 
 
 class Engine:
@@ -224,21 +268,25 @@ def install_inventory_stocktake_portal(app, controller, runtime, *, engine=None,
     if mode not in {"readonly", "fixture", "active"}:
         raise ValueError("Unknown stocktake mode")
     if engine is None:
-        ledger = Path(runtime.state_store.db_path).resolve().parent / "inventory-stocktake-ledger.json"
+        data_dir = Path(runtime.state_store.db_path).resolve().parent
+        ledger = readonly_ledger(data_dir) if mode == "readonly" else data_dir / "inventory-stocktake-ledger.json"
         if mode == "fixture":
             ledger = ledger.parent / "stocktake-fixture" / ledger.name
         engine = Engine(ledger, mode, runtime)
     client = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=90)
 
-    def recheck_access(request, effective):
+    def recheck_access(request, effective, *, history_import=False):
         from .portal_auth import request_profile_read
         # The GET middleware may still cache the grant used before the wait.
         with request_profile_read(runtime.auth_manager):
-            return session_access(controller, runtime, request, effective)
+            return session_access(controller, runtime, request, effective, history_import=history_import)
 
     @app.get(PREFIX + "/session", include_in_schema=False)
     async def stocktake_session(request: Request):
-        access = await asyncio.to_thread(session_access, controller, runtime, request, mode)
+        missing = mode == "readonly" and not engine.ledger.is_file()
+        access = await asyncio.to_thread(session_access, controller, runtime, request, mode, history_import=missing)
+        if missing and not isinstance(access, Response):
+            access["historyMissing"] = True
         if not isinstance(access, Response) and mode != "readonly":
             try:
                 _, _, effective = await asyncio.to_thread(engine.connect)
@@ -251,6 +299,47 @@ def install_inventory_stocktake_portal(app, controller, runtime, *, engine=None,
             if effective != mode and not isinstance(access, Response):
                 access["readOnlyReason"] = "unverified-ledger"
         return access if isinstance(access, Response) else JSONResponse(access, headers=HEADERS)
+
+    import_lock = asyncio.Lock()
+
+    @app.post(PREFIX + "/history-snapshot", include_in_schema=False)
+    async def import_history(request: Request):
+        access = await asyncio.to_thread(recheck_access, request, mode, history_import=True)
+        if isinstance(access, Response):
+            return access
+        if not access.get("canImportHistory"):
+            return error(403, "仅本人登录的盘点管理员可在只读实例接入历史快照")
+        try:
+            origin = urlsplit(request.headers.get("origin") or request.headers.get("referer") or "")
+            site = urlsplit(controller._request_base_url(request))
+        except ValueError:
+            return error(403, "提交来源无效")
+        if (origin.scheme, origin.netloc.lower()) != (site.scheme, site.netloc.lower()) or request.headers.get("sec-fetch-site") == "cross-site":
+            return error(403, "不允许跨来源接入快照")
+        if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/octet-stream":
+            return error(415, "请选择原始盘点快照文件")
+        if import_lock.locked():
+            return error(409, "另一份快照正在核对，请稍后刷新")
+        async with import_lock:
+            body = bytearray()
+            async for part in request.stream():
+                if len(body) + len(part) > HISTORY_BYTES:
+                    return error(413, "快照大小超出原始文件")
+                body.extend(part)
+            fresh = await asyncio.to_thread(recheck_access, request, mode, history_import=True)
+            if isinstance(fresh, Response):
+                return fresh
+            if not fresh.get("canImportHistory") or fresh["principal"]["accountId"] != access["principal"]["accountId"]:
+                return error(403, "盘点导入权限已变化")
+            try:
+                await asyncio.to_thread(install_frozen_history, engine.ledger, body)
+            except ValueError as exc:
+                return error(422, str(exc))
+            except FileExistsError as exc:
+                return error(409, str(exc))
+            except OSError:
+                return error(503, "盘点历史快照保存失败，请核对灯塔数据目录")
+        return JSONResponse({"installed": True}, headers=HEADERS)
 
     def endpoint(action, method):
         async def forward(request: Request):
@@ -287,7 +376,10 @@ def install_inventory_stocktake_portal(app, controller, runtime, *, engine=None,
                     return access
                 if needed not in access["actions"]:
                     return error(403, "当前账号的盘点授权已变化，请重新读取")
-                trusted = json.dumps({"principal": access["principal"]}, ensure_ascii=False).encode()
+                principal = access["principal"]
+                if effective == "readonly" and method == "GET" and action in {"sheet", "overview", "export"} and "specialties" not in principal:
+                    principal = {**principal, "lighthouseWholeBuildingHistory": True}
+                trusted = json.dumps({"principal": principal}, ensure_ascii=False).encode()
                 headers["x-stocktake-principal"] = base64.urlsafe_b64encode(trusted).rstrip(b"=").decode()
                 headers["authorization"] = "Bearer " + secret
                 async with client.stream(method, f"http://127.0.0.1:{port}{PREFIX}/{action}",

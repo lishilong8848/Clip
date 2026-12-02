@@ -5814,6 +5814,11 @@ class PortalRuntime:
                         text=payload.get("text") or "",
                         all_active=lookup_context != "ongoing_list",
                         all_ongoing=lookup_context == "ongoing_list",
+                        **({
+                            "view": "picker",
+                            "include_current_month_finished": lookup_context == "planned_target_table",
+                            "allow_unscoped_target": PortalRuntime.auth_manager.is_admin(session),
+                        } if payload.get("view") == "picker" else {}),
                         **professional_scope,
                     )
                 return self._send_json(200, {"ok": True, "data": data})
@@ -7675,7 +7680,6 @@ class PortalRuntime:
                 # All content and destinations were durably frozen by the
                 # validated action worker. Delivery cannot re-enter upload.
                 cls.process_notice_robot_messages()
-                cls.process_notice_personal_messages(limit=5)
                 cls.state_store.mark_runtime_queue_item('message', job_id, 'done')
                 return
             # Older jobs retain their upload-first ordering.
@@ -7686,7 +7690,6 @@ class PortalRuntime:
             cls.enqueue_action_job(job_id)
         except Exception as exc:
             if (cls.service.get_job(job_id) or {}).get('message_first'):
-                cls.service.set_notice_followup(job_id, 'message_delivery', 'pending', '消息队列暂未完成，后台继续核对原投递。')
                 cls.state_store.requeue_runtime_queue_item('message', job_id,
                     available_at=time.time() + 10, error='消息队列等待恢复')
                 cls.message_queue_event.set()
@@ -9455,14 +9458,11 @@ class PortalRuntime:
         if not prepared.get('skip_personal_message'):
             try:
                 cls.service.send_action_personal_message(prepared, recipient_limit=0)
-                document = cls.state_store.get_document('notice_personal_delivery', job_id)
-                if document and document.get('state') != 'sent':
-                    document['next_check_at'] = 0
-                    cls.state_store.put_document('notice_personal_delivery', job_id, document)
-                    cls.state_store.mark_outbox_event(document['outbox_id'], 'pending', count_attempt=False)
             except Exception:
                 logging.exception('个人消息快照暂未保存，后台继续恢复原任务: job_id=%s', job_id)
         cls._mark_notice_remote_operation(operation_id, status=None, result={'message_first': True})
+        if not prepared.get('skip_personal_message'):
+            cls.dispatch_notice_personal_messages()
         cls.enqueue_message_job(job_id)
 
     @classmethod
@@ -9508,6 +9508,7 @@ class PortalRuntime:
 
     @classmethod
     def process_notice_robot_messages(cls) -> None:
+        cls.dispatch_notice_personal_messages()
         try:
             from .event_notice_delivery import dispatch as dispatch_event_messages
             dispatch_event_messages(cls)
@@ -9518,7 +9519,6 @@ class PortalRuntime:
             dispatch(cls)
         except Exception:
             log_warning('钉钉通告队列暂未完成处理，原任务保留。')
-        cls.dispatch_notice_personal_messages()
         # Staging or completion queues these atomically. Delivery never uploads.
         for task in cls.state_store.lease_outbox_events("notice_robot", limit=3, lease_seconds=900):
             operation_id = str(task["payload"].get("operation_id") or "")
@@ -9603,7 +9603,7 @@ class PortalRuntime:
     @classmethod
     def dispatch_notice_personal_messages(cls) -> bool:
         # Reuse the existing four-slot upload executor, never the robot scheduler
-        # thread. One future / one recipient bounds both work and shutdown delay.
+        # thread. Only one worker sends personal messages, in durable outbox order.
         with cls.notice_personal_dispatch_lock:
             if cls.notice_personal_future is not None and not cls.notice_personal_future.done():
                 return False
@@ -9612,7 +9612,7 @@ class PortalRuntime:
                 if pool is None or cls.action_worker_stop:
                     return False
                 try:
-                    future = pool.submit(cls.process_notice_personal_messages, limit=1, recipient_limit=1)
+                    future = pool.submit(cls._drain_notice_personal_messages)
                 except RuntimeError:
                     return False
             cls.notice_personal_future = future
@@ -9625,8 +9625,15 @@ class PortalRuntime:
             log_warning('个人消息补偿暂未完成，保留原任务：' + str(future.exception()))
 
     @classmethod
-    def process_notice_personal_messages(cls, *, limit=3, recipient_limit=None) -> None:
+    def _drain_notice_personal_messages(cls):
+        for _ in range(8):
+            if cls.action_worker_stop or cls.process_notice_personal_messages(limit=1, recipient_limit=1) is not True:
+                break
+
+    @classmethod
+    def process_notice_personal_messages(cls, *, limit=3, recipient_limit=None) -> bool:
         from .notice_actions import notice_job_impersonation, NoticeJobPermissionDenied
+        from .feishu_delivery import NoticePersonalUnavailable
         from .module_access import require_module
         from .portal_auth import TOPIC_EXECUTION, TopicDelegations
         with cls.service._jobs_lock:
@@ -9643,22 +9650,21 @@ class PortalRuntime:
                 cls.service.mark_job(snapshot['job_id'], _notice_personal_staging_pending=snapshot)
                 tasks.append({'id': 0, 'payload': {'job_id': snapshot['job_id']}, 'snapshot': snapshot})
         if len(tasks) < limit:
-            due = sorted((row['payload'] for row in cls.state_store.list_documents('notice_personal_delivery')
-                          if (row['payload'].get('state') or 'pending') in {'pending', 'verification_required'}
-                          and row['payload'].get('outbox_id') and float(row['payload'].get('next_check_at') or 0) <= time.time()),
-                         key=lambda doc: float(doc.get('next_check_at') or 0))
+            tasks.extend(cls.state_store.lease_outbox_events('notice_personal', limit=limit - len(tasks), lease_seconds=60))
+        if not tasks:
+            now = time.time()
             promoted = 0
-            for document in due:
+            for document in cls.state_store.list_due_notice_personal_deliveries(now):
                 job = cls.service.get_job(document['job_id']) or {}
                 if (job.get('phase') not in {'success', 'message_sent'} and not job.get('message_first')) or job.get('message_delivery_state') == 'blocked':
                     continue
-                if float(job.get('_notice_personal_retry_after') or 0) > time.time():
+                if float(job.get('_notice_personal_retry_after') or 0) > now:
                     continue
-                cls.state_store.mark_outbox_event(document['outbox_id'], 'pending', count_attempt=False)
-                promoted += 1
+                promoted += cls.state_store.requeue_deferred_notice_personal(document['outbox_id'])
                 if promoted >= limit - len(tasks):
                     break
-            tasks.extend(cls.state_store.lease_outbox_events('notice_personal', limit=limit - len(tasks), lease_seconds=60))
+            if promoted:
+                tasks.extend(cls.state_store.lease_outbox_events('notice_personal', limit=limit - len(tasks), lease_seconds=60))
         for task in tasks:
             job_id = task['payload'].get('job_id')
             document = cls.state_store.get_document('notice_personal_delivery', job_id) or task.get('snapshot') or {}
@@ -9675,12 +9681,17 @@ class PortalRuntime:
                 if complete:
                     cls.state_store.mark_outbox_event(task['id'], 'done')
                     continue
-            if not task.get('snapshot') and float(document.get('next_check_at') or 0) > time.time():
-                cls.state_store.mark_outbox_event(task['id'], 'deferred', count_attempt=False)
-                continue
+            job = cls.service.get_job(job_id) or {}
+            if not task.get('snapshot'):
+                if job.get('message_delivery_state') == 'blocked':
+                    cls.state_store.mark_outbox_event(task['id'], 'failed', count_attempt=False)
+                    continue
+                if max(float(document.get('next_check_at') or 0),
+                       float(job.get('_notice_personal_retry_after') or 0)) > time.time():
+                    cls.state_store.mark_outbox_event(task['id'], 'deferred', count_attempt=False)
+                    continue
             topic_token = None
             try:
-                job = cls.service.get_job(job_id) or {}
                 if not job or (job.get('phase') not in {'success', 'message_sent'} and not job.get('message_first')):
                     raise PortalError('原目标写入尚未确认完成，个人消息暂缓；不会重新执行通告。')
                 if job.get('message_first') and cls._hold_for_active_event(job_id):
@@ -9699,22 +9710,21 @@ class PortalRuntime:
                         require_module(cls.auth_manager, session, request.get('work_type'))
                         if not cls.auth_manager.scope_allowed(session, request.get('scope') or 'ALL'):
                             raise NoticeJobPermissionDenied('个人补投前当前楼栋权限核验未通过。')
-                    complete, reason = cls.service.send_action_personal_message({
+                    cls.service.send_action_personal_message({
                         'job_id': job_id, 'text': document['text'], 'recipients': document['recipients'],
                         '_notice_delivery_text': document.get('delivery_text') or document['text'],
-                        'message_signature': document['signature']}, recipient_limit=recipient_limit)
-                cls.service.mark_job(job_id, _notice_personal_retry_after=0 if complete else time.time() + 60)
-                if task['id']:
-                    cls.state_store.mark_outbox_event(task['id'], 'done' if complete else 'deferred', error='' if complete else reason, count_attempt=False)
+                        'message_signature': document['signature']}, recipient_limit=recipient_limit, from_queue=True)
             except Exception as exc:
                 blocked = isinstance(exc, NoticeJobPermissionDenied)
-                cls.service.set_notice_followup(job_id, 'message_delivery', 'blocked' if blocked else 'verification_required', '个人消息：' + str(exc))
-                cls.service.mark_job(job_id, _notice_personal_retry_after=time.time() + 60)
+                state = 'blocked' if blocked else 'pending' if isinstance(exc, NoticePersonalUnavailable) else 'verification_required'
+                cls.service.set_notice_followup(job_id, 'message_delivery', state, '个人消息：' + str(exc),
+                                               _notice_personal_retry_after=time.time() + 60)
                 if task['id']:
                     cls.state_store.mark_outbox_event(task['id'], 'failed' if blocked else 'deferred', error=str(exc), count_attempt=False)
             finally:
                 if topic_token is not None:
                     TOPIC_EXECUTION.reset(topic_token)
+        return bool(tasks)
 
     @staticmethod
     def _event_robot_message_uuid(operation_id: str) -> str:

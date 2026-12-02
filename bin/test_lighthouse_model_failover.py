@@ -92,6 +92,12 @@ class ModelFailoverTests(unittest.IsolatedAsyncioTestCase):
         async with self.agent.run_stream_events(prompt or ['original question'], message_history=history or []) as events:
             return [event async for event in events]
 
+    def legacy_history(self, request, question):
+        prefix, separator, current = request['message'].partition('\n本轮问题：\n')
+        self.assertTrue(separator)
+        self.assertEqual(current, question)
+        return json.loads(prefix.split('\n', 1)[1])
+
     async def test_current_first_and_no_fallback_on_success(self):
         events = await self.run_agent()
         self.assertEqual(events[-1].result.output, 'fixture reply')
@@ -190,14 +196,22 @@ class ModelFailoverTests(unittest.IsolatedAsyncioTestCase):
     async def test_native_history_budget_reserves_current_request_policy_and_tool_schemas(self):
         self.agent.profile['context_window'] = 32000
         self.agent.instructions = 'POLICY_MUST_REMAIN ' * 500
-        history = [SimpleNamespace(parts=[SimpleNamespace(content='OLD_DETAIL ' * 2500, part_kind=kind)])
+
+        async def fixture_read(scope: str) -> dict:
+            raise AssertionError('This test only registers the tool schema')
+
+        self.agent.tools['lighthouse_query'] = Tool(fixture_read, description='Authorized read only. ' * 75)
+        history = [SimpleNamespace(parts=[SimpleNamespace(content='OLD_DETAIL ' * 90, part_kind=kind)])
                    for kind in ('user-prompt', 'text')]
         original = copy.deepcopy(history)
-        question = 'CURRENT_SCOPE_D 2026-10-25 只核对此条件'
+        question = '只核对A楼2026-10-25白班，沿用本轮筛选。'
         await self.run_agent([question], history)
         request = next(params for client in self.clients for method, params in client.calls if method == 'agent')
-        self.assertIn(question, request['message'])
-        self.assertIn('已压缩', request['message'])
+        summary, = self.legacy_history(request, question)
+        self.assertEqual(summary['role'], 'user')
+        omitted = json.loads(summary['content'])
+        self.assertIs(omitted['historical_only'], True)
+        self.assertEqual(omitted['omitted_rounds'], 1)
         self.assertNotIn('OLD_DETAIL', request['message'])
         self.assertEqual(request['extraSystemPrompt'], self.agent.instructions)
         self.assertEqual(request['promptMode'], 'minimal')
@@ -206,17 +220,28 @@ class ModelFailoverTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_rehydrated_history_fits_without_truncating_current_request_or_saved_history(self):
         from openclaw_service.assistant.lighthouse_context import bound_model_payload
-        history = [SimpleNamespace(parts=[SimpleNamespace(content='历史资料' * 1000, part_kind=kind)])
-                   for _ in range(10) for kind in ('user-prompt', 'text')]
+        legacy = [{'role': role, 'content': f'旧记录-{i}-{role}：' + '历史资料' * 1000}
+                  for i in range(10) for role in ('user', 'assistant')]
+        history = [SimpleNamespace(parts=[SimpleNamespace(content=row['content'],
+                    part_kind='user-prompt' if row['role'] == 'user' else 'text')]) for row in legacy]
         saved_history = copy.deepcopy(history)
         question = '只核对A楼2026-10-25白班，保留原筛选并给出依据。'
         await self.run_agent([question], history)
         request = next(params for method, params in self.clients[0].calls if method == 'agent')
-        bounded = bound_model_payload({'messages': [{'role': 'user', 'content': request['message']}]},
-                                      {'context_window': 149952})
-        self.assertEqual(bounded['messages'][0]['content'], request['message'])
-        self.assertTrue(request['message'].endswith(question))
-        self.assertIn('部分历史对话已省略', request['message'])
+        summary, *retained = self.legacy_history(request, question)
+        self.assertEqual(summary['role'], 'user')
+        omitted = json.loads(summary['content'])
+        self.assertIs(omitted['historical_only'], True)
+        count = omitted['omitted_rounds']
+        self.assertGreater(count, 0)
+        self.assertLess(count, len(legacy) // 2)
+        self.assertEqual(retained, legacy[count * 2:])
+        self.assertNotIn('旧记录-0-', request['message'])
+        self.assertEqual(request['extraSystemPrompt'], self.agent.instructions)
+        messages = [{'role': 'system', 'content': request['extraSystemPrompt']},
+                    {'role': 'user', 'content': request['message']}]
+        bounded = bound_model_payload({'messages': messages}, self.agent.profile)
+        self.assertEqual(bounded['messages'], messages)
         self.assertEqual(history, saved_history)
 
     async def test_topic_read_validation_exhaustion_uses_backup_and_original_receipts(self):

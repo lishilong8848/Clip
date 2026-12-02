@@ -23,7 +23,7 @@ def tool_management_enabled():
     return os.environ.get('CLIPFLOW_TOOL_SELF_CHECK_ENABLED', '1') == '1'
 
 
-def tool_management_access(runtime, session, user):
+def tool_management_access(runtime, session, user, *, get_actor=None):
     from .cabinet_guest import is_cabinet_guest
     from .tool_management import ToolManagement, full_access
     user['tool_management_full_access']=False
@@ -31,9 +31,9 @@ def tool_management_access(runtime, session, user):
     if is_cabinet_guest(session) or not callable(service):
         return False
     try:
-        actor = runtime.risk_inspection_actor(user.get('open_id'), user.get('name'))
+        actor = get_actor() if get_actor is not None else runtime.risk_inspection_actor(user.get('open_id'), user.get('name'))
         if session.get('impersonation') or session.get('source') == 'admin_impersonation':
-            actor['_tool_impersonation'] = True
+            actor = {**actor, '_tool_impersonation': True}
         allowed=ToolManagement.available_to(actor)
         user['tool_management_full_access']=bool(allowed and full_access(actor))
         return allowed
@@ -44,7 +44,7 @@ def tool_management_access(runtime, session, user):
         return False
 
 
-def risk_task_access(runtime, session, rid=''):
+def risk_task_access(runtime, session, rid='', *, get_actor=None):
     from .cabinet_guest import is_cabinet_guest
     if not session or is_cabinet_guest(session):
         return False
@@ -53,14 +53,36 @@ def risk_task_access(runtime, session, rid=''):
     if not callable(actor_for) or not callable(service):
         return False
     try:
-        user = runtime.auth_manager.public_user(session)
-        actor = actor_for(str(user.get('open_id') or ''), str(user.get('name') or ''))
+        if get_actor is None:
+            user = runtime.auth_manager.public_user(session)
+            actor = actor_for(str(user.get('open_id') or ''), str(user.get('name') or ''))
+        else:
+            actor = get_actor()
         return service().has_task_access(actor, rid)
     except RiskError:
         return False
     except Exception:
         logging.exception('Risk inspection task access could not be verified')
         return False
+
+
+def add_status_access(runtime, session, user):
+    actor = None
+
+    def get_actor():
+        nonlocal actor
+        # Share only a successful lookup within this response. Each check handles its own failures.
+        if actor is None:
+            actor = runtime.risk_inspection_actor(str(user.get('open_id') or ''), str(user.get('name') or ''))
+        return actor
+
+    if risk_task_access(runtime, session, get_actor=get_actor):
+        user['modules'] = list(dict.fromkeys([*user.get('modules', []), 'risk_inspection']))
+        user['risk_inspection_assigned'] = True
+    user['tool_management_enabled'] = False
+    user['tool_management_full_access'] = False
+    if tool_management_enabled():
+        user['tool_management_enabled'] = tool_management_access(runtime, session, user, get_actor=get_actor)
 
 
 def install_risk_inspection_routes(app, controller, runtime):

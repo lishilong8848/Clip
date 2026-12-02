@@ -170,3 +170,17 @@ class ModuleAccessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["days"][0]["stats"]["started"], 1)
         self.assertEqual(result["days"][0]["stats"]["ongoing"], 1)
         self.assertEqual(len(data["days"][0]["items"]), 2)
+
+    def test_visible_prepared_rows_stay_independent_of_the_shared_snapshot(self):
+        prepared = {'A': {'records': [
+            {'work_type':'maintenance', 'details':{'names':['a']}},
+            {'work_type':'change', 'details':{'names':['b']}},
+        ]}}
+        original = copy.deepcopy(prepared)
+        for modules in ({'maintenance'}, NOTICE_MODULES):
+            result = filter_overview({'prepared_workbenches': prepared}, modules)
+            rows = result['prepared_workbenches']['A']['records']
+            self.assertEqual([row['work_type'] for row in rows],
+                             ['maintenance'] if modules == {'maintenance'} else ['maintenance','change'])
+            rows[0]['details']['names'].clear()
+            self.assertEqual(prepared, original)

@@ -110,6 +110,10 @@ try{
   await page.getByRole('button',{name:'fixture-maintenance',exact:true}).click();
   assert.equal(await relation.count(),0,'non-repair notices have no fault-association entry');
   await page.getByRole('button',{name:'重新查找目标通告',exact:true}).click();
+  const candidates=page.locator('.v2-candidate-dialog:visible');
+  await candidates.getByRole('searchbox',{name:'搜索目标通告',exact:true}).waitFor();
+  await candidates.getByRole('button',{name:/原目标通告/}).click();
+  await candidates.waitFor({state:'hidden'});
   await page.getByRole('button',{name:'已关联',exact:true}).waitFor();
   assert(await page.getByRole('button',{name:'已关联',exact:true}).isDisabled(),'target association keeps its original behavior');
   const planOption={value:'recPlanA',title:'EA118机房A楼BA系统资料维护',label:'EA118机房A楼BA系统资料维护 · 半年 · A楼 · 未开始',building:'A楼',cycle:'半年'};

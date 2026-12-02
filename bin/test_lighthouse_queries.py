@@ -162,7 +162,7 @@ class QueryTests(unittest.IsolatedAsyncioTestCase):
         for question, domain in (
             ("今天E楼发生了几条事件", "events"), ("有多少事件通告", "events"), ("未发检修", "repair_notices"),
             ("未结束的检修通告", "repair_notices"), ("维修单", "repairs"), ("维修跟进记录", "followups"),
-            ("未完成维保通告", "notices"), ("未完成维护单", "mops"), ("SOP工单", "orders"),
+            ("未完成维保通告", "notices"), ("未完成维护单", "mops"), ("未完成维保单", "mops"), ("SOP工单", "orders"),
             ("机柜测试电", "batches"), ("水耗", "water"), ("演练", "drills"), ("重保", "guard"),
             ("学练题单", "learning"), ("题库面试题", "question_bank"), ("工作报告", "daily"), ("收敛核对台", "convergence"), ("工号", "people"),
         ):
@@ -191,6 +191,21 @@ class QueryTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(current_pending_query(question, today), question)
         self.assertTrue(all_pending_modules("所有功能中未完成、未结束、未答题的"))
         self.assertFalse(all_pending_modules("所有未完成的维修任务"))
+
+    async def test_mop_name_reads_same_scoped_files_on_web_and_feishu(self):
+        row = {'id': 'example-mop', 'title': '隔离维保单示例', 'scopes': ['D'], 'status': '待填写'}
+        cached = Mock(return_value=([row], []))
+        portal = SimpleNamespace(assistant=SimpleNamespace(model=Mock()),
+                                 _invoke=AsyncMock(side_effect=AssertionError("Unexpected API")))
+        engine = LighthouseModel(portal, cached_reader=cached)
+        self.addAsyncCleanup(engine.close)
+        for channel in ('', 'feishu:oc_demo'):
+            actor = {'id': 'fixture', 'modules': ['assistant', 'engineer_mop'], 'scopes': ['D'], 'channel': channel}
+            result = await engine.answer(actor, {'question': 'D楼有哪些待处理的维保单？', '_profile': {}},
+                                         [], None, AsyncMock(), AsyncMock(return_value=actor), {})
+            self.assertIn(row['title'], result['answer'])
+            cached.assert_called_with('mops', ['D'], ['D'])
+        self.assertEqual(cached.call_count, 2)
 
     async def test_today_all_pending_bypasses_model_and_preserves_unknown_sources(self):
         @asynccontextmanager

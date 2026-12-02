@@ -20,14 +20,15 @@
   </section>
 </template>
 <script setup lang="ts">
-import { computed,defineAsyncComponent,onBeforeUnmount,onMounted,ref,watch } from 'vue';
+import { computed,onBeforeUnmount,onMounted,ref,watch } from 'vue';
+import { asyncResourceComponent } from '../asyncResourceComponent';
 import { NAlert,NButton,NEmpty,NSkeleton,NStatistic } from 'naive-ui';
 import { Building2,ChevronRight,RefreshCw } from 'lucide-vue-next';
 import { requestJson,type Dict } from './client';
 import { usePageReadRefresh } from '../api/usePageReadRefresh';
 import { validWaterDate,waterBuildingTrend,waterDay,waterNumberText,waterScopes,waterTrend } from './water';
 import { logicalUrl } from './version';
-const WaterBuildingTrend=defineAsyncComponent(()=>import('./WaterBuildingTrend.vue'));
+const WaterBuildingTrend=asyncResourceComponent(()=>import('./WaterBuildingTrend.vue'));
 const props=defineProps<{scope:string;scopeOptions:{value:string;label:string}[]}>();
 const emit=defineEmits<{open:[context:{scope:string;startDate:string;endDate:string;frequency:'日';selectedDay:string}]}>();
 const initialDay=logicalUrl().searchParams.get('water_overview_day')||'';

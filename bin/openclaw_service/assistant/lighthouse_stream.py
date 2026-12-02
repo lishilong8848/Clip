@@ -13,7 +13,7 @@ from contextlib import nullcontext
 from .lighthouse_ai import AssistantError, NAMESPACE, private_identifier, safe_text
 from .lighthouse_model import LighthouseModel
 from .lighthouse_scope import resolve_scopes
-from .lighthouse_queries import DATE_TOKEN, query_refinement, named_clarification_reply
+from .lighthouse_queries import DATE_TOKEN, query_refinement, named_clarification_reply, read_filter
 from .lighthouse_context import task_context, task_followup, reply_preferences, execution_key, execution_lane
 from .lighthouse_output import presentation_issue, public_result, public_answer
 
@@ -290,6 +290,7 @@ class LighthouseStream:
                      or clean_question in previous['clarification'].get('options', [])
                      or named_clarification_reply(clean_question, previous)))
             refining = clarification_reply or task_followup(clean_question) and not awaiting_clarification
+            filter_only = bool(read_filter(clean_question)) and not clarification_reply
             prior_scopes = None if public_context else previous.get('scopes') if previous else lane.get('query_scopes')
             scopes = resolve_scopes(actor, question, prior_scopes if refining else None)
             from .lighthouse_ai import is_business_query
@@ -309,11 +310,11 @@ class LighthouseStream:
             if prior and prior is not old:
                 active_run = self.live.get(prior.get("run_id")) or {}
                 prior["answer"] = active_run.get("answer", prior.get("answer", ""))
-                if query_refinement(clean_question) and (not topic_id or prior.get('feishu_topic') == topic_id):
+                if not filter_only and query_refinement(clean_question) and (not topic_id or prior.get('feishu_topic') == topic_id):
                     prompt = (prior.get("prompt") or prior["question"]) + "\n用户补充（采用最新条件）：" + prompt
                 if len(prompt) > 18000:
                     raise AssistantError("补充内容较多，请先停止当前回答后分步提问。")
-                if query_refinement(clean_question) and (not topic_id or prior.get('feishu_topic') == topic_id):
+                if not filter_only and query_refinement(clean_question) and (not topic_id or prior.get('feishu_topic') == topic_id):
                     files = list(dict.fromkeys([*prior.get("file_ids", []), *files]))
                     if not selections:
                         selected_commands = copy.deepcopy(prior.get('commands', []))
@@ -322,7 +323,7 @@ class LighthouseStream:
                     raise AssistantError("本轮补充后附件超过10个，请分步处理。")
                 prior.update(status="superseded", error="已结合后续补充继续处理。", superseded_by=operation)
                 self.store.put_document(MESSAGES, state["id"] + ":" + prior["operation_id"], prior)
-            elif refining and not clarification_reply and not public_context:
+            elif refining and not clarification_reply and not filter_only and not public_context:
                 previous = next((item for item in reversed(topic_turns) if item is not old and item.get("question")), None)
                 if previous:
                     prompt = "之前的问题：" + (previous.get("prompt") or previous["question"]) + "\n本次补充（采用最新条件）：" + prompt
@@ -360,6 +361,8 @@ class LighthouseStream:
                 turn.setdefault("attempts", []).append({key: copy.deepcopy(old.get(key)) for key in ("run_id", "answer", "status", "error", "at")})
             structured = task_context(clean_question, previous if refining and not files and not clarification_reply and not public_context else None,
                                       actor, topic_id=topic_id, scopes=scopes)
+            if filter_only and structured['continued'] and not public_context and not selections:
+                prompt = structured['query']
             if not topic_id:
                 state['reply_preferences'] = reply_preferences(clean_question, state.get('reply_preferences'))
             turn.update(question=clean_question, prompt=prompt, file_ids=files, submitted_file_ids=payload.get("file_ids") or [], _private_request=private_request or bool(old and old.get("_private_request")),

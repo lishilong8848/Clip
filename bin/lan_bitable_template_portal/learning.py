@@ -1198,6 +1198,10 @@ class LearningService:
             visible["question_id"] = q["id"]
             visible["has_hint"] = bool(q.get("hint"))
             visible.update({k: copy.deepcopy(entry.get(k)) for k in ("attempt", "practice", "note", "favorite", "needs_review")})
+            if actor.get("impersonation"):
+                for answer in [visible["attempt"], *(visible["practice"] or [])]:
+                    if answer:
+                        answer.pop("answer_images", None)
             visible["hinted"] = bool(entry.get("assisted"))
             visible["attachments"] = [self._public_attachment(a) for a in q.get("attachments", []) if a.get("kind") != "answer"]
             if entry.get("attempt") or entry.get("revealed"):
@@ -1234,7 +1238,16 @@ class LearningService:
                 values = payload.get("option_ids", [])
                 if q["type"] != "interview" and (not isinstance(values, list) or any(not isinstance(v, str) for v in values)):
                     raise LearningError("请选择有效选项")
-                fingerprint = digest({**{k: payload.get(k) for k in ("question_id", "answer_text", "self_rating", "practice")}, "option_ids": sorted(set(values)) if q["type"] != "interview" else []})
+                image_ids = payload.get("answer_image_ids", [])
+                if not isinstance(image_ids, list) or image_ids and q["type"] != "interview":
+                    raise LearningError("只有主观题可以提交答案图片。")
+                if image_ids and actor.get("impersonation"):
+                    raise LearningError("仅本人可提交作答图片。", 403)
+                answer_fields = {k: payload.get(k) for k in ("question_id", "answer_text", "self_rating", "practice")}
+                answer_fields["option_ids"] = sorted(set(values)) if q["type"] != "interview" else []
+                if image_ids:
+                    answer_fields["answer_image_ids"] = image_ids
+                fingerprint = digest(answer_fields)
                 prior = [entry.get("attempt") or {}, *entry.get("practice", [])]
                 match = next((a for a in prior if a.get("operation_id") == op), None)
                 if match:
@@ -1260,8 +1273,13 @@ class LearningService:
                 if q["type"] == "interview":
                     answer["answer_text"] = clean(payload.get("answer_text", ""))
                     answer["self_rating"] = payload.get("self_rating")
-                    if not answer["answer_text"] or answer["self_rating"] not in RATINGS:
-                        raise LearningError("请填写面试回答并选择掌握程度")
+                    if not (answer["answer_text"] or image_ids) or answer["self_rating"] not in RATINGS:
+                        raise LearningError("请填写回答或上传答案图片，并选择掌握程度")
+                    if image_ids:
+                        from .learning_answer_images import resolve_answer_images
+
+                        answer["answer_images"] = resolve_answer_images(self, image_ids, conn,
+                            owner=actor["id"], paper_id=paper["id"], question_id=qid, question_version=q["version"])
                 else:
                     values = payload.get("option_ids")
                     if not isinstance(values, list) or any(not isinstance(v, str) for v in values):
@@ -1471,7 +1489,10 @@ class LearningService:
                     if key in seen:
                         continue
                     seen.add(key)
-                    rows.append(self._attempt_row(paper, q, attempt, kind='first' if index == 0 else 'practice'))
+                    row = self._attempt_row(paper, q, attempt, kind='first' if index == 0 else 'practice')
+                    if actor.get("impersonation"):
+                        row["answer_images"] = []
+                    rows.append(row)
         rows.sort(key=lambda row: (row["submitted_at"], row["operation_id"]), reverse=True)
         return self._page(rows, query)
 
@@ -1490,6 +1511,7 @@ class LearningService:
             "mode": paper.get('mode', 'daily'),
             "option_ids": sorted(attempt.get("option_ids") or []),
             "answer_text": attempt.get("answer_text", ""),
+            "answer_images": copy.deepcopy(attempt.get("answer_images") or []),
             "correct": attempt.get("correct"),
             "self_rating": attempt.get("self_rating", ""),
         }
@@ -1900,6 +1922,11 @@ class LearningService:
         return result
 
     def _attachment_allowed(self, attachment, actor):
+        from .learning_answer_images import KIND, require_image_access
+
+        if attachment.get("kind") == KIND:
+            require_image_access(self, attachment, actor)
+            return
         if actor.get("is_admin"):
             return
         access = self._access(actor)
@@ -1964,18 +1991,21 @@ class LearningService:
         return path
 
     @staticmethod
-    def _validate_file(name, content):
+    def _validate_file(name, content, *, image_only=False):
         name = Path(str(name).replace("\\", "/")).name
         if not name or len(name) > 180 or not content or len(content) > MAX_FILE:
             raise LearningError("文件为空、名称过长或超过20MiB", 413)
         extension = Path(name).suffix.lower()
+        images = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}
+        if image_only and extension not in images:
+            raise LearningError("答案图片仅支持 PNG、JPEG 和 WebP。")
         if extension not in {".png", ".jpg", ".jpeg", ".webp", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".pptx", ".txt", ".csv"}:
             raise LearningError("仅支持图片、PDF、Office文档和文本资料")
-        if extension in {".png", ".jpg", ".jpeg", ".webp"}:
+        if extension in images:
             try:
                 from PIL import Image
                 with Image.open(io.BytesIO(content)) as image:
-                    if image.width * image.height > 40000000:
+                    if image.width * image.height > 40000000 or image_only and image.format != images[extension]:
                         raise ValueError("图片过大")
                     image.verify()
             except Exception as exc:
@@ -2043,6 +2073,8 @@ class LearningService:
             value = self._get("attachment", identity, conn)
             if not value:
                 raise LearningError("附件不存在", 404)
+            if value.get("kind") == "submission_image":
+                raise LearningError("作答图片由对应答卷管理。", 403)
             if value.get("question_id"):
                 self._admin(actor)
                 entity_kind = "question"

@@ -1189,6 +1189,53 @@ class WorkspaceTests(unittest.TestCase):
         self.assertTrue(all(data == report for _, _, data, _, _ in self.cloud.writes.values()))
         self.assertTrue(all(date == actual for _, _, _, date, _ in self.cloud.writes.values()))
 
+    def test_report_replay_compares_content_and_refuses_partial_batch_replacement(self):
+        batch = self.open('external')
+        name, data = '报告.pdf', b'%PDF-fixture-one'
+        def upload(batch, data):
+            return self.service.workspace_report(self.filler, batch['id'], batch['revision'], name, data)
+
+        updates = []
+        connect = self.service.connect
+        @contextmanager
+        def tracked_connect(*args):
+            with connect(*args) as db:
+                db.set_trace_callback(lambda sql: updates.append(sql) if sql.lstrip().upper().startswith(
+                    'UPDATE TOOL_WORKSPACE_SESSIONS') else None)
+                yield db
+        with patch.object(self.service, 'connect', tracked_connect):
+            saved = upload(batch, data)
+        self.assertEqual(len(updates), 1, '附件、版本和更新时间应一次提交')
+        self.assertEqual(upload(saved, data), saved)
+        with self.assertRaisesRegex(RiskError, '已更新'):
+            upload(batch, data)
+        replacement = b'%PDF-fixture-two'
+        changed = upload(saved, replacement)
+        self.assertEqual(changed['revision'], saved['revision'] + 1)
+        self.assertEqual(changed, self.service.workspace_get(self.filler, batch['id']))
+        with self.service.connect(True) as db:
+            db.execute("UPDATE tool_work_orders SET submitted_at='2026-11-01' WHERE id=?",
+                       (changed['items'][1]['order_id'],))
+        with self.assertRaisesRegex(RiskError, '不能更换原附件'):
+            upload(changed, data)
+        self.assertEqual(self.service.workspace_report_attachment(self.filler, batch['id']), (name, replacement))
+
+    def test_legacy_order_reports_survive_submit_and_missing_report_rolls_back_batch(self):
+        batch = self.open('external')
+        ids = [item['order_id'] for item in batch['items']]
+        reports = [b'%PDF-one', b'%PDF-two']
+        body = {'revision': batch['revision'], 'actual': dt.datetime.now(TZ).date().isoformat()}
+        with self.service.connect(True) as db:
+            db.execute("UPDATE tool_work_orders SET report_name='one.pdf',report=? WHERE id=?", (reports[0], ids[0]))
+        with self.assertRaisesRegex(RiskError, '请先上传送检报告'):
+            self.service.workspace_submit(self.filler, batch['id'], body)
+        with self.service.connect(True) as db:
+            self.assertFalse(db.execute('SELECT 1 FROM tool_work_orders WHERE submitted_at IS NOT NULL').fetchone())
+            self.assertFalse(db.execute('SELECT 1 FROM tool_work_sync').fetchone())
+            db.execute("UPDATE tool_work_orders SET report_name='two.pdf',report=? WHERE id=?", (reports[1], ids[1]))
+        self.service.workspace_submit(self.filler, batch['id'], body)
+        self.assertEqual([self.service.report_attachment(self.filler, key)[1] for key in ids], reports)
+
     def test_archive_worker_can_finish_independent_batch_while_shared_report_is_uploading(self):
         from bin.lan_bitable_template_portal.tool_management_cloud import run_tool_jobs
 

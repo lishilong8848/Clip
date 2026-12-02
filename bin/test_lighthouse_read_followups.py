@@ -108,6 +108,28 @@ class ReadRetryStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('D楼本周进行中的变更有哪些', turn['prompt'])
         self.assertFalse(turn['_task_context']['continued'])
 
+    async def test_floor_then_shift_keeps_the_subject_but_replaces_changed_filters(self):
+        from openclaw_service.assistant.lighthouse_ai import AssistantError
+        actor = {'id': 'shift-reader', 'scopes': ['C', 'D'], 'modules': ['assistant', 'event']}
+        fixture = _StreamFixture(actor)
+        fixture.seed_turn({'operation_id': 'filter_orig_0001', 'question': 'D楼今天白班发生几条事件？',
+                           'status': 'completed', 'scopes': ['D'], 'access_scopes': actor['scopes'],
+                           'access_modules': actor['modules']})
+        first, _ = fixture.accept('那C楼呢？', 'filter_next_0001')
+        self.assertEqual(first['_turn']['scopes'], ['C'])
+        for term in ('事件', '今天', '白班', 'C楼'):
+            self.assertIn(term, first['_turn']['prompt'])
+        self.assertNotIn('D楼', first['_turn']['prompt'])
+        second, _ = fixture.accept('那夜班呢？', 'filter_next_0002')
+        for term in ('事件', '今天', '夜班', 'C楼'):
+            self.assertIn(term, second['_turn']['prompt'])
+        self.assertNotIn('白班', second['_turn']['prompt'])
+        self.assertEqual(second['_turn']['scopes'], ['C'])
+        self.assertEqual(second['_turn']['_task_context']['record_refs'], [])
+        with self.assertRaises(AssistantError) as denied:
+            fixture.accept('那H楼呢？', 'filter_next_0003')
+        self.assertEqual(denied.exception.status, 403)
+
 
 if __name__ == '__main__':
     unittest.main()

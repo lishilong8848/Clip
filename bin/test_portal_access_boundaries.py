@@ -116,6 +116,25 @@ class PortalAccessBoundaries(unittest.TestCase):
         self.assertEqual(data['user']['role'], 'building')
         self.assertEqual(data['allowed_scopes'], ['D'])
 
+    def test_status_resolves_public_user_and_access_actor_once_per_get(self):
+        self.login()
+        with patch.dict('os.environ', {'CLIPFLOW_TOOL_SELF_CHECK_ENABLED': '1'}), \
+                patch.object(self.auth, 'public_user', wraps=self.auth.public_user) as user, \
+                patch.object(self.runtime, 'risk_inspection_actor', wraps=self.runtime.risk_inspection_actor) as actor:
+            for count in (1, 2):
+                response = self.client.get('/api/auth/status')
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()['data']['user']['open_id'], 'ou_fixture')
+                self.assertEqual(user.call_count, count)
+                self.assertEqual(actor.call_count, count)
+            self.session = {'role': 'guest', 'user': {'open_id': 'guest_fixture'}, 'allowed_scopes': ['D']}
+            guest = self.client.get('/api/auth/status').json()['data']['user']
+            self.assertEqual(guest['modules'], ['cabinet'])
+            self.assertFalse(guest['tool_management_enabled'])
+            self.session = None
+            self.assertIsNone(self.client.get('/api/auth/status').json()['data']['user'])
+            self.assertEqual(actor.call_count, 2)
+
     def test_rate_limit_never_returns_old_authentication_payload(self):
         self.controller._read_cache_put(('auth_status', 'fixture', '/'),
             {'ok': True, 'data': {'logged_in': True, 'user': {'name': '旧身份'}}})

@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdir, readFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, devices } from 'playwright';
 
 const root=fileURLToPath(new URL('..',import.meta.url));
 const dist=path.resolve(process.argv[2]||path.join(root,'dist'));
-const output=path.resolve(root,'../../../output/workbench-processing-review/screens');
+const output=path.resolve(process.env.CLIPFLOW_NOTICE_TEST_OUTPUT||path.resolve(root,'../../../output/workbench-processing-review/screens'));
+const pickerOnly=process.argv.includes('--candidate-picker');
 await mkdir(output,{recursive:true});
 const scopeOptions=['A','B'].map(value=>({value,label:value+'楼'}));
 const types={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.svg':'image/svg+xml','.png':'image/png'};
@@ -38,7 +39,7 @@ function form(row){
     source_record_id:'plan-'+row.id,site_photo_count:0};
   const values={title:['名称',row.title],content:['内容','隔离内容'],reason:['原因','定期检查'],impact:['影响','无业务影响'],
     progress:['进度','现场正在维护'],start_time:['开始时间',start],end_time:['结束时间',end]};
-  return '<form id="lite-notice-form" data-action="update">'+
+  return `<form id="lite-notice-form" data-action="update"${pickerOnly?' data-detail-mode="ongoing"':''}>`+
     Object.entries(data).map(([key,value])=>'<input type="hidden" name="'+key+'" value="'+value+'">').join('')+
     '<input type="checkbox" name="building_codes" checked value="'+row.scope+'">'+
     Object.entries(values).map(([key,[label,value]])=>'<label><span>'+label+'</span><input name="'+key+'" value="'+value+'"'+
@@ -69,6 +70,13 @@ const server=createServer(async(req,res)=>{
       const chunks=[];for await(const part of req)chunks.push(part);
       const body=JSON.parse(Buffer.concat(chunks).toString()||'{}');
       if(ep==='/api/usage/events')return ok({accepted:true});
+      if(pickerOnly&&ep==='/api/notice-target-candidates'){
+        assert.equal(body.view,'picker');assert.equal(body.scope,'A');assert.equal(body.lookup_context,'target_table');
+        const candidates=Array.from({length:509},(_,index)=>({target_record_id:'fixture-target-'+index,
+          title:index===508?'A楼最后一条隔离通告 · 核对冷冻泵阀组、供回水压力和电气控制柜状态':`A楼隔离通告 ${index+1}`,
+          building:'A楼',status:'开始',start_time:'2026-11-18T09:30'}));
+        return ok({candidates,total:candidates.length});
+      }
       if(ep==='/api/workbench/draft'&&req.method==='PUT'){
         const key=[body.scope,body.target_record_id,body.action].join('|');
         assert(notices.some(row=>row.scope===body.scope&&'target-'+row.id===body.target_record_id&&!row.ended));
@@ -113,7 +121,7 @@ const server=createServer(async(req,res)=>{
         assert(pending,'repair recovery must reuse the original operation');
         pendingRepairs.delete(id);
         repairsRecovered.push(id);
-        return ok({status:'completed',result:saveFollowup(pending.row,pending.body)});
+        return ok({operation_id:id,scope:pending.row.scope,status:'completed',result:saveFollowup(pending.row,pending.body)});
       }
       throw Error('Unexpected write '+req.method+' '+ep);
     }
@@ -208,11 +216,55 @@ try{
     else await queue.locator('[data-group="notices:维保"]').waitFor({state:'hidden'});
     await tile('repair_management',repairCount).waitFor();
   }
+  if(pickerOnly){
+    const picker=page.locator('.v2-candidate-dialog:visible');
+    const results=[];
+    for(const width of [390,320]){
+      await page.setViewportSize({width,height:width===320?650:844});
+      await tap(entry(notices[0].title));
+      const editor=panel(notices[0].title);
+      const progress=editor.getByRole('textbox',{name:'进度',exact:true});
+      await progress.fill('工作台保留的填写内容');
+      const trigger=editor.getByRole('button',{name:'重新查找目标通告',exact:true});
+      const started=performance.now();
+      await tap(trigger);
+      const search=picker.getByRole('searchbox',{name:'搜索目标通告',exact:true});
+      await picker.getByText('共 509 条',{exact:true}).waitFor();
+      assert(await picker.locator('.candidate-row').first().isEnabled());
+      const readyMs=performance.now()-started;
+      await search.fill('最后一条');
+      const option=picker.getByRole('button',{name:/最后一条隔离通告/});
+      await tap(option);await picker.waitFor({state:'hidden'});
+      await editor.getByRole('button',{name:'核对并保存关联',exact:true}).waitFor();
+      const selectedMs=performance.now()-started;
+      assert.equal(await progress.inputValue(),'工作台保留的填写内容');
+      assert.equal(context.pages().length,1);
+      assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+      assert.equal(creates.length,0);
+      results.push({width,total:509,readyMs:Number(readyMs.toFixed(1)),selectedMs:Number(selectedMs.toFixed(1)),newJobs:creates.length});
+      await page.screenshot({path:path.join(output,'workbench-selection-'+width+'.png')});
+      await tap(editor.getByRole('button',{name:'重新选择目标通告',exact:true}));
+      await picker.getByText('共 509 条',{exact:true}).waitFor();
+      await page.screenshot({path:path.join(output,'workbench-picker-'+width+'.png')});
+      await page.keyboard.press('Escape');await picker.waitFor({state:'hidden'});
+      await tap(editor.getByRole('button',{name:'关闭待办办理',exact:true}));
+      const preserve=page.getByRole('button',{name:'保留副本并离开',exact:true});
+      if(await preserve.isVisible())await preserve.click();
+      await panel(notices[0].title).waitFor({state:'hidden'});
+    }
+    await writeFile(path.join(output,'workbench-picker.json'),JSON.stringify({results,errors,failures},null,2));
+    assert(results.every(row=>row.readyMs<2000&&row.selectedMs<2000),'all workbench candidates selectable within 2 seconds');
+    assert.deepEqual(failures,[]);assert.deepEqual(errors,[]);
+    console.log('PASS: 509 selectable candidates within the workbench on 390/320px, no new notice tasks',JSON.stringify(results));
+  }else{
   async function finishNotice(row,failFirst){
+    const started=performance.now();
     await tap(entry(row.title));
     const editor=panel(row.title);
     const endAction=editor.getByRole('radio',{name:'结束',exact:true});
     const endButton=editor.locator('.n-radio-button').filter({has:page.getByRole('radio',{name:'结束',exact:true})});
+    await endButton.waitFor({state:'visible'});
+    console.log('工作台点击至通告表单可见',Math.round(performance.now()-started),'ms');
     await tap(endButton);
     assert(await endAction.isChecked());
     await tap(editor.getByRole('checkbox',{name:'隔离钉钉群',exact:true}));
@@ -245,9 +297,12 @@ try{
     await entry(row.title).waitFor({state:'hidden'});
   }
   async function finishRepair(row,failFirst){
+    const started=performance.now();
     await tap(entry(row.title));
     const editor=panel(row.title);
     const description=editor.getByRole('textbox',{name:'维修进展描述',exact:true});
+    await description.waitFor({state:'visible'});
+    console.log('工作台点击至维修表单可见',Math.round(performance.now()-started),'ms');
     await description.fill('隔离跟进完成 '+row.id);
     const progress=editor.locator('.v2-repair-progress-input input');
     await progress.fill('100');
@@ -313,6 +368,7 @@ try{
   assert.deepEqual(failures,[]);
   assert.deepEqual(errors,[]);
   console.log('PASS: work status notice and repair submissions, original-task retry, both counts, same-title floors, and unobscured touch controls.');
+  }
 }catch(error){
   const pages=browser.contexts().flatMap(context=>context.pages());
   if(pages.length)await pages[0].screenshot({path:path.join(output,'failure.png')}).catch(()=>{});

@@ -6,7 +6,7 @@ const sample = {id:'audit-image',name:'冷却水泵巡查示意.svg',kind:'quest
 const imageBody = '<svg xmlns="http://www.w3.org/2000/svg" width="460" height="180"><rect width="100%" height="100%" fill="#e4f3ef"/><path d="M20 110h140V65h160v45h120" stroke="#3a836c" fill="none" stroke-width="9"/><text x="22" y="34" font-family="sans-serif" font-size="19">隔离示意 · 冷却水泵</text></svg>';
 
 export function operationsFixture(){
-  const user={open_id:'ou_responsive_fixture',name:'隔离验收员',role:'admin',level:'L0',category:'manager',login_method:'password',home_scope:'A',modules:['event','daily','learning','repair_management','accounts']};
+  const user={open_id:'ou_responsive_fixture',name:'隔离验收员',role:'admin',level:'L0',category:'manager',login_method:'password',home_scope:'A',modules:['event','daily','learning','repair_management','accounts','zhihang_data','cold_source']};
   const scopes=['ALL','A','H'].map(value=>({value,label:value==='ALL'?'全部楼栋':value+'楼'}));
   const event={record_id:'evt-audit',title:'H楼冷却水泵运行告警',status:'处理中',level:'I2',building:'H楼',building_codes:['H'],occurrence_time:day()+' 08:10:00',response_time:day()+' 08:16:00',source:'值班巡查',specialty:'暖通',display_fields:{告警位置:'H楼冷却水泵房',现场情况:'备用泵已投入，正在核对轴承温度。'},transfer_to_overhaul:'False',under_repair:false};
   const tasks=[['risk','风险排查'],['change','变更'],['drill','演练'],['event','事件'],['inspection','巡检']].map(([kind,label])=>({kind,label,pull_scope:'近三日授权楼栋记录',times:['07:00','17:00'],confirmed:true,enabled:true,notify:true,targets:[{label:label+'原表'}],notification_targets:['运行值班群']}));

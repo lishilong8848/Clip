@@ -18,7 +18,7 @@ from .lighthouse_agent import WRITE_INTENT
 from .lighthouse_ai import CONTACT, NAMESPACE, CustomModel, LighthouseAssistant, private_identifier, safe_text
 from .lighthouse_context import execution_lane
 from .lighthouse_knowledge_answer import _COMPANY_OPTOUT as _OPTOUT
-from .lighthouse_queries import DATE_TOKEN
+from .lighthouse_queries import DATE_TOKEN, read_filter
 from .lighthouse_sources import codes
 
 
@@ -377,6 +377,11 @@ def _validate(value, question, history, actor, turn, documents=()):
             or decision.document_refs and (not decision.continued or decision.kind not in {'knowledge', 'mixed'})):
         raise ValueError('unbound document reference')
     query = _text(decision.query)
+    if not decision.continued and unicodedata.normalize('NFKC', query) == unicodedata.normalize('NFKC', question):
+        query = question
+    if (decision.kind in {'general', 'business'} and not decision.continued and read_filter(question)
+            and (turn.get('_task_context') or {}).get('continued')):
+        raise ValueError('standalone classification lost the subject of a filter followup')
     if decision.kind == 'schedule':
         if (query != question or decision.continued and not history
                 or decision.business_query or decision.document_query or decision.document_refs):

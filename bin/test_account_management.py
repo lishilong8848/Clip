@@ -52,6 +52,16 @@ class AccountManagementTests(_TempDirTestCase):
         data = {key: item[key] for key in ('id', 'revision', 'role', 'scopes', 'enabled')}
         return self.manager.update({'changes': [{**data, **changes}]}, self.actor)
 
+    def test_permission_lists_read_one_directory_then_refresh_on_next_request(self):
+        auth = self.h.auth
+        with patch.object(auth, '_account_directory_provider', wraps=auth._account_directory_provider) as directory:
+            first = auth.management_permissions_payload(self.actor['open_id'])
+            self.assertGreater(len(first['users']), 1)
+            self.assertEqual(directory.call_count, 1)
+            second = auth.management_permissions_payload(self.actor['open_id'])
+            self.assertEqual(first, second)
+            self.assertEqual(directory.call_count, 2)
+
     def test_station_duty_has_peer_permissions_and_its_own_searchable_identity(self):
         auth = self.h.auth
         identity = BUILDING_OPEN_ID_MAP["110"]

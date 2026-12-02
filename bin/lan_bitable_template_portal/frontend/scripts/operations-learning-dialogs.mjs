@@ -33,7 +33,7 @@ export async function auditLearning({page,go,capture}){
   await section('学习历史');await page.getByRole('button',{name:'删除题单'}).first().click();await cancel('paper-delete','删除已发布题单');
   await section('发布设置');await btn(page,'手动发布题单').click();await cancel('publish','手动发布今日题单');
   await page.getByLabel('每日自动发布',{exact:true}).check();await btn(page,'保存设置').click();await cancel('auto','启用每日自动发布');
-  await page.getByRole('button',{name:'刷新当前页面'}).click();await cancel('refresh','刷新设置');await section('学习历史');await cancel('settings-leave','离开发布设置');
+  await page.getByRole('button',{name:'刷新当前页面'}).click();await cancel('refresh','刷新设置');await section('学习历史');await decision('离开当前页面').getByText(/发布设置尚未保存/).waitFor();await cancel('settings-leave','离开当前页面');
   await page.getByLabel('每日自动发布',{exact:true}).uncheck();
   await go('/learning&view=overview&tab=profile&scope=A');await btn(page,'选择人员').click();await modal.getByText('隔离工程师乙',{exact:true}).waitFor();await capture('lp-people','选择人员与画像入口',modal);await page.keyboard.press('Escape');
   await go('/learning&view=practice&tab=completion&scope=A');await page.locator('.completion tbody tr').first().waitFor();

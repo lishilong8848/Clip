@@ -76,7 +76,16 @@ try {
   await businessRequest(page);
   await page.getByRole('heading', { name: '灯塔已重启' }).waitFor();
   assert.equal(await page.locator('#draft').inputValue(), 'User edits remain intact');
-  await page.getByRole('button', { name: '刷新页面' }).click();
+  const newTab = context.waitForEvent('page');
+  await page.getByRole('link', { name: '在新标签页打开' }).click();
+  const recovered = await newTab;
+  await recovered.locator('#action').waitFor();
+  assert.equal(await page.locator('#draft').inputValue(), 'User edits remain intact');
+  page.once('dialog',dialog=>{assert.match(dialog.message(),/丢失尚未保存/);void dialog.dismiss();});
+  await page.getByRole('button', { name: '刷新当前页面' }).click();
+  assert.equal(await page.locator('#draft').inputValue(), 'User edits remain intact');
+  page.once('dialog',dialog=>void dialog.accept());
+  await page.getByRole('button', { name: '刷新当前页面' }).click();
   await page.locator('#action').waitFor();
   assert.equal(probes, 0);
   assert.deepEqual(errors, []);

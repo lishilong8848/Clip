@@ -101,7 +101,7 @@
           </template>
         </main>
         <HandoverReviewDialog v-if="handoverOpen && loggedIn && canReviewHandover(user) && !impersonationBlocked && !denied && view==='home' && route.pathname==='/'"
-          :scopes="scopes" @close="handoverOpen=false" />
+          :scopes="scopes" :scope="currentScope" @close="handoverOpen=false" />
         <MobileNavigation v-if="!desktopNavigation && !immersiveInspection && !impersonationBlocked && loggedIn && !publicLink && !printMode && user.role !== 'guest'" :tabs="mobileTabs" :active="mobileActive" @select="selectMobileTab" @direction="animateMobilePage" />
         <LighthouseAssistant v-if="loggedIn && granted.includes('assistant') && !user.impersonation && user.role !== 'guest' && !printMode && !publicLink" ref="assistantInstance" :key="String(user.open_id)" :user-id="String(user.open_id)" :user-name="String(user.name || '')" />
         <NModal v-if="!impersonationBlocked" v-model:show="confirmVersion" preset="dialog" title="切换后需要重新填写" content="当前填写内容尚未提交，切换版本不会保留密码或身份信息。" positive-text="放弃填写并切换" negative-text="继续填写" @positive-click="finishVersion" />
@@ -144,15 +144,22 @@ function animateMobilePage(direction:number){
 import { LighthouseAssistant } from '../lighthouseEntry';
 import ImpersonationBanner, { impersonationIdentity } from '../components/ImpersonationBanner.vue';
 import AsyncPageState from '../components/AsyncPageState.vue';
+import { asyncResourceComponent } from '../asyncResourceComponent';
 import AccountSignature from '../components/AccountSignature.vue';
-const lazy = (load: () => Promise<any>, page = true) => defineAsyncComponent({
-  loader: page ? () => loadPageResource(load) : load,
-  loadingComponent: AsyncPageState, errorComponent: AsyncPageState, delay: 100, timeout: page ? undefined : 30000,
-});
+const pageLoaders=new WeakMap<object,()=>Promise<unknown>>();
+const lazy = (load: () => Promise<any>, page = true) => {
+  let pending:Promise<any>|undefined;
+  const request=()=>pending??=load().finally(()=>{pending=undefined;});
+  const component=page ? defineAsyncComponent({
+    loader: () => loadPageResource(request),
+    loadingComponent: AsyncPageState, errorComponent: AsyncPageState, delay: 100,
+  }) : asyncResourceComponent(request);
+  if(page)pageLoaders.set(component,request);
+  return component;
+};
 const AccountHome=lazy(()=>import('./AccountHome.vue'));
 const HomePage = lazy(() => import('./HomePage.vue'));
-const loadWorkbenchHome = () => import('./workbench/WorkbenchHome.vue');
-const WorkbenchHome = lazy(loadWorkbenchHome);
+const WorkbenchHome = lazy(() => import('./workbench/WorkbenchHome.vue'));
 const WorkbenchWeather = lazy(() => import('./workbench/WorkbenchWeather.vue'), false);
 const HandoverReviewDialog = lazy(() => import('./workbench/HandoverReviewDialog.vue'), false);
 const WorkOrderWorkspace = lazy(() => import('./WorkOrderWorkspace.vue'));
@@ -162,10 +169,12 @@ const AuthPanels = lazy(() => import('../components/AuthPanels.vue'));
 const AccessRequest = lazy(() => import('./AccessRequest.vue'));
 const AccountCertificate = lazy(() => import('./AccountCertificate.vue'));
 const pages: Record<string, any> = {
+  pre_shift: lazy(() => import('./dashboard/PreShiftCheck.vue')),
   event: lazy(() => import('../components/EventManagementPage.vue')),
   notice_timeline: lazy(() => import('./NoticeTimeline.vue')),
   engineer_mop: lazy(() => import('./MopWorkspace.vue')),
   work_handover: lazy(() => import('../components/WorkHandoverPage.vue')),
+  handover: lazy(() => import('./workbench/HandoverReviewPanel.vue')),
   repair_management: lazy(() => import('./RepairWorkspace.vue')),
   repair_status: lazy(() => import('./RepairWorkspace.vue')),
   learning: lazy(() => import('../components/LearningPage.vue')),
@@ -227,10 +236,8 @@ const toolManagementAvailable = computed(() => user.value.tool_management_enable
 const granted = computed<string[]>(() => Array.isArray(user.value.modules) ? user.value.modules : []);
 const inspectionHistory = computed(()=>canViewInspectionHistory(user.value));
 const activeModule = computed(() => moduleForRoute(route.value));
-const view = computed(() => route.value.searchParams.get('view') || 'home');
+const view = computed(() => activeModule.value === 'pre_shift' ? 'pre_shift' : route.value.searchParams.get('view') || 'home');
 const workbenchActive = computed(() => route.value.pathname === '/' && view.value === 'home' && !route.value.searchParams.get('mode'));
-// Only warm the page code during sign-in. Workbench data reads start with the authenticated scope.
-onMounted(()=>{if(workbenchActive.value&&!route.value.searchParams.has('login'))void loadWorkbenchHome().catch(()=>{});});
 const homeViews = ['home', 'tasks', 'functions'];
 const mobileActive = computed(() => route.value.pathname === '/' && (route.value.searchParams.get('account') === 'password' || ['my', 'permission'].includes(view.value)) ? 'my' : route.value.pathname === '/' && !route.value.searchParams.get('mode') && (homeViews.includes(view.value)||view.value==='assistant') ? view.value : 'functions');
 const publicLink = computed(() => route.value.pathname.startsWith('/polling-work-order') || route.value.pathname === '/signature' && ['record_id', 'request_id', 'temporary_id'].some(k => route.value.searchParams.has(k)));
@@ -241,6 +248,7 @@ const denied = computed(() => {
   if (!loggedIn.value || publicLink.value) return false;
   // Stocktake card links use scope=focus/review. The stocktake session authorizes building.
   if (activeModule.value==='inventory_stocktake') return !canReadStocktake(granted.value);
+  if (activeModule.value==='pre_shift' && ['guest','temporary'].includes(user.value.role)) return true;
   if (activeModule.value==='handover' && !canReviewHandover(user.value)) return true;
   if (activeModule.value === zhihangDataModule.id) return !zhihangDataAllowed.value;
   if(activeModule.value==='accounts') return !visibleSettings.value.some(item=>item.key===(route.value.searchParams.get('tab')||'permissions'));
@@ -286,7 +294,7 @@ const passwordPage = computed(() => loggedIn.value && route.value.searchParams.g
 const permissionPage = computed(() => view.value === 'permission');
 const levelLabel = computed(() => ({ L0:'超级管理员',L1:'全楼管理员',L2:'工程师',L3:'楼栋主管',L4:'成员' }[String(user.value.level)] || '成员'));
 const categoryLabel = computed(() => ({ manager:'经理',supervisor:'主管',engineer:'工程师',duty:'值班账号',operator:'值班员',shift_leader:'值班长' }[String(user.value.category)] || '工作空间'));
-const settingsTabs = [{key:'permissions',label:'账号与权限'},{key:'status',label:'后台状态'},{key:'handover',label:'交接班链接'},{key:'mop',label:'MOP 配置'},{key:'feishu',label:'飞书智能体'},{key:'dingtalk',label:'钉钉推送'},{key:'development',label:'开发问题与更新记录'},{key:'pressure',label:'高级诊断'}];
+const settingsTabs = [{key:'permissions',label:'账号与权限'},{key:'status',label:'后台状态'},{key:'handover',label:'交接班链接配置'},{key:'mop',label:'MOP 配置'},{key:'feishu',label:'飞书智能体'},{key:'dingtalk',label:'钉钉推送'},{key:'development',label:'开发问题与更新记录'},{key:'pressure',label:'高级诊断'}];
 const diagnosticsAvailable = ref(true);
 const visibleSettings = computed(() => {
   if (user.value.impersonation) return [];
@@ -302,7 +310,7 @@ const impersonationPages = new Set(['daily','water','work_handover','notices','p
   'engineer_mop','sops','event','drills','risk_inspection','critical_guard','cabinet','learning','links','life_guide']);
 const permittedModules = computed(() => {
   const entries = navigationModules(granted.value, toolManagementAvailable.value, inspectionHistory.value).filter(module =>
-    module.id !== 'accounts' && module.id !== 'handover' && (module.id !== 'notice_history' || user.value.role==='admin') &&
+    module.id !== 'accounts' && (module.id !== 'handover' || canReviewHandover(user.value)) && (module.id !== 'notice_history' || user.value.role==='admin') &&
     (!user.value.impersonation || impersonationPages.has(module.id)) &&
     (module.id !== 'signatures' || user.value.role !== 'guest') &&
     (module.id !== 'engineer_mop' || mopBuildingOptions(scopes.value).length>0) &&
@@ -314,7 +322,7 @@ const permittedModules = computed(() => {
   return entries;
 });
 const menuGroups = computed(() => sidebarGroups([
-  ...permittedModules.value.map(module => ({ key: module.id, label: module.label, icon: moduleIcons[module.icon as keyof typeof moduleIcons] })),
+  ...permittedModules.value.map(module => ({ key: module.id, label: module.id==='handover'?'交接班链接':module.label, icon: moduleIcons[module.icon as keyof typeof moduleIcons] })),
   ...visibleSettings.value.map(item => ({ key: 'settings:' + item.key, label: item.label })),
 ], sidebarRole(user.value, scopes.value)));
 const breadcrumb=computed(()=>{
@@ -395,7 +403,7 @@ function selectMobileTab(value:string){
 }
 const dutyTabs = computed(() => [
   ...(NOTICE_IDS.some(id => granted.value.includes(id)) ? [{id:'notices',label:'通告处理',icon:ClipboardList,url:'/workbench-lite?work_type=all'}] : []),
-  ...[{id:'water',label:'水耗处理',icon:Droplets},{id:'drills',label:'演练管理',icon:Activity},{id:'critical_guard',label:'重保管理',icon:ShieldCheck}].filter(tab => granted.value.includes(tab.id)).map(tab => ({...tab,url:moduleUrl(modules.find(m=>m.id===tab.id)!,scopeFor(tab.id))})),
+  ...[{id:'water',label:'水耗处理',icon:Droplets},{id:'drills',label:'演练记录处理',icon:Activity},{id:'critical_guard',label:'重保管理',icon:ShieldCheck}].filter(tab => granted.value.includes(tab.id)).map(tab => ({...tab,url:moduleUrl(modules.find(m=>m.id===tab.id)!,scopeFor(tab.id))})),
 ]);
 const dutyActive = computed(() => NOTICE_IDS.includes(activeModule.value) || activeModule.value === 'all' ? 'notices' : activeModule.value);
 const showDutyTabs = computed(() => personaFor(user.value) === 'duty' && !publicLink.value && !printMode.value && ['notices','water','drills','critical_guard'].includes(dutyActive.value));
@@ -441,22 +449,37 @@ async function onStatus(text: string) {
 }
 const componentName = computed(() => route.value.pathname === '/document-library' ? 'documents' : route.value.pathname === '/repair-status' ? 'repair_status' : route.value.pathname === '/cabinet-power/batches' ? 'cabinet_batch' : route.value.pathname === '/signature' ? 'signature' : route.value.pathname === '/admin/history-memory' ? 'history' : activeModule.value);
 const activeComponent = computed(() => pages[componentName.value]);
+onMounted(()=>{
+  if(route.value.searchParams.has('login'))return;
+  // Fetch the requested page's code while the session check is in flight.
+  // The page still mounts and starts business reads after authorization.
+  const page=workbenchActive.value?WorkbenchHome
+    :route.value.pathname==='/'&&view.value==='my'?AccountHome
+    :route.value.pathname==='/'&&homeViews.includes(view.value)&&!route.value.searchParams.has('mode')?HomePage
+    :activeModule.value==='sops'?NoticeSopManager
+    :route.value.pathname.startsWith('/polling-work-order')?WorkOrderWorkspace
+    :activeModule.value==='all'||NOTICE_IDS.includes(activeModule.value)?NoticeWorkspace
+    :activeComponent.value;
+  if(page)void pageLoaders.get(page)?.().catch(()=>{});
+});
 watch(()=>route.value.pathname+':'+(componentName.value||view.value),()=>{
   // The workspace, not the document, owns PC scrolling. A new page starts at its header.
   void nextTick(()=>{document.querySelector('.v2-main')?.scrollTo({top:0,behavior:'instant'});window.scrollTo({top:0,behavior:'instant'});});
   if(window.matchMedia('(min-width:761px)').matches&&!window.matchMedia('(prefers-reduced-motion: reduce)').matches)
     requestAnimationFrame(()=>document.querySelector('.v2-main')?.animate([{opacity:.4},{opacity:1}],{duration:200,easing:'ease-out'}));
 },{flush:'post'});
-const componentKey = computed(() => identityKey.value + ':' + route.value.pathname + ':' + (['learning','work_handover'].includes(activeModule.value) ? route.value.search : currentScope.value) + (['drills','critical_guard'].includes(activeModule.value)?':'+moduleAdminMode.value:'') + (componentName.value === 'cabinet_batch' ? ':' + (route.value.searchParams.get('mode') || '') + ':' + (route.value.searchParams.get('batch_id') || '') : '') +
+const componentKey = computed(() => identityKey.value + ':' + route.value.pathname + ':' + (activeModule.value==='handover'?'handover':['learning','work_handover'].includes(activeModule.value) ? route.value.search : currentScope.value) + (['drills','critical_guard'].includes(activeModule.value)?':'+moduleAdminMode.value:'') + (componentName.value === 'cabinet_batch' ? ':' + (route.value.searchParams.get('mode') || '') + ':' + (route.value.searchParams.get('batch_id') || '') : '') +
   (componentName.value === 'tool_management' ? ':' + ['tool_session','tool_asset','tool_order','tool_view'].map(key => route.value.searchParams.get(key)).join(':') : ''));
 const componentProps = computed(() => {
   const p = route.value.searchParams, admin = user.value.role === 'admin';
   const common = { scope:currentScope.value, scopeOptions:scopes.value, isAdmin:admin, checking:false, loggedIn:loggedIn.value, loginUrl:loginUrl.value };
   switch(componentName.value) {
+    case 'pre_shift': return {user:user.value,fixedScope:p.get('scope')||undefined};
     case zhihangDataModule.id: return {};
     case 'dingtalk_sync': return {};
     case 'inventory_stocktake': return {};
     case 'work_handover': return {handoverId:p.get('id')||''};
+    case 'handover': return {scopes:scopes.value,scope:currentScope.value};
     case 'risk_inspection': return {releaseId:p.get('id')||'',view:p.get('view')||''};
     case 'tool_management': return {scope:p.get('scope')||'',toolView:p.get('tool_view')||'',
       toolSession:p.get('tool_session')||'',toolAsset:p.get('tool_asset')||'',toolOrder:p.get('tool_order')||''};
@@ -525,14 +548,6 @@ watch(()=>[permissionPage.value,loggedIn.value,user.value.open_id],async(_value,
 });
 const handoverOpen=ref(false);
 watch([route,identityKey,loggedIn],()=>{handoverOpen.value=false;},{flush:'sync'});
-// Existing bookmarks open the same workbench control as a click on the home page.
-watch([route,checking,loggedIn,denied],()=>{
-  if(checking.value || !loggedIn.value || denied.value || route.value.pathname!=='/' || view.value!=='handover')return;
-  const home=new URL(route.value);
-  home.searchParams.set('view','home');
-  navigate(home,{replace:true});
-  handoverOpen.value=true;
-},{immediate:true});
 onMounted(()=>{void loadAuth();window.addEventListener('focus',visibility);window.addEventListener('popstate',routeChanged);window.addEventListener('auth-account-changed',refreshAuth);window.addEventListener('workspace-permissions-stale',refreshAuth);window.addEventListener(AUTH_EXPIRED_EVENT,expired);document.addEventListener('visibilitychange',visibility);});
 onBeforeUnmount(()=>{disposed=true;cancelAuth();window.removeEventListener('focus',visibility);window.removeEventListener('popstate',routeChanged);window.removeEventListener('auth-account-changed',refreshAuth);window.removeEventListener('workspace-permissions-stale',refreshAuth);window.removeEventListener(AUTH_EXPIRED_EVENT,expired);document.removeEventListener('visibilitychange',visibility);});
 

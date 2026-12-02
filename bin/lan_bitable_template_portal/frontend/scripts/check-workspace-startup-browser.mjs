@@ -36,7 +36,7 @@ const browser=await chromium.launch({headless:true});
 const routeAssets=new Map();
 for(const name of (await readdir(assets)).filter(name=>/^part-v2-.*\.js$/.test(name))){
  const code=await readFile(path.join(assets,name),'utf8');
- for(const component of ['EopScenarioPage','LearningPage','LighthouseAssistant'])if(code.includes(`__name:"${component}"`))routeAssets.set(component,name);
+ for(const component of ['EopScenarioPage','LearningPage','LighthouseAssistant','RiskInspectionPage'])if(code.includes(`__name:"${component}"`))routeAssets.set(component,name);
 }
 const eop=routeAssets.get('EopScenarioPage'),learning=routeAssets.get('LearningPage');
 assert(eop&&learning,'built EOP and learning resources are available');
@@ -56,8 +56,8 @@ function assertSameEntry(actual,expected){
  });
  assert.equal(urls[0],urls[1],'retry preserves all query parameters and the fragment');
 }
-async function fixture(page,{dailyCard=false}={}){
- await page.route('**/*',async route=>{
+async function fixture(page,{dailyCard=false,allTabs=false}={}){
+ await (allTabs?page.context():page).route('**/*',async route=>{
   const url=new URL(route.request().url());
   if(url.origin!==origin)return route.abort();
   if(!url.pathname.startsWith('/api/'))return route.continue();
@@ -126,7 +126,7 @@ try {
  assert.equal(visits.length,2);
  assert(new URL(visits[1]).searchParams.has('__reload'));
  assert.equal(new URL(recovery.url()).searchParams.get('__page'),'/');
- assert.equal(assetsManifestReads,0,'首开直接使用入口内的清单');
+ assert.equal(assetsManifestReads,1,'首开使用内嵌清单，重开重新读取发布清单');
  await recovery.close();
 
  const failed=await browser.newPage();
@@ -168,6 +168,7 @@ try {
  let broken=true;
  await inUse.route('**/'+eop,async route=>{
   if(!broken)return route.continue();
+  await inUse.locator('main .async-page-state').waitFor();
   await inUse.evaluate(()=>window.dispatchEvent(new Event('pointerdown')));
   return route.fulfill({status:502});
  });
@@ -186,7 +187,7 @@ try {
  const stalledVisits=await fixture(stalled);
  await stalled.addInitScript(()=>{
   const original=window.setTimeout;
-  window.setTimeout=(callback,ms,...args)=>original(callback,ms===30000?700:ms,...args);
+  window.setTimeout=(callback,ms,...args)=>original(callback,ms===6000?700:ms,...args);
  });
  let releaseChunk;
  const chunkGate=new Promise(resolve=>releaseChunk=resolve);
@@ -205,7 +206,7 @@ try {
  await fixture(stalledReload);
  await stalledReload.addInitScript(()=>{
   const original=window.setTimeout;
-  window.setTimeout=(callback,ms,...args)=>original(callback,ms===8000?700:ms,...args);
+  window.setTimeout=(callback,ms,...args)=>original(callback,ms===1800?700:ms,...args);
  });
  let interrupted=false, validChunk=false;
  await stalledReload.route('**/'+eop,route=>validChunk?route.continue():route.fulfill({status:502}));
@@ -256,9 +257,11 @@ try {
  const legacyHtml=await readFile(path.join(dist,'index.html'),'utf8');
  const legacyEntry=legacyHtml.match(/<script type="module"[^>]*src="(\/assets\/index-[^"]+\.js)"/)?.[1];
  assert(legacyEntry);
- let legacyLearning;
+ let legacyLearning,legacyRisk;
  for(const name of (await readdir(path.join(dist,'assets'))).filter(name=>/^c-.*\.js$/.test(name))){
-  if((await readFile(path.join(dist,'assets',name),'utf8')).includes('__name:"LearningPage"')){legacyLearning=name;break;}
+  const code=await readFile(path.join(dist,'assets',name),'utf8');
+  if(code.includes('__name:"LearningPage"'))legacyLearning=name;
+  if(code.includes('__name:"RiskInspectionPage"'))legacyRisk=name;
  }
  assert(legacyLearning);
  const legacy=await browser.newPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true});
@@ -271,6 +274,36 @@ try {
  assert.equal(legacyVisits.length,3,'legacy shell and route failures share a bounded recovery budget');
  assertSameEntry(legacy.url(),origin+'/learning?frontend=legacy&view=practice&scope=D#daily');
  await legacy.close();
+
+ for(const [chunk,target] of [
+  [legacyRisk,origin+'/risk-inspections?frontend=legacy&scope=D#detail'],
+  [routeAssets.get('RiskInspectionPage'),entry('/risk-inspections?scope=D#detail')],
+ ]){
+  assert(chunk,'risk inspection is a separately loadable function');
+  const nested=await browser.newPage();
+  const nestedErrors=[];
+  nested.on('pageerror',error=>nestedErrors.push(error.message));
+  const nestedVisits=await fixture(nested,{allTabs:true});
+  let fail=true;
+  await nested.context().route('**/'+chunk,route=>fail?route.fulfill({status:503}):route.fallback());
+  await nested.goto(target);
+  const open=nested.getByRole('link',{name:'在新标签页打开',exact:true});
+  await open.waitFor({timeout:7000});
+  await nested.evaluate(()=>{
+   const input=document.createElement('input');input.id='isolated-draft';document.body.append(input);
+  });
+  await nested.locator('#isolated-draft').fill('保留原标签页填写');
+  fail=false;
+  const popup=nested.context().waitForEvent('page');
+  await open.click();
+  const recovered=await popup;
+  await recovered.locator('.risk-page').waitFor({timeout:7000});
+  assertSameEntry(recovered.url(),target);
+  assert.equal(await nested.locator('#isolated-draft').inputValue(),'保留原标签页填写');
+  assert.equal(nestedVisits.length,1,'a nested chunk failure and recovery never reload the original page');
+  assert.deepEqual(nestedErrors,[],'the local component boundary contains the failed import');
+  await nested.context().close();
+ }
 
  const assistant=await browser.newPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true});
  const assistantVisits=await fixture(assistant);
@@ -363,7 +396,7 @@ try {
       /^1-/.test(new URL(request.url()).searchParams.get('__reload')||''));
     await Promise.all([retry,phone.goto(entry(route),{waitUntil:'commit'})]);
     await mounted(phone);
-    if(id==='handover')await phone.getByRole('dialog',{name:'交接班审核',exact:true}).waitFor();
+    if(id==='handover')await phone.locator('.handover-review').waitFor();
    } catch(error) {
     throw new Error(`${id} failed after ${visits.length} document visits (${phone.url()}): ${errors.join('; ')} ${(await phone.locator('body').innerText()).slice(-500)}`,{cause:error});
    }
@@ -378,5 +411,5 @@ try {
  timings.sort((a,b)=>a-b);
  console.log(JSON.stringify({entrances:sites.length,mobileRecovered:recovered,shellCssGzip:shellCss,medianMs:Math.round(timings[Math.floor(timings.length/2)]),assets:matrix,
   startupRecovery:['答题链接连续 502/503 自动恢复且只领一次题','CSS 503 恢复','持续失败重试两次后停止',
-    'EOP 分包 502 与加载超时恢复','重载未替换文档时可再次尝试','站内跳转 503 恢复','页面已交互时保留现场','认证 503 仅重读','离开工作台取消排班日程请求']}));
+    'EOP 分包 502 与加载超时恢复','重载未替换文档时可再次尝试','站内跳转 503 恢复','页面已交互时保留现场','认证 503 仅重读','离开工作台取消排班日程请求','双壳子组件失败时在新页恢复并保留旧页输入']}));
 } finally {await browser.close();await server.close();}

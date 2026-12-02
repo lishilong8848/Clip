@@ -22,6 +22,7 @@ import type { EChartsType } from 'echarts/core';
 import type { Dict } from './client';
 import { chartOption,chartPalette } from './vipboard';
 import { nightMode } from './theme';
+import { loadResource } from '../pageResources';
 import { waterNumberText,type WaterBuildingTrend } from './water';
 const props=defineProps<{data:WaterBuildingTrend;loading:boolean;failed:boolean}>();
 const emit=defineEmits<{select:[day:string]}>();
@@ -50,7 +51,7 @@ function update(){
 watch(()=>[props.data,props.loading,props.failed,visible.value,nightMode.value],update,{deep:true});
 onMounted(async()=>{
   reduced.addEventListener('change',update);
-  try{const {init}=await import('./chartEngine');if(disposed||!host.value)return;chart=init(host.value,undefined,{renderer:'svg'});chart.on('click',(point:any)=>{const day=props.data.days[point.dataIndex];if(day&&!props.loading&&!props.failed)emit('select',day);});resize=new ResizeObserver(()=>{cancelAnimationFrame(frame);frame=requestAnimationFrame(()=>{if(disposed)return;chart?.resize();update();});});resize.observe(host.value);update();}catch{engineFailed.value=true;}
+  try{const {init}=await loadResource(()=>import('./chartEngine'));if(disposed||!host.value)return;chart=init(host.value,undefined,{renderer:'svg'});chart.on('click',(point:any)=>{const day=props.data.days[point.dataIndex];if(day&&!props.loading&&!props.failed)emit('select',day);});resize=new ResizeObserver(()=>{cancelAnimationFrame(frame);frame=requestAnimationFrame(()=>{if(disposed)return;chart?.resize();update();});});resize.observe(host.value);update();}catch{engineFailed.value=true;}
 });
 onBeforeUnmount(()=>{disposed=true;resize?.disconnect();cancelAnimationFrame(frame);reduced.removeEventListener('change',update);chart?.dispose();});
 </script>

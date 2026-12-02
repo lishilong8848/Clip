@@ -241,7 +241,18 @@ const waterRows = waterScopes.flatMap((scope, building) => {
 });
 function waterRecords(query) {
   const terms = (query.get('q') || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const latestOnly = query.get('latest_only') === '1', incomplete = query.get('incomplete') === '1';
+  const end = query.get('end_date');
+  const meterKey = ({ scope, meter, frequency, shift }) => JSON.stringify([scope, meter, frequency, shift]);
+  const latest = new Map();
+  if (latestOnly) for (const row of waterRows) {
+    if (end && row.statistic_date_key > end) continue;
+    const key = meterKey(row);
+    if (row.statistic_date_key > (latest.get(key) || '')) latest.set(key, row.statistic_date_key);
+  }
   return waterRows.filter(row => inScope(row, query.get('scope'))
+    && (!latestOnly || latest.get(meterKey(row)) === row.statistic_date_key)
+    && (!incomplete || row.meter_value == null || row.photo_count === 0)
     && (!query.get('month') || row.statistic_date_key.startsWith(query.get('month')))
     && (!query.get('start_date') || row.statistic_date_key >= query.get('start_date'))
     && (!query.get('end_date') || row.statistic_date_key <= query.get('end_date'))

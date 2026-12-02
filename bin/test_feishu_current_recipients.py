@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from bin.test_feishu_delivery import Store, TARGET_APP_ID, PREVIOUS_APP_ID, qt_credentials_fixture, active_config, response
 from lan_bitable_template_portal.feishu_delivery import PublicFeishuSender, FeishuDeliveryError, current_recipient_open_id
 from lan_bitable_template_portal.personnel_password_login import DIRECTORY_NS, DIRECTORY_KEY
+from lan_bitable_template_portal.state_store import LanPortalStateStore
 from lan_bitable_template_portal.work_handover_cards import HandoverCards, HandoverError
 from upload_event_module.services import robot_webhook as robot
 
@@ -156,6 +157,22 @@ class CurrentRecipientTests(unittest.TestCase):
             self.assertEqual(self.sender.delivery_route('ou_current', 'chat_id', 'original-uuid'), {})
             with self.assertRaises(FeishuDeliveryError):
                 self.sender.direct_recipient('ou_before', 'open_id')
+
+    def test_sqlite_receipt_lookup_keeps_exact_migration_proof(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        store = LanPortalStateStore(Path(directory.name) / 'private.sqlite3')
+        self.addCleanup(store.shutdown_write_worker)
+        self.runtime.state_store = store
+        route_key = self.sender.route_key('ou_before', 'open_id', 'original')
+        proof = {'version': 1, 'route_digest_verified': True, 'previous_receive_id': 'ou_before',
+                 'new_receive_id': 'ou_current', 'receive_type': 'open_id', 'message_uuid': 'original'}
+        receipt = {'status': 'sent', 'identity_migration': proof, 'receipt': {'message_id': 'om_original'}}
+        self.sender.save_route(route_key, receipt)
+        self.sender.save_route('wrong-key', receipt)
+        self.assertEqual(self.sender.delivery_route('ou_current', 'open_id', 'original'), receipt)
+        self.assertEqual(self.sender.delivery_route('ou_current', 'open_id', 'different'), {})
+        self.assertEqual(self.sender.delivery_route('ou_current', 'chat_id', 'original'), {})
 
     def test_migrated_unknown_results_stay_uncertain_and_never_use_old_app(self):
         for status in ('pending', 'posting', 'sending', 'uncertain'):

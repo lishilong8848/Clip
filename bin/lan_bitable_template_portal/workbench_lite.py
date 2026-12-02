@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 from lan_bitable_template_portal.identity_utils import is_local_record_id
+from lan_bitable_template_portal.notice_undo_time import undo_time_text
 from upload_event_module.building_normalizer import extract_building_codes
 from upload_event_module.services.handlers.base import notice_field_text
 from upload_event_module.services.notice_cycle_warnings import maintenance_cycle_rules, MAINTENANCE_CYCLE_DURATION_PATTERN, MAINTENANCE_CYCLE_DATE_PATTERN
@@ -1099,19 +1100,6 @@ def _manual_url(scope: str, work_type: str, month: str = "") -> str:
         month=month,
         manual="1",
     )
-
-
-def _undo_created_time(value: Any) -> str:
-    try:
-        timestamp = float(value or 0)
-    except (TypeError, ValueError):
-        return ""
-    if timestamp <= 0:
-        return ""
-    try:
-        return dt.datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M")
-    except (OverflowError, OSError, ValueError):
-        return ""
 
 
 def _datetime_local(value: Any) -> str:
@@ -2894,11 +2882,12 @@ def render_workbench_lite(
         f"<button class=\"undo-row\" type=\"button\" data-undo-id=\"{_e(item.get('undo_id'))}\""
         f" data-undo-title=\"{_e(item.get('title') or item.get('undo_label') or '可回退通告')}\""
         f" data-undo-action=\"{_e(item.get('undo_label') or item.get('undo_action_type') or '回退')}\""
-        f" data-undo-time=\"{_e(_undo_created_time(item.get('undo_created_at')))}\">"
+        f" data-undo-time=\"{_e(created)}\" data-undo-expires=\"{_e(item.get('undo_expires_at_text') or '')}\">"
         f"<strong>{_e(item.get('title') or item.get('undo_label') or '可回退通告')}</strong>"
-        f"<span>{_e(item.get('undo_label') or item.get('undo_action_type') or '回退')}</span>"
+        f"<span>{_e(item.get('undo_label') or item.get('undo_action_type') or '回退')} · 操作时间（北京时间）{_e(created or '未记录')}</span>"
         "</button>"
         for item in undo_items
+        for created in [item.get('undo_created_at_text') or undo_time_text(item.get('undo_created_at'))]
     ) or "<div class=\"empty compact\">近三天暂无可回退通告</div>"
     attention_html = _attention_rows(
         ongoing,
@@ -7293,7 +7282,12 @@ def render_workbench_lite(
       }}
     }}
     let pendingUndoButton = null;
-    function undoCreatedTime(value) {{const timestamp=Number(value||0);if(!Number.isFinite(timestamp)||timestamp<=0)return '';return new Date(timestamp*1000).toLocaleString('zh-CN',{{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}})}}
+    function undoCreatedTime(value) {{
+      const stamp = Number(value);
+      if (!Number.isFinite(stamp) || stamp <= 0) return '';
+      const date = new Date(stamp >= 1e11 ? stamp : stamp * 1000);
+      return Number.isFinite(date.getTime()) ? date.toLocaleString('sv-SE', {{timeZone:'Asia/Shanghai',hourCycle:'h23'}}) : '';
+    }}
     function undoRowFromItem(item) {{
       const button = document.createElement('button');
       button.className = 'undo-row';
@@ -7301,11 +7295,13 @@ def render_workbench_lite(
       button.setAttribute('data-undo-id', String(item.undo_id || ''));
       button.setAttribute('data-undo-title', String(item.title || item.undo_label || '可回退通告'));
       button.setAttribute('data-undo-action', String(item.undo_label || item.undo_action_type || '回退'));
-      button.setAttribute('data-undo-time', undoCreatedTime(item.undo_created_at));
+      const created = item.undo_created_at_text || undoCreatedTime(item.undo_created_at);
+      button.setAttribute('data-undo-time', created);
+      button.setAttribute('data-undo-expires', item.undo_expires_at_text || '');
       const title = document.createElement('strong');
       title.textContent = String(item.title || item.undo_label || '可回退通告');
       const action = document.createElement('span');
-      action.textContent = String(item.undo_label || item.undo_action_type || '回退');
+      action.textContent = (item.undo_label || item.undo_action_type || '回退') + ' · 操作时间（北京时间）' + (created || '未记录');
       button.append(title, action);
       return button;
     }}
@@ -7366,10 +7362,11 @@ def render_workbench_lite(
       const title = button.getAttribute('data-undo-title') || '可回退通告';
       const action = button.getAttribute('data-undo-action') || '回退上一步';
       const createdAt = button.getAttribute('data-undo-time') || '';
+      const expiresAt = button.getAttribute('data-undo-expires') || '';
       const nameNode = document.getElementById('lite-undo-confirm-name');
       const metaNode = document.getElementById('lite-undo-confirm-meta');
       if (nameNode) nameNode.textContent = title;
-      if (metaNode) metaNode.textContent = [action, createdAt ? '操作时间 ' + createdAt : ''].filter(Boolean).join(' · ');
+      if (metaNode) metaNode.textContent = [action, '操作时间（北京时间）' + (createdAt || '未记录'), expiresAt && '到期时间（北京时间）' + expiresAt].filter(Boolean).join(' · ');
       const status = document.getElementById('lite-undo-confirm-status');
       if (status) {{ status.hidden = true; status.textContent = ''; status.classList.remove('blocked'); }}
       modal.hidden = false;

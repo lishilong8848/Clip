@@ -64,6 +64,26 @@ class PanelDataTests(unittest.TestCase):
         with self.assertRaisesRegex(PortalError, '读取尚未完成'):
             self.items()
 
+    def test_selected_rows_match_full_plan_and_ongoing_results_with_conflicting_links(self):
+        template = self.fixture.records[0]
+        self.snapshot['records'] = [dict(template, record_id='recPlan' + str(i)) for i in range(5)]
+        def active(number, source):
+            return {'work_type': 'maintenance', 'source_record_id': source, 'target_record_id': f'recTarget{number}',
+                    'active_item_id': f'active{number}', 'building_codes': ['A'], 'building': 'A楼',
+                    'title': f'A楼维保{number}', 'status': '开始'}
+        ongoing = [active(1, 'recPlan0'), active(2, 'recPlan1'), active(3, 'recPlan1'), active(4, '')]
+        with patch('lan_bitable_template_portal.planned_notice_recommendations.build_recommendations',
+                   side_effect=AssertionError('panel never consumes recommendations')):
+            full = data.build_items(self.service, 'A', 'maintenance', ongoing, self.current)
+            duplicate = next(row for row in full if row['draft']['source_record_id'] == 'recPlan1' and row['action'] == 'start')
+            self.assertIn('多个进行中关联', duplicate['blocked'])
+            for row in full:
+                narrow = data.build_items(self.service, 'A', 'maintenance', ongoing, self.current, selected_keys={row['key']})
+                self.assertEqual(narrow, [row])
+            bound = next(row for row in full if row['draft'].get('target_record_id') == 'recTarget1')
+            self.assertEqual(data.build_items(self.service, 'A', 'maintenance', [active(9, 'recPlan0'), *ongoing[1:]],
+                                              self.current, selected_keys={bound['key']}), [])
+
     def test_ongoing_retains_real_target_and_excludes_progress_for_adjust(self):
         active = {'active_item_id': 'rec-active', 'target_record_id': 'rec-target',
                   'source_record_id': 'rec-source', 'title': 'A楼空调运行模式调整',

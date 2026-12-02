@@ -1,14 +1,17 @@
 import {
   ConflictException,
+  ForbiddenException,
   Inject,
   Injectable,
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync,
   existsSync,
+  fstatSync,
   fsyncSync,
   mkdirSync,
   openSync,
@@ -82,6 +85,7 @@ export interface StocktakeLedger {
   reminderBatches?: StocktakeReminderBatch[];
 }
 const MAX_BYTES = 32 * 1024 * 1024;
+const unreadable = () => new ServiceUnavailableException('盘点记录读取失败，已停止写入，请联系管理员核查台账');
 function validPhotos(photos: StocktakePhoto[] | undefined, allIds: Set<string>): boolean {
   if (photos === undefined) return true;
   if (!Array.isArray(photos) || photos.length > STOCKTAKE_PHOTO_LIMIT) return false;
@@ -138,11 +142,15 @@ export class InventoryStocktakeStore {
         receipts: [],
         generationJobs: [],
       };
-    try {
+    return this.readValidated(() => {
       if (statSync(this.path).size > MAX_BYTES) throw new Error('size');
-      const value = JSON.parse(
-        readFileSync(this.path, 'utf8'),
-      ) as StocktakeLedger;
+      return readFileSync(this.path, 'utf8');
+    });
+  }
+
+  protected readValidated(readText: () => string): StocktakeLedger {
+    try {
+      const value = JSON.parse(readText()) as StocktakeLedger;
       if (
         value.version !== 1 ||
         !Array.isArray(value.sheets) ||
@@ -345,10 +353,8 @@ export class InventoryStocktakeStore {
       )
         throw new Error('receipt');
       return value;
-    } catch (error) {
-      throw new ServiceUnavailableException(
-        '盘点记录读取失败，已停止写入，请联系管理员核查台账',
-      );
+    } catch {
+      throw unreadable();
     }
   }
 
@@ -475,5 +481,56 @@ export class InventoryStocktakeStore {
       return;
     }
     throw new ConflictException('盘点记录正在处理，请稍后重试');
+  }
+}
+
+// Only the negotiated readonly engine constructs this store. No principal-specific views are cached.
+export class ReadonlyInventoryStocktakeStore extends InventoryStocktakeStore {
+  private readonly request = new AsyncLocalStorage<{ ledger?: StocktakeLedger }>();
+  private cached?: { digest: string; ledger: StocktakeLedger };
+
+  withSnapshot<T>(handler: () => T): T {
+    return this.request.run({}, handler);
+  }
+
+  override read(): StocktakeLedger {
+    const request = this.request.getStore();
+    if (request?.ledger) return request.ledger;
+    try {
+      const fd = openSync(this.path, 'r');
+      let bytes: Buffer;
+      try {
+        const before = fstatSync(fd, { bigint: true });
+        if (!before.isFile() || before.size > MAX_BYTES) throw unreadable();
+        bytes = readFileSync(fd);
+        const after = fstatSync(fd, { bigint: true });
+        if (BigInt(bytes.length) !== before.size || before.size !== after.size ||
+            before.ctimeNs !== after.ctimeNs || before.mtimeNs !== after.mtimeNs) throw unreadable();
+      } finally {
+        closeSync(fd);
+      }
+      // A same-size replacement or in-place edit can preserve its timestamps.
+      const digest = createHash('sha256').update(bytes).digest('hex');
+      if (this.cached?.digest !== digest) {
+        const ledger = this.readValidated(() => bytes.toString('utf8'));
+        const pending: object[] = [ledger];
+        while (pending.length) {
+          const node = pending.pop()!;
+          Object.freeze(node);
+          for (const child of Object.values(node))
+            if (child !== null && typeof child === 'object') pending.push(child);
+        }
+        this.cached = { digest, ledger };
+      }
+      if (request) request.ledger = this.cached.ledger;
+      return this.cached.ledger;
+    } catch {
+      this.cached = undefined;
+      throw unreadable();
+    }
+  }
+
+  override update<T>(_action: (state: StocktakeLedger) => T): T {
+    throw new ForbiddenException('盘点历史以只读方式挂载');
   }
 }

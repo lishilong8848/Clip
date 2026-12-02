@@ -14,10 +14,24 @@ from fastapi import FastAPI
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from openclaw_service.assistant.lighthouse_api import PortalAPICatalog
 from openclaw_service.assistant.lighthouse_model import LighthouseModel
-from openclaw_service.assistant.lighthouse_context import task_context
+from openclaw_service.assistant.lighthouse_context import execution_lane, task_context
 from openclaw_service.assistant.lighthouse_queries import query_statistics
 from openclaw_service.assistant.lighthouse_ai import AssistantError
 from openclaw_service.assistant.lighthouse_review import AnswerReviewer
+
+
+def evaluation_actor(channel, scopes=('D',), **context):
+    return {'id': 'evaluation-user', 'scopes': list(scopes), 'learning_scopes': list(scopes),
+            'modules': ['assistant', 'polling', 'learning'], 'channel': channel, **context}
+
+
+def bound_turn(question, actor, previous=None):
+    # Match the identity, topic and access binding applied by the real stream.
+    topic = (actor.get('_feishu_topic') or {}).get('id', '')
+    return {'question': question, 'feishu_topic': topic, 'execution_lane': execution_lane(actor),
+            'scopes': list(actor['scopes']), 'access_scopes': list(actor['scopes']),
+            'access_modules': list(actor['modules']),
+            '_task_context': task_context(question, previous, actor, topic_id=topic)}
 
 
 class IndependentReviewTests(unittest.IsolatedAsyncioTestCase):
@@ -439,15 +453,14 @@ class IntelligenceEvaluationTests(unittest.IsolatedAsyncioTestCase):
         @asynccontextmanager
         async def factory(*_):
             yield FunctionModel(stream_function=script)
-        actor = {'id': 'evaluation-user', 'scopes': list(scopes), 'learning_scopes': list(scopes),
-                 'modules': ['assistant', 'polling', 'learning'], 'channel': channel, **(actor_context or {})}
+        actor = evaluation_actor(channel, scopes, **(actor_context or {}))
         async def auth():
             return copy.deepcopy(actor)
         events = []
         async def emit(kind, data):
             events.append((kind, data))
         engine = LighthouseModel(portal, model_factory=model_factory or factory, answer_reviewer=reviewer)
-        result = await engine.answer(actor, {'question': question, '_profile': {'name': 'fixture', 'model': 'fixture'},
+        result = await engine.answer(actor, {**bound_turn(question, actor), '_profile': {'name': 'fixture', 'model': 'fixture'},
                                            **(turn or {})}, history or [], None, emit, auth, {})
         return result, calls, events
 
@@ -839,11 +852,13 @@ class IntelligenceEvaluationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_selected_record_uses_fresh_details_not_previous_values_or_count_shortcut(self):
         for channel in ('', 'feishu:oc_evaluation'):
-            actor = {'id': 'evaluation-user', 'scopes': ['D'], 'modules': ['assistant', 'polling']}
-            previous = {'question': '当前未完成工单有几项？', 'scopes': ['D'],
-                        'sources': [{'data': {'items': [{'id': 'one', 'title': '工单一'},
-                            {'id': 'two', 'title': '工单二', 'progress': '旧进度不应继承'}]}}]}
-            structured = task_context('第二条缺什么？', previous, actor)
+            actor = evaluation_actor(channel, modules=['assistant', 'polling'])
+            previous = bound_turn('当前未完成工单有几项？', actor)
+            previous['sources'] = [{'data': {'items': [{'id': 'one', 'title': '工单一'},
+                {'id': 'two', 'title': '工单二', 'progress': '旧进度不应继承'}]}}]
+            followup = bound_turn('第二条缺什么？', actor, previous)
+            self.assertTrue(followup['_task_context']['continued'])
+            self.assertEqual([row['id'] for row in followup['_task_context']['record_refs']], ['one', 'two'])
             step = 0
             async def script(messages, info):
                 nonlocal step
@@ -858,7 +873,7 @@ class IntelligenceEvaluationTests(unittest.IsolatedAsyncioTestCase):
                     yield '第二条工单当前缺少照片，仍需在原工单中补充。'
             result, calls, _ = await self.evaluate(channel, '第二条缺什么？', script,
                 lambda scope, *_: {'ok': True, 'data': {'items': [{'id': 'two', 'scope': scope, 'status': 'waiting_photo'}]}},
-                turn={'_task_context': structured})
+                turn=followup, actor_context={'modules': actor['modules']})
             self.assertIn('缺少照片', result['answer'])
             self.assertEqual(len(calls), 1)
             self.assertNotIn('plan', result)

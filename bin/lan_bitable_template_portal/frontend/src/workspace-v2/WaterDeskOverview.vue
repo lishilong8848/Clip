@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { asyncResourceComponent } from '../asyncResourceComponent';
 import { ArrowUpRight, Building2, CalendarDays, RefreshCw } from 'lucide-vue-next';
 import { usePageReadRefresh } from '../api/usePageReadRefresh';
 import { requestJson, type Dict } from './client';
 import { validWaterDate, waterBuildingTrend, waterDay, waterNumberText, waterScopes, waterTrend } from './water';
 
-const WaterBuildingTrend = defineAsyncComponent(() => import('./WaterBuildingTrend.vue'));
+const WaterBuildingTrend = asyncResourceComponent(() => import('./WaterBuildingTrend.vue'));
 const props = defineProps<{ scope: string; scopeOptions: { value: string; label: string }[]; initialDay: string }>();
 const emit = defineEmits<{ open: [context: { scope: string; startDate: string; endDate: string; frequency: '日'; selectedDay: string }] }>();
 const available = computed(() => props.scopeOptions.filter(item => waterScopes.has(item.value)));

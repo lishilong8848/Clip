@@ -6,6 +6,7 @@ CSV/original-XLSX comparison. The ordinary suite uses only packaged resources.
 import copy
 import csv
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -63,11 +64,11 @@ class HvacSwitchTests(unittest.TestCase):
         store = LanPortalStateStore(self.root / 'isolated.sqlite3')
         self.service = inspection.DailyInspection(store, Mock(spec_set=[]))
 
-    def make_round(self, scope, slot, controls, *, point_ids=None, before_freeze=None, legacy=False):
+    def source_fixture(self, scope, slot, controls, *, point_ids=None, before_freeze=None, legacy=False,
+                       sampled_at=None):
         mapping = hvac_switch_map(scope)
-        duty = dict(scope=scope, date=DAY, shift=slot[0], shift_names={'白': [SIGNER], '夜': ['隔离签名乙']})
         when = slot_time(DAY, slot[0], int(slot[1]))
-        stamp = int(when.timestamp() * 1000)
+        stamp = int((sampled_at or when).timestamp() * 1000)
         rows, values = [], {}
         humidity_ids = {f"{scope}-{item['target_device']}": item['point_id']
                         for item in inspection.confirmed_humidity_cells().values() if item['scope'] == scope}
@@ -113,8 +114,15 @@ class HvacSwitchTests(unittest.TestCase):
             before_freeze(rows)
         template = next(iter(mapping.values()))['template']
         devices = inspection.devices_for(scope, rows, [], {(scope, '暖通'): [template]})
-        batch = {'batch': stamp, 'rows': rows, 'devices': devices}
-        original_rows = copy.deepcopy(rows)
+        return {'batch': stamp, 'rows': rows, 'devices': devices}, values
+
+    def make_round(self, scope, slot, controls, *, point_ids=None, before_freeze=None, legacy=False):
+        duty = dict(scope=scope, date=DAY, shift=slot[0], shift_names={'白': [SIGNER], '夜': ['隔离签名乙']})
+        when = slot_time(DAY, slot[0], int(slot[1]))
+        stamp = int(when.timestamp() * 1000)
+        batch, values = self.source_fixture(scope, slot, controls, point_ids=point_ids,
+                                            before_freeze=before_freeze, legacy=legacy)
+        original_rows = copy.deepcopy(batch['rows'])
         if legacy:
             original_freeze = self.service.freeze_hvac_switches
 
@@ -223,6 +231,93 @@ class HvacSwitchTests(unittest.TestCase):
         path, digest, expected = oldest
         self.assertEqual(hashlib.sha256(path.read_bytes()).digest(), digest)
         self.assert_copy(path, expected)
+
+    @isolated_case
+    def test_unstarted_day_round_archives_and_stays_frozen_at_night(self):
+        from test_daily_inspection import InspectionCloud
+
+        roster = lambda day: {'date': day, 'complete': True, 'people': []}
+
+        def assert_visible(round_data, expected):
+            actual = {(row['sheet'], row['cell']): row['value'] for row in round_data['original_cells']}
+            for position, value in expected.items():
+                self.assertEqual(actual.get(position) or None, value, position)
+
+        for scope, live in (('D', False), ('E', False), ('D', True), ('E', True)):
+            cloud = InspectionCloud()
+            store = LanPortalStateStore(self.root / f'{scope}-{live}.sqlite3')
+            service = inspection.DailyInspection(store, cloud, scheduled=True)
+            service.collection.config = Mock(return_value={'enabled': live})
+            service.download_archive = lambda attachment: cloud.files[attachment['file_token']]
+            points = {item['device']: key for key, item in hvac_switch_map(scope).items()}
+            stopped, running, unknown = (points[f'{scope}-212-CRAH-{number:02d}'] for number in (6, 7, 8))
+            frozen, expected_by_slot = {}, {}
+            day_samples = (('白1', 9, 25), ('白2', 11, 55)) if live else (('白1', 8, 10), ('白2', 12, 5))
+            for slot, sample_hour, sample_minute in (*day_samples, ('夜1', 20, 5)):
+                when = slot_time(DAY, slot[0], int(slot[1]))
+                sampled_at = when.replace(hour=sample_hour, minute=sample_minute)
+                off, on = (running, stopped) if slot == '夜1' else (stopped, running)
+                batch, actual = self.source_fixture(scope, slot, {off: [0], on: [1], unknown: [0, 1]},
+                                                    point_ids=[off, on, unknown], sampled_at=sampled_at)
+                mapping = hvac_switch_map(scope)
+                expected = {**actual, **{(mapping[off]['sheet'], cell): '△' for cell in mapping[off]['slots'][slot]}}
+                expected_by_slot[slot] = expected
+                cloud.tables[inspection.SOURCES[scope][0][0]] = batch['rows']
+                cloud.auto_marker = False
+                service.refresh_source(scope, force_probe=True)
+                service.rollover_due(scope, max(when, sampled_at))
+                service.open_scheduled_round(scope, roster, max(when, sampled_at))
+                active = service.load(scope)['active']
+                self.assertEqual((active['round'], active['duty']['shift']), (int(slot[1]), slot[0]))
+                self.assertEqual(active['started_by'], inspection.SYSTEM_INSPECTION_ACTOR)
+                self.assertEqual(active['batches'][scope]['batch'], batch['batch'])
+                service.retry_rollovers(scope)
+                report = inspection.inspection_report(service, scope, DAY, 'fixture', SIGNER,
+                                                      include_active=True, drafts={})
+                report['template_version'] = inspection.template_version()
+                for item in cloud.tables[inspection.ARCHIVE]:
+                    fields = item['fields']
+                    if fields['巡检范围'] != scope + '楼':
+                        continue
+                    old_slot = fields['班次'][0] + str(fields['巡检轮次'])
+                    current_token = fields['巡检快照'][0]['file_token']
+                    if old_slot not in frozen:
+                        frozen[old_slot] = current_token, cloud.files[current_token]
+                    token, attachment = frozen[old_slot]
+                    saved = expected_by_slot[old_slot]
+                    self.assertEqual((current_token, cloud.files[current_token]), (token, attachment))
+                    _, round_data = inspection.archived_report_content.__wrapped__(
+                        attachment, scope, fields['文本'].removeprefix('DE巡检 '), old_slot[0], int(old_slot[1]), True)
+                    self.assertTrue(round_data['auto_closed'])
+                    assert_visible(round_data, saved)
+                    with io.BytesIO(attachment) as stream:
+                        book = load_workbook(stream, data_only=True)
+                        try:
+                            for (sheet, cell), value in saved.items():
+                                self.assertEqual(book[sheet_name(sheet)][cell].value, value, (scope, old_slot, cell))
+                        finally:
+                            book.close()
+                assert_visible(report['rounds'][-1], expected)
+                if slot.startswith('白'):
+                    # Older provisional snapshots may have admitted the batch
+                    # without saving its stop marks, including a prefetched 白2.
+                    state = service.load(scope)
+                    state['active'].pop('hvac_stopped_cells', None)
+                    service.store.put_document(inspection.NS, 'building:' + scope, state)
+
+            self.assertEqual(set(frozen), {'白1', '白2'})
+            self.assertEqual((cloud.uploads, cloud.creates), (2, 2))
+            self.assertEqual(len(report['rounds']), 3)
+            for round_data in report['rounds'][:2]:
+                self.assertTrue(round_data['auto_closed'])
+                assert_visible(round_data, expected_by_slot['白' + str(round_data['round'])])
+            book = load_workbook(io.BytesIO(service.export_report(report)), data_only=True)
+            try:
+                for group in expected_by_slot.values():
+                    for (sheet, cell), value in group.items():
+                        self.assertEqual(book[sheet_name(sheet)][cell].value, value, (scope, cell))
+            finally:
+                book.close()
 
     @isolated_case
     def test_missing_conflicting_and_invalid_controls_keep_readings(self):

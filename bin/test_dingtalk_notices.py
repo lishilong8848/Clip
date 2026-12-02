@@ -69,6 +69,29 @@ class DingTalkTests(unittest.TestCase):
             self.assertEqual(transport.call_count, 2)
         self.assertEqual(self.store.get_notice_remote_operation(operation_id)['status'], 'completed')
 
+    def test_failed_final_status_commit_reuses_durable_delivery_receipt(self):
+        self.service.save({'revision': 0, 'robots': [self.robot()]})
+        event_id = self.complete()
+        self.store.mark_notice_remote_operation('op', status=None, target_record_id='recFixture')
+        mark = self.store.mark_notice_remote_operation
+        def interrupted(operation_id, **kwargs):
+            if 'dingtalk_delivery_state' in kwargs.get('result', {}):
+                raise OSError('fixture commit interrupted')
+            return mark(operation_id, **kwargs)
+
+        with patch('lan_bitable_template_portal.dingtalk_notice_time.sync_start_time', return_value='synced'):
+            with patch.object(self.store, 'mark_notice_remote_operation', side_effect=interrupted):
+                self.service.process(self.runtime)
+            self.assertTrue(self.store.list_outbox_events(CHANNEL, status='deferred'))
+            partial = self.store.get_notice_remote_operation('op')['result']
+            self.assertTrue(partial['dingtalk_first_sent_at'])
+            self.assertNotEqual(partial.get('dingtalk_delivery_state'), 'done')
+            self.run_again(event_id)
+        result = self.store.get_notice_remote_operation('op')['result']
+        self.assertEqual(result['dingtalk_first_sent_at'], partial['dingtalk_first_sent_at'])
+        self.assertEqual((result['dingtalk_start_time_state'], result['dingtalk_delivery_state']), ('synced', 'done'))
+        self.assertEqual(len(self.transport.calls), 1)
+
     def test_multiple_robots_remark_secret_masking_and_config_conflict(self):
         result=self.service.save({'revision':0,'robots':[self.robot(),self.robot('b')]})
         public=json.dumps(result,ensure_ascii=False)

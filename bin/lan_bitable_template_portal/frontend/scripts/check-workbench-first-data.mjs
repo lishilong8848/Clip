@@ -26,6 +26,8 @@ try {
     page.on('pageerror',e=>errors.push(e.message));
     page.setDefaultTimeout(15000);
     let owner='fixture-one',level='L4',version=1,hold,holdFor,readStarted,finished=false;
+    let waterUnavailable=false, repairDenied=false;
+    const waterFailures=new Map();
     const calls=[];
     await page.addInitScript(()=>{
       const RealDate=Date, fixed=RealDate.parse('2026-11-18T03:00:00Z');
@@ -75,7 +77,9 @@ try {
           const records=[{work_type:'maintenance',record_id:'far',title:'今日开始但尚未临期',building_codes:[scope],
             source_progress:'未开始',planned_start_time:'2026-11-18 08:00',planned_end_time:'2026-11-27 17:00'}];
           return ok({scope,source_snapshot_ready:true,records,ongoing:Array.from({length:10},(_,i)=>({...ongoing[0],
-            title:ongoing[0].title+i,active_item_id:tag+i,deadline:i===0?'2026-11-17 18:00':i===1?'2026-11-19 18:00':''}))
+            title:i===3?'足够长的事项名称'.repeat(12):ongoing[0].title+i,active_item_id:tag+i,
+            start_time:i===2?'2026-11-19 09:00':ongoing[0].start_time,
+            deadline:['2026-11-17 18:00','2026-11-18 18:00','2026-11-19 18:00'][i]||''}))
             .slice(finished?1:0)});
         }
         return ok({scope,source_snapshot_ready:true,ongoing,records:[]});
@@ -91,11 +95,18 @@ try {
       if(ep==='/api/events/monthly')return ok({scope,month:q.get('month'),snapshot_exists:true,
         records:slowPrimary&&owner==='fixture-one'?[{id:'alternate',title:'备用处理中事件',status:'处理中',occurrence_time:'2026-11-18 09:00',level:'I2'}]:[]});
       if(ep==='/api/repair-management/status'){
-        const records=owner==='fixture-two'&&scope==='A'?[{record_id:'old-repair',building:scope,
+        if(repairDenied)return route.fulfill({status:403,json:{ok:false,error:'隔离维修权限已收回'}});
+        const records=(owner==='fixture-two'&&scope==='A'||owner==='fixture-three'&&scope==='B')?[{record_id:'old-repair',building:scope,
           title:'历史未闭环维修',workflow:'维修中',repair_start_time:'2026-10-08 08:00'}]:[];
         return ok({scope,total:records.length,records});
       }
-      if(ep==='/api/capacity/water/records')return ok({records:[],total:0,snapshot:{exists:true}});
+      if(ep==='/api/capacity/water/records'){
+        if(waterUnavailable){
+          waterFailures.set(scope,(waterFailures.get(scope)||0)+1);
+          return route.fulfill({status:503,json:{ok:false,error:'隔离水耗暂不可读'}});
+        }
+        return ok({records:[],total:0,snapshot:{exists:true}});
+      }
       if(ep.startsWith('/api/workspace-layouts/'))return ok({revision:0,value:null});
       if(ep==='/api/learning/workbench-summary')return ok({summary:{},scopes:['A','B']});
       if(ep==='/api/personal-calendar/weather')return ok({warning_ready:true,alerts:[],guard_actions:[]});
@@ -106,6 +117,7 @@ try {
       console.error(await page.evaluate(()=>({marks:window.firstData,text:document.body.innerText.slice(0,2000)})),calls,errors);
       throw error;
     });
+    if(verified)assert.equal(await page.locator('[data-metric=today]').getAttribute('aria-pressed'),'true');
     await page.waitForFunction(()=>document.querySelector('.queue-panel')?.getAttribute('aria-busy')==='false');
     await page.waitForLoadState('networkidle');
     const result=await page.evaluate(()=>{
@@ -139,7 +151,7 @@ try {
       await page.waitForFunction(()=>document.querySelector('[data-metric=repairs] strong')?.textContent==='1'
         && !document.querySelector('.metric-read-note')?.textContent.includes('统计中'));
       const period=page.getByRole('region',{name:'工作状态'});
-      const totals={today:10,late:1,soon:1,running:11,repairs:1};
+      const totals={today:11,late:1,soon:1,running:11,repairs:1};
       for(const [key,count] of Object.entries(totals)){
         const metric=page.locator('[data-metric="'+key+'"]');
         assert.equal(Number(await metric.locator('strong').innerText()),count,key+' · '+await period.innerText());
@@ -147,12 +159,23 @@ try {
         assert.equal(await period.locator('[data-filter="'+key+'"][aria-pressed=true] b').innerText(),String(count));
         if(count>8)await period.locator('.record-more').click();
         assert.equal(await period.locator('.desk-record').count(),count,key+' detail');
+        if(key==='today'){
+          await period.getByText('历史未闭环维修',{exact:true}).waitFor();
+          await period.getByText('待办-fixture-two-A2',{exact:true}).waitFor();
+          const longName=period.locator('.record-title > span').filter({hasText:'足够长的事项名称'});
+          assert(await longName.evaluate(el=>el.scrollWidth>el.clientWidth&&getComputedStyle(el).textOverflow==='ellipsis'));
+          assert.match(await longName.locator('xpath=ancestor::button').getAttribute('title'),/足够长的事项名称/);
+        }
+        if(key==='soon'){
+          assert(await period.getByRole('button',{name:'今日截止 1',exact:true}).isVisible());
+          assert.equal(await period.locator('.desk-record').filter({hasText:'待办-fixture-two-A2'}).count(),0,'tomorrow is not due today');
+        }
       }
       const category=period.locator('.overview-categories button').filter({hasText:'维修'});
       await category.click();
       await page.locator('[data-metric=today]').click();
-      assert.equal(await page.locator('[data-metric=today] strong').innerText(),'0');
-      assert.equal(await period.locator('.desk-record').count(),0);
+      assert.equal(await page.locator('[data-metric=today] strong').innerText(),'1');
+      assert.equal(await period.locator('.desk-record').count(),1);
       assert.equal(await category.getAttribute('aria-pressed'),'true','metric retains category');
       assert.equal(await period.getByRole('button',{name:'本周',exact:true}).getAttribute('aria-pressed'),'true');
       await category.click();
@@ -164,8 +187,8 @@ try {
       }).then(response=>response.finished());
       const confirmedA=Promise.all([refreshedCalendar(null),refreshedCalendar('roster')]);
       await page.evaluate(()=>window.dispatchEvent(new Event('clipflow-business-changed')));
-      await page.waitForFunction(()=>document.querySelector('[data-metric=today] strong')?.textContent==='9');
-      assert.equal(await period.locator('[data-filter=today] b').innerText(),'9');
+      await page.waitForFunction(()=>document.querySelector('[data-metric=today] strong')?.textContent==='10');
+      assert.equal(await period.locator('[data-filter=today] b').innerText(),'10');
       assert.equal(await page.locator('[data-metric=late] strong').innerText(),'0');
       // The business change invalidated all snapshots. Wait for A's confirmed refresh
       // before testing reuse; an aborted or still-pending A read is not reusable.
@@ -180,7 +203,7 @@ try {
       hold=new Promise(resolve=>release=resolve);
       await select.selectOption('A');
       await Promise.race([started,delay(4000).then(()=>{throw new Error('A 楼读取未启动');})]);
-      assert.equal(await page.locator('[data-metric=today] strong').innerText(),'9','restore verified A rows before response');
+      assert.equal(await page.locator('[data-metric=today] strong').innerText(),'10','restore verified A rows before response');
       await page.getByText('日程-fixture-two-A-2',{exact:true}).first().waitFor();
       await page.getByText('当班-fixture-two-A-2',{exact:true}).first().waitFor();
       await select.selectOption('B');release();hold=undefined;
@@ -204,6 +227,27 @@ try {
       release();hold=undefined;
       await page.waitForLoadState('networkidle');
       assert(!(await page.locator('.wb-home').textContent()).includes('fixture-two'));
+      waterUnavailable=true;
+      await page.evaluate(()=>window.dispatchEvent(new Event('clipflow-business-changed')));
+      const failedWater=page.locator('button[aria-label="重试水耗待补"]');
+      await failedWater.waitFor({state:'attached'});
+      assert(waterFailures.size>0&&[...waterFailures.values()].every(count=>count===2),
+        'each requested water partition retries once and exposes the remaining failure');
+      assert.match(await page.locator('.metric-read-note').innerText(),/部分数据待更新/);
+      await page.getByText('日程-fixture-three-B-3',{exact:true}).first().waitFor();
+      await page.getByText('当班-fixture-three-B-3',{exact:true}).first().waitFor();
+      waterUnavailable=false;
+      const drawer=page.locator('.work-queue-drawer');
+      if(await drawer.getAttribute('open')===null)await drawer.locator(':scope > summary').click();
+      await page.locator('.queue-health summary').click();
+      await failedWater.click();
+      await failedWater.waitFor({state:'detached'});
+      await page.locator('.metric-read-note').waitFor({state:'detached'});
+      await page.waitForFunction(()=>document.querySelector('[data-metric=repairs] strong')?.textContent==='1');
+      repairDenied=true;
+      await page.evaluate(()=>window.dispatchEvent(new Event('clipflow-business-changed')));
+      await page.waitForFunction(()=>document.querySelector('[data-metric=repairs] strong')?.textContent==='0');
+      assert(!(await page.locator('.wb-home').textContent()).includes('历史未闭环维修'));
     }
     await page.close();
   }

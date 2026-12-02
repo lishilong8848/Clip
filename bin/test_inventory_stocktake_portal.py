@@ -1,5 +1,6 @@
 """Exercise the actual isolated engine through FastAPI, including all authentication boundaries."""
 import unittest
+import hashlib
 import io
 import json
 import os
@@ -34,6 +35,43 @@ class Controller:
         return {'user': {'open_id':name, 'name':'隔离员工'}} if name else None
 
 class InventoryStocktakePortalTest(unittest.TestCase):
+    def test_only_direct_administrator_can_install_the_verified_readonly_snapshot_once(self):
+        sample = b'{"version":1,"sheets":[]}'
+        with tempfile.TemporaryDirectory() as directory, patch.object(module, 'HISTORY_BYTES', len(sample)), \
+                patch.object(module, 'HISTORY_SHA256', hashlib.sha256(sample).hexdigest()):
+            runtime = SimpleNamespace(auth_manager=Auth(), state_store=SimpleNamespace(db_path=Path(directory)/'db'))
+            runtime.auth_manager.is_admin = lambda session: session['user']['open_id'] == 'admin'
+            controller, app = Controller(), FastAPI()
+            engine = module.install_inventory_stocktake_portal(app, controller, runtime, mode='readonly')
+            with TestClient(app) as c:
+                headers = {'Origin':'http://testserver', 'Content-Type':'application/octet-stream'}
+                def upload(content=sample, **opts):
+                    return c.post(prefix+'/history-snapshot', content=content, headers={**headers, **opts})
+                self.assertEqual(upload().status_code, 401)
+                c.cookies.set('fixture', 'reader')
+                capabilities = c.get(prefix+'/session').json()
+                self.assertTrue(capabilities['historyMissing'])
+                self.assertFalse(capabilities['canImportHistory'])
+                self.assertEqual(upload().status_code, 403)
+                c.cookies.set('fixture', 'admin')
+                self.assertTrue(c.get(prefix+'/session').json()['canImportHistory'])
+                self.assertEqual(upload(Origin='http://elsewhere.invalid').status_code, 403)
+                with patch.object(controller, '_current_session', return_value={'user':{'open_id':'admin'}, 'impersonation':True}):
+                    self.assertEqual(upload().status_code, 403)
+                with patch.object(runtime.auth_manager,'is_admin',side_effect=[True,False]):
+                    self.assertEqual(upload().status_code, 403)
+                self.assertEqual(upload(b'other').status_code, 422)
+                self.assertEqual(upload(sample+b'x').status_code, 413)
+                self.assertFalse(engine.ledger.exists())
+                self.assertTrue(upload().json()['installed'])
+                self.assertTrue(upload().json()['installed'])
+                self.assertEqual(engine.ledger.read_bytes(), sample)
+                self.assertNotIn('historyMissing', c.get(prefix+'/session').json())
+                self.assertFalse(c.get(prefix+'/session').json()['canManage'])
+                engine.ledger.write_bytes(b'existing unrelated data')
+                self.assertEqual(upload().status_code, 409)
+                self.assertEqual(engine.ledger.read_bytes(), b'existing unrelated data')
+
     def test_session_scope_and_single_store_through_the_engine(self):
         with tempfile.TemporaryDirectory() as directory:
             for mode in ['fixture','readonly']:
@@ -51,6 +89,11 @@ class InventoryStocktakePortalTest(unittest.TestCase):
                             for child in value:
                                 assign_specialties(child)
                     assign_specialties(saved)
+                    # Panorama can keep a sheet open after its last line was confirmed.
+                    review = next(s['review'] for s in saved['sheets'] if s['building'] == 'A楼')
+                    review['status'] = 'open'
+                    for line in review['lines']:
+                        line['status'] = 'confirmed'
                     ledger.write_text(json.dumps(saved), encoding='utf8')
                     shutil.copytree(ledger.parent/'stocktake-fixture'/'inventory-stocktake-photos',
                                     ledger.parent/'inventory-stocktake-photos')
@@ -91,6 +134,8 @@ class InventoryStocktakePortalTest(unittest.TestCase):
                             expected=[row['inventory']['recordId'] for row in data['lines'] if row['inventory']['specialty']=='暖通']
                             self.assertEqual([row['inventory']['recordId'] for row in scoped['lines']], expected)
                             if scope=='review':
+                                self.assertEqual(data['status'],'open')
+                                self.assertEqual(scoped['status'],'completed')
                                 self.assertGreater(len(expected),0)
                                 self.assertLess(len(expected),len(data['lines']))
                     api('GET','sheet',403,who='reader',params={'month':month,'building':'B楼','scope':'sample'},headers={'x-stocktake-principal':'fake'})

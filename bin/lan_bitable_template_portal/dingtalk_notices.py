@@ -594,16 +594,19 @@ class DingTalkNotices:
                     else:outcomes=[]
                     first_sent=min((x['first_sent_at'] for x in outcomes if x.get('first_sent_at')),default=0)
                     time_state='unchanged'
+                    completion={}
                     if first_sent and (operation.get('target_record_id') or result.get('message_first')):
                         from .dingtalk_notice_time import sync_start_time
                         first_sent=result.get('dingtalk_first_sent_at') or first_sent
-                        self.store.mark_notice_remote_operation(operation_id,status=None,result={'dingtalk_first_sent_at':first_sent})
+                        if not result.get('dingtalk_first_sent_at'):
+                            self.store.mark_notice_remote_operation(operation_id,status=None,result={'dingtalk_first_sent_at':first_sent})
                         # A start's target can still be synchronizing. The same
                         # receipt later fills its actual time without resending.
                         time_state=sync_start_time(runtime,operation,first_sent) if operation.get('status')=='completed' else 'pending'
-                        self.store.mark_notice_remote_operation(operation_id,status=None,result={'dingtalk_start_time_state':time_state})
+                        completion['dingtalk_start_time_state']=time_state
                     state='deferred' if time_state=='pending' or any(x['state'] in ('pending','posting') for x in outcomes) else 'failed' if time_state=='conflict' or any(x['state']!='sent' for x in outcomes) else 'done'
-                    self.store.mark_notice_remote_operation(operation_id,status=None,result={'dingtalk_delivery_state':state})
+                    completion['dingtalk_delivery_state']=state
+                    self.store.mark_notice_remote_operation(operation_id,status=None,result=completion)
                     if operation_id.startswith('notice_action:') and hasattr(runtime.service,'set_notice_followup'):
                         delivered = result.get('message_first') and outcomes and all(row['state']=='sent' for row in outcomes)
                         runtime.service.set_notice_followup(operation_id.removeprefix('notice_action:'),'dingtalk',

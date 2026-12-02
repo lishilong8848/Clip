@@ -2,26 +2,27 @@
   <section class="stocktake-host" :aria-busy="phase === 'loading'">
     <div ref="host"></div>
     <p v-if="phase === 'loading'" role="status">正在打开库存盘点…</p>
-    <p v-if="phase === 'error'" role="alert">
-      盘点页面加载失败。<button type="button" @click="start">重新加载</button>
-    </p>
+    <AsyncPageState v-if="failure" :error="failure" inline />
   </section>
 </template>
 
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from "vue";
+import AsyncPageState from "./AsyncPageState.vue";
 import { navigate } from "../navigation";
+import { loadResource } from "../pageResources";
 import { logicalUrl } from "../workspace-v2/version";
 
 defineProps<{ scope?: string; embedded?: boolean }>();
 const host = ref<HTMLDivElement | null>(null);
 const phase = ref<"loading" | "ready" | "error">("loading");
+const failure = ref<Error>();
 let disposed = false;
 let unmount: (() => void) | undefined;
 async function start() {
   phase.value = "loading";
   try {
-    const { mountStocktake } = await import("../../stocktake-ui/bundle/stocktake.mjs");
+    const { mountStocktake } = await loadResource(() => import("../../stocktake-ui/bundle/stocktake.mjs"));
     if (disposed || !host.value) return;
     unmount = mountStocktake(host.value, {
       readUrl: () => logicalUrl().href,
@@ -29,8 +30,11 @@ async function start() {
       onBack: () => navigate("/"),
     });
     phase.value = "ready";
-  } catch {
-    if (!disposed) phase.value = "error";
+  } catch (error) {
+    if (!disposed) {
+      failure.value = error instanceof Error ? error : new Error('Stocktake resources did not load');
+      phase.value = "error";
+    }
   }
 }
 onMounted(start);
@@ -41,5 +45,4 @@ onBeforeUnmount(() => { disposed = true; unmount?.(); });
 .stocktake-host { min-width: 0; width: 100%; }
 .stocktake-host :deep(header h1) { color: inherit; }
 .stocktake-host > p { padding: 1rem; }
-.stocktake-host > p button { margin-left: .5rem; color: #174ea6; }
 </style>

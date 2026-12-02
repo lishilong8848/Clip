@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -527,6 +527,7 @@ class ChangeTargetLookupRequest(APIModel):
 
 class NoticeTargetLookupRequest(ChangeTargetLookupRequest):
     work_type: str = "change"
+    view: Literal["full", "picker"] = "full"
 
 
 class NoticeIdentityBindRequest(APIModel):

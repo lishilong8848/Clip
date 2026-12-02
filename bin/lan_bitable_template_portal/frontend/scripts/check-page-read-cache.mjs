@@ -40,8 +40,12 @@ globalThis.fetch = async () => { calls++; return await new Promise(resolve => { 
 const pending1 = client.requestJson('/api/cabinet-power/buildings');
 const pending2 = client.requestJson('/api/cabinet-power/buildings');
 assert.equal(calls, 5, 'identical cold reads share one request');
-release(response({ version: 1 }));
-assert.deepEqual(await pending1, await pending2);
+release(response({ version: 1, rows:[{title:'原记录'}] }));
+const [aResult,bResult]=await Promise.all([pending1,pending2]);
+aResult.rows[0].title='页面本地改动';
+assert.equal(bResult.rows[0].title,'原记录','sharing one GET does not share mutable copies');
+bResult.rows[0].title='另一页面的改动';
+assert.equal((await client.requestJson('/api/cabinet-power/buildings')).rows[0].title,'原记录','handing over the response leaves the serialized cache independent');
 
 client.invalidateReadCache();
 const beforeRefresh = client.requestJson('/api/cabinet-power/buildings');
@@ -54,7 +58,7 @@ assert.equal((await client.requestJson('/api/cabinet-power/buildings')).version,
 
 client.invalidateReadCache();
 globalThis.fetch = async () => { calls++; return await new Promise(resolve => { release = resolve; }); };
-const oldIdentity = client.requestJson('/api/cabinet-power/buildings');
+const oldIdentity = assert.rejects(client.requestJson('/api/cabinet-power/buildings'), /请求已取消/);
 const releaseIdentity = release;
 client.setReadCacheIdentity('owner-C');
 globalThis.fetch = async () => response({ version: 4 });
@@ -92,6 +96,13 @@ const aborted = new AbortController(); aborted.abort();
 await assert.rejects(client.requestJson('/api/scope-overview?scope=E', { signal: aborted.signal }), /取消/);
 now += 61_000;
 assert.equal(cache.cachedRead(key), null, 'expired snapshots do not stand in for a current read');
+cache.saveRead(key, {value:9}, cache.readCacheGeneration());
+now += 29999;
+assert.equal(cache.cachedRead(key,30_000).data.value,9,'the quick cache is readable inside its freshness window');
+now++;
+assert.equal(cache.cachedRead(key,30_000),null,'an expired quick snapshot is skipped at the boundary');
+assert.equal(cache.cachedRead(key).data.value,9,'the short freshness check does not remove a still valid shared snapshot');
+cache.invalidateReadKey(key);
 cache.saveRead(key, { source_snapshot_ready: false }, cache.readCacheGeneration());
 assert.equal(cache.cachedRead(key), null, 'not-ready data must not be cached as an empty source');
 Date.now = oldNow;
@@ -183,3 +194,55 @@ client.setReadCacheIdentity('');
 await workspace.requestJson(quickPath);
 await workspace.requestJson(quickPath);
 assert.equal(attempts,4,'wait for a verified identity before caching workspace data');
+
+client.setReadCacheIdentity('clone-guard');
+const directoryPath='/api/work-handovers/people?scope=E';
+globalThis.fetch=async()=>response({items:[{name:'原始姓名'}]});
+const [directoryA,directoryB]=await Promise.all([client.requestPeople(directoryPath),client.requestPeople(directoryPath)]);
+directoryA.items[0].name='本地修改';
+assert.equal(directoryB.items[0].name,'原始姓名');
+assert.equal((await client.requestPeople(directoryPath)).items[0].name,'原始姓名');
+
+const independentList='/api/events/overview?scope=E&fixture=ownership';
+globalThis.fetch=async()=>response({items:[{title:'原始记录'}]});
+const [listA,listB]=await Promise.all([workspace.requestJson(independentList),workspace.requestJson(independentList)]);
+listA.items[0].title='本地修改';
+assert.equal(listB.items[0].title,'原始记录');
+listB.items[0].title='最后读取者修改';
+assert.equal((await workspace.requestJson(independentList)).items[0].title,'原始记录');
+
+let explicitReads=0;
+globalThis.fetch=async()=>response({revision:++explicitReads});
+assert.equal((await workspace.requestJson(quickPath)).revision,1);
+assert.equal((await workspace.requestJson(quickPath,{fresh:true,headers:{'X-Fixture':'read'}})).revision,2);
+assert.equal((await workspace.requestJson(quickPath)).revision,3,'explicit refresh with headers invalidates the quick snapshot');
+
+const permissionPath='/api/events/overview?scope=E&fixture=permission';
+await workspace.requestJson(permissionPath);
+const staleAt=Date.now();
+let permissionsStale=0;
+window.addEventListener('workspace-permissions-stale',()=>permissionsStale++);
+Date.now=()=>staleAt+5000;
+globalThis.fetch=async()=>new Response('{"ok":false,"error":"已取消访问权限"}',{status:403});
+try {
+  const denied=workspace.requestJson(permissionPath);
+  assert.equal((await denied).revision,4,'the old snapshot remains visible while revalidating');
+  await new Promise(resolve=>setTimeout(resolve,0));
+  await assert.rejects(workspace.requestJson(permissionPath),error=>error.status===403);
+  assert.equal(permissionsStale,1,'permission denial removes the cached snapshot and only signals once');
+} finally {
+  Date.now=oldNow;
+}
+
+const writePath='/api/workbench-actions';
+let writes=0,offlineEvents=0;
+window.addEventListener('clipflow-api-offline',()=>offlineEvents++);
+globalThis.fetch=async(path,options)=>{
+  assert.equal(path,writePath);
+  assert.equal(options.method,'POST');
+  writes++;
+  return new Response('{"ok":false,"error":"隔离网关暂不可用"}',{status:503});
+};
+await assert.rejects(workspace.requestJson(writePath,{method:'POST',body:'{}'}),/隔离网关暂不可用/);
+assert.equal(writes,1,'a failing business submission is not replayed');
+assert.equal(offlineEvents,0,'an HTTP response is not a network disconnect');

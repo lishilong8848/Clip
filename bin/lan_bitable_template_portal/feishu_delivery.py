@@ -31,6 +31,10 @@ class FeishuDeliveryError(RuntimeError):
         self.code = code
 
 
+class NoticePersonalUnavailable(RuntimeError):
+    """The notice's existing personal queue item was not processed."""
+
+
 def current_recipient_open_id(runtime, open_id, app_id, *, record_id=None):
     """Validate current-app evidence without substituting another recipient ID."""
     from .feishu_identity import TARGET_APP_ID
@@ -103,13 +107,11 @@ def current_recipient_open_id(runtime, open_id, app_id, *, record_id=None):
         # also covers a cleared employee link and an account rebound on the same row.
         raise FeishuDeliveryError('当前人员表未关联此飞书账号，员工姓名为空或账号已更换；未向旧账号发送。')
     prefix = str(app_id) + ':'
-    for row in store.list_documents('feishu_assistant_sender', key_prefix=prefix):
-        value = row.get('payload') or {}
-        if (row.get('key') == prefix + open_id and value.get('open_id') == open_id
-                and value.get('matched_by') in {'record_id', 'union_id', 'admin'}
-                and not value.get('inactive') and value.get('selectable') is not False
-                and (record_id is None or value.get('record_id') == record_id)):
-            return open_id
+    value = store.get_document('feishu_assistant_sender', prefix + open_id) or {}
+    if (value.get('open_id') == open_id and value.get('matched_by') in {'record_id', 'union_id', 'admin'}
+            and not value.get('inactive') and value.get('selectable') is not False
+            and (record_id is None or value.get('record_id') == record_id)):
+        return open_id
     path = getattr(store, 'db_path', None)
     if isinstance(path, Path) and path.is_file():
         with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
@@ -136,7 +138,7 @@ def standalone_sender():
 
 
 async def send_agent_message(runtime, receive_id, content, *, receive_id_type='open_id',
-                             msg_type='interactive', message_uuid='') -> dict:
+                             msg_type='interactive', message_uuid='', expected_app_id=None) -> dict:
     """Agent-only async API. Personal IDs are portal IDs, never foreign bot IDs."""
     sender = getattr(runtime, 'feishu_public_sender', None)
     if sender is None or sender.closing or sender.loop is not asyncio.get_running_loop():
@@ -146,7 +148,7 @@ async def send_agent_message(runtime, receive_id, content, *, receive_id_type='o
     if not isinstance(content, dict) or not content:
         raise FeishuDeliveryError('消息内容为空或格式无效。')
     attempt = await sender.send(receive_id, msg_type, content, receive_id_type,
-                                str(message_uuid or uuid.uuid4()))
+                                str(message_uuid or uuid.uuid4()), expected_app_id=expected_app_id)
     if attempt.status != 'sent':
         raise FeishuDeliveryError(attempt.message, uncertain=attempt.status == 'uncertain', code=attempt.code)
     if attempt.receipt.get('delivery_channel') != 'agent':
@@ -176,7 +178,11 @@ class PublicFeishuSender:
                 raise FeishuDeliveryError('原任务投递记录与输入不一致，未重新发送。', uncertain=True)
             return current
         found = {}
-        for entry in self.runtime.state_store.list_documents('feishu_public_delivery'):
+        store = self.runtime.state_store
+        lookup = getattr(store, 'list_feishu_delivery_migrations', None)
+        entries = (lookup(receive_id, receive_type, message_uuid) if callable(lookup)
+                   else store.list_documents('feishu_public_delivery'))
+        for entry in entries:
             value = entry.get('payload') or {}
             migration = value.get('identity_migration') or {}
             previous = migration.get('previous_receive_id')
@@ -345,7 +351,7 @@ class PublicFeishuSender:
         except FeishuDeliveryError as exc:
             return DeliveryAttempt('blocked', str(exc))
 
-    async def send(self, receive_id, kind, content, receive_type, message_uuid):
+    async def send(self, receive_id, kind, content, receive_type, message_uuid, *, expected_app_id=None):
         key = self.route_key(receive_id, receive_type, message_uuid)
         fingerprint = hashlib.sha256(json.dumps([kind, content], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         lock = self.locks.setdefault(key, asyncio.Lock())
@@ -356,7 +362,8 @@ class PublicFeishuSender:
                 previous = await asyncio.to_thread(self.delivery_route, receive_id, receive_type, message_uuid)
                 if attempt := self.prior_attempt(previous, fingerprint):
                     return attempt
-                attempt = await self._send(receive_id, kind, content, receive_type, message_uuid, key, fingerprint)
+                attempt = await self._send(receive_id, kind, content, receive_type, message_uuid, key, fingerprint,
+                                           expected_app_id)
                 if attempt.status == 'sent':
                     await asyncio.to_thread(self.save_route, key, {'channel': 'agent', 'status': 'sent',
                         'app_id': attempt.receipt['sender_app_id'], 'receipt': attempt.receipt, 'fingerprint': fingerprint,
@@ -375,7 +382,7 @@ class PublicFeishuSender:
         finally:
             self.tasks.discard(task)
 
-    async def _send(self, receive_id, kind, content, receive_type, message_uuid, key, fingerprint):
+    async def _send(self, receive_id, kind, content, receive_type, message_uuid, key, fingerprint, expected_app_id):
         posted = False
         try:
             from .portal_service import external_real_write_guard
@@ -387,6 +394,8 @@ class PublicFeishuSender:
                 return DeliveryAttempt('not_sent', '飞书智能体尚未就绪，尚未发送。')
             credentials = await asyncio.to_thread(current_app_credentials)
             app_id = credentials[0]
+            if expected_app_id and app_id != expected_app_id:
+                return DeliveryAttempt('blocked', '图片所属飞书应用已切换，未发送卡片。请重试。')
             messenger = bot.messenger
             if not active_bot_matches(bot, credentials, messenger):
                 return DeliveryAttempt('not_sent', '飞书智能体与当前Qt应用尚未同步，尚未发送。')

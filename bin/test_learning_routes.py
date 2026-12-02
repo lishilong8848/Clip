@@ -199,6 +199,11 @@ class LearningRouteTests(unittest.TestCase):
             self.assertEqual(self.client.get(path + "?scope=A").status_code, 403)
             profile.update(modules=["learning"], category="duty")
             self.assertEqual(self.client.get(path + "?scope=A").status_code, 403)
+            profile["level"] = "L1"
+            self.auth.session_scopes = lambda session: ["A"]
+            self.assertEqual(self.client.get(path + "?scope=ALL").json()["data"]["scopes"], ["A"])
+            self.assertEqual(self.client.get(path + "?scope=B").status_code, 403)
+            self.auth.session_scopes = lambda session: ["A", "B"]
             self.session = {"user": {"open_id": "fixture-person"}, "role": "admin"}
             for level in ("L0", "L1"):
                 profile.update(role="admin", level=level, category="engineer")
@@ -206,7 +211,7 @@ class LearningRouteTests(unittest.TestCase):
                 self.assertEqual(self.client.get(path + "?scope=E").status_code, 403)
             profile["impersonation"] = {"active": True}
             self.assertEqual(self.client.get(path + "?scope=A").status_code, 403)
-            self.assertEqual(summary.call_count, 5)
+            self.assertEqual(summary.call_count, 6)
             self.assertFalse(any(name == "resolve_self" for name, _ in self.events))
 
     def test_personnel_password_session_uses_virtual_directory_resolver(self):
@@ -572,7 +577,7 @@ class LearningSourceContractTests(unittest.TestCase):
             dispatch("publish")
             dispatch("paper.delete", {"id": "paper-H"})
             self.assertEqual(actions, {action for methods in routes.ROUTES.values() for action in methods.values()} -
-                             {"bootstrap", "attachments", "attachment", "export", "workbench_summary", "issues.workbench_questions",
+                             {"bootstrap", "attachments", "answer_images", "attachment", "export", "workbench_summary", "issues.workbench_questions",
                               "issue.question.get", "issue.question.save"})
             self.assertEqual(cloud.mock_calls, [])
 

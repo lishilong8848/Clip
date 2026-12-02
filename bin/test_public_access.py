@@ -212,6 +212,10 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ProxyTests(unittest.IsolatedAsyncioTestCase):
+    async def occupy_business_slots(self):
+        for _ in range(SETTINGS.max_requests):
+            await self.proxy.business.acquire()
+
     async def asyncSetUp(self):
         guard = PublicGuard(make_app(), SECRET, SETTINGS, lambda r: {'user': {'open_id': 'alice'}})
         upstream = httpx.AsyncClient(transport=httpx.ASGITransport(app=guard, client=('127.0.0.1', 1)))
@@ -245,11 +249,11 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
     async def test_oversize_host_and_concurrency(self):
         self.assertEqual((await self.client.get('/', headers={'Host': 'evil.example'})).status_code, 400)
         self.assertEqual((await self.client.post('/api/workbench', headers={'Content-Length': str(301 * 1024**2)})).status_code, 413)
-        self.proxy.active = SETTINGS.max_requests
+        await self.occupy_business_slots()
         self.assertEqual((await self.client.get('/')).status_code, 503)
 
     async def test_busy_mobile_entry_uses_utf8_html_and_apis_keep_utf8_json(self):
-        self.proxy.active = SETTINGS.max_requests
+        await self.occupy_business_slots()
         message = '公网访问繁忙，请稍后继续原任务。'
         for page in ('/learning?view=practice&date=2026-11-19', '/repair-management'):
             response = await self.client.get(page)
@@ -263,7 +267,8 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.headers['retry-after'], '2')
         self.assertEqual(response.headers['content-type'], 'application/json; charset=utf-8')
         self.assertEqual(response.json()['error'], message)
-        self.proxy.active = 0
+        for _ in range(SETTINGS.max_requests):
+            self.proxy.business.release()
         self.assertEqual((await self.client.get('/api/workbench')).status_code, 200)
 
     async def test_page_load_and_health_survive_full_business_lane(self):
@@ -280,7 +285,7 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
 
         await self.proxy.client.aclose()
         self.proxy.client = httpx.AsyncClient(transport=httpx.MockTransport(serve))
-        self.proxy.active = SETTINGS.max_requests
+        await self.occupy_business_slots()
         resources = [self.client.get(f'/assets/part-{index}.js') for index in range(50)]
         responses = await asyncio.gather(*resources, self.client.get('/api/auth/status'),
                                          self.client.get('/api/health'),
@@ -289,6 +294,44 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([response.status_code for response in responses], [200] * 53 + [503])
         self.assertEqual(max_resources, 24)
         self.assertEqual((self.proxy.resource_waiters, self.proxy.probes), (0, 0))
+
+    async def test_business_read_burst_waits_without_dropping_rows_or_replaying_writes(self):
+        maximum = 0
+        received = []
+
+        async def serve(request):
+            nonlocal maximum
+            maximum = max(maximum, self.proxy.active)
+            received.append(request.url.params['id'])
+            await asyncio.sleep(.03)
+            return httpx.Response(200, stream=httpx.ByteStream(request.url.params['id'].encode()))
+
+        await self.proxy.client.aclose()
+        self.proxy.client = httpx.AsyncClient(transport=httpx.MockTransport(serve))
+        count = 2 * SETTINGS.max_requests + 3
+        responses = await asyncio.gather(*(self.client.get('/api/workbench', params={'id': i}) for i in range(count)))
+        self.assertEqual([r.text for r in responses], [str(i) for i in range(count)])
+        self.assertEqual(len(set(received)), count)
+        self.assertEqual(maximum, SETTINGS.max_requests)
+        self.assertEqual((self.proxy.active, self.proxy.read_waiters), (0, 0))
+
+    async def test_waiting_reads_cancel_and_saturated_writes_never_reach_upstream(self):
+        await self.occupy_business_slots()
+        self.proxy.max_read_waiters = 1
+        waiting = asyncio.create_task(self.client.get('/api/workbench'))
+        try:
+            async with asyncio.timeout(1):
+                while not self.proxy.read_waiters:
+                    await asyncio.sleep(0)
+            self.assertEqual((await self.client.get('/api/workbench')).status_code, 503)
+            self.assertEqual((await self.client.post('/api/workbench', content=b'write')).status_code, 503)
+        finally:
+            waiting.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiting
+        self.assertEqual((self.proxy.read_waiters, self.proxy.active), (0, 0))
+        self.proxy.business.release()
+        self.assertEqual((await self.client.get('/api/workbench')).status_code, 200)
 
     async def test_network_error_does_not_replay_submission(self):
         calls = []
@@ -301,6 +344,23 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 502)
         self.assertEqual(len(calls), 1)
         self.assertEqual(self.proxy.active, 0)
+
+    async def test_proxy_can_retry_a_disconnected_asset_before_headers_only(self):
+        calls = []
+        async def serve(request):
+            calls.append((request.url.raw_path, request.headers.get('cookie')))
+            if len(calls) == 1 or request.url.path != '/assets/page.js':
+                raise httpx.RemoteProtocolError('connection closed before response')
+            return httpx.Response(200, stream=httpx.ByteStream(b'page'))
+        await self.proxy.client.aclose()
+        self.proxy.client = httpx.AsyncClient(transport=httpx.MockTransport(serve))
+        response = await self.client.get('/assets/page.js?v=1', headers={'Cookie':'fixture=one'})
+        self.assertEqual(response.content, b'page')
+        self.assertEqual(calls, [(b'/assets/page.js?v=1', 'fixture=one')] * 2)
+        for path, attempts in [('/assets/missing.js', 2), ('/api/workbench', 1), ('/api/auth/feishu/callback', 1)]:
+            calls.clear()
+            self.assertEqual((await self.client.get(path)).status_code, 502)
+            self.assertEqual(len(calls), attempts)
 
     async def test_stalled_probes_release_slots_while_business_remains_available(self):
         probe_limit = 4

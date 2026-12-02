@@ -17,8 +17,8 @@ const get=async path=>{
     {record_id:'plan',work_type:'maintenance',title:'未开始计划',source_status:'未开始'},
     {active_item_id:'hidden-linked',source_record_id:'linked',work_type:'maintenance',title:'已关联计划',source_status:'进行中',linked_ongoing:{active_item_id:'active'}},
   ],ongoing:[
-    {active_item_id:'active-1',source_record_id:'linked-1',work_type:'maintenance',title:'跨月进行中通告',status:'未结束',deadline:'2026-10-20'},
-    {record_id:'completed',work_type:'maintenance',title:'已完成通告',source_status:'已结束'},
+    {active_item_id:'active-1',source_record_id:'linked-1',work_type:'maintenance',title:'跨月进行中通告',status:'未结束',source_status:'已结束',deadline:'2026-10-20'},
+    {record_id:'completed',work_type:'maintenance',title:'已完成通告',status:'已结束',source_status:'进行中'},
     {record_id:'hidden',work_type:'change',title:'无权限变更',status:'未开始'},
     {record_id:'id-only',work_type:'maintenance',title:'仅record_id通告',status:'进行中'},
   ]};

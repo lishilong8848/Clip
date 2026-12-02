@@ -249,6 +249,7 @@ class CompanyAnswers(unittest.IsolatedAsyncioTestCase):
 
     async def test_explicit_company_route_precedes_general_model_and_business_in_both_channels(self):
         engine = LighthouseModel(Mock(), answer_reviewer=self.reviewer)
+        answer = '依据公司应急规程，先核实现场状态，再联系值班负责人。'
         for channel in ('', 'feishu:oc_group'):
             actor = {**self.actor, 'channel': channel}
             for turn in ({'question': '/公司知识库 变压器故障怎么应急?给我一个精简的步骤'},
@@ -256,13 +257,21 @@ class CompanyAnswers(unittest.IsolatedAsyncioTestCase):
                           'submitted_commands': [{'kind': 'skill', 'id': 'company-knowledge'}]}):
                 with self.subTest(channel=channel, turn=turn), patch(
                         'openclaw_service.assistant.lighthouse_knowledge_answer.answer_company',
-                        new_callable=AsyncMock, return_value={'answer': 'source reply'}) as query:
+                        new_callable=AsyncMock, return_value={'answer': answer}) as query:
                     self.reviewer.run.reset_mock()
                     result = await engine.answer(actor, turn, [], None, self.emit, AsyncMock(return_value=actor), {})
-                    self.assertEqual(result['answer'], 'source reply')
+                    self.assertEqual(result['answer'], answer)
                     self.reviewer.run.assert_awaited_once()
                     query.assert_awaited_once()
                     self.assertEqual(query.call_args.args[3], '变压器故障怎么应急?给我一个精简的步骤')
+
+        with patch('openclaw_service.assistant.lighthouse_knowledge_answer.answer_company',
+                   new_callable=AsyncMock, return_value={'answer': 'source reply'}) as query:
+            result = await engine.answer(self.actor, {'question': '/公司知识库 变压器故障怎么应急？'},
+                                         [], None, self.emit, AsyncMock(return_value=self.actor), {})
+        query.assert_awaited_once()
+        self.assertIn('未通过中文与内容校验', result['answer'])
+        self.assertNotIn('source reply', result['answer'])
 
     def test_only_current_explicit_selection_counts(self):
         selected = [{'kind': 'skill', 'id': 'company-knowledge'}]

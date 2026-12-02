@@ -7,6 +7,8 @@ import { randomHexId, resilientStorage } from '../browserStorage';
 import { NModal, NPagination, NRadioButton, NRadioGroup, NTab, NTabs } from 'naive-ui';
 import ConfirmDialog from './ConfirmDialog.vue';
 import LearningQuestionImages from './LearningQuestionImages.vue';
+import LearningAnswerImages from './LearningAnswerImages.vue';
+import { readAnswerImages, stageAnswerPictures, type AnswerPicture } from '../learningAnswerImages';
 import { logicalUrl } from '../workspace-v2/version';
 
 const props = defineProps<{ isAdmin: boolean; userId: string }>();
@@ -46,6 +48,7 @@ const creationKey = () => 'clipflow:sharing:create:v1:' + props.userId;
 const labels: Record<string, string> = { queued: '等待生成', generating: '正在生成', draft: '待核对发布', published: '答题中', closed: '已关闭', failed: '生成失败' };
 const confirm = ref<{ open: boolean; action: string; title: string; message: string }>({ open: false, action: '', title: '', message: '' });
 let request: AbortController | undefined, epoch = 0, timer: ReturnType<typeof setTimeout> | undefined, disposed = false;
+const answerLifetime = new AbortController();
 let createId = randomHexId();
 
 /* ---------- draft editor / detail views ---------- */
@@ -136,8 +139,37 @@ function selectQuestionImages(q: Dict, ids: string[]) {
   questionChanged(q);
 }
 function clean() { dirty.value = false; emit('dirty', false); }
+type WrittenAnswer = { text: string; pictures: AnswerPicture[] };
+function writtenAnswer(value: unknown): WrittenAnswer {
+  if (typeof value === 'string') return { text: value, pictures: [] };
+  const saved = value && typeof value === 'object' && !Array.isArray(value) ? value as Dict : {};
+  return { text: typeof saved.text === 'string' ? saved.text : '',
+    pictures: Array.isArray(saved.pictures) ? saved.pictures : readAnswerImages(saved.answer_images).map(attachment => ({ attachment })) };
+}
+function savedWrittenAnswer(data: Dict, q: Dict): WrittenAnswer {
+  const own = data.paper;
+  if (own?.submitted_at) {
+    const question = (data.my_questions || data.questions || []).find((item: Dict) => item.id === q.id) || {};
+    return writtenAnswer(question.selected);
+  }
+  return writtenAnswer(own?.draft_answers?.[q.id]);
+}
+function resultWrittenAnswer(q: Dict): WrittenAnswer {
+  return writtenAnswer(resultPaper.value?.answers?.[q.id]);
+}
+function pictureIds(pictures: AnswerPicture[]): string[] {
+  return [...new Set(pictures.flatMap(picture => picture.attachment ? [picture.attachment.id] : []))];
+}
+function answerSignature(value: unknown, q: Dict) {
+  if (q.type !== 'interview') return JSON.stringify(value);
+  const written = writtenAnswer(value);
+  return JSON.stringify([written.text, ...written.pictures.map(({attachment, file}) => attachment?.id || [file?.name, file?.size, file?.lastModified])]);
+}
 function showAnswer(value: unknown, q?: Dict) {
-  if (q?.type === 'interview') return typeof value === 'string' ? value.trim() : '';
+  if (q?.type === 'interview') {
+    const written = writtenAnswer(value);
+    return written.text.trim() || (written.pictures.length ? `${written.pictures.length} 张作答图片` : '');
+  }
   return typeof value === 'string' ? value : Array.isArray(value) ? value.map((i: number) => letters(Number(i))).join('、') : '';
 }
 function correctAnswer(q: Dict) {
@@ -145,7 +177,11 @@ function correctAnswer(q: Dict) {
 }
 function hasAnswer(q: Dict) {
   const value = answers.value[q.id];
-  return q.type === 'interview' ? typeof value === 'string' && !!value.trim() : Array.isArray(value) && value.length > 0;
+  if (q.type === 'interview') {
+    const written = writtenAnswer(value);
+    return !!(written.text.trim() || written.pictures.length);
+  }
+  return Array.isArray(value) && value.length > 0;
 }
 function questionProblem(q: Dict, index: number, pageAi: number) {
   const base = `第${index + 1}题`;
@@ -333,7 +369,7 @@ function resetAnswers(force = false) {
   if (!force && editingAnswers.value) return;
   answers.value = Object.fromEntries(myQuestions.value.map((q: Dict) => {
     const saved = fromServer[q.id];
-    return [q.id, q.type === 'interview' ? (typeof saved === 'string' ? saved : '') : (Array.isArray(saved) ? saved.map(Number).filter((i: number) => Number.isInteger(i) && i >= 0 && i < (q.options || []).length) : [])];
+    return [q.id, q.type === 'interview' ? savedWrittenAnswer(detail.value || {}, q) : (Array.isArray(saved) ? saved.map(Number).filter((i: number) => Number.isInteger(i) && i >= 0 && i < (q.options || []).length) : [])];
   }));
   answerVersion.value = Number(paper.value?.progress_version ?? 0);
   answerBaseline.value = JSON.parse(JSON.stringify(answers.value)); answerConflicts.value = [];
@@ -426,26 +462,49 @@ function pick(q: Dict, index: number, checked: boolean) {
   editingAnswers.value = true; emit('dirty', true);
   answerError.value = '';
 }
-function writeAnswer(q: Dict, value: string) { if (!canAnswer.value || busy.value) return; answers.value = { ...answers.value, [q.id]: value }; editingAnswers.value = true; emit('dirty', true); answerError.value = ''; }
-function answerPayload() {
-  return Object.fromEntries(answerPageQuestions.value.map((q: Dict) => [q.id, q.type === 'interview' ? (answers.value[q.id] || '') : (answers.value[q.id] || []).map(String)]));
+function writeAnswer(q: Dict, change: Partial<WrittenAnswer>) {
+  if (!canAnswer.value || busy.value || q.type !== 'interview' || !answerPageQuestions.value.some((item: Dict) => item.id === q.id)) return;
+  answers.value = { ...answers.value, [q.id]: { ...writtenAnswer(answers.value[q.id]), ...change } };
+  editingAnswers.value = true; emit('dirty', true); answerError.value = '';
 }
 async function sendAnswers(submit: boolean, target = answerPage.value) {
   if (busy.value || !canAnswer.value || !detail.value || !paper.value || answerConflicts.value.length) return;
   const round = answerPages.value;
   if (submit && answerPage.value !== round) { answerError.value = '只有最后一页可以提交，请先逐页保存进度。'; return; }
   if (submit && answeredCount.value !== myQuestions.value.length) { answerError.value = `还有 ${myQuestions.value.length - answeredCount.value} 题未作答，全部作答后才能提交。`; return; }
-  const payload = { page: answerPage.value - 1, answers: answerPayload(), version: answerVersion.value, submit, target_page: target - 1 };
-  const fingerprint = JSON.stringify(payload);
-  if (!answerOperation || answerOperation.fingerprint !== fingerprint) answerOperation = { fingerprint, id: randomHexId() };
+  const batch = String(detail.value.id), owner = paper.value.open_id;
+  const pageIndex = answerPage.value - 1, version = answerVersion.value, questions = answerPageQuestions.value;
+  const samePaper = () => !disposed && detail.value?.id === batch && paper.value?.open_id === owner;
+  let savingAnswers = false;
   busy.value = true; answerError.value = ''; error.value = ''; message.value = '';
   try {
-    await requestLearning({}, `/sharing/${detail.value.id}/answers`, 'POST', { ...payload, operation_id: answerOperation.id });
-    const loaded = await requestLearning({}, `/sharing/${detail.value.id}`);
-    if (!disposed) {
-      detail.value = loaded;
-      resetAnswers(true);
+    const outgoing: Dict = {};
+    for (const q of questions) {
+      if (q.type !== 'interview') { outgoing[q.id] = (answers.value[q.id] || []).map(String); continue; }
+      const written = writtenAnswer(answers.value[q.id]);
+      const ids = await stageAnswerPictures(written.pictures, { batch_id: batch, question_id: q.id }, pictures => {
+        if (samePaper()) answers.value = { ...answers.value, [q.id]: { ...written, pictures } };
+      }, answerLifetime.signal);
+      if (!samePaper()) return;
+      outgoing[q.id] = ids.length ? { text: written.text, answer_image_ids: ids } : written.text;
     }
+    const payload = { page: pageIndex, answers: outgoing, version, submit, target_page: target - 1 };
+    const fingerprint = JSON.stringify(payload);
+    if (!answerOperation || answerOperation.fingerprint !== fingerprint) answerOperation = { fingerprint, id: randomHexId() };
+    savingAnswers = true;
+    await requestLearning({ signal: answerLifetime.signal }, `/sharing/${batch}/answers`, 'POST', { ...payload, operation_id: answerOperation.id });
+    const loaded = await requestLearning({ signal: answerLifetime.signal }, `/sharing/${batch}`);
+    if (!samePaper()) return;
+    if (loaded.id !== batch || loaded.paper?.open_id !== owner || (submit && !loaded.paper.submitted_at)) throw new Error('答卷回执与本次保存不匹配，输入已保留。');
+    for (const q of questions.filter((item: Dict) => item.type === 'interview')) {
+      const expected = outgoing[q.id]?.answer_image_ids || [];
+      const previous = writtenAnswer(answerBaseline.value[q.id]).pictures;
+      if ((expected.length || previous.length) && JSON.stringify(pictureIds(savedWrittenAnswer(loaded, q).pictures)) !== JSON.stringify(expected)) {
+        throw new Error('作答图片尚未回读确认，本页输入已保留，请重试。');
+      }
+    }
+    detail.value = loaded;
+    resetAnswers(true);
     if (submit) {
       answerPage.value = 1; editingAnswers.value = false;
       message.value = '已提交本批全部题目，可查看答案与解析。';
@@ -454,13 +513,14 @@ async function sendAnswers(submit: boolean, target = answerPage.value) {
       message.value = '答题进度已保存，尚未提交整卷。';
     }
   } catch (e) {
+    if (!samePaper()) return;
     answerError.value = (e as Error).message;
-    if ((e as { status?: number }).status === 409) await reconcileAnswers();
+    if (savingAnswers && (e as { status?: number }).status === 409) await reconcileAnswers();
   }
   finally { busy.value = false; }
 }
 async function reconcileAnswers() {
-  const mine = JSON.parse(JSON.stringify(answers.value)), baseline = answerBaseline.value;
+  const mine = {...answers.value}, baseline = answerBaseline.value;
   try {
     const latest = await requestLearning({}, `/sharing/${detail.value!.id}`);
     if (disposed) return;
@@ -468,8 +528,9 @@ async function reconcileAnswers() {
     if (submitted.value) { answerError.value = '另一端已提交，保留首次成绩。当前显示已提交答卷，未覆盖。'; return; }
     if (latest.status !== 'published') { answers.value = mine; editingAnswers.value = true; answerError.value = '此批次已关闭，本页未提交输入仍保留，不能继续保存或提交。'; return; }
     for (const q of myQuestions.value) {
-      if (JSON.stringify(mine[q.id]) === JSON.stringify(baseline[q.id])) continue;
-      if (JSON.stringify(answers.value[q.id]) !== JSON.stringify(baseline[q.id]) && JSON.stringify(answers.value[q.id]) !== JSON.stringify(mine[q.id]))
+      const retained = answerSignature(mine[q.id], q), previous = answerSignature(baseline[q.id], q), latest = answerSignature(answers.value[q.id], q);
+      if (retained === previous) continue;
+      if (latest !== previous && latest !== retained)
         answerConflicts.value.push({ id: q.id, mine: mine[q.id], latest: answers.value[q.id] });
       answers.value[q.id] = mine[q.id];
     }
@@ -532,7 +593,7 @@ onMounted(() => {
   else void load(batchId || undefined);
   schedule();
 });
-onBeforeUnmount(() => { disposed = true; epoch++; request?.abort(); clearTimeout(timer); });
+onBeforeUnmount(() => { disposed = true; epoch++; request?.abort(); answerLifetime.abort(); clearTimeout(timer); });
 </script>
 
 <template>
@@ -646,14 +707,25 @@ onBeforeUnmount(() => { disposed = true; epoch++; request?.abort(); clearTimeout
       <section v-if="paper && sectionTab === 'mine'" class="sharing-answer-pane" aria-label="我的答题">
         <header><h3>{{ submitted ? '我的答卷' : canAnswer ? `我的答题 · 第${answerPage}页 / 共${answerPages}页` : '我的答题记录' }}</h3><span v-if="submitted">已于 {{ paper!.submitted_at.slice(0, 16).replace('T', ' ') }} 提交</span><span v-else>已答 {{ answeredCount }} / {{ myQuestions.length }} 题 · 每页5题</span></header>
         <div v-if="answerError" role="alert" class="sharing-alert error">{{ answerError }}</div>
-        <section v-if="answerConflicts.length" class="sharing-conflicts" aria-label="答题冲突核对"><article v-for="item in answerConflicts" :key="item.id"><strong>{{ myQuestions.find((q: Dict) => q.id === item.id)?.stem }}</strong><p>本页：{{ showAnswer(item.mine, myQuestions.find((q: Dict) => q.id === item.id)) || '未答' }}</p><p>其他页面：{{ showAnswer(item.latest, myQuestions.find((q: Dict) => q.id === item.id)) || '未答' }}</p><button type="button" @click="resolveAnswer(item.id, true)">保留本页答案</button><button type="button" @click="resolveAnswer(item.id, false)">使用其他页面答案</button></article></section>
+        <section v-if="answerConflicts.length" class="sharing-conflicts" aria-label="答题冲突核对">
+          <article v-for="item in answerConflicts" :key="item.id">
+            <strong>{{ myQuestions.find((q: Dict) => q.id === item.id)?.stem }}</strong>
+            <p>本页：{{ showAnswer(item.mine, myQuestions.find((q: Dict) => q.id === item.id)) || '未答' }}</p>
+            <LearningAnswerImages v-if="writtenAnswer(item.mine).pictures.length" :pictures="writtenAnswer(item.mine).pictures" />
+            <p>其他页面：{{ showAnswer(item.latest, myQuestions.find((q: Dict) => q.id === item.id)) || '未答' }}</p>
+            <LearningAnswerImages v-if="writtenAnswer(item.latest).pictures.length" :pictures="writtenAnswer(item.latest).pictures" />
+            <button type="button" @click="resolveAnswer(item.id, true)">保留本页答案</button><button type="button" @click="resolveAnswer(item.id, false)">使用其他页面答案</button>
+          </article>
+        </section>
         <article v-for="(q, i) in answerPageQuestions" :key="q.id" class="sharing-question" :data-type="q.type">
           <header><strong>第 {{ (answerPage - 1) * PAGE_SIZE + i + 1 }} 题</strong><span>{{ typeLabels[q.type] }}</span></header>
           <p class="sharing-stem">{{ q.stem }}</p>
           <LearningQuestionImages :batch-id="detail.id" :images="q.images || []" />
           <template v-if="q.type === 'interview'">
-            <label :for="`sharing-answer-${q.id}`">我的作答<textarea :id="`sharing-answer-${q.id}`" :value="answers[q.id] || ''" rows="4" maxlength="1000" :disabled="busy || !canAnswer" @input="writeAnswer(q, ($event.target as HTMLTextAreaElement).value)" /></label>
-            <div v-if="submitted" class="sharing-answer"><strong>我的作答：{{ showAnswer(q.selected ?? answers[q.id], q) || '未答' }}</strong><p v-if="q.reference_answer">参考答案（不自动判分）：{{ q.reference_answer }}</p><p>{{ q.explanation }}</p><blockquote v-if="q.evidence && (isAdmin || !q.images?.length)">{{ q.evidence }}</blockquote></div>
+            <LearningAnswerImages :pictures="writtenAnswer(answers[q.id]).pictures" :editable="canAnswer" :disabled="busy" @change="writeAnswer(q, { pictures: $event })">
+              <label v-if="!submitted" :for="`sharing-answer-${q.id}`">我的作答<textarea :id="`sharing-answer-${q.id}`" :value="writtenAnswer(answers[q.id]).text" rows="4" maxlength="1000" :disabled="busy || !canAnswer" @input="writeAnswer(q, { text: ($event.target as HTMLTextAreaElement).value })" /></label>
+            </LearningAnswerImages>
+            <div v-if="submitted" class="sharing-answer"><strong>我的作答：{{ showAnswer(answers[q.id], q) || '未答' }}</strong><p v-if="q.reference_answer">参考答案（不自动判分）：{{ q.reference_answer }}</p><p>{{ q.explanation }}</p><blockquote v-if="q.evidence && (isAdmin || !q.images?.length)">{{ q.evidence }}</blockquote></div>
           </template>
           <template v-else>
             <fieldset class="sharing-choices" :disabled="busy || !canAnswer"><legend class="sharing-visually-hidden">第{{ i + 1 }}题选项</legend>
@@ -684,7 +756,10 @@ onBeforeUnmount(() => { disposed = true; epoch++; request?.abort(); clearTimeout
         </tbody></table></div>
         <NPagination v-model:page="personPage" :item-count="participantsView.length" :page-size="12" :page-slot="5" aria-label="参会人分页" />
       </section>
-      <NModal :show="!!resultPaper" preset="card" class="v2-sharing-paper" :title="resultPaper?.name + ' · 本次答卷'" :style="{width:'min(760px,calc(100vw - 24px))'}" @update:show="(value: boolean) => { if (!value) selectedPerson = ''; }"><p v-if="resultLoading" role="status">正在读取答卷…</p><p v-if="resultError" role="alert">{{ resultError }}<button type="button" @click="selectedPerson && selectResult(selectedPerson)">关闭</button></p><section v-if="resultPaper && !resultLoading && !resultError" class="sharing-section"><header><span>共 {{ (resultPaper.question_ids || []).length }} 题 · 每页5题 · {{ resultPaper.submitted_at?.slice(0, 16).replace('T', ' ') || '尚未提交' }}</span></header><article v-for="(q, i) in resultQuestions" :key="q.id" class="sharing-question"><strong>{{ (resultPage - 1) * PAGE_SIZE + i + 1 }}. {{ q.stem }}</strong><LearningQuestionImages :batch-id="detail.id" :images="q.images || []" /><p v-for="(option, n) in q.options" :key="n">{{ letters(n) }}. {{ option }}</p><p>作答：{{ showAnswer(resultPaper.answers?.[q.id], q) || '未答' }}</p><p>{{ q.type === 'interview' ? '参考答案（不自动判分）' : '正确答案' }}：{{ q.type === 'interview' ? (q.reference_answer || '—') : (correctAnswer(q) || '—') }}</p><p v-if="q.explanation">解析：{{ q.explanation }}</p></article><footer class="sharing-pagination"><span>共 {{ resultPages }} 页</span><div><button type="button" aria-label="答卷上一页" :disabled="resultPage <= 1" @click="resultPage--"><ChevronLeft :size="16" /></button><span>{{ resultPage }} / {{ resultPages }}</span><button type="button" aria-label="答卷下一页" :disabled="resultPage >= resultPages" @click="resultPage++"><ChevronRight :size="16" /></button></div></footer></section></NModal>
+      <NModal :show="!!resultPaper" preset="card" class="v2-sharing-paper" :title="resultPaper?.name + ' · 本次答卷'" :style="{width:'min(760px,calc(100vw - 24px))'}" @update:show="(value: boolean) => { if (!value) selectedPerson = ''; }"><p v-if="resultLoading" role="status">正在读取答卷…</p><p v-if="resultError" role="alert">{{ resultError }}<button type="button" @click="selectedPerson && selectResult(selectedPerson)">关闭</button></p><section v-if="resultPaper && !resultLoading && !resultError" class="sharing-section"><header><span>共 {{ (resultPaper.question_ids || []).length }} 题 · 每页5题 · {{ resultPaper.submitted_at?.slice(0, 16).replace('T', ' ') || '尚未提交' }}</span></header><article v-for="(q, i) in resultQuestions" :key="q.id" class="sharing-question"><strong>{{ (resultPage - 1) * PAGE_SIZE + i + 1 }}. {{ q.stem }}</strong><LearningQuestionImages :batch-id="detail.id" :images="q.images || []" /><p v-for="(option, n) in q.options" :key="n">{{ letters(n) }}. {{ option }}</p>
+        <p>作答：{{ showAnswer(q.type === 'interview' ? resultWrittenAnswer(q) : resultPaper.answers?.[q.id], q) || '未答' }}</p>
+        <LearningAnswerImages v-if="q.type === 'interview' && resultWrittenAnswer(q).pictures.length" :pictures="resultWrittenAnswer(q).pictures" />
+        <p>{{ q.type === 'interview' ? '参考答案（不自动判分）' : '正确答案' }}：{{ q.type === 'interview' ? (q.reference_answer || '—') : (correctAnswer(q) || '—') }}</p><p v-if="q.explanation">解析：{{ q.explanation }}</p></article><footer class="sharing-pagination"><span>共 {{ resultPages }} 页</span><div><button type="button" aria-label="答卷上一页" :disabled="resultPage <= 1" @click="resultPage--"><ChevronLeft :size="16" /></button><span>{{ resultPage }} / {{ resultPages }}</span><button type="button" aria-label="答卷下一页" :disabled="resultPage >= resultPages" @click="resultPage++"><ChevronRight :size="16" /></button></div></footer></section></NModal>
       <section v-if="isAdmin && sectionTab === 'delivery'" class="sharing-section"><header><h3>通知与同步</h3><input v-model="personSearch" aria-label="搜索通知人员" placeholder="姓名或楼栋" /></header><div class="sharing-table"><table><thead><tr><th>人员</th><th>题单发送</th><th>最近催答</th><th>成绩通知</th></tr></thead><tbody><tr v-for="p in pagedParticipants" :key="p.open_id"><td>{{ p.name }} {{ p.scope }}</td><td v-for="prefix in ['delivery', 'reminder_delivery', 'result_delivery']" :key="prefix">{{ p.exempted ? '无需发送' : deliveryLabel(p[prefix + '_status']) }}<small v-if="p[prefix + '_error']" class="error-text">{{ p[prefix + '_error'] }}</small><small v-else>{{ p[prefix + '_at']?.slice(0, 16).replace('T', ' ') }}</small></td></tr></tbody></table></div><NPagination v-model:page="personPage" :item-count="participantsView.length" :page-size="12" :page-slot="5" aria-label="通知人员分页" /></section>
       <section v-if="isAdmin && sectionTab === 'delivery' && detail.weekly_reports?.length" class="sharing-section"><header><h3>最近群汇总</h3></header><div class="sharing-table"><table><thead><tr><th>统计截止</th><th>分组</th><th>发送状态</th><th>说明</th></tr></thead><tbody><tr v-for="r in detail.weekly_reports" :key="`${r.date}-${r.part}`"><td>{{ r.end }}</td><td>{{ r.part }} / {{ r.parts }}</td><td>{{ deliveryLabel(r.status) }}</td><td>{{ r.error || r.sent_at?.slice(0, 16).replace('T', ' ') || '等待后台发送' }}</td></tr></tbody></table></div></section>
       <section v-if="sectionTab === 'questions' && (isAdmin || (!paper && detail.questions?.length))" class="sharing-section v2-sharing-questions">

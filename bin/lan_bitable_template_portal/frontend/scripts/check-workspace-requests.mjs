@@ -55,4 +55,33 @@ await next();
 assert.equal(started.at(-1),'/api/background/3','background work eventually resumes');
 pending.filter(row=>/\/background\/[23]$/.test(row.url)).forEach(row=>row.resolve({}));
 await Promise.all(background);
-console.log('PASS: auth priority, bounded foreground and background reads, queue cancellation/timeout, single-flight isolation, cloned short-lived cache, write/account invalidation, incomplete snapshot rejection and explicit fresh read.');
+await next();
+
+const details = [
+  '/api/notice-timeline/detail?record_id=one',
+  '/api/workbench/lite-detail?active_item_id=one',
+  '/api/repair-management/records/one?scope=D',
+  '/api/capacity/water/records/one?scope=D',
+  '/api/document-library/tables/one/records/two',
+  '/api/drills/one/execution?scope=D',
+  '/api/drills/one/preview?scope=D',
+  '/api/critical-guard/tasks/one?scope=D',
+  '/api/risk-inspections/'+'1'.repeat(32),
+  '/api/cabinet-power/batches/one',
+  '/api/tool-self-check/orders/one',
+];
+const pressure = [0,1,2].map(i=>client.requestJson('/api/pressure/'+i));
+const list = client.requestJson('/api/risk-inspections/people');
+const detailReads = details.map(path=>client.requestJson(path,{cache:'no-store'}));
+pending.find(row=>row.url==='/api/pressure/0').resolve({});
+for (const path of details) {
+  await next();
+  assert.equal(started.at(-1),path,'open a record before other queued lists');
+  pending.at(-1).resolve({});
+}
+await next();
+assert.equal(started.at(-1),'/api/risk-inspections/people','people is a list and resumes after details');
+pending.at(-1).resolve({});
+pending.filter(row=>/\/pressure\/[12]$/.test(row.url)).forEach(row=>row.resolve({}));
+await Promise.all([...pressure,list,...detailReads]);
+console.log('PASS: auth and record priority, bounded foreground and background reads, queue cancellation/timeout, single-flight isolation, cloned short-lived cache, write/account invalidation, incomplete snapshot rejection and explicit fresh read.');

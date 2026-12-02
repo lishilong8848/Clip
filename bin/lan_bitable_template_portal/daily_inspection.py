@@ -2633,19 +2633,19 @@ class DailyInspection:
         return False
 
     def freeze_hvac_switches(self, active, accepted_at):
-        from .daily_inspection_reminders import shift_bounds, slot_time
+        from .daily_inspection_reminders import shift_bounds
 
         duty, number = active['duty'], active['round']
         scope = duty['scope']
-        when = slot_time(duty['date'], duty['shift'], number)
-        start = when.replace(hour=when.hour - when.hour % 2, minute=0)
-        shift_start, shift_end = shift_bounds(duty['date'], duty['shift'])
+        start = self.round_source_start(duty, number)
+        _, shift_end = shift_bounds(duty['date'], duty['shift'])
         end = min(self.round_cutoff(duty, number).timestamp(), shift_end)
         batch = active['batches'][scope]
         active.pop('hvac_stopped_cells', None)
         if batch.get('rows') and type(batch.get('batch')) is int and batch['batch'] <= accepted_at.timestamp() * 1000:
-            stopped = stopped_hvac_cells(scope, batch, duty['shift'] + str(number),
-                                         int(max(shift_start, start.timestamp()) * 1000), int(end * 1000),
+            if self.scheduled and not self.matches_scheduled_batch(batch, duty, number, accepted_at):
+                return
+            stopped = stopped_hvac_cells(scope, batch, duty['shift'] + str(number), start, int(end * 1000),
                                          manual_humidifiers=bool(active.get('manual_humidifiers')))
             if stopped:
                 active['hvac_stopped_cells'] = stopped
@@ -2668,21 +2668,30 @@ class DailyInspection:
         inherit_manual_states(state, active, scope)
         return active
 
-    def matches_scheduled_batch(self, batch, duty, number, now):
-        from .daily_inspection_reminders import shift_bounds, slot_time
-        day, shift = duty['date'], duty['shift']
-        scheduled_at = slot_time(day, shift, number)
+    def round_source_start(self, duty, number):
+        from .daily_inspection_reminders import slot_time
+
+        scheduled_at = slot_time(duty['date'], duty['shift'], number)
+        if self.collection.config().get('enabled'):
+            return int((scheduled_at.timestamp() - FRESH_SECONDS) * 1000)
         # The producer refreshes in two-hour buckets. In particular, 09:30
         # uses the 08:00 bucket and 00:00 waits for a batch from the new day.
-        source_start = scheduled_at.replace(hour=scheduled_at.hour - scheduled_at.hour % 2, minute=0).timestamp() * 1000
-        source_end = min(shift_bounds(day, shift)[1], self.round_cutoff(duty, number).timestamp()) * 1000
+        return int(scheduled_at.replace(hour=scheduled_at.hour - scheduled_at.hour % 2, minute=0).timestamp() * 1000)
+
+    def matches_scheduled_batch(self, batch, duty, number, now):
+        from .daily_inspection_reminders import shift_bounds
+
+        day, shift = duty['date'], duty['shift']
+        source_start = self.round_source_start(duty, number)
+        shift_end = shift_bounds(day, shift)[1]
+        cutoff = self.round_cutoff(duty, number).timestamp()
+        source_end = min(shift_end, cutoff) * 1000
         upload_time = batch['batch']
         if self.collection.config().get('enabled'):
-            # Learned prefetch can finish just before a slot or midnight. Fresh
-            # on-demand samples later in this round may cross a two-hour bucket.
-            source_start = (scheduled_at.timestamp() - FRESH_SECONDS) * 1000
             if upload_time >= source_end:
                 return False
+            # Samples in the next slot's prefetch window belong to the next round.
+            source_end = min(shift_end, cutoff - FRESH_SECONDS) * 1000
         if not source_start <= upload_time <= now.timestamp() * 1000:
             return False
         source_times = list(sampled_source_times(batch['rows']))
@@ -2753,6 +2762,9 @@ class DailyInspection:
             state = self.load(scope)
             frozen = copy.deepcopy(active)
             if 'completed' not in frozen:
+                # A provisional round saved before an upgrade may lack its stop marks.
+                if 'hvac_stopped_cells' not in frozen and not self.source_locked(frozen):
+                    self.freeze_hvac_switches(frozen, cutoff)
                 frozen.update(auto_closed=True, actor=SYSTEM_ROLLOVER_ACTOR, completed=int(cutoff.timestamp()*1000), archive_order=[])
             pending = {'active': frozen, 'history': []}
             state.setdefault('rollovers', {})[frozen['id']] = {'id':frozen['id'], 'duty':frozen['duty'], 'round':frozen['round']}

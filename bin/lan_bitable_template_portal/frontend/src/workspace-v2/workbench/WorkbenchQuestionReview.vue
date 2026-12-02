@@ -8,7 +8,7 @@ import type { Dict } from '../client';
 import { registerNavigationGuard } from '../navigation';
 
 const props=defineProps<{show:boolean;queue:Dict}>();
-const emit=defineEmits<{close:[];refresh:[page:number];saved:[]}>();
+const emit=defineEmits<{close:[];refresh:[page:number];saved:[questionId:string]}>();
 const dialog=useDialog();
 const issueId=ref(''), detail=ref<Dict>(), question=ref<Dict>(), snapshot=ref('');
 const reading=ref(false), saving=ref(false), error=ref(''), result=ref(''), conflict=ref(false);
@@ -54,7 +54,7 @@ async function save(){
     if(request.signal.aborted)return;
     if(saved.resolved!==true||saved.question?.id!==question.value.id)throw new Error('保存结果待核对，请重新读取题目。');
     result.value=saved.sync_pending?'题目已保存，等待同步题库。':'题目已保存，反馈已处理。';
-    resetEditor();emit('saved');
+    resetEditor();emit('saved',saved.question.id);
   }catch(e){
     if(!request.signal.aborted){
       error.value=(e as Error).message||'保存失败';

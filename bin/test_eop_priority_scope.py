@@ -1,4 +1,5 @@
 import copy
+import io
 import json
 import tempfile
 import threading
@@ -7,14 +8,14 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from lan_bitable_template_portal.eop_scenario_editor import (
     EopEditor, MAIN, LONG, SELECTS, STEPS, IMAGES, LINK, SCENARIO_CODE, RiskError,
-    disposition_cards, install_eop_scenario_routes,
+    disposition_cards, disposition_steps, install_eop_scenario_routes,
 )
 from lan_bitable_template_portal.state_store import LanPortalStateStore
 
@@ -241,21 +242,63 @@ class EopPriorityTests(unittest.TestCase):
 
     def test_cards_keep_long_text_and_order_within_feishu_limits(self):
         content = '确认状态\n' + '观察数据' * 4000
-        cards = disposition_cards({'场景名称': '测试', STEPS: '1、' + content + '\n2、完成复核'})
+        fields = {'场景名称': '测试'}
+        keys = {f'photo{i}': f'img_{i}_' + 'x' * 490 for i in range(100)}
+        steps = [{'text': content, 'side': 'field', 'images': list(keys)},
+                 *[{'text': '完成复核', 'side': 'ecc', 'images': []} for _ in range(90)]]
+        cards = disposition_cards(fields, steps, keys)
         self.assertGreater(len(cards), 1)
-        rendered = []
+        rendered, photos = [], []
         for index, card in enumerate(cards, 1):
             self.assertEqual(card['schema'], '2.0')
             self.assertFalse(card['config']['enable_forward'])
             self.assertIn(f'{index}/{len(cards)}', card['header']['title']['content'])
             wire = json.dumps({'content': json.dumps(card, ensure_ascii=False)}, ensure_ascii=False)
             self.assertLess(len(wire.encode('utf-8')), 30 * 1024)
-            for panel in card['body']['elements'][1:]:
+            panels = card['body']['elements'][1:]
+            self.assertLess(4 + sum(2 + 2 * len(panel['elements']) for panel in panels), 200)
+            for panel in panels:
                 self.assertEqual(panel['tag'], 'collapsible_panel')
-                rendered.append(panel['elements'][0]['text']['content'])
-        self.assertEqual(''.join(rendered), content + '完成复核')
+                for element in panel['elements']:
+                    if element['tag'] == 'img':
+                        self.assertTrue(element['preview'])
+                        self.assertIn('**现场**', panel['header']['title']['content'])
+                        photos.append(element['img_key'])
+                    else:
+                        rendered.append(element['text']['content'])
+        self.assertEqual(''.join(rendered), content + '完成复核' * 90)
+        self.assertEqual(photos, list(keys.values()))
+
+    def test_card_roles_and_photos_follow_the_same_saved_steps_as_the_editor(self):
+        from lan_bitable_template_portal.risk_inspection import digest
+
+        raw = '1、【现场】核对 <at id=all>\n1. 保留子步骤\n2、H楼：登记\n3、记录结果'
+        fields = {STEPS: raw, LINK: json.dumps({'text_hash': digest(raw), 'step_sides': ['ecc', None, 'unassigned'],
+                                                'step_lines': [2, 1, 1],
+                                                'groups': [['a', 'removed', 'b'], ['b', 'c'], []]})}
+        photos = dict.fromkeys(['a', 'b', 'c', 'unassigned_photo'])
+        steps = disposition_steps(fields, photos)
+        cards = disposition_cards(fields, steps, {token: f'img_{token}' for token in ('a', 'b', 'c')})
+        first, second, third = cards[0]['body']['elements'][1:]
+        self.assertIn('<font color="blue">**ECC**</font>', first['header']['title']['content'])
+        self.assertIn(r'\<at id=all\>', first['header']['title']['content'])
+        self.assertIn('保留子步骤', first['elements'][0]['text']['content'])
+        self.assertEqual([image['img_key'] for image in first['elements'][1:]], ['img_a', 'img_b'])
+        self.assertEqual([image['img_key'] for image in second['elements'][1:]], ['img_c'])
+        self.assertIn('**ECC**', second['header']['title']['content'])
+        self.assertIn('**待分配**', third['header']['title']['content'])
+        self.assertEqual(len(third['elements']), 1)
+        self.assertTrue(first['expanded'])
+        self.assertFalse(second['expanded'])
+        fields[STEPS] = '1、【现场】校验\n2、H楼：登记'
+        stale_steps = disposition_steps(fields, photos)
+        self.assertEqual([step['images'] for step in stale_steps], [[], []])
+        new_panel = disposition_cards(fields, stale_steps, {})[0]['body']['elements'][1]
+        self.assertIn('<font color="green">**现场**</font>', new_panel['header']['title']['content'])
 
     def test_send_route_checks_permission_and_reuses_delivery_ids_for_fixed_recipients(self):
+        from PIL import Image
+        from lan_bitable_template_portal.risk_inspection import digest
         from lan_bitable_template_portal.feishu_delivery import FeishuDeliveryError
         from lan_bitable_template_portal.portal_service import BUILDING_OPEN_ID_MAP, LI_SHILONG_OPEN_ID
 
@@ -264,21 +307,52 @@ class EopPriorityTests(unittest.TestCase):
             return await request.json()
         controller = SimpleNamespace(_current_session=lambda _: session,
                                      _request_base_url=lambda _: 'http://testserver', _read_json_request=read_json)
-        runtime = SimpleNamespace(state_store=self.store, auth_manager=SimpleNamespace(is_admin=lambda s: s['admin']))
+        current = self.cloud.rows['recHigh']
+        current[IMAGES].extend({'file_token': token} for token in ('photo2', 'loose'))
+        current[LINK] = json.dumps({'text_hash': digest(current[STEPS]), 'groups': [['photo1', 'photo2']], 'step_sides': ['field']})
+        bot = SimpleNamespace(messenger=SimpleNamespace(upload_file=AsyncMock()))
+        runtime = SimpleNamespace(state_store=self.store, auth_manager=SimpleNamespace(is_admin=lambda s: s['admin']),
+                                  feishu_assistant_channel=bot)
         app = FastAPI()
         install_eop_scenario_routes(app, controller, runtime)
         client = TestClient(app)
         path = '/api/eop-scenarios/recHigh/send-card'
         body = {'revision': self.editor.revision(self.cloud.rows['recHigh']), 'delivery_id': 'a' * 32}
         headers = {'Origin': 'http://testserver'}
-        previous, delivered = {}, set()
+        previous, delivered, attempted_photos = {}, set(), []
         fail_once = {LI_SHILONG_OPEN_ID}
 
-        async def send_fake(_runtime, recipient, card, *, message_uuid):
+        def media_fixture(_editor, token, extra, thumb):
+            self.assertFalse(thumb)
+            self.assertIn(token, ('photo1', 'photo2'))
+            self.assertIn(token, extra)
+            photo = io.BytesIO()
+            Image.new('RGB', (680, 560), ('red' if token == 'photo1' else 'blue')).save(photo, 'PNG')
+            return 'image/png', photo.getvalue()
+
+        async def upload_fake(name, content, *, image):
+            self.assertTrue(image)
+            with Image.open(io.BytesIO(content)) as photo:
+                self.assertEqual(photo.format, 'JPEG')
+                self.assertEqual(photo.size, (680, 560))
+                red, _, blue = photo.getpixel((0, 0))
+            tag = 'red' if red > blue else 'blue'
+            attempted_photos.append(tag)
+            if tag == 'blue' and attempted_photos.count(tag) == 1:
+                raise ValueError('fixture upload failure')
+            return f'img_{tag}'
+
+        bot.messenger.upload_file.side_effect = upload_fake
+
+        async def send_fake(_runtime, recipient, card, *, message_uuid, expected_app_id):
+            self.assertEqual(expected_app_id, 'cli_fixture')
             if recipient in previous:
-                self.assertEqual(previous[recipient], message_uuid)
-            previous[recipient] = message_uuid
-            self.assertNotIn('img', {element['tag'] for element in card['body']['elements']})
+                self.assertEqual(previous[recipient], (message_uuid, card))
+            previous[recipient] = (message_uuid, card)
+            panel = card['body']['elements'][1]
+            self.assertIn('**现场**', panel['header']['title']['content'])
+            self.assertEqual([(element['img_key'], element['preview']) for element in panel['elements'][1:]],
+                             [('img_red', True), ('img_blue', True)])
             if recipient in fail_once:
                 fail_once.remove(recipient)
                 raise FeishuDeliveryError('测试暂未发送')
@@ -288,6 +362,10 @@ class EopPriorityTests(unittest.TestCase):
         with (patch('lan_bitable_template_portal.eop_scenario_editor.RiskCloud', return_value=self.cloud),
               patch('lan_bitable_template_portal.eop_scenario_editor.allowed_modules', return_value={'eop_scenarios'}),
               patch('lan_bitable_template_portal.module_access.profession_query', return_value={}),
+              patch('lan_bitable_template_portal.portal_service.external_real_write_guard', return_value={'real_write_allowed': True}),
+              patch('upload_event_module.services.robot_webhook.current_app_credentials', return_value=('cli_fixture', 'fixture')),
+              patch('upload_event_module.services.robot_webhook.active_bot_matches', return_value=True),
+              patch.object(EopEditor, 'media', media_fixture),
               patch('lan_bitable_template_portal.feishu_delivery.send_agent_message', side_effect=send_fake) as send):
             self.assertEqual(client.post(path, headers={'Origin': 'https://outside.invalid'}, json=body).status_code, 403)
             session['admin'] = False
@@ -296,6 +374,11 @@ class EopPriorityTests(unittest.TestCase):
             self.assertEqual(client.post(path, headers=headers, json=body).status_code, 403)
             session.pop('impersonation')
             self.assertEqual(client.post(path, headers=headers, json=body | {'revision': 'old'}).status_code, 409)
+            send.assert_not_awaited()
+            bot.messenger.upload_file.assert_not_awaited()
+            failed = client.post(path, headers=headers, json=body)
+            self.assertEqual(failed.status_code, 503)
+            self.assertIn('1 张步骤照片准备失败', failed.json()['error'])
             send.assert_not_awaited()
             response = client.post(path, headers=headers, json=body).json()
             self.assertTrue(response['ok'])
@@ -306,5 +389,6 @@ class EopPriorityTests(unittest.TestCase):
             self.assertTrue(all(result['sent'] for result in retry['data']['recipients']))
         self.assertEqual(set(previous), {BUILDING_OPEN_ID_MAP['H'], LI_SHILONG_OPEN_ID})
         self.assertEqual(delivered, set(previous))
+        self.assertCountEqual(attempted_photos, ['red', 'blue', 'blue'])
 
 if __name__=='__main__':unittest.main()

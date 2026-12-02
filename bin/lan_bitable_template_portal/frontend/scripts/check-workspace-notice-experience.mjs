@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {readFile,mkdir} from 'node:fs/promises';
+import {readFile,mkdir,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {build} from 'esbuild';
@@ -24,11 +24,15 @@ assert(!/<select\b|<VnetSelect\b/.test(adapted));assert.equal((adapted.match(/<N
 assert.throws(()=>adaptNoticeSopControls('changed'),/contract changed/);
 assert(adapted.includes('function onPollingFrom')&&adapted.includes('setCustomValidity'),'business selection and validation remain shared');
 
-const output=path.resolve(root,'../../../output/playwright/workspace-notices');await mkdir(output,{recursive:true});
+const output=path.resolve(process.env.CLIPFLOW_NOTICE_TEST_OUTPUT||path.join(root,'../../../output/playwright/workspace-notices'));await mkdir(output,{recursive:true});
 const server=await preview({root,...(process.env.CLIPFLOW_WORKSPACE_BUILD_DIR?{configFile:path.join(root,'vite.workspace-v2.config.ts')}:{}),logLevel:'error',preview:{host:'127.0.0.1',port:0}}),origin='http://127.0.0.1:'+server.httpServer.address().port;
 const browser=await chromium.launch({headless:true});let page;const errors=[],writes=[],uploads=[];
 let jobPhase='queued',prefillDelay=0,useSop=false,photoRequired=true,waitingScenario=false,jobId='job-experience';
 const bindingOnly=process.argv.includes('--binding-only');
+const pickerAudit=process.argv.includes('--picker-audit');
+const targetTitle='EA118机房E楼旁滤装置月度维护（冷冻站设备阀门与控制箱、过滤器运行及旁通回路检查）';
+const otherTargets=Array.from({length:508},(_,index)=>({target_record_id:'fixture-target-'+index,title:`E楼隔离设备通告 ${String(index+1).padStart(3,'0')}`,building:'E楼',status:'开始',start_time:'2026-11-18T09:30'}));
+const pickerEvidence=[];let failTargetLookup=false;
 const draftOnly=process.argv.includes('--draft-only');
 const recoveryOnly=process.argv.includes('--recovery-only');
 const previewOnly=process.argv.includes('--preview-only');
@@ -66,7 +70,10 @@ try{
   if(u.pathname==='/api/workbench/dingtalk-options')return ok(route,{robots:[{id:'fixture-ding',name:'隔离钉钉群',enabled:true,scopes:[],types:[]}],selected_robot_ids:['fixture-ding']});
   if(bindingOnly&&u.pathname==='/api/notice-target-candidates'){
     assert.equal(req.postDataJSON().lookup_context,'planned_target_table');
-    return ok(route,{candidates:[{target_record_id:'target-E',active_item_id:'active-E',title:'已发原通告',building:'E楼',status:bindingStatus==='active'?'开始':'结束'}]});
+    assert.equal(req.postDataJSON().view,'picker');
+    if(failTargetLookup){failTargetLookup=false;return route.fulfill({status:503,json:{ok:false,error:'候选读取故障 · 隔离测试'}});}
+    const candidates=[...(pickerAudit?otherTargets:[]),{target_record_id:'target-E',active_item_id:'active-E',title:targetTitle,building:'E楼',status:bindingStatus==='active'?'开始':'结束',start_time:'2026-11-18T09:30'}];
+    return ok(route,{candidates,total:candidates.length});
   }
   if(bindingOnly&&u.pathname==='/api/notice-identity/bind'){
     const request=req.postDataJSON();
@@ -221,8 +228,8 @@ try{
   console.log('PASS: checked draft version and submitted in one POST; group delivery and archive states are distinct.');
  }else if(bindingOnly){
   await page.clock.install();
-  for(const [width,status] of [[1440,'active'],[390,'pending']]){
-   await page.setViewportSize({width,height:900});
+  for(const [width,status] of (pickerAudit?[[1440,'active'],[390,'pending'],[320,'active']]:[[1440,'active'],[390,'pending']])){
+   await page.setViewportSize({width,height:width===320?640:900});
    bindingStatus=status;
    await goto();
    await page.locator('[data-list=planned]').getByRole('button',{name:'核验',exact:true}).click();
@@ -230,10 +237,71 @@ try{
    await editor.getByText('计划已在进行中，请核对并关联已发通告。').waitFor();
    assert.equal(await editor.getByRole('button',{name:'预览并确认开始',exact:true}).count(),0);
    await editor.getByRole('textbox',{name:'进度',exact:true}).fill('核验期间保留这段草稿');
-   await editor.getByRole('button',{name:'查找原通告',exact:true}).click();
-   await editor.locator('.v2-notice-candidates').click();
-   await page.getByText(/已发原通告 · E楼/).click();
+   const open=editor.getByRole('button',{name:'查找原通告',exact:true});
+   const picker=page.locator('.v2-candidate-dialog:visible');
+   const search=picker.getByRole('searchbox',{name:'搜索目标通告',exact:true});
+   const option=picker.locator('.candidate-row').filter({hasText:targetTitle});
+   if(pickerAudit&&width===390){
+    for(const retry of [false,true]){
+     failTargetLookup=true;await open.click();await picker.getByText('候选读取故障 · 隔离测试',{exact:false}).waitFor();
+     if(retry){await picker.getByRole('button',{name:'重试',exact:true}).click();await picker.getByText('共 509 条',{exact:true}).waitFor();}
+     await page.keyboard.press('Escape');await picker.waitFor({state:'hidden'});
+     assert.equal(await editor.getByRole('textbox',{name:'进度',exact:true}).inputValue(),'核验期间保留这段草稿');
+    }
+   }
+   const beforeBind=writes.filter(url=>url==='/api/notice-identity/bind').length;
+   const started=performance.now();
+   await open.click();await search.waitFor();
+   await picker.getByText(pickerAudit?'共 509 条':'共 1 条',{exact:true}).waitFor();
+   const first=picker.locator('.candidate-row').first();await first.waitFor();assert(await first.isEnabled());
+   const readyMs=performance.now()-started;
+   if(pickerAudit){await search.fill('ｅａ118 E楼 旁滤');await picker.getByText('共 1 条',{exact:true}).waitFor();}
+   await option.click();await picker.waitFor({state:'hidden'});
+   await editor.getByRole('button',{name:'核对并保存关联',exact:true}).waitFor();
+   const selectedMs=performance.now()-started;
+   assert.equal(writes.filter(url=>url==='/api/notice-identity/bind').length,beforeBind);
+   const reopen=editor.getByRole('button',{name:'重新选择目标通告',exact:true});
+   await reopen.click();await search.waitFor();await picker.getByText(pickerAudit?'共 509 条':'共 1 条',{exact:true}).waitFor();
+   const fullListGeometry=await picker.evaluate(el=>{
+    const list=el.querySelector('.candidate-list'),footer=el.querySelector('.n-card__footer,.n-card-footer'),next=el.querySelector('.n-pagination-item--button:last-child');
+    const rect=node=>{const r=node?.getBoundingClientRect();return r?{top:r.top,bottom:r.bottom,left:r.left,right:r.right}:null;};
+    const r=next?.getBoundingClientRect();
+    return {card:rect(el),footer:rect(footer),list:rect(list),viewportHeight:innerHeight,scrollOverflow:list.scrollHeight-list.clientHeight,
+      nextClickable:!!r&&next.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))};
+   });
+   if(pickerAudit){
+    assert(fullListGeometry.scrollOverflow>0&&fullListGeometry.nextClickable,'paginated list scrolls independently and next page remains reachable at '+width);
+    await page.screenshot({path:path.join(output,'target-list-'+width+'.png'),animations:'disabled'});
+   }
+   let enumerated=0;
+   if(pickerAudit&&width===1440){
+    const observed=[];
+    const rows=picker.locator('.candidate-row');
+    const next=picker.locator('.n-pagination-item--button').last();
+    for(let index=0;index<43;index++){
+     const titles=await rows.locator('strong').allTextContents();
+     assert.equal(titles.length,index===42?5:12);
+     assert.equal(await rows.evaluateAll(elements=>elements.every(button=>!button.disabled)),true);
+     observed.push(...titles);
+     if(index!==42){await next.click();await rows.first().locator('strong').getByText(otherTargets[(index+1)*12].title,{exact:true}).waitFor();}
+    }
+    assert.deepEqual(observed,[...otherTargets.map(row=>row.title),targetTitle]);enumerated=observed.length;
+   }else if(pickerAudit){await search.fill('ｅａ118 E楼 旁滤');await picker.getByText('共 1 条',{exact:true}).waitFor();}
+   await option.waitFor();
+   assert(await option.evaluate(el=>el.scrollWidth<=el.clientWidth+1&&el.scrollHeight<=el.clientHeight+1),'full target title at '+width);
+   await option.getByText('E楼',{exact:true}).waitFor();await option.getByText(status==='active'?'开始':'结束',{exact:true}).waitFor();
+   await option.getByText('2026-11-18 09:30',{exact:true}).waitFor();
+   const modalName=await page.getByRole('dialog',{name:'选择目标通告',exact:true}).count();
+   const geometry=await picker.evaluate(el=>{
+    const rect=el.getBoundingClientRect(),list=el.querySelector('.candidate-list'),content=list.parentElement;
+    return {x:rect.x,right:rect.right,y:rect.y,bottom:rect.bottom,width:innerWidth,height:innerHeight,pageWidth:document.documentElement.scrollWidth,scrollOverflow:list.scrollHeight-list.clientHeight,contentClass:content.className,contentDisplay:getComputedStyle(content).display,mainScroll:getComputedStyle(list).overflowY};
+   });
+   assert(geometry.x>=-1&&geometry.right<=width+1&&geometry.pageWidth<=width+1,'candidate card fits horizontally');
+   pickerEvidence.push({width,total:pickerAudit?509:1,enumerated,readyMs:Number(readyMs.toFixed(1)),selectedMs:Number(selectedMs.toFixed(1)),modalName,geometry,fullListGeometry});
+   await picker.screenshot({path:path.join(output,'target-full-title-'+width+'.png'),animations:'disabled'});
+   await option.click();await picker.waitFor({state:'hidden'});
    await editor.getByRole('button',{name:'核对并保存关联',exact:true}).click();
+   assert.equal(writes.filter(url=>url==='/api/notice-identity/bind').length,beforeBind);
    await page.getByRole('button',{name:'确认关联并重新读取',exact:true}).click();
    if(status==='active'){
     await editor.getByRole('button',{name:'预览并确认更新',exact:true}).waitFor();
@@ -250,8 +318,11 @@ try{
    assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
    await page.screenshot({path:path.join(output,'planned-binding-'+status+'.png'),fullPage:true});
   }
-  assert.equal(writes.filter(url=>url==='/api/notice-identity/bind').length,2);
+  assert.equal(writes.filter(url=>url==='/api/notice-identity/bind').length,pickerAudit?3:2);
   assert(!writes.includes('/api/workbench-actions'));
+  await writeFile(path.join(output,'target-picker.json'),JSON.stringify({pickerEvidence,writes,errors},null,2));
+  if(pickerAudit)assert(pickerEvidence.every(row=>row.readyMs<2000&&row.selectedMs<2000),'each viewport opens all candidates and selects one in under 2 seconds');
+  if(process.argv.includes('--require-named-picker'))assert(pickerEvidence.every(row=>row.modalName===1),'expose exactly one named 选择目标通告 dialog in the accessibility tree');
   assert.deepEqual(errors,[]);
   console.log('PASS: verify started plan, bind exact target, preserve local draft, refresh delayed closure, no extra notice send.');
  }else{

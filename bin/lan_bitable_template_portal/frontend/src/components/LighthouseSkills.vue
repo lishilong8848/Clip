@@ -34,12 +34,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { asyncResourceComponent } from '../asyncResourceComponent';
 import { ArrowLeft, BookOpen, ChevronRight, FileText, Loader2, RefreshCw, Search, Trash2, Upload } from 'lucide-vue-next';
 import { requestJson, type Dict } from '../api/client';
 import ConfirmDialog from './ConfirmDialog.vue';
 import LighthouseReply from './LighthouseReply.vue';
-const LighthouseTools = defineAsyncComponent(() => import('./LighthouseTools.vue'));
+const LighthouseTools = asyncResourceComponent(() => import('./LighthouseTools.vue'));
 
 const emit = defineEmits<{ close: []; use: [Dict]; changed: [] }>();
 const items = ref<Dict[]>([]), query = ref(''), source = ref(''), loading = ref(false), installing = ref(false), reading = ref(false);

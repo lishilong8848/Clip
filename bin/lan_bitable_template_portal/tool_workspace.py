@@ -29,8 +29,8 @@ HISTORY_STATUSES = {'opening', 'draft', 'pending', 'review_pending', 'archive_pe
 ARCHIVE_RETRY_SECONDS = 60
 ARCHIVE_LEASE_SECONDS = 600
 EDIT_FIELDS = ("values", "checks", "completion", "reviewer_id", "outcome", "reason", "quantity", "actual", "scrap_photos")
-ORDER_STATUS_FIELDS = """id,month,scope,kind,due,revision,owner,owner_name,submitted_at,outcome,
-    report_name,actual,reason,resolution,scrap_qty,asset,supervisor,manager,inspection_meta,workspace_direct,repair_started_at,ledger_deleted_at"""
+ORDER_STATUS_FIELDS = """id,asset_id,month,scope,kind,due,revision,owner,owner_name,submitted_at,outcome,
+    report_name,actual,reason,resolution,scrap_qty,asset,supervisor,manager,inspection_meta,workspace_direct,repair_started_at,resolved_at,ledger_deleted_at"""
 WORKSPACE_SESSION_SUMMARY_FIELDS = "id,revision,kind,status,owner,owner_name,created_at,updated_at,submitted_at,report_name"
 WORKSPACE_ITEM_STATUS_FIELDS = "asset_id,asset,template_key,order_id,binding_error,binding_pending,remote_id,attempted_at,archive_error,deleted_at"
 CHECKED_AT = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,6})?)?)?')
@@ -189,7 +189,9 @@ class ToolWorkspaceMixin:
         ).fetchall()
 
     def _workspace_session(self, db, actor, identity, *, status_only=False, include_files=True):
-        fields = "*" if include_files and not status_only else WORKSPACE_SESSION_SUMMARY_FIELDS
+        fields = WORKSPACE_SESSION_SUMMARY_FIELDS
+        if not status_only:
+            fields = "*" if include_files else fields + ",submitted_revision,submitted_asset_id"
         row = db.execute(f"SELECT {fields} FROM tool_workspace_sessions WHERE id=?", (identity,)).fetchone()
         items = self._workspace_visible_items(db, actor, row, self._workspace_rows(
             db, identity, status_only=status_only, include_files=include_files)) if row else []
@@ -1318,23 +1320,26 @@ class ToolWorkspaceMixin:
         self._workspace_access(actor)
         name = report_file(name, data)
         with self.connect(True) as db:
-            row, items = self._workspace_session(db, actor, identity)
+            row, items = self._workspace_session(db, actor, identity, include_files=False)
             if row["kind"] != "external":
                 raise RiskError("维护报告由各工具的自检表生成。")
             self._check_workspace_report_scope(db, actor, row, items)
             self._workspace_draft(row, revision)
-            orders = [self._workspace_order(db, item) for item in items]
-            editable = [order for order in orders if order and not order["submitted_at"] and not order["outcome"]]
+            orders = self._workspace_orders(db, items).values()
+            editable = [order for order in orders if not order["submitted_at"] and not order["outcome"]]
             if (row["owner"] != actor["id"] or not editable
                     or any(not self.work_info(db, actor, order)["can_edit"] for order in editable)):
                 raise RiskError("仅本批填报人可上传送检报告。", 403)
-            if any((order := self._workspace_order(db, item)) and order["submitted_at"]
-                   for item in self._workspace_rows(db, identity)):
+            if any(order["submitted_at"] for order in orders):
                 raise RiskError("本批已有送检报告归档，不能更换原附件。", 409)
-            if row["report_name"] != name or row["report"] != data:
-                db.execute("UPDATE tool_workspace_sessions SET report_name=?,report=? WHERE id=?", (name, data, identity))
-                self._workspace_bump(db, identity)
-            return self._workspace_detail(db, *self._workspace_session(db, actor, identity), actor)
+            if row["report_name"] != name or not db.execute(
+                    "SELECT report IS ? FROM tool_workspace_sessions WHERE id=?", (data, identity)).fetchone()[0]:
+                now = dt.datetime.now(TZ).isoformat(timespec="seconds")
+                db.execute("""UPDATE tool_workspace_sessions SET report_name=?,report=?,
+                    revision=revision+1,updated_at=? WHERE id=?""", (name, data, now, identity))
+                row = db.execute(f"SELECT {WORKSPACE_SESSION_SUMMARY_FIELDS} FROM tool_workspace_sessions WHERE id=?",
+                                 (identity,)).fetchone()
+            return self._workspace_detail(db, row, items, actor)
 
     @staticmethod
     def _workspace_inspection_receipts(body, assets, actual, *, required=True):
@@ -1360,16 +1365,17 @@ class ToolWorkspaceMixin:
         if not isinstance(target, str) or ('resubmit_asset_id' in body and not re.fullmatch(r'rec[A-Za-z0-9]+', target)):
             raise RiskError('重新提交的工具编号无效。')
         with self.connect(True) as db:
-            row, items = self._workspace_session(db, actor, identity)
+            row, items = self._workspace_session(db, actor, identity, include_files=False)
             if target and (row['kind'] != 'self' or not any(item['asset_id'] == target for item in items)):
                 raise RiskError('无法重新提交这台工具的自检记录。', 403)
             if row['kind'] == 'external':
                 self._check_workspace_report_scope(db, actor, row, items)
+            orders = self._workspace_orders(db, items)
             if type(revision) is int and revision == row["submitted_revision"]:
                 if target != row['submitted_asset_id']:
                     raise RiskError('本次提交对应的工具已变化，请刷新原记录。', 409)
                 if row["kind"] == "external":
-                    previous = [order for item in items if (order := self._workspace_order(db, item)) and order["submitted_at"]]
+                    previous = [order for item in items if (order := orders.get(item['order_id'])) and order["submitted_at"]]
                     if any(order["actual"] != body.get("actual") for order in previous):
                         raise RiskError("原提交已使用其他检测日期，请刷新核对。", 409)
                     if previous and body.get("inspection") is not None:
@@ -1382,14 +1388,13 @@ class ToolWorkspaceMixin:
             self._workspace_draft(row, revision)
             now = clock()
             if row["kind"] == "external" and row["owner"] != actor["id"]:
-                if not all(self.workspace_can_review(db, actor, order) for item in items
-                           if (order := self._workspace_order(db, item))):
+                if not all(self.workspace_can_review(db, actor, order) for order in orders.values()):
                     raise RiskError("仅本批填报人或获授权人员可提交报告。", 403)
             editable = []
             for item in items:
                 if target and item['asset_id'] != target:
                     continue
-                order = self._workspace_order(db, item)
+                order = orders.get(item['order_id'])
                 if order and self.work_info(db, actor, order)["can_edit"]:
                     if target and not db.execute("SELECT 1 FROM tool_work_reviews WHERE order_id=? AND status='rejected'",
                                                  (order['id'],)).fetchone():
@@ -1400,6 +1405,8 @@ class ToolWorkspaceMixin:
             submissions, _ = self._workspace_monthly_submissions(db, now.date())
             actual = None
             if row["kind"] == "external":
+                shared_report = bool(db.execute("SELECT length(report) FROM tool_workspace_sessions WHERE id=?",
+                                                (identity,)).fetchone()[0])
                 actual = date_value(body.get("actual"), required=True)
                 if actual > now.date().isoformat():
                     raise RiskError("实际检测日期不能晚于今天。")
@@ -1415,12 +1422,14 @@ class ToolWorkspaceMixin:
                     raise RiskError("旧工作台批次可能已归档，请先核对原台账回执。", 409)
                 draft = json.loads(item["draft"])
                 if row["kind"] == "external":
-                    if not row["report"] and not order["report"]:
-                        raise RiskError("请先上传送检报告。")
-                    db.execute("""UPDATE tool_work_orders SET actual=?,submitted_at=?,report_name=?,report=?,
-                        inspection_meta=?,revision=revision+1 WHERE id=?""",
+                    # Keep legacy per-order attachments in SQLite when there is no shared report.
+                    updated = db.execute("""UPDATE tool_work_orders SET actual=?,submitted_at=?,report_name=?,
+                        report=CASE WHEN ? THEN NULL ELSE report END, inspection_meta=?,revision=revision+1
+                        WHERE id=? AND (? OR length(report)>0)""",
                         (actual, now.isoformat(), row["report_name"] or order["report_name"],
-                         None if row['report'] else order['report'], dumps(receipts[asset['id']]), order["id"]))
+                         shared_report, dumps(receipts[asset['id']]), order["id"], shared_report))
+                    if not updated.rowcount:
+                        raise RiskError("请先上传送检报告。")
                     self.audit(db, order["id"], actor, "提交送检工单")
                     self.enqueue(db, order["id"], "inspection")
                     db.execute("UPDATE tool_work_archives SET needs_refresh=1 WHERE month=?", (order["month"],))
@@ -1440,10 +1449,10 @@ class ToolWorkspaceMixin:
                 db.execute("UPDATE tool_work_orders SET revision=revision+1 WHERE id=?", (order["id"],))
                 self._queue_workspace_review_notice(db, order)
                 self.audit(db, order["id"], actor, "提交自检待审核")
-            db.execute("UPDATE tool_workspace_sessions SET submitted_revision=?,submitted_at=?,submitted_asset_id=? WHERE id=?",
-                       (revision, now.isoformat(), target, identity))
-            self._workspace_bump(db, identity)
-            return self._workspace_detail(db, *self._workspace_session(db, actor, identity), actor)
+            db.execute("""UPDATE tool_workspace_sessions SET submitted_revision=?,submitted_at=?,submitted_asset_id=?,
+                revision=revision+1,updated_at=? WHERE id=?""",
+                       (revision, now.isoformat(), target, dt.datetime.now(TZ).isoformat(timespec="seconds"), identity))
+            return self._workspace_detail(db, *self._workspace_session(db, actor, identity, include_files=False), actor)
 
     def _workspace_check_result(self, db, order, draft, layout, now):
         workbook = json.loads(layout)
@@ -1816,9 +1825,13 @@ class ToolWorkspaceMixin:
             raise RiskError('没有可查看的送检报告。', 404)
 
     def _check_workspace_report_scope(self, db, actor, session, visible=None):
-        items = self._workspace_rows(db, session['id'], status_only=True)
-        visible = self._workspace_visible_items(db, actor, session, items) if visible is None else visible
-        if len(items) != len(visible):
+        if visible is None:
+            items = self._workspace_rows(db, session['id'], status_only=True)
+            visible = self._workspace_visible_items(db, actor, session, items)
+            total = len(items)
+        else:
+            total = db.execute('SELECT count(*) FROM tool_workspace_items WHERE session_id=?', (session['id'],)).fetchone()[0]
+        if total != len(visible):
             raise RiskError('共用送检报告包含当前账号无权查看的工具，请由有权限的人员办理。', 403)
 
     def _check_order_report_scope(self, db, actor, order):

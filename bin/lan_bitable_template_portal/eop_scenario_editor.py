@@ -17,6 +17,7 @@ from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
+from weakref import WeakValueDictionary
 
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
@@ -43,6 +44,8 @@ NUMBER = re.compile(r'^\s*(?:第\s*\d+\s*步[：:]?|\d+[、.．）)])\s*')
 STEP_SIDES = {'field', 'ecc', 'unassigned'}
 STEP_ACTOR = re.compile(r'^\s*(?:执行方\s*[:：]\s*)?[【\[（(]*\s*(现场|H\s*楼|ECC(?![A-Za-z]))', re.IGNORECASE)
 STEP_ACTOR_TAG = re.compile(r'[【\[（(]\s*(现场|H\s*楼|ECC)\s*[】\]）)]', re.IGNORECASE)
+CARD_ROLES = {'field': ('现场', 'green'), 'ecc': ('ECC', 'blue'), 'unassigned': ('待分配', 'grey')}
+CARD_IMAGE_KEY = re.compile(r'img_[A-Za-z0-9_-]{1,500}')
 
 
 def plain(value):
@@ -129,8 +132,18 @@ def step_sides(fields, raw, steps):
             for text, side in zip(steps, saved, strict=True)]
 
 
-def disposition_cards(fields):
-    steps = record_steps(fields, plain(fields.get(STEPS)))
+def disposition_steps(fields, photos):
+    raw = plain(fields.get(STEPS))
+    steps = record_steps(fields, raw)
+    assigned, result = set(), []
+    for step, group, side in zip(steps, linked_groups(fields, raw, len(steps)), step_sides(fields, raw, steps), strict=True):
+        current = [token for token in dict.fromkeys(group) if token in photos and token not in assigned]
+        assigned.update(current)
+        result.append({'text': step, 'images': current, 'side': side})
+    return result
+
+
+def disposition_cards(fields, steps, image_keys):
     if not steps:
         raise RiskError('请先保存至少一条处置步骤。')
     title = plain(fields.get(MAIN[0])).strip()
@@ -143,21 +156,34 @@ def disposition_cards(fields):
                 'header': {'template': 'blue', 'title': {'tag': 'plain_text', 'content': 'EOP 处置步骤'}},
                 'body': {'elements': [introduction, *panels]}}
 
-    cards, panels = [], []
-    for index, step in enumerate(steps, 1):
+    cards, panels, components = [], [], 4
+    for index, row in enumerate(steps, 1):
+        step = row['text']
+        label, color = CARD_ROLES[row['side']]
+        prefix = f'<font color="{color}">**{label}**</font> · 第 {index} 步'
         first_line = step.partition('\n')[0].strip()
         preview = first_line[:36] + ('…' if len(first_line) > 36 else '')
-        # Feishu caps a message at 30 KB and a card at 200 components.
-        for offset in range(0, len(step), 3200):
-            heading = f'第 {index} 步' + ('（续）' if offset else f' · {preview}')
-            panel = {'tag': 'collapsible_panel', 'expanded': index == 1 and offset == 0,
-                     'header': {'title': {'tag': 'plain_text', 'content': heading}},
-                     'elements': [{'tag': 'div', 'text': {'tag': 'plain_text', 'content': step[offset:offset+3200]}}]}
+        preview = re.sub(r'[\\`*_{}\[\]()<>!&~|]', r'\\\g<0>', preview)
+        parts = [[{'tag': 'div', 'text': {'tag': 'plain_text', 'content': step[offset:offset+3200]}}]
+                 for offset in range(0, len(step), 3200)]
+        images = [{'tag': 'img', 'img_key': image_keys[token],
+                   'alt': {'tag': 'plain_text', 'content': f'第 {index} 步 · 照片 {photo_no}'},
+                   'size': 'large', 'scale_type': 'crop_center', 'preview': True}
+                  for photo_no, token in enumerate(row['images'], 1)]
+        parts[-1].extend(images[:12])
+        parts.extend(images[offset:offset+12] for offset in range(12, len(images), 12))
+        for part, elements in enumerate(parts):
+            heading = prefix + ('（续）' if part else f' · {preview}')
+            panel = {'tag': 'collapsible_panel', 'expanded': index == 1 and part == 0,
+                     'header': {'title': {'tag': 'markdown', 'content': heading}}, 'elements': elements}
+            # Include the title and each child, including its text or alt object.
+            count = 2 + 2 * len(elements)
             candidate = json.dumps({'content': json.dumps(card([*panels, panel]), ensure_ascii=False)}, ensure_ascii=False)
-            if panels and (len(panels) >= 45 or len(candidate.encode('utf-8')) > 26 * 1024):
+            if panels and (components + count > 185 or len(candidate.encode('utf-8')) > 26 * 1024):
                 cards.append(card(panels))
-                panels = []
+                panels, components = [], 4
             panels.append(panel)
+            components += count
     cards.append(card(panels))
     if len(cards) > 1:
         for index, item in enumerate(cards, 1):
@@ -165,7 +191,7 @@ def disposition_cards(fields):
     return cards
 
 
-async def send_disposition_cards(runtime, cards, user, rid, revision, delivery_id):
+async def send_disposition_cards(runtime, cards, user, rid, revision, delivery_id, app_id=None):
     from .feishu_delivery import FeishuDeliveryError, send_agent_message
     from .portal_service import BUILDING_OPEN_ID_MAP, LI_SHILONG_OPEN_ID
 
@@ -174,7 +200,8 @@ async def send_disposition_cards(runtime, cards, user, rid, revision, delivery_i
             message_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL,
                 'lighthouse:eop:' + digest([user, rid, revision, delivery_id, recipient, index])))
             try:
-                await send_agent_message(runtime, recipient, card, message_uuid=message_uuid)
+                await send_agent_message(runtime, recipient, card, message_uuid=message_uuid,
+                                         **({'expected_app_id': app_id} if app_id else {}))
             except FeishuDeliveryError as exc:
                 prefix = f'第 {index}/{len(cards)} 张：' if len(cards) > 1 else ''
                 return {'name': name, 'sent': False, 'error': prefix + str(exc)}
@@ -196,6 +223,8 @@ class EopEditor:
         self.schema_lock = threading.Lock()
         self.detail_schema = None
         self.download_slots = threading.BoundedSemaphore(3)
+        self.card_image_slots = asyncio.Semaphore(3)
+        self.card_image_locks = WeakValueDictionary()
         self.cache_lock = threading.RLock()
         self.cached = None
         self.list_summaries = {}
@@ -364,22 +393,14 @@ class EopEditor:
         return self.record_detail(rid, user, editable, fields, schema)
 
     def record_detail(self, rid, user, editable, fields, schema):
-        raw = plain(fields.get(STEPS))
-        steps = record_steps(fields, raw)
         photos = attachment_rows(fields)
         try:
             names = json.loads(plain(fields.get(LINK)) or '{}').get('names', {})
             if not isinstance(names, dict): names = {}
         except (ValueError, AttributeError, TypeError):
             names = {}
-        assigned = set()
-        result = []
-        for step, group, side in zip(steps, linked_groups(fields, raw, len(steps)), step_sides(fields, raw, steps), strict=True):
-            current = [token for token in dict.fromkeys(group) if token in photos and token not in assigned]
-            assigned.update(current)
-            result.append({'text': step, 'images': current, 'side': side})
         return {'id': rid, 'revision': self.revision(fields), 'editable': editable,
-                'fields': {name: plain(fields.get(name)) for name in DETAIL_FIELDS}, 'steps': result,
+                'fields': {name: plain(fields.get(name)) for name in DETAIL_FIELDS}, 'steps': disposition_steps(fields, photos),
                 'readonly_fields': [SCENARIO_CODE] if schema.get(SCENARIO_CODE, {}).get('type', 1) != 1 else [],
                 'options': {name: [item['name'] for item in (schema[name].get('property') or {}).get('options', [])]
                             for name in SELECTS},
@@ -576,6 +597,61 @@ class EopEditor:
     def thumbnail(self, token, extra):
         return self.media(token, extra, True)
 
+    def card_photo(self, token, extra):
+        from PIL import Image, ImageOps
+
+        _, content = self.media(token, extra, False)
+        with Image.open(io.BytesIO(content)) as original:
+            photo = ImageOps.exif_transpose(original).convert('RGB')
+            photo.thumbnail((3000, 1500) if photo.width > photo.height else (1500, 3000))
+            result = io.BytesIO()
+            photo.save(result, 'JPEG', quality=88)
+            return result.getvalue()
+
+    async def prepare_card_images(self, runtime, rid, steps, photos):
+        from upload_event_module.services.robot_webhook import active_bot_matches, current_app_credentials
+        from .portal_service import external_real_write_guard
+
+        tokens = [token for step in steps for token in step['images']]
+        if not tokens:
+            return {}, None
+        if not external_real_write_guard().get('real_write_allowed'):
+            raise RiskError('当前运行模式不允许发送真实飞书卡片。', 403)
+        bot = getattr(runtime, 'feishu_assistant_channel', None)
+        messenger = getattr(bot, 'messenger', None)
+        credentials = await asyncio.to_thread(current_app_credentials)
+        if not messenger or not active_bot_matches(bot, credentials, messenger):
+            raise RiskError('灯塔飞书应用尚未连接，未发送卡片。', 503)
+        app_id = credentials[0]
+        field = (await asyncio.to_thread(self.cached_schema))[IMAGES]['field_id']
+
+        async def image_key(token):
+            cache_id = digest([app_id, token])
+            lock = self.card_image_locks.setdefault(cache_id, asyncio.Lock())
+            async with lock:
+                cached = await asyncio.to_thread(self.store.get_document, 'eop_card_image', cache_id) or {}
+                key = cached.get('key', '')
+                if isinstance(key, str) and CARD_IMAGE_KEY.fullmatch(key):
+                    return key
+                async with self.card_image_slots:
+                    extra = self.attachment_extra(rid, field, token, photos[token])
+                    content = await asyncio.to_thread(self.card_photo, token, extra)
+                    key = await messenger.upload_file('eop-photo.jpg', content, image=True)
+                    if not isinstance(key, str) or not CARD_IMAGE_KEY.fullmatch(key):
+                        raise ValueError('Missing Feishu image key')
+                    await asyncio.to_thread(self.store.put_document, 'eop_card_image', cache_id, {'key': key})
+                    return key
+
+        try:
+            keys = await asyncio.wait_for(asyncio.gather(*(image_key(token) for token in tokens), return_exceptions=True), 60)
+        except TimeoutError:
+            raise RiskError('飞书照片准备超时，卡片未发送。请重试。', 503) from None
+        failed = [key for key in keys if not isinstance(key, str)]
+        if failed:
+            logging.warning('EOP 卡片有 %d 张照片准备失败，错误类型 %s', len(failed), type(failed[0]).__name__)
+            raise RiskError(f'{len(failed)} 张步骤照片准备失败，卡片未发送。请核对照片和飞书应用图片上传权限后重试。', 503)
+        return dict(zip(tokens, keys, strict=True)), app_id
+
 
 def install_eop_scenario_routes(app, controller, runtime):
     service = None
@@ -696,8 +772,11 @@ def install_eop_scenario_routes(app, controller, runtime):
                     revision = svc.revision(fields)
                     if payload.get('revision') != revision:
                         raise RiskError('场景已更新，请刷新并确认最新步骤后再发送。', 409)
-                    cards = disposition_cards(fields)
-                    data = {'recipients': await send_disposition_cards(runtime, cards, user, rid, revision, delivery_id)}
+                    photos = attachment_rows(fields)
+                    steps = disposition_steps(fields, photos)
+                    image_keys, app_id = await svc.prepare_card_images(runtime, rid, steps, photos)
+                    cards = disposition_cards(fields, steps, image_keys)
+                    data = {'recipients': await send_disposition_cards(runtime, cards, user, rid, revision, delivery_id, app_id)}
                 else:
                     if rid and professions is not None:
                         snapshot = await asyncio.to_thread(svc.snapshot)

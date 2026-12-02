@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createServer } from 'vite';
+import { createServer, preview } from 'vite';
 import { chromium } from 'playwright';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const referenceOnly = process.argv.includes('--reference');
-const output = await mkdtemp(path.join(os.tmpdir(), 'workbench-role-layout-'));
+// --current runs just question review through the built Workspace entry.
+// The default suite covers role boundaries and workbench operations.
+const currentOnly = process.argv.includes('--current');
+const output = process.env.WORKBENCH_ROLE_OUTPUT || await mkdtemp(path.join(os.tmpdir(), 'workbench-role-layout-'));
+await mkdir(output, {recursive:true});
 console.log('Isolated role/layout checks: '+output);
 // Load the same styles as the application, including the shell and current theme.
 const main = await readFile(path.join(root, 'src/workspace-v2/main.ts'), 'utf8');
@@ -39,7 +43,10 @@ const entry = `import {createApp} from 'vue';
   import UiTransition from '/src/components/UiTransition.vue';
   import Fixture from '/@role-layout.vue';
   createApp(Fixture).component('LoadingIndicator',LoadingIndicator).component('UiTransition',UiTransition).mount('#app');`;
-const server = await createServer({root, base:'/', configFile:path.join(root,'vite.workspace-v2.config.ts'), logLevel:'error',
+const server = currentOnly
+  ? await preview({root,configFile:false,base:'/assets/workspace-v2/',logLevel:'error',
+    build:{outDir:process.env.CLIPFLOW_WORKSPACE_BUILD_DIR||'dist/assets/workspace-v2'},preview:{host:'127.0.0.1',port:0}})
+  : await createServer({root, base:'/', configFile:path.join(root,'vite.workspace-v2.config.ts'), logLevel:'error',
   cacheDir:path.join(output, 'vite'),
   optimizeDeps:{entries:[], include:['vue','naive-ui','lucide-vue-next','@tanstack/vue-virtual','gridstack']},
   server:{host:'127.0.0.1',port:0}, plugins:[{
@@ -48,22 +55,25 @@ const server = await createServer({root, base:'/', configFile:path.join(root,'vi
     load(id) { if (id==='/@role-layout.vue') return fixture; if (id==='/@role-layout.js') return entry; },
   }],
 });
-await server.listen();
+if(!currentOnly)await server.listen();
 const origin = 'http://127.0.0.1:' + server.httpServer.address().port;
-let browser;
+let browser,page;
 try {
   browser = await chromium.launch({headless:true});
-  const page = await browser.newPage({viewport:{width:1800,height:1100},reducedMotion:'reduce'});
-  await page.clock.setFixedTime(new Date('2026-11-18T03:00:00Z'));
+  page = await browser.newPage({viewport:{width:1800,height:1100},reducedMotion:'reduce'});
+  page.setDefaultTimeout(12000);
+  // Vue also uses Date.now() to decide if a captured event predates a listener.
+  await page.clock.install({time:new Date('2026-11-18T03:00:00Z')});
   const requests=[], unexpected=[], errors=[], checks=[];
   page.on('pageerror', error=>errors.push(error.stack||error.message));
   let empty=false, failure=0, partial=false, permissionVersion=1, repairSize=1, riskSize=1, noticeSize=1;
   let truncatedRepairPage=false,liveGuard=false,mixedProfessions=false;
   let checkFixture=false, checkSubmitted=false, calendarFailure=false, planFixture=false, inspectionOnDuty=false, ownRepair='';
   let personalAssigned=30, pendingLearning=false, learningSaved=false, failLearningSave=false, denseRoster=false;
+  let holdReviewRead, blockedReviewReads=0, secondPendingQuestion=false;
   let fixtureAccount, delegatedCalendar=false, checkRosterChanged=false, answerFixture=false, answerSaved=false;
   let sealFresh=false, warningFresh=false;
-  const learningPaper=()=>({id:'desk-paper',person_id:'self',scope:'A',date:'2026-11-18',mode:'daily',
+  const learningPaper=()=>({id:'desk-paper',person_id:'self',scope:'A',date:'2026-11-18',shift:'白',mode:'daily',
     status:answerSaved?'completed':'pending',version:answerSaved?2:1,stats:{answered:Number(answerSaved),total:1},
     questions:[{id:'desk-question',version:'1',stem:'隔离工作台答题',type:'single',bank:'written',options:[{id:'yes',text:'隔离选项'}],
       ...(answerSaved?{attempt:{correct:true,option_ids:['yes'],submitted_at:'2026-11-18T11:00:00+08:00'}}:{})}]});
@@ -76,6 +86,11 @@ try {
     if (!url.pathname.startsWith('/api/')) return route.continue();
     requests.push([request.method(),url.pathname,scope]);
     const ok=data=>route.fulfill({json:{ok:true,data}});
+    if(currentOnly&&url.pathname==='/api/auth/status')return ok({logged_in:true,
+      user:{...fixtureAccount,name:'隔离审核人员'},scope_options:[{value:'A',label:'A楼'}],default_scope:'A'});
+    if(currentOnly&&url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'workbench-question-fixture'}});
+    if(currentOnly&&url.pathname.startsWith('/api/workspace-layouts/'))return ok({revision:0,value:null});
+    if(currentOnly&&url.pathname==='/api/usage/events'&&request.method()==='POST')return ok({});
     if(answerFixture&&url.pathname==='/api/learning/papers/desk-paper/start'&&request.method()==='POST'){
       assert.equal(request.postDataJSON().person_id,'self');
       return ok({started_at:'2026-11-18T11:00:00+08:00'});
@@ -117,7 +132,7 @@ try {
     if (url.pathname==='/api/repair-management/records' || url.pathname.startsWith('/api/repair-management/records/repair-'+scope)) {
       const record={record_id:url.searchParams.get('focus_record_id')||url.pathname.split('/records/')[1]||'repair-'+scope,title:'隔离维修待办',building:scope,workflow:'维修中',
         fields:{'维修名称':'隔离维修待办','所属数据中心/楼栋-使用':scope+'楼'},raw_fields:{}};
-      return ok(url.pathname.endsWith('/records')?{fields:[],records:[record],total:1}:{record});
+      return ok(url.pathname.endsWith('/records')?{fields:[],records:[record],total:1}:{record,fields:[]});
     }
     if(url.pathname==='/api/repair-management/followups')return ok({fields:[],records:[],total:0,shared_fields:{}});
     if (url.pathname==='/api/assistant/icon-weather') return ok({available:false});
@@ -210,12 +225,18 @@ try {
     if (url.pathname==='/api/learning/bootstrap') return ok({self_scope:'A',self_person:{id:'self',name:'隔离学员'},can_answer:true,today:'2026-11-18',
       ...(answerFixture?{can_view_buildings:false,daily_duty:{date:'2026-11-18',scope:'A',shift:'白',end_at:'2026-11-18T18:00:00+08:00'},settings:{enabled:true}}:{})});
     if (url.pathname==='/api/learning/papers') return ok({total:Number(answerFixture),page_size:20,items:answerFixture?[learningPaper()]:[]});
+    if (answerFixture&&url.pathname==='/api/learning/papers/desk-paper') return ok(learningPaper());
     if (url.pathname==='/api/learning/profile') {
       const summary={assigned:answerFixture?1:personalAssigned,task_answered:answerFixture?Number(answerSaved):0};
       return ok({today_summary:summary,summary});
     }
     if (url.pathname==='/api/learning/issues/workbench-questions') {
+      if(learningSaved&&holdReviewRead){
+        blockedReviewReads++;
+        await holdReviewRead;
+      }
       const items=pendingLearning&&!learningSaved?[{question_id:'review-question',issue_id:'issue-review-fixture',stem:'隔离原题',feedback_count:1}]:[];
+      if(secondPendingQuestion)items.push({question_id:'another-question',issue_id:'issue-another',stem:'隔离未办理题目',feedback_count:1});
       return ok({items,total:items.length,page:1,page_size:20});
     }
     if (url.pathname==='/api/learning/workbench-summary') {
@@ -239,8 +260,10 @@ try {
     if (url.pathname==='/api/daily-tasks') return ok({scope,date:'2026-11-18',stats:{total:5,completed:3,ongoing:1,attention:1}});
     unexpected.push(url.pathname); return route.fulfill({status:404,json:{ok:false,error:'No isolated fixture'}});
   });
-  await page.goto(origin+'/fixture',{waitUntil:'domcontentloaded',timeout:60_000});
-  await page.waitForFunction(()=>!!window.setAccount,undefined,{timeout:60_000});
+  if(!currentOnly){
+    await page.goto(origin+'/fixture',{waitUntil:'domcontentloaded',timeout:60_000});
+    await page.waitForFunction(()=>!!window.setAccount,undefined,{timeout:60_000});
+  }
   const full=['event','repair_management','learning','maintenance','change','repair','power','risk_inspection','critical_guard','cabinet','drills','engineer_mop','daily','water','accounts','signatures'];
   const actor=(id,category,modules=full,extra={})=>({open_id:id,category,modules,role:'building',home_scope:'A',enabled:true,
     ...(category==='engineer'?{specialties:['电气']}:{}),...extra});
@@ -248,8 +271,75 @@ try {
     const home=document.querySelector('.wb-home');
     return home&&!home.querySelector('.wb-todo-panel[aria-busy="true"]')&&!/正在读取|待加载/.test(home.textContent);
   });
-  const set=async account=>{fixtureAccount=account;await page.evaluate(account=>window.setAccount(account),account);await settle();};
-  if(referenceOnly){
+  const set=async account=>{
+    fixtureAccount=account;
+    if(currentOnly)await page.goto(origin+'/assets/workspace-v2/index.html?scope=A');
+    else await page.evaluate(account=>window.setAccount(account),account);
+    await settle();
+  };
+  async function verifyQuestionReview(viewport) {
+    personalAssigned=0;
+    pendingLearning=true;
+    learningSaved=false;
+    secondPendingQuestion=currentOnly&&viewport===1440;
+    await set(actor('learning-review-'+viewport,'manager',['learning']));
+    const personalReview=page.getByRole('article',{name:'个人 · 待处理题目'});
+    const reviewEntry=personalReview.getByRole('button',{name:/待处理题目/});
+    const openReview=personalReview.getByRole('button',{name:new RegExp('待处理题目.*'+(secondPendingQuestion?2:1)+' 题')});
+    await openReview.click();
+    const reviewDialog=page.locator('.desk-review-dialog');
+    await reviewDialog.getByRole('button',{name:/隔离原题/}).click();
+    const stem=reviewDialog.getByRole('textbox',{name:'题干'});
+    const answer=reviewDialog.getByRole('radio',{name:'选项 B 为正确答案'});
+    const save=reviewDialog.getByRole('button',{name:'保存并处理反馈'});
+    await stem.fill('隔离修订后的题干');
+    await answer.check();
+    failLearningSave=true;
+    await save.click();
+    await reviewDialog.getByText('隔离保存失败',{exact:true}).waitFor();
+    assert.equal(await stem.inputValue(),'隔离修订后的题干');
+    assert(await answer.isChecked(),'保存失败后保留所选答案');
+    assert.equal(await openReview.count(),1,'保存失败后待处理题目仍在工作台');
+    await page.screenshot({path:path.join(output,'question-save-failure-'+viewport+'.png'),animations:'disabled'});
+    failLearningSave=false;
+    let releaseReview;
+    holdReviewRead=new Promise(resolve=>{releaseReview=resolve;});
+    const blockedBefore=blockedReviewReads;
+    const isReviewRead=request=>new URL(request.url()).pathname==='/api/learning/issues/workbench-questions';
+    try{
+      const refetch=page.waitForRequest(isReviewRead);
+      await save.click();
+      await refetch;
+      await reviewDialog.getByText('题目已保存，反馈已处理。',{exact:true}).waitFor();
+      assert(blockedReviewReads>blockedBefore,'回读请求必须已进入阻塞的隔离接口');
+      await reviewDialog.getByRole('button',{name:/隔离原题/}).waitFor({state:'hidden'});
+      if(secondPendingQuestion)await reviewDialog.getByRole('button',{name:/隔离未办理题目/}).waitFor();
+      else await reviewDialog.getByText('暂无待处理题目',{exact:true}).waitFor();
+      assert.equal(await reviewEntry.count(),Number(secondPendingQuestion),'列表回读被阻塞时更新工作台入口');
+      if(secondPendingQuestion)await personalReview.getByRole('button',{name:/待处理题目.*1 题/}).waitFor({state:'attached'});
+      await page.screenshot({path:path.join(output,'question-save-success-'+viewport+'.png'),animations:'disabled'});
+    }finally{releaseReview();holdReviewRead=undefined;}
+    await reviewDialog.locator('.n-card-header__close').click();
+    await reviewDialog.waitFor({state:'hidden'});
+    assert.equal(await reviewEntry.count(),Number(secondPendingQuestion));
+    personalAssigned=30;
+    pendingLearning=false;
+    secondPendingQuestion=false;
+    checks.push('待处理题目 '+viewport+'：失败保留条目及草稿，成功后在阻塞回读时移除');
+  }
+  if(currentOnly){
+    for(const [width,height] of [[1440,1000],[320,800],[390,844]]){
+      await page.setViewportSize({width,height});
+      await verifyQuestionReview(width);
+      assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    }
+    const writes=requests.filter(([method,url])=>method!=='GET'&&url!=='/api/usage/events').map(([method,url])=>[method,url]);
+    assert.deepEqual(writes,Array.from({length:6},()=>['PUT','/api/learning/issues/issue-review-fixture/question']));
+    assert.deepEqual(unexpected,[]);
+    assert.deepEqual(errors,[]);
+    await writeFile(path.join(output,'question-review.json'),JSON.stringify({checks,writes,blockedReviewReads,unexpected,errors},null,2));
+    console.log(checks.join('\n'));
+  } else if(referenceOnly){
     denseRoster=true;delegatedCalendar=true;planFixture=true;noticeSize=5;
     await set(actor('reference-layout','manager',full,{testScopes:['H','A','B','C','D','E']}));
     await page.evaluate(()=>window.setScope('CAMPUS'));
@@ -354,7 +444,13 @@ try {
   const rowsOf=id=>dialog.locator('.wb-task-row[data-source="'+id+'"]');
   const health=todo.locator('.queue-health');
   const more=todo.getByRole('button',{name:'读取更多待办',exact:true});
+  async function openQueue(){
+    const summary=page.locator('.work-queue-drawer > summary').filter({hasText:'按模块办理'});
+    await summary.waitFor();
+    if(!await summary.evaluate(node=>node.parentElement.open))await summary.click();
+  }
   async function open(key){
+    await openQueue();
     await tile(key).waitFor();
     if(await tile(key).getAttribute('aria-expanded')!=='true')await tile(key).click();
     await dialog.waitFor();
@@ -373,11 +469,10 @@ try {
     const before=page.url();
     const focused=request=>{
       const url=new URL(request.url());
-      return url.pathname==='/api/repair-management/records' && url.searchParams.get('scope')===scope
-        && url.searchParams.get('focus_record_id')==='repair-'+scope;
+      return url.pathname==='/api/repair-management/records/repair-'+scope && url.searchParams.get('scope')===scope;
     };
     await Promise.all([
-      page.waitForRequest(focused,{timeout:60000}),
+      page.waitForRequest(focused,{timeout:15000}),
       dialog.getByRole('button',{name:'办理 隔离维修待办',exact:true}).click(),
     ]).catch(async error=>{
       await page.screenshot({path:path.join(output,'repair-opening-failure.png'),fullPage:true});
@@ -400,7 +495,7 @@ try {
   }
 
   await set(actor('manager-single','manager'));
-  assert.match(await page.locator('.wb-identity').innerText(),/园区经理/);
+  await page.getByRole('heading',{name:'工作状态',exact:true}).waitFor();
   assert.equal(await todo.getByText('隔离维保计划',{exact:true}).count(),0,'single-building manager must retain the manager notice boundary');
   assert.equal(await tile('notices:维保').count(),0);
   await open('notices:变更');
@@ -417,13 +512,20 @@ try {
 
   liveGuard=true;
   await set(actor('group-priority','manager'));
+  await page.getByRole('button',{name:'打开画像学练',exact:true}).waitFor();
   assert.deepEqual((await tiles.evaluateAll(items=>items.map(item=>item.dataset.group))).slice(0,4),['events','critical_guard','notices:变更','risk_inspection']);
   const dutyStart=requests.length;
   await set(actor('shared-duty','duty'));
   await page.evaluate(()=>window.dispatchEvent(new Event('clipflow-business-changed')));
   await settle();
-  assert.equal(await page.getByText(/画像|个人学练/).count(),0);
-  assert.ok(!requests.slice(dutyStart).some(([,url])=>url.startsWith('/api/learning/')));
+  function assertNoPersonalLearning(start){
+    assert.deepEqual(requests.slice(start).filter(([method,url])=>url.startsWith('/api/learning/')
+      &&(method!=='GET'||/\/(profile|papers|attempts|review|history)(?:\/|$)/.test(url))),[],
+    '共享账号不能读取个人题单、作答和画像，也不能代答');
+  }
+  assert.equal(await page.getByRole('button',{name:'打开画像学练',exact:true}).count(),0);
+  assertNoPersonalLearning(dutyStart);
+  assert.equal(await page.getByRole('button',{name:'画像学练情况汇总',exact:true}).count(),0,'无汇总权限不显示汇总');
   assert.equal(await page.locator('.period-card[data-card=personal]').count(),0,'shared duty has no empty personal modules');
   assert.equal(await page.getByText('隔离已完成演练',{exact:true}).count(),0);
   assert.equal(await rowsOf('drills').count(),0);
@@ -433,14 +535,27 @@ try {
   liveGuard=false;
   assert.equal(await tile('notices:维保').count(),0,'plans alone do not create ongoing todos');
   await rowsOf('notices').getByRole('button',{name:'更新／结束 隔离变更只读项',exact:true}).waitFor();
-  checks.push('shared duty hides learning including saved preferences and retains both notice actions in their own tiles');
+  await close();
+  const authorizedDutyStart=requests.length;
+  await set(actor('shared-duty-summary','duty',['learning'],{level:'L1'}));
+  const summaryButton=page.getByRole('button',{name:'画像学练情况汇总',exact:true});
+  await summaryButton.click();
+  const sharedSummary=page.locator('.learning-detail');
+  await sharedSummary.getByRole('button',{name:'全部应答 26',exact:true}).waitFor();
+  assert.equal(await sharedSummary.getByText('隔离逾期人员',{exact:true}).count(),0,'A 楼授权不应显示 B 楼人员');
+  assert.equal(await sharedSummary.getByRole('button',{name:/答题|代答/}).count(),0);
+  assert.equal(await page.getByRole('button',{name:'打开画像学练',exact:true}).count(),0);
+  assertNoPersonalLearning(authorizedDutyStart);
+  await page.keyboard.press('Escape');
+  await sharedSummary.waitFor({state:'hidden'});
+  checks.push('共享值班账号不继承个人答题，已授权可看本楼汇总，其他楼数据不显示');
 
   for (const [category,scopes,expected] of [
-    ['manager',['A','B'],['事件管理','维修项目','画像学练','重保管理','专项排查']],
-    ['supervisor',['A'],['事件管理','维修项目','机柜管理','画像学练','重保管理','专项排查']],
-    ['engineer',['A'],['维修项目','专项排查','通告办理','事件管理']],
-    ['engineer',['A','B'],['维修项目','专项排查','事件管理','通告办理']],
-    ['duty',['A'],['通告办理','演练管理','水耗管理']],
+    ['manager',['A','B'],['事件管理','维修跟进','画像学练','重保管理','专项排查']],
+    ['supervisor',['A'],['事件管理','维修跟进','机柜管理','画像学练','重保管理','专项排查']],
+    ['engineer',['A'],['维修跟进','专项排查','通告办理','事件管理']],
+    ['engineer',['A','B'],['维修跟进','专项排查','事件管理','通告办理']],
+    ['duty',['A'],['通告办理','演练记录处理','水耗管理']],
     ['administrator',['A'],['账号与权限','签名管理']],
   ]) {
     await set(actor('layout-'+category+'-'+scopes.length,category,full,{testScopes:scopes,can_manage_accounts:category==='administrator'}));
@@ -510,31 +625,11 @@ try {
   await set(actor('learning-no-personal-content','manager',['learning']));
   await page.getByRole('button',{name:'画像学练情况汇总',exact:true}).waitFor();
   assert.equal(await page.locator('.period-card[data-card=personal]').getByRole('button',{name:'打开画像学练'}).count(),0);
-  pendingLearning=true;
-  await set(actor('learning-review-only','manager',['learning']));
-  const personalReview=page.getByRole('article',{name:'个人 · 待处理题目'});
-  await personalReview.getByRole('button',{name:/待处理题目.*1 题/}).click();
-  const reviewDialog=page.locator('.desk-review-dialog');
-  await reviewDialog.getByRole('button',{name:/隔离原题/}).click();
-  await reviewDialog.getByRole('textbox',{name:'题干'}).fill('隔离修订后的题干');
-  await reviewDialog.getByRole('radio',{name:'选项 B 为正确答案'}).check();
-  await page.screenshot({path:path.join(output,'learning-review-mobile.png'),animations:'disabled'});
-  failLearningSave=true;
-  await reviewDialog.getByRole('button',{name:'保存并处理反馈'}).click();
-  await reviewDialog.getByText('隔离保存失败',{exact:true}).waitFor();
-  assert.equal(await reviewDialog.getByRole('textbox',{name:'题干'}).inputValue(),'隔离修订后的题干');
-  failLearningSave=false;
-  await reviewDialog.getByRole('button',{name:'保存并处理反馈'}).click();
-  await reviewDialog.getByText('题目已保存，反馈已处理。',{exact:true}).waitFor();
-  await reviewDialog.getByText('暂无待处理题目',{exact:true}).waitFor();
-  await reviewDialog.locator('.n-card-header__close').click();
-  await reviewDialog.waitFor({state:'hidden'});
-  assert.equal(await personalReview.getByRole('button',{name:/待处理题目/}).count(),0);
-  personalAssigned=30;pendingLearning=false;
-  checks.push('personal card stays visible; successful question edits remove only the resolved item');
+  await verifyQuestionReview(page.viewportSize().width);
 
   await set(actor('engineer-restricted','engineer',['learning','cabinet','accounts']));
   assert.equal(await page.locator('.wb-shortcut').count(),0,'job recommendations cannot create module grants');
+  await openQueue();
   await todo.getByText('暂无待办',{exact:true}).waitFor();
   await set(actor('engineer-action','engineer',['repair_management','risk_inspection']));
   await checkInlineRepair('A');
@@ -571,7 +666,10 @@ try {
   assert.deepEqual(titles.map(s=>s.length),titles.map(s=>s.length).sort((a,b)=>a-b),'short titles lead equally important rows');
   assert.equal(requests.length,localReads,'opening loaded groups makes no requests');
   const lastTitle='隔离维修待办 12';
-  const selectedRequest=page.waitForRequest(req=>new URL(req.url()).pathname==='/api/repair-management/records' && new URL(req.url()).searchParams.get('focus_record_id')==='repair-A-11');
+  const selectedRequest=page.waitForRequest(req=>{
+    const url=new URL(req.url());
+    return url.pathname==='/api/repair-management/records/repair-A-11'&&url.searchParams.get('scope')==='A';
+  });
   await dialog.getByRole('button',{name:'办理 '+lastTitle,exact:true}).click();await selectedRequest;
   const lastCase=page.getByRole('region',{name:'办理 '+lastTitle,exact:true});
   await lastCase.locator('[data-module-widget=repair_management]').waitFor();
@@ -614,7 +712,7 @@ try {
   await close();
   assert.equal(requests.length,noticeReads);
   assert.equal(await more.count(),0);
-  assert.ok(!requests.slice(beforeDuty).some(([,url])=>url.startsWith('/api/learning/')));
+  assertNoPersonalLearning(beforeDuty);
   await page.evaluate(()=>window.dispatchEvent(new Event('clipflow-business-changed'))); await settle(); await counts(21,true);
   await open('events');assert.equal(await rowsOf('event_notices').count(),1);
   checks.push('both event sources appear under one tile, linked notices deduplicate, and duty grants are preserved');
@@ -636,6 +734,7 @@ try {
   riskSize=1;
   truncatedRepairPage=true;
   await set(actor('truncated-repair','engineer',['repair_management']));
+  await openQueue();
   assert.equal(await todo.locator('.queue-title .wb-task-count').count(),0,'a truncated non-final page must not appear as zero');
   assert.equal(await rowsOf('repair_management').count(),0,'unverified rows from an incomplete response must not become todos');
   await health.locator('summary').click();
@@ -651,6 +750,7 @@ try {
 
   empty=false; failure=500;
   await set(actor('failed-source','manager',['event']));
+  await openQueue();
   await health.locator('summary').click();
   failure=0; await health.getByRole('button',{name:'重试处理中事件',exact:true}).click();
   await open('events');await dialog.getByText('隔离处理中事件',{exact:true}).waitFor();
@@ -673,6 +773,7 @@ try {
 
   await page.setViewportSize({width:1440,height:1100});
   await set(actor('theme-check','supervisor'));
+  await openQueue();
   const urgent=page.getByRole('region',{name:'紧急事项',exact:true});
   await urgent.getByRole('button',{name:'I2事件，办理 隔离处理中事件',exact:true}).click();
   const eventPanel=page.getByRole('region',{name:'办理 隔离处理中事件',exact:true});
@@ -689,24 +790,28 @@ try {
   checks.push('existing light/dark theme surface is inherited');
   await page.evaluate(()=>window.setNightMode(false));
 
-  const mopStart=requests.length;
-  await set(actor('mop-d','duty',['engineer_mop'],{home_scope:'D',testScopes:['D']}));
-  await page.locator('.wb-shortcut').filter({hasText:'维保单办理'}).waitFor();
-  assert.deepEqual(requests.slice(mopStart).filter(([,url])=>url==='/api/engineer/mop/bootstrap').map(([, , scope])=>scope),['D']);
-  await set(actor('mop-a','duty',['engineer_mop']));
-  assert.equal(await page.locator('.wb-shortcut').filter({hasText:'维保单办理'}).count(),0);
-  checks.push('maintenance-sheet access is displayed in D/E only');
+  for(const scope of ['A','B','C','D','E','H']){
+    const mopStart=requests.length;
+    await set(actor('mop-'+scope,'duty',['engineer_mop'],{home_scope:scope,testScopes:[scope]}));
+    const shortcut=page.getByRole('button',{name:'维保单办理',exact:true});
+    const enabled=['D','E','H'].includes(scope);
+    if(enabled)await shortcut.waitFor();
+    else assert.equal(await shortcut.count(),0);
+    assert.deepEqual(requests.slice(mopStart).filter(([,url])=>url==='/api/engineer/mop/bootstrap').map(([, , building])=>building),enabled?[scope]:[]);
+  }
+  checks.push('维保单仅 D、E、H 楼显示并读取本楼数据');
 
   checkFixture=true;
   await page.setViewportSize({width:390,height:860});
   await set(actor('fixture-check-duty','operator',['pre_shift'],{level:'L4'}));
   const personalCard=page.locator('.period-card[data-card=personal]');
-  await personalCard.getByRole('button',{name:/白班班前检查/}).waitFor();
+  const preShiftRow=page.getByRole('region',{name:'工作状态'}).getByRole('button',{name:/办理 白班班前检查/});
+  await preShiftRow.waitFor();
   assert.equal(await page.getByRole('searchbox',{name:'全局搜索'}).count(),0);
   assert.equal(await page.getByRole('region',{name:'班前检查',exact:true}).count(),0);
   assert.equal(await page.getByRole('region',{name:'紧急事项',exact:true}).count(),0);
   checkRosterChanged=true;
-  await personalCard.getByRole('button',{name:/白班班前检查/}).click();
+  await preShiftRow.click();
   const checkCase=page.getByRole('region',{name:'办理 白班班前检查'});
   await checkCase.locator('legend').filter({hasText:checkItems[0].text}).waitFor().catch(async error=>{
     await page.screenshot({path:path.join(output,'pre-shift-failure.png'),fullPage:true});
@@ -718,7 +823,7 @@ try {
   for(const button of await checkCase.getByText('无异常',{exact:true}).all())await button.click();
   await checkCase.getByRole('button',{name:'提交检查',exact:true}).click();
   await tile('pre_shift').waitFor({state:'detached'});
-  await personalCard.getByRole('button',{name:/白班班前检查/}).waitFor({state:'detached'});
+  await preShiftRow.waitFor({state:'detached'});
   assert(checkSubmitted);
   await checkCase.getByRole('button',{name:'关闭待办办理'}).click();
   await checkCase.waitFor({state:'hidden'});
@@ -736,10 +841,18 @@ try {
     console.error(await page.locator('.task-dialog').innerText({timeout:1000}).catch(()=>'(no dialog)'),errors,requests.slice(-12),unexpected);
     throw error;
   });
-  await learningCase.getByText('隔离选项',{exact:true}).click();
+  const answerOption=learningCase.getByRole('group',{name:'作答选项'}).getByRole('button',{name:/隔离选项/});
+  await answerOption.click();
+  await answerOption.and(learningCase.locator('[aria-pressed=true]')).waitFor().catch(error=>{
+    console.error({requests:requests.slice(-14),unexpected,errors});
+    throw error;
+  });
   await page.screenshot({path:path.join(output,'inline-learning-mobile.png'),animations:'disabled'});
-  await learningCase.getByRole('button',{name:'确认作答',exact:true}).click();
-  await learningCase.getByRole('button',{name:'已确认作答',exact:true}).waitFor();
+  await learningCase.getByRole('button',{name:'提交并完成',exact:true}).click();
+  await learningCase.getByRole('button',{name:'已提交完成',exact:true}).waitFor().catch(error=>{
+    console.error({answerSaved,requests:requests.slice(-14),unexpected,errors});
+    throw error;
+  });
   await learningCase.getByRole('button',{name:'关闭待办办理',exact:true}).click();
   await personalCard.getByText('1 / 1',{exact:true}).waitFor();
   assert.equal(page.url(),deskUrl);
@@ -759,7 +872,7 @@ try {
 
   ownRepair='personal-repair-assignment';
   await set(actor(ownRepair,'operator',['repair_management'],{level:'L4'}));
-  await personalCard.getByText('隔离维修待办',{exact:true}).waitFor();
+  await page.getByRole('region',{name:'工作状态'}).locator('.desk-record').getByText('隔离维修待办',{exact:true}).waitFor();
   assert.equal(await page.locator('.period-card[data-card=building]').getByText('隔离维修待办',{exact:true}).count(),0);
   ownRepair='';
   checks.push('a personally assigned repair is shown once in the personal card');
@@ -770,17 +883,18 @@ try {
   ownRepair='delegated-operator';
   await set(actor(ownRepair,'operator',['learning','pre_shift','repair_management'],{level:'L4',name:'隔离代登录目标',
     impersonation:{active:true,grant_id:'fixture-delegation'}}));
-  await personalCard.getByText('隔离维修待办',{exact:true}).waitFor();
+  await page.getByRole('region',{name:'工作状态'}).locator('.desk-record').getByText('隔离维修待办',{exact:true}).waitFor();
   await personalCard.getByText(/0\s*\/\s*30/).waitFor();
+  await openQueue();
   await todo.getByText('班前检查',{exact:true}).waitFor();
   await page.getByText('隔离代登录维保日程',{exact:true}).waitFor();
   await page.getByText('戒备等级 一级',{exact:true}).waitFor();
   await page.getByText('A楼排班测试',{exact:true}).waitFor();
   const delegatedRoster=page.locator('.workbench-roster');
-  assert.equal(await delegatedRoster.getByRole('button',{name:/查看A楼排班测试的基本信息/}).locator('.leader-mark').count(),0);
-  assert.equal(await delegatedRoster.getByRole('button',{name:/查看刘冉的基本信息/}).locator('.leader-mark').count(),1);
-  await personalCard.getByRole('button',{name:/白班班前检查/}).click();
-  const delegatedCase=page.getByRole('dialog',{name:'待办办理'});
+  assert.equal(await delegatedRoster.getByRole('button',{name:/查看A楼排班测试的基本信息/}).locator('.leader-mark').count(),1);
+  assert.equal(await delegatedRoster.getByRole('button',{name:/查看刘冉的基本信息/}).locator('.leader-mark').count(),0);
+  await page.getByRole('region',{name:'工作状态'}).getByRole('button',{name:/查看 白班班前检查/}).click();
+  const delegatedCase=page.getByRole('dialog',{name:'待办办理窗口'});
   await delegatedCase.waitFor();
   assert.equal(await delegatedCase.getByRole('button',{name:'提交检查',exact:true}).count(),0);
   await delegatedCase.getByRole('button',{name:'关闭只读详情'}).click();
@@ -793,11 +907,13 @@ try {
   planFixture=true;
   await page.setViewportSize({width:1440,height:1000});
   await set(actor('period-panels','manager',['maintenance','change','learning','event','repair_management'],{level:'L1'}));
-  const fold=page.getByRole('button',{name:/未开始通告/}).first();
+  const overview=page.getByRole('region',{name:'工作状态'});
+  await overview.getByRole('button',{name:'卡片显示',exact:true}).click();
+  await overview.getByRole('group',{name:'工作状态筛选'}).getByRole('button',{name:/^全部 /}).click();
+  const fold=overview.getByRole('button',{name:/未开始通告/});
   await fold.waitFor();
   assert.equal(await fold.getAttribute('aria-expanded'),'false');
-  const overview=page.getByRole('region',{name:'工作状态'});
-  assert.equal(await overview.getByText(/^隔离维保计划 19/).count(),0);
+  assert.equal(await overview.getByText(/^隔离维保计划 19/).isVisible(),false);
   await fold.click();
   await overview.getByText('隔离维保计划',{exact:true}).first().waitFor();
   await overview.getByRole('button',{name:/展开其余 18 项/}).first().click();
@@ -834,9 +950,9 @@ try {
 
   const roster=page.getByRole('region',{name:'交接班人员'});
   await roster.getByText('A楼排班测试',{exact:true}).waitFor();
-  assert.equal(await roster.getByRole('button',{name:/查看A楼排班测试/}).getAttribute('title'),'值班员');
-  assert.equal(await roster.getByRole('button',{name:/查看刘冉/}).getAttribute('title'),'值班长');
-  assert.match(await roster.locator('.roster-shift.current-shift .person-key').first().getAttribute('aria-label'),/^查看刘冉/);
+  assert.equal(await roster.getByRole('button',{name:/查看A楼排班测试/}).getAttribute('title'),'值班长（负责人）');
+  assert.equal(await roster.getByRole('button',{name:/查看刘冉/}).getAttribute('title'),'值班人员');
+  assert.match(await roster.locator('.roster-shift.current-shift .person-key').first().getAttribute('aria-label'),/^查看A楼排班测试/);
   assert.equal(await roster.getByRole('button',{name:/查看薛小明/}).count(),0);
   assert.equal(await roster.getByText(/长白实习|11\/18|白班|夜班/).count(),0);
   await roster.getByRole('button',{name:'排班详情'}).click();
@@ -846,12 +962,14 @@ try {
   const guard=page.getByRole('region',{name:'天气预警与戒备'});
   await guard.getByText('戒备等级 一级',{exact:true}).waitFor();
   calendarFailure=true;
-  await guard.getByRole('button',{name:'刷新',exact:true}).click();
-  await guard.getByText('显示上次识别结果',{exact:true}).waitFor();
+  await page.clock.runFor(121_000);
+  await guard.getByRole('button',{name:'重试',exact:true}).waitFor();
+  await guard.getByText('戒备显示上次识别',{exact:true}).waitFor();
   await guard.getByText('戒备等级 一级',{exact:true}).waitFor();
-  checks.push('roster titles use the explicit duty position before system position, and weather guard retains its verified result during a transient outage');
+  checks.push('排班第一人标为负责人，实习生仅在详情显示；天气戒备短暂异常时保留核验结果');
 
   await set(actor('calendar-recovery','operator',['event']));
+  await openQueue();
   await tile('events').waitFor();
   await page.getByRole('button',{name:'重试排班',exact:true}).waitFor();
   await page.getByRole('button',{name:'重试日程',exact:true}).waitFor();
@@ -922,4 +1040,11 @@ try {
   console.log(checks.join('\n'));
   console.log('PASS: isolated fixtures; no real service or message requests. Screenshots and results: '+output);
   }
-} finally {await browser?.close(); await server.close();}
+} catch(error){
+  console.error((await page?.locator('body').innerText({timeout:1500}).catch(()=>''))?.slice(-2800));
+  throw error;
+} finally {
+  await browser?.close();
+  if(currentOnly)await new Promise(resolve=>server.httpServer.close(resolve));
+  else await server.close();
+}

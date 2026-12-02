@@ -10,7 +10,9 @@ import re
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing
+from contextvars import copy_context
 from urllib.parse import urlencode, urlsplit
 
 from openclaw_service.assistant.lighthouse_ai import AssistantError
@@ -27,6 +29,19 @@ BUILDING_FIELDS = ('楼栋', '机楼', '所属楼栋', '楼栋-L', '机楼-L',
     '所属数据中心/楼栋-使用', '所属数据中心/楼栋-使用-L', '涉及楼栋', '涉及楼栋-L')
 NAMESPACE = 'notice_history_corrections'
 WRITABLE = {1, 2, 3, 4, 5, 7, 15}
+_schema_reads = ThreadPoolExecutor(max_workers=4, thread_name_prefix='notice-schema')
+
+
+def _record_with_schema(remote, record_id, *, check_record=None):
+    """Both reads belong to this request. Join before its transport is closed."""
+    schema = _schema_reads.submit(copy_context().run, remote.fields)
+    try:
+        record = remote.get(record_id)
+    finally:
+        wait((schema,))
+    if check_record is not None:
+        check_record(record)
+    return schema.result(), record
 
 
 def digest(value):
@@ -253,7 +268,7 @@ class NoticeHistory:
             raise AssistantError('通告记录标识无效。')
         group = {**self._target(work), 'record_id': record_id}
         with self._remote(group) as remote:
-            fields, raw = remote.fields(), remote.get(record_id)
+            fields, raw = _record_with_schema(remote, record_id)
         if raw is None:
             raise AssistantError('该通告已被删除，请重新读取列表。', 404)
         codes = self._authorize_group(session, work, group, raw['fields'])
@@ -285,7 +300,7 @@ class NoticeHistory:
                 schema, item = related['schema'], related['raw_record']
             else:
                 with self._remote(related) as remote:
-                    schema, item = remote.fields(), remote.get(related['record_id'])
+                    schema, item = _record_with_schema(remote, related['record_id'])
             if item is None:
                 raise AssistantError('关联记录已不存在，未准备历史修改。', 409)
             self._authorize_group(session, work, related, item['fields'], inherited=codes)
@@ -502,9 +517,9 @@ class NoticeHistory:
                 raise AssistantError('关联关系已变化，已暂停原保存任务。', 409)
 
     def _check_step(self, session, operation, step, remote):
-        record = remote.get(step['record_id'])
-        self._check_record(session, operation, step, record)
-        current_schema = {field['field_name']: field for field in remote.fields()}
+        fields, record = _record_with_schema(remote, step['record_id'],
+            check_record=lambda row: self._check_record(session, operation, step, row))
+        current_schema = {field['field_name']: field for field in fields}
         for name, field in step['schema'].items():
             if digest(current_schema.get(name)) != digest(field):
                 raise AssistantError('字段结构或选项已变化，请核对原保存任务。', 409)
@@ -559,8 +574,10 @@ class NoticeHistory:
                         step['status'] = 'writing'
                         self.store.put_document(NAMESPACE, 'operation:' + operation['operation_id'], operation)
                         remote.update(step['record_id'], needed)
-                    checked = remote.get(step['record_id'])
-                    self._check_record(session, operation, step, checked)
+                        checked = remote.get(step['record_id'])
+                        self._check_record(session, operation, step, checked)
+                    else:
+                        checked = current
                     if not checked or any(comparable(step['schema'][name], checked['fields'].get(name)) != comparable(step['schema'][name], value)
                                           for name, value in step['fields'].items()):
                         raise AssistantError('字段写入尚未准确读回，已保留原保存任务等待核验。', 503)

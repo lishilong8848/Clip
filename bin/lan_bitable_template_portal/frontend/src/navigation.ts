@@ -1,4 +1,4 @@
-import { reloadWithFreshAssets } from './pageResources';
+import { hasEditedInputs, reloadWithFreshAssets } from './pageResources';
 
 export type NavigateOptions = {
   replace?: boolean;
@@ -70,8 +70,9 @@ export function navigateHard(target: string | URL): void {
 
 export function requestPageReload(confirm: (proceed: () => void) => void, resourceFailure = false): void {
   const proceed = resourceFailure ? reloadWithFreshAssets : () => window.location.reload();
+  const guarded = () => { if (hasEditedInputs()) confirm(proceed); else proceed(); };
   if (!navigationGuard) confirm(proceed);
-  else if (navigationGuard(window.location.href, proceed)) proceed();
+  else if (navigationGuard(window.location.href, proceed)) guarded();
 }
 
 export function canReloadPage(): boolean {

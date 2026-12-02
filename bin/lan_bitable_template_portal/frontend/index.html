@@ -13,25 +13,6 @@
         retryUrl.searchParams.delete('__reload');
         history.replaceState({ ...history.state, workspaceResourceRetries: resourceRetries }, '', retryUrl.href);
       }
-      function restartPortalEntry(attempt = 0) {
-        const url = new URL(location.href);
-        url.searchParams.set('__reload', `${attempt}-${Date.now()}`);
-        location.replace(url.href);
-      }
-      window.addEventListener('error', event => {
-        if (!(event.target instanceof HTMLScriptElement) || event.target.type !== 'module') return;
-        const status = document.getElementById('portal-entry-status');
-        if (!status) return;
-        if (resourceRetries < 2 && navigator.onLine) {
-          status.textContent = '正在重新连接灯塔…';
-          setTimeout(() => { if (status.isConnected) restartPortalEntry(resourceRetries + 1); }, resourceRetries ? 1200 : 400);
-          return;
-        }
-        status.textContent = '页面暂时无法打开。';
-        const retry = document.getElementById('portal-entry-retry');
-        retry.hidden = false;
-        retry.onclick = () => restartPortalEntry();
-      }, true);
       window.addEventListener('unhandledrejection', event => {
         const reason = event.reason;
         if (reason instanceof DOMException && ((reason.name === 'AbortError' && reason.message === 'Transition was skipped') || (reason.name === 'InvalidStateError' && reason.message === 'Transition was aborted because of invalid state. ViewTransition opt-in disabled'))) event.preventDefault();
@@ -43,13 +24,70 @@
     <link rel="icon" type="image/svg+xml" href="/assets/clipflow-favicon.svg" />
     <link rel="stylesheet" href="/assets/page-navigation.css" />
     <title>南通基地-运维灯塔工作台</title>
-    <script src="/assets/connection-guard.js?v=4" defer></script>
+    <script src="/assets/connection-guard.js?v=5" defer></script>
   </head>
   <body>
     <div id="app"><main style="margin:3rem auto;text-align:center">
       <p id="portal-entry-status" role="status">正在打开灯塔…</p>
       <button id="portal-entry-retry" type="button" hidden>重新加载</button>
     </main></div>
+    <script>
+      (() => {
+        const status = document.getElementById('portal-entry-status');
+        const retry = document.getElementById('portal-entry-retry');
+        let pending = 0, failed = false, requested = false;
+        const timeout = setTimeout(fail, 8000);
+        const mounted = new MutationObserver(() => { if (!status.isConnected) cleanup(); });
+        mounted.observe(document.getElementById('app'), { childList:true, subtree:true });
+        function cleanup() {
+          clearTimeout(timeout);
+          clearTimeout(pending);
+          mounted.disconnect();
+          window.removeEventListener('error', scriptError, true);
+          window.removeEventListener('clipflow-legacy-entry-failed', fail);
+          window.removeEventListener('online', reconnect);
+          window.removeEventListener('pagehide', cleanup);
+        }
+        function restart(attempt) {
+          if (!status.isConnected || requested) return;
+          requested = true;
+          const url = new URL(location.href);
+          url.searchParams.set('__reload', `${attempt}-${Date.now()}`);
+          location.replace(url.href);
+          pending = setTimeout(() => { requested = false; offerRetry(); }, 1800);
+        }
+        function offerRetry() {
+          if (!status.isConnected) return;
+          status.textContent = navigator.onLine ? '页面暂时无法打开。' : '当前设备已断网，请联网后继续。';
+          retry.hidden = false;
+          retry.onclick = () => { clearTimeout(pending); pending = 0; restart(2); };
+        }
+        function reconnect() {
+          if (!failed || !status.isConnected || pending || requested || resourceRetries >= 2) return;
+          if (!navigator.onLine) { offerRetry(); return; }
+          status.textContent = '正在重新连接灯塔…';
+          pending = setTimeout(() => {
+            pending = 0;
+            if (navigator.onLine) restart(resourceRetries + 1);
+            else offerRetry();
+          }, resourceRetries ? 400 : 150);
+        }
+        function fail() {
+          if (failed || !status.isConnected) return;
+          failed = true;
+          clearTimeout(timeout);
+          if (navigator.onLine && resourceRetries < 2) reconnect();
+          else offerRetry();
+        }
+        function scriptError(event) {
+          if (event.target instanceof HTMLScriptElement && event.target.type === 'module') fail();
+        }
+        window.addEventListener('error', scriptError, true);
+        window.addEventListener('clipflow-legacy-entry-failed', fail);
+        window.addEventListener('online', reconnect);
+        window.addEventListener('pagehide', cleanup, { once:true });
+      })();
+    </script>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

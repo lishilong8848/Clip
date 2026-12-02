@@ -134,7 +134,7 @@
           <aside class="editor-routing">
             <header class="editor-section-title"><Link2 :size="18" /><h2>关联与接收</h2></header>
             <div data-notice-section="relations"><NoticeRelations ref="relations" :key="formKey" :form="form" :action="action" :locked="locked" :verify-plan="verifyBeforeStart" :finished="bindingFinished" @busy="busy=$event" @bound="associationBound" /></div>
-        <NoticePlanBinding v-if="form.detailMode==='ongoing'||form.values.manual_binding_required||form.sourceOptions.length||bindingQuery" :form="form" :expanded="sourceExpanded" v-model:choice="sourceChoice" :options="sourceOptions" :loading="sourceLoading" :locked="locked" :match="bindingMatch" :match-error="bindingError" @retry="bindingRetry++" @toggle="toggleSource" @mode="chooseSourceMode" @search="searchSources" @confirm="bindSource" @recommend="confirmSuggestedSource" />
+        <NoticePlanBinding v-if="form.detailMode==='ongoing'||form.values.manual_binding_required||form.sourceOptions.length||bindingQuery" :form="form" :expanded="sourceExpanded" v-model:choice="sourceChoice" :options="sourceOptions" :loading="sourceLoading" :search-error="sourceReadError" :locked="locked" :match="bindingMatch" :match-error="bindingError" @retry="bindingRetry++" @toggle="toggleSource" @mode="chooseSourceMode" @search="searchSources" @confirm="bindSource" @recommend="confirmSuggestedSource" />
           <NoticeDingTalkPicker v-if="!verifyBeforeStart&&!bindingFinished" v-model="form.values.dingtalk_robot_ids" :work-type="form.values.work_type" :notice-type="form.values.notice_type" :target-record-id="form.values.target_record_id" :buildings="form.values.building_codes" :disabled="locked" @selected-names="selectedDingNames=$event" />
             <div v-if="form.values.target_record_id" role="region" aria-label="通告推荐标签"><NoticeAlertTags :record-id="form.values.target_record_id" :work-type="form.values.work_type" /></div>
           </aside>
@@ -201,7 +201,7 @@
     <NoticeChangeConfirmations v-if="changeOpen" :scope="scope" :focus-id="params.get('change_confirmation')||''" @close="changeOpen=false" @changed="load(true)" />
     <NoticeHistory workspace ref="historyDialog" :scope="scope" :work-type="kind" :show="historyOpen" @close="historyOpen=false" @changed="load(true)" />
     <NoticeTaskRecords v-if="recordsOpen" :user-id="user.open_id" :scope="scope" :modules="user.modules||[]" @close="recordsOpen=false" @changed="load(true)" />
-    <NModal v-model:show="undoOpen" preset="card" class="v2-notice-confirm desk-dialog" title="近三天可回退" :bordered="false" :closable="!busy" :mask-closable="!busy" :close-on-esc="!busy"><NSpin :show="undoLoading"><NAlert v-if="undoError" role="alert" type="error" :bordered="false">{{ undoError }}</NAlert><NAlert v-if="undoJob" role="status" :type="undoJob.phase==='failed'?'error':undoJob.phase==='success'?'success':'info'" :bordered="false"><NSpin v-if="undoPending" size="small" />{{ undoJob.error || (undoJob.phase==='success'?'回退已完成':'回退任务已受理，正在处理') }}<NButton v-if="undoPending" text @click="pollUndo">查询进度</NButton></NAlert><ul v-if="undos.length" class="undo-list"><li v-for="item in undos" :key="item.undo_id"><History :size="18" /><div><strong>{{ item.title }}</strong><small>{{ item.undo_label }} · {{ item.undo_created_at }}</small></div><NButton :disabled="busy||undoPending" @click="undo(item)">回退上一步</NButton></li></ul><NEmpty v-if="!undoLoading&&!undos.length" description="暂无可回退记录" /></NSpin></NModal>
+    <NModal v-model:show="undoOpen" preset="card" class="v2-notice-confirm desk-dialog" title="近三天可回退" :bordered="false" :closable="!busy" :mask-closable="!busy" :close-on-esc="!busy"><NSpin :show="undoLoading"><NAlert v-if="undoError" role="alert" type="error" :bordered="false">{{ undoError }}</NAlert><NAlert v-if="undoJob" role="status" :type="undoJob.phase==='failed'?'error':undoJob.phase==='success'?'success':'info'" :bordered="false"><NSpin v-if="undoPending" size="small" />{{ undoJob.error || (undoJob.phase==='success'?'回退已完成':'回退任务已受理，正在处理') }}<NButton v-if="undoPending" text @click="pollUndo">查询进度</NButton></NAlert><ul v-if="undos.length" class="undo-list"><li v-for="item in undos" :key="item.undo_id"><History :size="18" /><div><strong>{{ item.title }}</strong><small>{{ item.undo_label }} · 操作时间（北京时间）{{ undoOperationTime(item) }}</small></div><NButton :disabled="busy||undoPending" @click="undo(item)">回退上一步</NButton></li></ul><NEmpty v-if="!undoLoading&&!undos.length" description="暂无可回退记录" /></NSpin></NModal>
   </section>
 </template>
 <script setup lang="ts">
@@ -237,6 +237,8 @@ import NoticeHistory from '../components/NoticeHistory.vue';
 import EventNoticeBoard from '../components/EventNoticeBoard.vue';
 import NoticeDingTalkPicker from '../components/NoticeDingTalkPicker.vue';
 import {rememberNoticeTask} from './noticeTasks';
+import { affectsScope, BUSINESS_COMMITTED, holdNoticePolling, noticeReceipt, type BusinessChange } from '../api/businessChanges';
+import { readIdentityVersion } from '../api/readCache';
 import LighthouseNoticeSop from '../components/LighthouseNoticeSop.vue';
 import NoticeAlertTags from '../components/NoticeAlertTags.vue';
 import { createRepairOperationId } from '../repairManagementUtils';
@@ -471,15 +473,36 @@ watch(planPreviewKey,async(key,_previous,onCleanup)=>{
     if(!controller.signal.aborted&&planPreviewKey.value===key)planPreview.value='unavailable';
   }
 },{flush:'sync'});
-let pollingJobId='', fastPollUntil=0;
+let jobPoll:AbortController|undefined,fastPollUntil=0;
+let personalPollJobId='',personalPollUntil=0;
+function stopJobPolling(){
+  window.clearTimeout(timer);
+  jobPoll?.abort();
+  jobPoll=undefined;
+}
+watch([()=>job.value?.job_id,editing,()=>props.active,()=>props.user.open_id],stopJobPolling,{flush:'sync'});
 const snapshot=()=>JSON.stringify({values:form.value?.values,sop:sop.value,photos:photos.value,aliPhotos:aliPhotos.value,action:action.value});
 const dirty=computed(()=>!!form.value&&(snapshot()!==saved.value||pendingPhotos.value>0));
 function query(){return new URLSearchParams({scope:props.scope,work_type:kind.value,month:applied.value.month,search:applied.value.search,profession_view:applied.value.specialty||'all',sections:'records,ongoing',records_page:String(pages.value.planned),records_page_size:'20',ongoing_page:String(pages.value.ongoing),ongoing_page_size:'20',...(selectedBuildings.value?{buildings:selectedBuildings.value.join(',')}:{})});}
 // A successful receipt displays the next list item inside the editor.
 const listCovered=computed(()=>changeOpen.value||historyOpen.value||recordsOpen.value||(editing.value&&!succeeded.value));
 let deferredListRead:'normal'|'fresh'|null=null;
+let receiptTimer:number|undefined;
+function onNoticeChange(event:Event){
+  const change=(event as CustomEvent<BusinessChange>).detail,scope=props.scope;
+  if(change.identity!==readIdentityVersion() || !props.active || props.recordOnly ||
+      !change.sources.includes('notices') || !affectsScope(change.scopes,scope,selectedBuildings.value||[]))return;
+  listAbort?.abort();
+  window.clearTimeout(receiptTimer);
+  receiptTimer=window.setTimeout(()=>{
+    if(readIdentityVersion()===change.identity && props.scope===scope)void load(true);
+  },50);
+}
+onMounted(()=>window.addEventListener(BUSINESS_COMMITTED,onNoticeChange));
+onBeforeUnmount(()=>{window.removeEventListener(BUSINESS_COMMITTED,onNoticeChange);window.clearTimeout(receiptTimer);});
 watch(listCovered,covered=>{if(!covered&&deferredListRead)void load();});
 async function load(fresh=false){
+  window.clearTimeout(receiptTimer);
   if(props.recordOnly)return;
   if(kind.value==='event'){listAbort?.abort();loading.value=false;return;}
   if(!props.active||disposed)return;
@@ -548,7 +571,7 @@ async function openRecord(row:Dict|null,initial=false,desiredAction='',parsedHtm
     next.values.dingtalk_robot_ids=[];
     if(!NOTICE_IDS.includes(next.values.work_type)||!(props.user.modules||[]).includes(next.values.work_type))throw new Error('无权办理此类通告。');
     const preferredAction=desiredAction||next.initialAction;
-    form.value=next;action.value=next.actions.includes(preferredAction)?preferredAction:desiredAction?'':next.actions[0]||'start';formKey=cacheKey(next.values);sourceChoice.value=next.values.source_record_id||null;sourceOptions.value=next.sourceOptions;sourceExpanded.value=focusBinding||!!(next.values.manual_binding_required&&!next.values.source_record_id&&!next.values.target_record_id);
+    form.value=next;action.value=next.actions.includes(preferredAction)?preferredAction:desiredAction?'':next.actions[0]||'start';formKey=cacheKey(next.values);sourceChoice.value=next.values.source_record_id||null;sourceOptions.value=next.sourceOptions;sourceLoading.value=false;sourceReadError.value='';sourceExpanded.value=focusBinding||!!(next.values.manual_binding_required&&!next.values.source_record_id&&!next.values.target_record_id);
     if(sourceChoice.value&&!sourceOptions.value.some(o=>o.value===sourceChoice.value))sourceOptions.value.unshift({label:'已绑定源表事项',value:sourceChoice.value});
     verifyBeforeStart.value=Boolean((row?lanes.value[0].rows.includes(row)&&rowStarted(row):initial&&params.value.get('notice_action')==='verify')
       &&!next.values.target_record_id&&next.actions.includes('start'));
@@ -733,32 +756,49 @@ async function submit(){
   }finally{busy.value=false;}
 }
 function send(){return trackButtonRequest(submit());}
-function applyJobReceipt(value:Dict){
+function applyJobReceipt(value:Dict,identity:number){
+  if(identity!==readIdentityVersion()||!job.value?.job_id||value.job_id!==job.value.job_id)return;
   const wasSuccessful=job.value?.phase==='success';
+  if(wasSuccessful && value.phase!=='success')return;
   job.value=value;persist();showEventWait(value);
   if(value.phase==='success'&&(frozen||!wasSuccessful)){
     frozen=null;saved.value=snapshot();
     try{sessionStorage.removeItem(formKey);}catch{/* Submission success does not depend on browser storage. */}
-    window.dispatchEvent(new Event('clipflow-business-changed'));void load(true);
+    noticeReceipt(value,{...form.value?.values,...value.request},identity);void load(true);
   }
 }
 async function pollJob(){
   window.clearTimeout(timer);
-  if(!job.value?.job_id||!editing.value||!props.active||document.hidden||disposed)return;
-  const id=job.value.job_id;
-  if(pollingJobId===id)return;
-  pollingJobId=id;
+  if(jobPoll||!job.value?.job_id||!editing.value||!props.active||document.hidden||disposed)return;
+  const id=job.value.job_id,identity=readIdentityVersion();
+  const controller=new AbortController();
+  jobPoll=controller;
+  const current=()=>!controller.signal.aborted&&identity===readIdentityVersion()
+    &&job.value?.job_id===id&&!disposed&&props.active&&editing.value&&!document.hidden;
+  let readFailed=false;
   try{
-    const value=await requestJson('/api/jobs/'+encodeURIComponent(id),{cache:'no-store'});
-    if(job.value?.job_id!==id||disposed||!props.active||!editing.value)return;
-    applyJobReceipt(value);
-  }catch{if(job.value?.job_id===id)detailError.value='任务进度暂时不可用，原任务仍保留，请勿重复新增。';}
-  finally{if(pollingJobId===id)pollingJobId='';}
-  if(job.value?.job_id===id&&!disposed&&props.active&&editing.value&&!document.hidden&&(!terminal.value||deliveryPending.value)){
-    timer=window.setTimeout(pollJob,eventWaiting.value?15000:Date.now()<fastPollUntil?1250:4000);
+    const value=await requestJson('/api/jobs/'+encodeURIComponent(id),{cache:'no-store',signal:controller.signal});
+    if(!current())return;
+    applyJobReceipt(value,identity);
+  }catch{
+    if(!current())return;
+    readFailed=true;
+    detailError.value='任务进度暂时不可用，原任务仍保留，请勿重复新增。';
+  }finally{if(jobPoll===controller)jobPoll=undefined;}
+  if(!current()||terminal.value&&!deliveryPending.value)return;
+  const now=Date.now();
+  let interval=eventWaiting.value?15000:readFailed||now>=fastPollUntil?4000:1250;
+  if(!eventWaiting.value&&!readFailed&&job.value?.message_first&&job.value.message_delivery_state==='pending'){
+    if(personalPollJobId!==id){
+      personalPollJobId=id;
+      personalPollUntil=now+2400;
+    }
+    // Only a short burst while the visible job is waiting for personal delivery.
+    if(now<personalPollUntil)interval=320;
   }
+  timer=window.setTimeout(()=>{if(current())void pollJob();},interval);
 }
-async function retryJob(){if(!job.value||busy.value)return;busy.value=true;detailError.value='';try{applyJobReceipt(await requestJson('/api/jobs/'+encodeURIComponent(job.value.job_id)+'/retry',{method:'POST',body:'{}'}));fastPollUntil=Date.now()+8000;void pollJob();}catch(e){detailError.value=String((e as Error).message);}finally{busy.value=false;}}
+async function retryJob(){if(!job.value||busy.value)return;const identity=readIdentityVersion();busy.value=true;detailError.value='';try{applyJobReceipt(await requestJson('/api/jobs/'+encodeURIComponent(job.value.job_id)+'/retry',{method:'POST',body:'{}'}),identity);fastPollUntil=Date.now()+8000;void pollJob();}catch(e){detailError.value=String((e as Error).message);}finally{busy.value=false;}}
 let sopDirectorySequence=0;
 async function loadSops(q=''){
   if(!form.value)return;
@@ -788,8 +828,30 @@ function removeAliPhoto(photo:Dict){const current=form.value;if(!current?.values
 
 function pastePhotos(event:ClipboardEvent){if(event.clipboardData?.files.length&&form.value?.photoRequired){event.preventDefault();siteUpload.value?.add(event.clipboardData.files);}}
 let sourceTimer=0,sourceSequence=0;
-function searchSources(q:string){clearTimeout(sourceTimer);sourceTimer=window.setTimeout(()=>loadSources(q),300);}
-async function loadSources(q=''){if(!form.value)return;const current=form.value,sequence=++sourceSequence;sourceLoading.value=true;try{const value=await requestJson('/api/workbench/source-options?'+new URLSearchParams({scope:current.values.scope,work_type:current.values.work_type,month:applied.value.month,q}));if(form.value===current&&sequence===sourceSequence){sourceOptions.value=(value.items||[]).map((r:Dict)=>({label:[r.title,r.maintenance_cycle,r.building,r.progress].filter(Boolean).join(' · '),value:r.source_record_id,title:r.title,building:r.building,cycle:r.maintenance_cycle}));if(current.values.source_record_id&&!sourceOptions.value.some(o=>o.value===current.values.source_record_id))sourceOptions.value.unshift({label:'已绑定源表事项',value:current.values.source_record_id});}}catch(e){if(form.value===current&&sequence===sourceSequence)detailError.value=(e as Error).message;}finally{if(form.value===current&&sequence===sourceSequence)sourceLoading.value=false;}}
+const sourceReadError=ref('');
+function searchSources(q:string){
+  clearTimeout(sourceTimer);
+  const current=form.value;
+  ++sourceSequence;
+  sourceLoading.value=true;
+  sourceTimer=window.setTimeout(()=>{if(form.value===current)void loadSources(q);},250);
+}
+async function loadSources(q=''){
+  if(!form.value)return;
+  const current=form.value,sequence=++sourceSequence;
+  sourceLoading.value=true;sourceReadError.value='';
+  try{
+    const value=await requestJson('/api/workbench/source-options?'+new URLSearchParams({scope:current.values.scope,work_type:current.values.work_type,month:applied.value.month,q}));
+    if(form.value!==current||sequence!==sourceSequence)return;
+    sourceOptions.value=(value.items||[]).map((r:Dict)=>({label:[r.title,r.maintenance_cycle,r.building,r.progress].filter(Boolean).join(' · '),value:r.source_record_id,title:r.title,building:r.building,cycle:r.maintenance_cycle,status:r.progress}));
+    if(current.values.source_record_id&&!sourceOptions.value.some(o=>o.value===current.values.source_record_id))
+      sourceOptions.value.unshift({label:'已绑定源表事项',value:current.values.source_record_id});
+  }catch(e){
+    if(form.value===current&&sequence===sourceSequence){sourceReadError.value=(e as Error).message;sourceOptions.value=[];}
+  }finally{
+    if(form.value===current&&sequence===sourceSequence)sourceLoading.value=false;
+  }
+}
 async function associationBound(result:Dict){
   const current=form.value;if(!current)return;
   const v=current.values,selectedAction=['update','end'].includes(action.value)?action.value:'update';
@@ -904,35 +966,50 @@ function deleteNotice(){
       await requestJson('/api/ongoing-items/delete',{method:'POST',body:JSON.stringify({scope:v.scope,work_type:v.work_type,notice_type:v.notice_type,active_item_id:v.active_item_id,source_record_id:v.source_record_id,target_record_id:v.target_record_id,record_id:v.target_record_id||v.record_id,title:v.title,operation_id:operation})});
       try{sessionStorage.removeItem(formKey);}catch{/* A denied storage write must not undo a successful business result. */}
       saved.value=snapshot();editing.value=false;form.value=null;
-      window.dispatchEvent(new Event('clipflow-business-changed'));await load(true);
+      await load(true);
     }catch(e){message.error((e as Error).message);return false;}
     finally{busy.value=false;deletingDialog.loading=false;deletingDialog.closable=true;deletingDialog.maskClosable=true;}
   }});
 }
 const undoOpen=ref(false),undos=ref<Dict[]>([]),undoLoading=ref(false),undoError=ref(''),undoJob=ref<Dict|null>(null);
 const undoPending=computed(()=>!!undoJob.value&&!['failed','success','cancelled'].includes(undoJob.value.phase));
+watch(()=>props.active&&editing.value&&(!terminal.value||deliveryPending.value)?job.value?.job_id:'', (id,_,cleanup)=>{
+  if(id)cleanup(holdNoticePolling(id));
+},{flush:'sync',immediate:true});
+watch(()=>props.active&&undoOpen.value&&undoPending.value?undoJob.value?.job_id:'', (id,_,cleanup)=>{
+  if(id)cleanup(holdNoticePolling(id));
+},{flush:'sync',immediate:true});
 let undoTimer=0;
-async function openUndo(){undoOpen.value=true;undoLoading.value=true;undoError.value='';try{const value=await requestJson('/api/notice-undo/available?'+new URLSearchParams({scope:props.scope,work_type:kind.value==='all'?'':kind.value}));undos.value=value.items||[];}catch(e){undoError.value=(e as Error).message;}finally{undoLoading.value=false;}if(undoPending.value)void pollUndo();}
+function undoOperationTime(item:Dict):string {
+  if(item.undo_created_at_text)return item.undo_created_at_text;
+  // Earlier servers returned only the numeric checkpoint timestamp.
+  const stamp=Number(item.undo_created_at);
+  const date=new Date(stamp>=1e11?stamp:stamp*1000);
+  return stamp>0 && Number.isFinite(date.getTime())
+    ? date.toLocaleString('sv-SE',{timeZone:'Asia/Shanghai',hourCycle:'h23'}) : '未记录';
+}
+async function openUndo(){undoOpen.value=true;undoLoading.value=true;undoError.value='';try{const value=await requestJson('/api/notice-undo/available?'+new URLSearchParams({scope:props.scope,work_type:kind.value==='all'?'':kind.value,since_seconds:String(3*24*60*60)}));undos.value=value.items||[];}catch(e){undoError.value=(e as Error).message;}finally{undoLoading.value=false;}if(undoPending.value)void pollUndo();}
 async function pollUndo(){
   window.clearTimeout(undoTimer);
   if(!undoJob.value?.job_id||!undoOpen.value||document.hidden||disposed)return;
-  const id=undoJob.value.job_id;
+  const id=undoJob.value.job_id,identity=readIdentityVersion(),prior=undoJob.value;
   try{
     const result=await requestJson('/api/jobs/'+encodeURIComponent(id),{cache:'no-store'});
-    if(disposed||undoJob.value?.job_id!==id)return;
-    undoJob.value=result;
-    if(!undoPending.value){if(result.phase==='success'){window.dispatchEvent(new Event('clipflow-business-changed'));void load(true);if(undoOpen.value)void openUndo();}return;}
+    if(disposed||identity!==readIdentityVersion()||undoJob.value?.job_id!==id||result.job_id!==id)return;
+    undoJob.value={scope:prior.scope,work_type:prior.work_type,...result};
+    if(!undoPending.value){if(result.phase==='success'){noticeReceipt(result,{...prior,...result.request},identity);void load(true);if(undoOpen.value)void openUndo();}return;}
   }catch{undoError.value='回退进度暂未取得，原任务仍保留，请勿重复回退。';}
   if(!disposed&&undoOpen.value&&!document.hidden)undoTimer=window.setTimeout(pollUndo,4000);
 }
 function undo(item:Dict){
   if(busy.value||undoPending.value)return;
-  dialog.warning({title:'回退上一步',content:rowTitle(item)+' · '+(item.undo_label||''),positiveText:'确认回退',negativeText:'取消',onPositiveClick:async()=>{
+  const times='操作时间（北京时间）'+undoOperationTime(item)+(item.undo_expires_at_text?' · 到期时间（北京时间）'+item.undo_expires_at_text:'');
+  dialog.warning({title:'回退上一步',content:[rowTitle(item),item.undo_label,times].filter(Boolean).join(' · '),positiveText:'确认回退',negativeText:'取消',onPositiveClick:async()=>{
     busy.value=true;
     try{
       const result=await requestJson('/api/notice-undo/'+encodeURIComponent(item.undo_id)+'/apply',{method:'POST',body:JSON.stringify({scope:props.scope,operation_id:'undo:'+item.undo_id})});
       if(!result.job_id)throw new Error('未收到回退任务编号，结果尚未确认，请核验原记录。');
-      undoJob.value={...result,phase:result.phase||'queued'};void pollUndo();
+      undoJob.value={scope:item.scope||props.scope,work_type:item.work_type,...result,phase:result.phase||'queued'};void pollUndo();
       rememberNoticeTask(props.user.open_id,result,{...item,scope:props.scope,work_type:item.work_type||kind.value});
     }catch(e){undoError.value=(e as Error).message;return false;}finally{busy.value=false;}
   }});
@@ -949,7 +1026,7 @@ function guardNavigation(proceed:()=>void){
 }
 defineExpose({guardNavigation});
 const stopGuard=registerNavigationGuard((_target,proceed)=>guardNavigation(proceed));
-function visibility(){if(document.hidden){listAbort?.abort();window.clearTimeout(timer);window.clearTimeout(undoTimer);}else if(props.active){void load();void pollJob();void pollUndo();}}
+function visibility(){if(document.hidden){listAbort?.abort();stopJobPolling();window.clearTimeout(undoTimer);}else if(props.active){void load();void pollJob();void pollUndo();}}
 function beforeUnload(event:BeforeUnloadEvent){persist();if(busy.value||uploading.value||dirty.value){event.preventDefault();event.returnValue='';}}
 const contextKey=()=>JSON.stringify([props.scope,selectedBuildings.value,kind.value,applied.value]);
 let listContext=contextKey();
@@ -975,7 +1052,7 @@ function openRoute(){
 }
 onMounted(()=>{openRoute();document.addEventListener('visibilitychange',visibility);window.addEventListener('beforeunload',beforeUnload);window.addEventListener('resize',measureViewport);});
 watch(undoOpen,value=>{if(!value)window.clearTimeout(undoTimer);});
-onBeforeUnmount(()=>{persist();disposed=true;stopGuard();listAbort?.abort();detailAbort?.abort();syncAbort?.abort();window.clearTimeout(timer);window.clearTimeout(sourceTimer);window.clearTimeout(undoTimer);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('beforeunload',beforeUnload);window.removeEventListener('resize',measureViewport);});
+onBeforeUnmount(()=>{persist();disposed=true;stopGuard();listAbort?.abort();detailAbort?.abort();syncAbort?.abort();stopJobPolling();window.clearTimeout(sourceTimer);window.clearTimeout(undoTimer);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('beforeunload',beforeUnload);window.removeEventListener('resize',measureViewport);});
 
 useUsagePage('notices', () => !props.active ? '' : historyOpen.value ? 'notices/history' : recordsOpen.value ? 'notices/records' :
   editing.value && !form.value ? '' : noticePage(kind.value, editing.value ? action.value : null));

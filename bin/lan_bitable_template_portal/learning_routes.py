@@ -54,6 +54,7 @@ ROUTES = {
     "questions/{id}/status": {"POST": "question.status"},
     "questions/{id}/copy": {"POST": "question.copy"},
     "attachments": {"POST": "attachments"},
+    "answer-images": {"POST": "answer_images"},
     "attachments/{id}": {"GET": "attachment", "DELETE": "attachment.delete"},
     "settings": {"GET": "settings.get", "PUT": "settings.save"},
     "refresh": {"POST": "refresh"},
@@ -146,6 +147,8 @@ def install_learning_routes(app, controller, runtime):
         lookup = f"personnel_{personnel_rid}" if personnel and personnel_rid else open_id
         name = str(user.get("name") or session.get("name") or "")
         base = {"id": open_id, "name": name, "is_admin": admin, "scope": scope}
+        if session.get("impersonation"):
+            base["impersonation"] = True
         from .module_access import profession_query
         base.update(profession_query(runtime.auth_manager, session))
         if not admin and not scope:
@@ -339,10 +342,10 @@ def install_learning_routes(app, controller, runtime):
             if request.method not in {"GET", "HEAD"}:
                 await asyncio.to_thread(check_origin, request)
             payload = {}
-            if action == "attachments":
+            if action in {"attachments", "answer_images"}:
                 files, fields = await read_files(request)
                 check_scope(fields, actor)
-                query = {**fields, **query}
+                query = fields if action == "answer_images" else {**fields, **query}
             elif request.method in {"POST", "PUT", "PATCH", "DELETE"}:
                 payload = await read_json(request)
                 check_scope(payload, actor)
@@ -369,6 +372,11 @@ def install_learning_routes(app, controller, runtime):
                 data = await asyncio.to_thread(participation, current, actor, query)
             elif action == "attachments":
                 data = await asyncio.to_thread(current.add_attachments, files, query, actor)
+            elif action == "answer_images":
+                from .learning_answer_images import upload_answer_images
+                sharing = getattr(runtime, "sharing_exercises", None)
+                allowed = bool(query.get("batch_id") and sharing and await asyncio.to_thread(sharing.allowed, actor["id"]))
+                data = await asyncio.to_thread(upload_answer_images, current, files, query, actor, sharing_allowed=allowed)
             elif action == "attachment":
                 file_path, name, mime = await asyncio.to_thread(current.attachment, query["id"], actor)
                 disposition = "inline" if mime in {"image/png", "image/jpeg", "image/webp", "application/pdf"} else "attachment"

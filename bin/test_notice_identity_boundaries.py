@@ -1,7 +1,9 @@
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from contextlib import closing
 from types import SimpleNamespace
 from unittest import mock
 from pathlib import Path
@@ -14,6 +16,7 @@ if str(BIN_DIR) not in sys.path:
 from lan_bitable_template_portal.portal_service import MaintenancePortalService  # noqa: E402
 from lan_bitable_template_portal.portal_service import PortalError  # noqa: E402
 from lan_bitable_template_portal.portal_service import NoticeSourcePending  # noqa: E402
+from lan_bitable_template_portal.portal_auth import AUTH_COOKIE_NAME, PortalAuthManager  # noqa: E402
 from clipflow_backend.main import FastAPIPortalController  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from lan_bitable_template_portal.identity_utils import (  # noqa: E402
@@ -81,8 +84,12 @@ class NoticeIdentityBoundaryTests(unittest.TestCase):
 
     def test_native_planned_ended_bind_pending_source_is_truthful_and_retry_preserves_end(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        store = LanPortalStateStore(root / "state.sqlite3")
+        # public_status and the retry worker must check the same fixture account as the POST.
+        with mock.patch("lan_bitable_template_portal.portal_auth.get_data_file_path", side_effect=lambda name: str(root / name)):
+            auth = PortalAuthManager()
+        store = auth._state_store
         self.addCleanup(store.shutdown_write_worker, timeout=2.0)
+        self.addCleanup(auth.shutdown)
         self.service._state_store = store
         self.service._work_status_dir = root / "work-status"
         self.service._summary_dir = root / "summaries"
@@ -103,14 +110,20 @@ class NoticeIdentityBoundaryTests(unittest.TestCase):
         period = self.service.notice_source_period_snapshot({**request, "plan_month": "10月", "maintenance_cycle": "月"})
         validation = {**request, "_source_period": period, "source_found": True, "target_active": False, "target_finished": True,
             "target_status": "已结束", "target_ended_at": ended_at, "target_building_codes": ["A"], "_target_active_payload": {}}
-        session = {"user": {"open_id": "fixture-bind-user"}, "role": "building", "allowed_scopes": ["A"]}
+        actor = "fixture-bind-user"
+        grant = {"access_version": 1, "module_grants_version": 2, "enabled": True,
+                 "level": "L4", "scopes": ["A"], "modules": []}
+        store.put_auth_permissions({"users": {actor: grant}})
+        session_id = "fixture-bind-session"
+        store.put_auth_session(auth._secret_hash(session_id), {
+            "session_id": session_id, "user": {"open_id": actor}, "expires_at": time.time() + 3600,
+        })
         with (
             mock.patch.object(PortalRuntime, "state_store", store),
             mock.patch.object(PortalRuntime, "service", self.service),
+            mock.patch.object(PortalRuntime, "auth_manager", auth),
             mock.patch("clipflow_backend.main.LanPortalStateStore", return_value=store),
-            mock.patch.object(PortalRuntime.auth_manager, "account_profile", return_value={"modules": []}) as profile,
-            mock.patch.object(PortalRuntime.auth_manager, "scope_allowed", side_effect=lambda _session, scope: scope == "A") as scope_allowed,
-            mock.patch.object(PortalRuntime.auth_manager, "is_admin", return_value=False),
+            mock.patch.object(auth, "scope_allowed", wraps=auth.scope_allowed) as scope_allowed,
             mock.patch.object(self.service, "validate_notice_identity_binding", return_value=validation) as validate,
             mock.patch.object(self.service, "_source_record_in_scope_snapshot", return_value={
                 "record_id": request["source_record_id"], "work_type": "maintenance",
@@ -127,21 +140,31 @@ class NoticeIdentityBoundaryTests(unittest.TestCase):
             mock.patch.object(PortalRuntime, "enqueue_initial_message_or_upload_job") as background,
         ):
             controller = FastAPIPortalController(host="127.0.0.1", port=18766)
-            with mock.patch.object(controller, "_current_session", return_value=session):
-                client = TestClient(controller._build_app())
+            with closing(TestClient(controller._build_app())) as client:
+                client.cookies.set(AUTH_COOKIE_NAME, session_id)
                 denied = client.post("/api/notice-identity/bind", json=request)
                 self.assertEqual(denied.status_code, 403, denied.text)
                 self.assertEqual(denied.json()["error_code"], "module_access_denied")
-                profile.return_value = {"modules": ["maintenance"]}
+                with auth._lock:
+                    auth._save_permissions_locked({"users": {actor: {**grant, "modules": ["maintenance"]}}})
                 denied = client.post("/api/notice-identity/bind", json={**request, "scope": "B"})
                 self.assertEqual(denied.status_code, 403, denied.text)
                 self.assertIn("无权访问", denied.json()["error"])
+                # A directory cannot be opened as a database, even if an auth cleanup worker runs.
+                with mock.patch.object(auth, "_state_store", LanPortalStateStore(root)):
+                    unavailable = client.post("/api/notice-identity/bind", json=request)
+                self.assertEqual(unavailable.status_code, 503, unavailable.text)
+                self.assertEqual(store.list_documents("notice_manual_binding_wait"), [])
                 validate.assert_not_called()
                 sync.assert_not_called()
 
                 pending = client.post("/api/notice-identity/bind", json=request)
                 self.assertEqual(pending.status_code, 200, pending.text)
                 self.assertTrue(pending.json()["data"]["binding_pending"])
+                self.assertEqual(pending.json()["data"]["auth"]["allowed_scopes"], ["A"])
+                operation = pending.json()["data"]["binding_id"]
+                wait, = store.list_documents("notice_manual_binding_wait")
+                self.assertEqual((wait["payload"]["operation_id"], wait["payload"]["state"]), (operation, "pending"))
                 query = {key: request[key] for key in ("scope", "work_type", "source_record_id")}
                 status = client.get("/api/notice-identity/bind-wait", params=query)
                 self.assertEqual(status.json()["data"]["state"], "pending")
@@ -172,6 +195,8 @@ class NoticeIdentityBoundaryTests(unittest.TestCase):
                 self.assertEqual(identity["payload"]["status"], "已结束")
                 status = client.get("/api/notice-identity/bind-wait", params=query).json()["data"]
                 self.assertEqual(status["state"], "done")
+                wait, = store.list_documents("notice_manual_binding_wait")
+                self.assertEqual((wait["payload"]["operation_id"], wait["payload"]["state"]), (operation, "done"))
                 self.assertEqual(status["target_record_id"], request["target_record_id"])
                 self.assertTrue(status["target_finished"])
                 with mock.patch.object(store, "resolve_notice_identity", return_value={
@@ -187,7 +212,10 @@ class NoticeIdentityBoundaryTests(unittest.TestCase):
                 enqueue.assert_not_called()
                 queue.assert_not_called()
                 background.assert_not_called()
-                self.assertGreaterEqual(scope_allowed.call_args_list.count(mock.call(session, "A")), 2)
+                self.assertGreaterEqual(sum(
+                    s["user"]["open_id"] == actor and scope == "A"
+                    for (s, scope), _ in scope_allowed.call_args_list
+                ), 2)
                 for call in validate.call_args_list:
                     self.assertEqual(call.kwargs["scope"], "A")
                     self.assertTrue(call.kwargs["allow_finished"])

@@ -608,8 +608,11 @@ class PortalAuthManager:
         return read if read is not None and read['auth'] is self else None
 
     @contextmanager
-    def account_listing_read(self, snapshot):
+    def account_listing_read(self, snapshot=None):
         # Only list rendering reuses these reads; mutation/session checks stay live.
+        if snapshot is None:
+            provider = getattr(self, "_account_directory_provider", None)
+            snapshot = provider() if provider else {}
         with self._lock:
             permissions = self._load_permissions_locked()
         with closing(sqlite3.connect(self._state_store.db_path.absolute().as_uri() + '?mode=ro',
@@ -621,6 +624,14 @@ class PortalAuthManager:
                 yield permissions
             finally:
                 _ACCOUNT_READ.reset(token)
+
+    def _session_profile(self, open_id: str) -> dict[str, Any]:
+        state = _REQUEST_PROFILE.get()
+        if state and state.get('auth') is self:
+            previous = state.get('snapshot')
+            if previous and previous[0] == open_id:
+                state.pop('snapshot')
+        return self.account_profile(open_id)
 
     def account_profile(self, open_id: str) -> dict[str, Any]:
         identity = str(open_id or '').strip()
@@ -932,9 +943,13 @@ class PortalAuthManager:
                 self._save_permissions_locked(payload)
 
     def get_permissions_payload(self) -> dict[str, Any]:
-        with self._lock:
-            read = self._account_read_state()
-            payload = copy.deepcopy(read['permissions'] if read is not None else self._load_permissions_locked())
+        read = self._account_read_state()
+        if read is not None:
+            return self._permissions_list_payload(read['permissions'])
+        with self.account_listing_read() as payload:
+            return self._permissions_list_payload(payload)
+
+    def _permissions_list_payload(self, payload) -> dict[str, Any]:
         users = payload.get("users") if isinstance(payload.get("users"), dict) else {}
         user_list = []
         for open_id, user_cfg in users.items():
@@ -981,8 +996,9 @@ class PortalAuthManager:
                 'locked':open_id in REQUIRED_ADMIN_USERS, 'blocked_reason':self.directory_block_reason(open_id)}, action)
 
     def management_permissions_payload(self, actor_id):
-        payload = self.get_permissions_payload()
-        payload['users'] = [item for item in payload['users'] if self.can_manage_account(actor_id, item['open_id'])]
+        with self.account_listing_read():
+            payload = self.get_permissions_payload()
+            payload['users'] = [item for item in payload['users'] if self.can_manage_account(actor_id, item['open_id'])]
         return payload
 
     def _check_account_hierarchy_change(self, open_id, updated_by, action='edit'):
@@ -1381,8 +1397,9 @@ class PortalAuthManager:
         with self._lock:
             ids = None
             if reviewer_id:
-                ids = [item['open_id'] for item in self.get_permissions_payload()['users']
-                       if self.can_review_permission_request(item['open_id'], reviewer_id)]
+                with self.account_listing_read() as permissions:
+                    ids = [identity for identity, item in permissions['users'].items()
+                           if isinstance(item, dict) and self.can_review_permission_request(identity, reviewer_id)]
             rows = self._state_store.list_permission_requests(status=status, limit=limit, open_ids=ids)
         return [self._public_permission_request(row) for row in rows]
 
@@ -2029,8 +2046,11 @@ class PortalAuthManager:
                         self._secret_hash(session_id)
                     )
                     return None
-                session["allowed_scopes"] = self.scopes_for_open_id(open_id)
-                session["role"] = self.role_for_open_id(open_id)
+                # Read both from the same trusted account profile. Each standalone
+                # lookup also verifies the directory and rebuilds the profile.
+                profile = self._session_profile(open_id)
+                session["allowed_scopes"] = list(profile["scope_rules"]) if profile["enabled"] else []
+                session["role"] = profile["role"]
                 if open_id == STATION_DUTY_OPEN_ID:
                     session["user"]["name"] = STATION_DUTY_ACCOUNT_NAME
             if session.get("source") == "personnel_password":

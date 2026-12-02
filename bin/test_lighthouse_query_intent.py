@@ -262,6 +262,27 @@ class QueryIntentTests(unittest.IsolatedAsyncioTestCase):
                 self.model.complete.return_value = decision(rewritten, continued=True)
                 self.assert_unknown(await self.resolve(question, history=[previous]), question)
 
+    async def test_floor_only_followup_cannot_be_relabelled_as_a_new_subject(self):
+        previous = self.previous('A楼今天发生几条事件？')
+        question = '那B楼呢？'
+        turn = self.turn(question, _task_context=task_context(question, previous, self.actor, scopes=['B']))
+        self.model.complete.return_value = decision(question, 'general')
+        self.assert_unknown(await self.resolve(question, history=[previous], turn=turn), question)
+        self.model.complete.return_value = decision('B楼今天发生几条事件？', continued=True)
+        resolved = await self.resolve(question, history=[previous], turn=turn)
+        self.assertEqual(resolved['kind'], 'business')
+        self.assertEqual(resolved['query'], 'B楼今天发生几条事件？')
+        from openclaw_service.assistant.lighthouse_context import bind_query_intent
+        bound = bind_query_intent(turn, self.actor, resolved)
+        self.assertEqual(bound['query'], resolved['query'])
+
+    async def test_independent_question_preserves_original_punctuation(self):
+        question = '今天A楼有几条事件?'
+        self.model.complete.return_value = decision('今天A楼有几条事件？')
+        result = await self.resolve(question)
+        self.assertEqual(result['kind'], 'business')
+        self.assertEqual(result['query'], question)
+
     async def test_relative_periods_and_clock_times_replace_old_constraints(self):
         previous = self.previous('A楼近半年事件')
         for question in ('那近三个月呢', '改成近1年', '下周呢', 'last 90 days', '那2025年呢', '改成09:30'):
@@ -817,7 +838,14 @@ class QueryIntentTests(unittest.IsolatedAsyncioTestCase):
         previous = [self.previous('A楼事件' + str(i)) for i in range(10)]
         self.model.complete.return_value = decision('hi', 'general')
         await self.resolve('hi', history=previous)
-        self.assertEqual(self.packet()['history'], [p['question'] for p in previous[-4:]])
+        self.assertEqual(self.packet()['history'], [p['question'] for p in previous[-8:]])
+        long_questions = [str(i) + '事' * 1999 for i in range(5)]
+        history = [self.previous(q) for q in long_questions]
+        await self.resolve('hi', history=history)
+        self.assertEqual(self.packet()['history'], long_questions[-4:])  # Exactly 8000 characters.
+        history[-2]['owner'] = 'another-person'
+        await self.resolve('hi', history=history)
+        self.assertEqual(self.packet()['history'], long_questions[-1:])
         self.model.complete.reset_mock()
         self.assert_unknown(await self.resolve('x' * 2001), '')
         self.model.complete.assert_not_called()

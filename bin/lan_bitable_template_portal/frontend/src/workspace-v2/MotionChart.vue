@@ -21,6 +21,7 @@ import { computed,onBeforeUnmount,onMounted,ref,watch } from 'vue';
 import { NButton,NEmpty,NSkeleton,NRadioGroup,NRadioButton } from 'naive-ui';
 import { ChevronRight } from 'lucide-vue-next';
 import type { EChartsType } from 'echarts/core';
+import { loadResource } from '../pageResources';
 import { chartOption,chartPalette,calendarColors,isCircular,isTrend,type ChartItem,type ChartView } from './vipboard';
 import { nightMode } from './theme';
 const props=withDefaults(defineProps<{title:string;caption?:string;items:ChartItem[];loading?:boolean;failed?:boolean;trend?:boolean;view?:ChartView;unit?:string;fit?:boolean;details?:boolean}>(),{unit:'条',details:true});
@@ -57,7 +58,7 @@ function updateEnd(){
 async function initialize(){
   if(initializing||chart||disposed)return;initializing=true;
   try{
-    const {init}=await import('./chartEngine');
+    const {init}=await loadResource(()=>import('./chartEngine'));
     if(disposed||!host.value)return;
     narrow.value=host.value.clientWidth<440;
     chart=init(host.value,undefined,{renderer:'svg'});chart.on('finished',updateEnd);

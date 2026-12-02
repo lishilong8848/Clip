@@ -29,7 +29,8 @@
   </NModal>
 </template>
 <script setup lang="ts">
-import {computed,onBeforeUnmount,onMounted,ref} from 'vue';
+import {computed,onBeforeUnmount,onMounted,ref,watch} from 'vue';
+import {readIdentityVersion} from '../api/readCache';
 import {NAlert,NButton,NEmpty,NModal,NPagination,NSpin,useMessage} from 'naive-ui';
 import {requestJson,type Dict} from './client';
 import {noticeTasks} from './noticeTasks';
@@ -38,10 +39,42 @@ import {trackButtonRequest} from './actionMotion';
 const props=defineProps<{userId:string;scope:string;modules:string[]}>(),emit=defineEmits<{close:[];changed:[]}>(),message=useMessage();
 const items=ref<Dict[]>([]),loading=ref(false),busy=ref(false),error=ref(''),missing=ref(0),page=ref(1);
 const visible=computed(()=>items.value.filter(i=>props.modules.includes(i.work_type)&&(props.scope==='ALL'||props.scope===i.scope||props.scope==='CAMPUS'&&'ABCDE'.includes(i.scope))));
-const phaseLabel=(phase:string)=>({event_waiting:'已排队，等待事件结束',success:'已完成',failed:'本次提交失败',cancelled:'已取消'}[phase]||'处理中');
+const phaseLabel=(phase:string)=>({unverified:'已受理 · 状态待核验',event_waiting:'已排队，等待事件结束',success:'已完成',failed:'本次提交失败',cancelled:'已取消'}[phase]||'处理中');
 let timer=0,disposed=false,controller:AbortController|undefined;
-async function load(){clearTimeout(timer);if(disposed||document.hidden||loading.value)return;loading.value=true;error.value='';controller=new AbortController();const rows=noticeTasks(props.userId).filter(r=>props.modules.includes(r.work_type)&&(props.scope==='ALL'||props.scope===r.scope||props.scope==='CAMPUS'&&'ABCDE'.includes(r.scope)));missing.value=0;try{if(!rows.length){items.value=[];return;}const result=await requestJson('/api/jobs/batch?ids='+encodeURIComponent(rows.map(r=>r.job_id).join(',')),{signal:controller.signal,cache:'no-store'});if(disposed)return;items.value=(result.items||[]).map((item:Dict)=>({...rows.find(r=>r.job_id===item.job_id),...item}));for(const item of items.value)void trackButtonRequest(Promise.resolve(item));missing.value=(result.missing||[]).length;if(items.value.some(i=>!['success','failed','cancelled'].includes(i.phase)))timer=window.setTimeout(load,4000);}catch(e){if(!disposed)error.value=(e as Error).message;}finally{loading.value=false;}}
-async function retry(item:Dict){if(busy.value)return;busy.value=true;try{await requestJson('/api/jobs/'+encodeURIComponent(item.job_id)+'/retry',{method:'POST',body:'{}'});emit('changed');void load();}catch(e){error.value=(e as Error).message;}finally{busy.value=false;}}
+async function load(){
+  clearTimeout(timer);
+  if(disposed||document.hidden||loading.value)return;
+  const request=controller=new AbortController(), identity=readIdentityVersion();
+  const rows=noticeTasks(props.userId).filter(r=>props.modules.includes(r.work_type)&&
+    (props.scope==='ALL'||props.scope===r.scope||props.scope==='CAMPUS'&&/^[A-E]$/.test(r.scope)));
+  loading.value=true;error.value='';
+  try{
+    if(!rows.length){items.value=[];missing.value=0;return;}
+    const result=await requestJson('/api/jobs/batch?ids='+encodeURIComponent(rows.map(r=>r.job_id).join(',')),{signal:request.signal,cache:'no-store'});
+    if(disposed||request.signal.aborted||identity!==readIdentityVersion())return;
+    if(!Array.isArray(result.items))throw new Error('未取得任务状态，请重新查询。');
+    const received=new Map<string,Dict>(result.items.map((r:Dict)=>[r.job_id,r]));
+    const absent=new Set(result.missing||[]), denied=new Set(result.denied||[]);
+    items.value=rows.flatMap(row=>{
+      if(denied.has(row.job_id))return [];
+      const value=received.get(row.job_id);
+      if(value)return [{...row,...value}];
+      return absent.has(row.job_id)?[{...row,phase:'unverified'}]:[];
+    });
+    for(const item of result.items)void trackButtonRequest(Promise.resolve(item),'GET');
+    missing.value=absent.size;
+    if(items.value.some(i=>!['success','failed','cancelled','unverified'].includes(i.phase)))timer=window.setTimeout(load,4000);
+  }catch(e){
+    if(!request.signal.aborted&&identity===readIdentityVersion()){
+      error.value=(e as Error).message;
+      if([401,403].includes((e as {status?:number}).status||0))items.value=[];
+    }
+  }finally{if(controller===request)loading.value=false;}
+}
+watch(()=>JSON.stringify([props.userId,props.scope,props.modules]),()=>{
+  controller?.abort();items.value=[];missing.value=0;loading.value=false;page.value=1;void load();
+},{flush:'sync'});
+async function retry(item:Dict){if(busy.value)return;busy.value=true;try{await requestJson('/api/jobs/'+encodeURIComponent(item.job_id)+'/retry',{method:'POST',body:'{}'});void load();}catch(e){error.value=(e as Error).message;}finally{busy.value=false;}}
 function visibility(){if(document.hidden)clearTimeout(timer);else void load();}
 const stop=registerNavigationGuard(()=>{if(!busy.value)return true;message.warning('正在提交重试，请等待结果');return false;});
 onMounted(()=>{void load();document.addEventListener('visibilitychange',visibility);});onBeforeUnmount(()=>{disposed=true;clearTimeout(timer);controller?.abort();stop();document.removeEventListener('visibilitychange',visibility);});

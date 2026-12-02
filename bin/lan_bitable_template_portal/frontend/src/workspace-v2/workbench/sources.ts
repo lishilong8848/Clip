@@ -4,7 +4,7 @@ import { beijingDate } from '../modules';
 import { noticeListSpecialty } from '../noticeListMeta';
 import { plannedNoticeTodo, todoOptions, todoSources, sortTodos, todoTimestamp, type TodoContext, type TodoRead, type TodoRow } from '../businessTodos';
 import { NOTICE_IDS } from '../modules';
-import type { Dict } from '../client';
+import { ApiError, type Dict } from '../client';
 import type { Role, Section } from './recipes';
 import { isMopBuilding, mopNoticeNeedsAction, noticeIsEnded } from '../../mopSelectionUtils';
 
@@ -40,6 +40,34 @@ const array = (value: unknown): Dict[] => {
   return value;
 };
 
+function deskNoticeRead(get:TodoRead, scopes:string[], section:'records'|'ongoing'):TodoRead {
+  // Share only within one source load. Refreshes and login changes get new requests.
+  const batches=new Map<string,Promise<Dict|null>>();
+  return async (path,signal)=>{
+    const query=new URLSearchParams(path.split('?')[1]);
+    const month=query.get('month')||'', scope=query.get('scope')||'';
+    if(!scopes.includes(scope))return get(path,signal);
+    let batch=batches.get(month);
+    if(!batch){
+      batch=get(scopedUrl('/api/workbench/desk',{scopes:scopes.join(','),month,sections:section}),signal)
+        .catch(error=>{
+          if([404,405].includes((error as {status?:number})?.status||0))return null;
+          throw error;
+        });
+      batches.set(month,batch);
+    }
+    const data=await batch;
+    signal.throwIfAborted();
+    if(data===null)return get(path,signal);
+    const part=data.partitions?.[scope];
+    if(part?.status===403)throw new ApiError('当前账号无权读取该楼栋。',{status:403});
+    if(part?.status!==200||part.scope!==scope||!Array.isArray(part[section])
+      ||part.total!==part[section].length||typeof part.source_snapshot_ready!=='boolean')
+      throw new Error('通告分区读取不完整。');
+    return part;
+  };
+}
+
 export function workbenchPlanSource(ctx:HomeContext, months:string[], get:TodoRead):Source[] {
   if(!ctx.scope||!NOTICE_IDS.some(kind=>ctx.user.modules?.includes(kind)))return [];
   const scopes=ctx.selectedScopes?.length
@@ -48,8 +76,9 @@ export function workbenchPlanSource(ctx:HomeContext, months:string[], get:TodoRe
   return [{id:'notice_plans',label:labels.notice_plans,section:'business',
     url:scopedUrl('/workbench-lite',{scope:scopes[0]!,work_type:'all'}),readOnly,
     load(signal,_pages,publish) {
+      const read=ctx.scope==='CAMPUS'&&scopes.length>1?deskNoticeRead(get,scopes,'records'):get;
       return readParts(scopes.flatMap(scope=>months.map(month=>async()=>{
-        const data=await get(scopedUrl('/api/workbench',{scope,month,work_type:'all',sections:'records',records_page_size:'0'}),signal);
+        const data=await read(scopedUrl('/api/workbench',{scope,month,work_type:'all',sections:'records',records_page_size:'0'}),signal);
         if(data.scope!==scope)throw new Error('计划通告范围未核验');
         return {delayed:data.source_snapshot_ready===false,rows:array(data.records).flatMap(row=>{
           if(!ctx.user.modules?.includes(row.work_type))return [];
@@ -84,16 +113,23 @@ export function workbenchSources(ctx: HomeContext, get: TodoRead): Source[] {
       : id==='risk_inspection'&&ctx.scope==='CAMPUS'
         ? ctx.scopes.map(option=>option.value).filter(scope=>/^[A-EH]$/.test(scope))
         : ctx.selectedScopes;
-    const available = todoSources(id,{...ctx,selectedScopes,home:true},get);
+    const todoContext={...ctx,selectedScopes,home:true};
+    const available = todoSources(id,todoContext,get);
     if (!available.length) return [];
     const firstPart=id==='notices'&&selectedScopes?.includes(ctx.user.home_scope)
       ?available.findIndex(part=>part.id.startsWith(ctx.user.home_scope+':')):-1;
     return [{
       id,label:readOnly?'通告信息':labels[id],section:sections[id],url:urls[id],readOnly,
       async load(signal, pages, publish) {
+        // Keep the first building independent so a slow sibling cannot hold up the first visible tasks.
+        const firstScope=firstPart>=0?ctx.user.home_scope:undefined;
+        const scopes=[...new Set(selectedScopes||[])].filter(scope=>scope!==firstScope
+          &&ctx.scopes.some(option=>option.value===scope));
+        const parts=id==='notices'&&ctx.scope==='CAMPUS'&&scopes.length>1&&!ctx.noticeTypes
+          ?todoSources(id,todoContext,deskNoticeRead(get,scopes,'ongoing')):available;
         const matches = (row: TodoRow) => id!=='signatures' || ['ALL','CAMPUS'].includes(ctx.scope)
           || row.scope.replace(/楼|栋|站/g,'').trim()===ctx.scope;
-        return readParts(available.map(source=>async()=>{
+        return readParts(parts.map(source=>async()=>{
           const rows: TodoRow[] = [];
           let result;
           let partial=false;

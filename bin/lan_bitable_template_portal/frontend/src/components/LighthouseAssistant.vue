@@ -349,7 +349,9 @@ import { usageClientKey } from '../usageNavigation';
 import { recordPage } from '../usageEvents';
 
 import { assistantProgressText, recoveryAction, startupFailure } from '../assistantProgress';
-import { computed, defineAsyncComponent, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue';
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue';
+import { asyncResourceComponent } from '../asyncResourceComponent';
+import { loadResource } from '../pageResources';
 import { focusNoticePhotoArea, noticePhotoFiles } from '../noticePhotoInput';
 import type { Chat } from '@ai-sdk/vue';
 import type { UIMessage } from 'ai';
@@ -365,7 +367,6 @@ import LighthouseDownloads from './LighthouseDownloads.vue';
 import LighthouseQuestion from './LighthouseQuestion.vue';
 import LighthouseDeskFiles from '../workspace-v2/LighthouseDeskFiles.vue';
 import LoadingIndicator from './LoadingIndicator.vue';
-import AsyncPageState from './AsyncPageState.vue';
 import LighthouseBot from './LighthouseBot.vue';
 import LighthouseBotSettings from './LighthouseBotSettings.vue';
 import LighthouseCommands from './LighthouseCommands.vue';
@@ -375,18 +376,16 @@ import { labelledOptions, selectedLabel, selectedValue, smallSingleChoice } from
 import { readAssistantDraft, writeAssistantDraft, planDraftValues } from '../lighthouseDrafts';
 import { footerSafePosition, temporaryLauncherPlacement, type FooterRect } from '../assistantFooterAvoidance';
 import { useLighthouseVoice } from '../lighthouseVoice';
-const LighthouseWorkspace = defineAsyncComponent(() => import('./LighthouseWorkspace.vue'));
-const LighthouseSkills = defineAsyncComponent({ loader: () => import('./LighthouseSkills.vue'), loadingComponent: LoadingIndicator, delay: 0 });
-const LighthouseNoticePanel = defineAsyncComponent(() => import('./LighthouseNoticePanel.vue'));
-const LighthouseKnowledge = defineAsyncComponent({ loader: () => import('./LighthouseKnowledge.vue'), loadingComponent: LoadingIndicator, delay: 0 });
+const LighthouseWorkspace = asyncResourceComponent(() => import('./LighthouseWorkspace.vue'));
+const LighthouseSkills = asyncResourceComponent(() => import('./LighthouseSkills.vue'), LoadingIndicator, 0);
+const LighthouseNoticePanel = asyncResourceComponent(() => import('./LighthouseNoticePanel.vue'));
+const LighthouseKnowledge = asyncResourceComponent(() => import('./LighthouseKnowledge.vue'), LoadingIndicator, 0);
 import { BOT_COLORS, BOT_SHAPE_RESET, DEFAULT_BOT, normalizeBot, type BotAppearance, type BotMood } from '../botAppearance';
 const structuredFieldsReady = ref(false);
-const LighthouseStructuredField = defineAsyncComponent({
-  loader: () => import('./LighthouseStructuredField.vue').then(module => { structuredFieldsReady.value = true; return module; }),
-  loadingComponent: LoadingIndicator,
-  errorComponent: AsyncPageState,
-  delay: 0,
-});
+const LighthouseStructuredField = asyncResourceComponent(
+  () => import('./LighthouseStructuredField.vue').then(module => { structuredFieldsReady.value = true; return module; }),
+  LoadingIndicator, 0,
+);
 
 const props = withDefaults(defineProps<{ userName: string; userId?: string }>(), { userName: '', userId: '' });
 const pageHost = inject('lighthouse-page-host', ref<HTMLElement | null>(null));
@@ -1298,7 +1297,7 @@ async function attachStream(runId: string): Promise<void> {
   streamRun = runId;
   const serial = streamSerial;
   try {
-  const [{ Chat: ChatClient }, { DefaultChatTransport }] = await Promise.all([import('@ai-sdk/vue'), import('ai')]);
+  const [{ Chat: ChatClient }, { DefaultChatTransport }] = await loadResource(() => Promise.all([import('@ai-sdk/vue'), import('ai')]));
   if (disposed || serial !== streamSerial) return;
   const client = new ChatClient<UIMessage>({
     id: String(state.value.conversation_id),

@@ -464,7 +464,8 @@ def read_zhihang_schedule(service, month, scopes, modules, native_numbers, *, pr
             found_month = True
             if not professional_record_visible(professions, fields):
                 continue
-            if kind == 'change' and fields.get('工单号') in native_numbers:
+            order_number = fields.get('工单号') if kind == 'change' else None
+            if isinstance(order_number, str) and native_numbers is not None and order_number in native_numbers:
                 continue
             place = fields.get('楼栋') or fields.get('实施区域') or fields.get('数据中心')
             codes = extract_building_codes(place or (fields.get(title_field) if kind == 'change' else ''))
@@ -477,8 +478,11 @@ def read_zhihang_schedule(service, month, scopes, modules, native_numbers, *, pr
             title = str(fields.get(title_field) or '').strip()
             if title and authorized:
                 status = str(fields.get(status_field) or '').strip()
-                days[stamp.date().isoformat()].append({'kind':label,'title':title[:240],'scopes':authorized,
-                    'start':stamp.isoformat(),'source':'智航','notes':[status[:60]] if status else []})
+                item = {'kind':label,'title':title[:240],'scopes':authorized,
+                        'start':stamp.isoformat(),'source':'智航','notes':[status[:60]] if status else []}
+                if native_numbers is None and isinstance(order_number, str) and order_number:
+                    item['_native_number'] = order_number
+                days[stamp.date().isoformat()].append(item)
         if found_month or kind == 'change':
             kinds.remove(kind)
         if not kinds:
@@ -572,11 +576,16 @@ def install_workbench_calendar(app, controller, runtime):
             seal_read = reads.read(('seals', sealing_app, sealing_table), lambda: (read_seals(service, sealing_app, sealing_table), True), **seal_wait)
         else:
             seal_read = reads.read(('seals', 'panorama', year), lambda: read_panorama_seals(service, year), **seal_wait)
-        staff_data, seal_result, change_result = await asyncio.gather(
+        zhihang_key = ('zhihang', config.app_id, month, frozenset(scopes), frozenset(modules),
+                       None if professions is None else frozenset(professions))
+        staff_data, seal_result, change_result, zhihang_result = await asyncio.gather(
             asyncio.to_thread(read_roster, service, month, today, cached_only=True),
             seal_read,
             reads.read(('changes', config.app_id), lambda: read_changes(service))
             if include_changes else asyncio.sleep(0, result=([], True)),
+            reads.read(zhihang_key, lambda: read_zhihang_schedule(
+                service, month, scopes, modules, None, professions=professions))
+            if include_shared else asyncio.sleep(0, result=({}, True)),
             return_exceptions=True)
         changes = change_result[0] if isinstance(change_result, tuple) else None
         if changes is not None and professions is not None:
@@ -587,23 +596,18 @@ def install_workbench_calendar(app, controller, runtime):
         seal_status = ('ready' if seal_fresh and upstream_fresh else 'stale') if seals is not None else 'failed'
         missing = [label for label, value in [('封网', seals), ('计划变更', changes)] if value is None]
         days = public_schedule(month, scopes, roster, seals, changes, today)
-        if include_shared:
-            try:
-                native_ids = {item['source_id'] for day in days.values() for item in day['items'] if item.get('source_id')}
-                native_numbers = {row['order_number'] for row in (changes or [])
-                                  if row.get('source_id') in native_ids and row.get('order_number')}
-                key = ('zhihang', config.app_id, month, frozenset(scopes), frozenset(modules),
-                       None if professions is None else frozenset(professions), frozenset(native_numbers))
-                zhihang, _ = await reads.read(key, lambda: read_zhihang_schedule(
-                    service, month, scopes, modules, native_numbers,
-                    **({'professions': professions} if professions is not None else {})))
-                if zhihang is None:
-                    missing.append('智航日程')
-                else:
-                    for day, items in zhihang.items():
-                        days.setdefault(day, {'items':[], 'staff':[]})['items'].extend(items)
-            except Exception:
-                missing.append('智航日程')
+        zhihang = zhihang_result[0] if isinstance(zhihang_result, tuple) else None
+        if zhihang is None:
+            missing.append('智航日程')
+        elif zhihang:
+            native_ids = {item['source_id'] for day in days.values() for item in day['items'] if item.get('source_id')}
+            native_numbers = {row['order_number'] for row in (changes or [])
+                              if row.get('source_id') in native_ids and row.get('order_number')}
+            for day, items in zhihang.items():
+                visible = [{key: value for key, value in item.items() if key != '_native_number'}
+                           for item in items if item.get('_native_number') not in native_numbers]
+                if visible:
+                    days.setdefault(day, {'items':[], 'staff':[]})['items'].extend(visible)
         return JSONResponse({'ok': True, 'data': {'month': month, 'days': days,
                                                 'unavailable': missing, 'seal_status':seal_status,
                                                 'seal_windows':sealing_windows(scopes, seals), 'roster_dates':covered}},

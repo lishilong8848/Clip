@@ -6,7 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from openclaw_service.assistant.lighthouse_context import (
     answer_evidence_issue, reply_preferences, reply_preference_hint,
-    task_context, task_followup, task_question,
+    execution_lane, task_context, task_followup, task_question,
     source_query_key,
     workspace_document_context,
 )
@@ -26,11 +26,14 @@ def prior(question='今天进行中的变更有几个？', **extra):
 
 class TaskContextTests(unittest.TestCase):
     def test_document_continuation_is_owner_topic_and_permission_scoped(self):
-        anchor = {'id': 'draft-id', 'revision': 3, 'title': 'draft', 'owner': ACTOR['id'], 'topic_id': ''}
+        anchor = {'id': 'ab' * 16, 'revision': 3, 'title': 'draft', 'owner': ACTOR['id'], 'topic_id': ''}
         previous = prior(_workspace_document=anchor)
         expected = {key: anchor[key] for key in ('id', 'revision', 'title')}
         self.assertEqual(workspace_document_context([previous], ACTOR), expected)
+        for invalid in ({'id': 'draft-id'}, {'revision': True}, {'revision': 0}, {'revision': 101}):
+            self.assertIsNone(workspace_document_context([prior(_workspace_document={**anchor, **invalid})], ACTOR))
         for other in ({**ACTOR, 'id': 'other'}, {**ACTOR, 'scopes': ['C']},
+                      {**ACTOR, 'allowed_scopes': ['C']}, {**ACTOR, 'channel': 'feishu:oc_Test'},
                       {**ACTOR, 'modules': ['assistant']}, {**ACTOR, '_feishu_topic': {'id': 'other'}}):
             self.assertIsNone(workspace_document_context([previous], other))
 
@@ -68,6 +71,19 @@ class TaskContextTests(unittest.TestCase):
         for text in ('用户手填内容', '不能继承的旧值', '旧值'):
             self.assertNotIn(text, str(value))
 
+    def test_additive_floor_filter_and_previous_write(self):
+        old = prior('D楼今天夜班进行中的变更有哪些？', scopes=['D'])
+        more = task_context('也看C楼', old, ACTOR, scopes=['C', 'D'])
+        for expected in ('C楼', 'D楼', '今天', '夜班', '变更'):
+            self.assertIn(expected, more['query'])
+        combined = task_context('那C楼白班呢？', old, ACTOR, scopes=['C'])
+        self.assertNotIn('D楼', combined['query'])
+        self.assertNotIn('夜班', combined['query'])
+        self.assertEqual(combined['record_refs'], [])
+        for previous in ({**old, 'plan': {'status': 'awaiting_confirmation'}},
+                         {**old, 'file_ids': ['old-file']}, {**old, 'owner': 'different-person'}):
+            self.assertFalse(task_context('那C楼呢？', previous, ACTOR)['continued'])
+
     def test_old_edit_request_is_not_inherited_as_current_values_or_write_intent(self):
         from openclaw_service.assistant.lighthouse_agent import WRITE_INTENT
         for question in ('修改维保通告，进度：用户原手填内容', '帮我把维修单进度改成80%，备注原值不可复用'):
@@ -88,6 +104,7 @@ class TaskContextTests(unittest.TestCase):
     def test_revoked_scopes_modules_and_display_mirrors_are_not_context(self):
         for changed, old in (
             ({**ACTOR, 'scopes': ['C']}, prior()),
+            ({**ACTOR, 'allowed_scopes': ['C']}, prior()),
             ({**ACTOR, 'modules': ['assistant']}, prior()),
             (ACTOR, prior(display_only=True)),
             (ACTOR, prior(feishu_topic='another-topic')),
@@ -97,16 +114,22 @@ class TaskContextTests(unittest.TestCase):
             self.assertEqual(value['record_refs'], [])
 
     def test_topic_context_does_not_escape_topic_or_person(self):
-        actor = {**ACTOR, '_feishu_topic': {'id': 'topic-one'}}
-        previous = prior(feishu_topic='topic-one')
-        first = task_context('分别哪些？', previous, actor, topic_id='topic-one')
-        turn = {'question': '分别哪些？', '_task_context': first}
+        topic = 'oc_Test:om_Root'
+        actor = {**ACTOR, 'channel': 'feishu:oc_Test', '_feishu_topic': {'id': topic}}
+        previous = prior(owner=actor['id'], feishu_topic=topic, execution_lane=execution_lane(actor))
+        first = task_context('分别哪些？', previous, actor, topic_id=topic)
+        turn = {**previous, 'question': '分别哪些？', '_task_context': first}
         self.assertIn('变更', task_question(turn, actor))
-        for other in (ACTOR, {**actor, 'id': 'another-person'}, {**actor, '_feishu_topic': {'id': 'topic-two'}}):
+        same = task_context('第二条缺什么？', turn, actor, topic_id=topic)
+        self.assertTrue(same['continued'])
+        self.assertEqual(same['record_refs'], [{'record_id': 'fixture-notice', 'title': '测试变更'}])
+        for other in (ACTOR, {**actor, 'id': 'another-person'}, {**actor, 'channel': 'web'},
+                      {**actor, '_feishu_topic': {'id': 'oc_Test:om_Other'}}):
             self.assertEqual(task_question(turn, other), '分别哪些？')
-        shared = {**actor, 'id': 'another-person'}
-        next_turn = {**previous, '_task_context': first}
-        self.assertTrue(task_context('第二条缺什么？', next_turn, shared, topic_id='topic-one')['continued'])
+            other_topic = (other.get('_feishu_topic') or {}).get('id', '')
+            following = task_context('第二条缺什么？', turn, other, topic_id=other_topic)
+            self.assertFalse(following['continued'])
+            self.assertEqual(following['record_refs'], [])
 
     def test_old_context_cannot_change_clarification_or_general_followups(self):
         turn = {'question': 'C楼', 'prompt': '结束维保通告\n用户补充：C楼', '_clarification_reply': True,

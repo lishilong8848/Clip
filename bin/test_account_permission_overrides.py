@@ -305,7 +305,7 @@ class AccountPermissionOverrideTests(_TempDirTestCase):
         profile = auth.account_profile("ou_fixtureAE")
         self.assertEqual(profile["level"], "L1")
         self.assertEqual(set(profile["scope_rules"]), set(admin))
-        self.assertEqual(set(profile["modules"]), set(MODULE_IDS))
+        self.assertEqual(set(profile["modules"]), {m for m in MODULE_IDS if not m.startswith("inventory_stocktake")})
         self.assertEqual(profile["role"], "admin")
         self.assertTrue(profile["can_manage_accounts"])
         self.assertTrue(auth.is_admin({"user": self.actor("AE"), "role": "building"}))

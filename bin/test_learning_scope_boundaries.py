@@ -41,6 +41,17 @@ class ScopeBoundaryTests(unittest.TestCase):
             self.service.profile(duty, {'person_id': 'p2'})
         self.assertEqual(caught.exception.status, 403)
 
+    def test_shared_duty_cannot_submit_for_a_member_of_its_own_building(self):
+        own, paper = self.papers()
+        duty = self.actor(id='duty-A', shared_account=True, scope='A')
+        before = self.service._paper(paper['id'], own)
+        with self.assertRaises(LearningError) as caught:
+            self.dispatch('paper.answer', {'id': paper['id'], 'person_id': 'p1',
+                'question_id': paper['questions'][0]['id'], 'option_ids': ['o1'],
+                'operation_id': 'shared-duty-attempt'}, duty)
+        self.assertEqual(caught.exception.status, 403)
+        self.assertEqual(self.service._paper(paper['id'], own), before)
+
     def test_duty_person_lists_keep_historical_building_scope(self):
         own, _ = self.papers()
         duty = self.actor(id='duty-A', shared_account=True, scope='A')

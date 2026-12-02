@@ -21,7 +21,8 @@
   </div>
 </template>
 <script setup lang="ts">
-import { computed,defineAsyncComponent,onMounted,onBeforeUnmount,ref } from 'vue';
+import { computed,onMounted,onBeforeUnmount,ref } from 'vue';
+import { asyncResourceComponent } from '../../asyncResourceComponent';
 import { NButton,NEmpty,NSkeleton } from 'naive-ui';
 import { ArrowUpRight } from 'lucide-vue-next';
 import type { Dict } from '../client';
@@ -34,7 +35,7 @@ import MetricWidget from './MetricWidget.vue';
 import PreShiftCheck from './PreShiftCheck.vue';
 import type { Widget } from './layout';
 import { canViewInspectionHistory } from '../../inspectionAccess';
-const ModuleWidget=defineAsyncComponent(()=>import('../ModuleWidget.vue'));
+const ModuleWidget=asyncResourceComponent(()=>import('../ModuleWidget.vue'));
 const props=defineProps<{item:Widget;user:Dict;scope:string;scopes:{value:string;label:string}[];selectedScopes?:string[];headerToolsId?:string;brief?:boolean;preferencesBusy?:boolean;orderedTodos?:boolean}>();
 defineEmits<{open:[url:string];'task-kinds':[value:TodoKind[]]}>();
 const entries=computed(()=>props.item.links.flatMap(id=>navigationModules(props.user.modules||[],false,canViewInspectionHistory(props.user)).filter(entry=>entry.id===id)));

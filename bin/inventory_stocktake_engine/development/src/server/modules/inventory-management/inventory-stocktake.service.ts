@@ -768,18 +768,19 @@ export class InventoryStocktakeService {
   private ownedLines(lines: StocktakeLine[], principal: AccessPrincipal) {
     return filterProfessionalRecords(principal, lines, line => line.inventory.specialty);
   }
-  private scopedView<T extends { lines: StocktakeLine[]; status: 'open' | 'completed'; latestBulk?: StocktakeBulkSummary }>(
+  private scopedView<T extends { lines: StocktakeLine[]; status: 'open' | 'completed'; shortfall?: number; latestBulk?: StocktakeBulkSummary }>(
     sheet: T | undefined,
-    principal: AccessPrincipal,
+    principal: AccessPrincipal & { lighthouseWholeBuildingHistory?: boolean },
     committedBatch?: NonNullable<StocktakeLedger['bulkBatches']>[number],
   ): T | undefined {
     if (!sheet || !isProfessionalBusinessPrincipal(principal)) return sheet;
     const lines = this.ownedLines(sheet.lines, principal);
+    const wholeHistory = principal.lighthouseWholeBuildingHistory === true && lines.length === sheet.lines.length;
     const result = {
       ...sheet,
       lines,
-      shortfall: 0,
-      status: lines.length > 0 && lines.every(line => line.status === 'confirmed') ? 'completed' as const : 'open' as const,
+      shortfall: wholeHistory ? sheet.shortfall : 0,
+      status: wholeHistory ? sheet.status : (lines.length > 0 && lines.every(line => line.status === 'confirmed') ? 'completed' as const : 'open' as const),
     };
     if (!sheet.latestBulk) return result;
     const batch = committedBatch?.id === sheet.latestBulk.id

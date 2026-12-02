@@ -14,7 +14,7 @@ import {
 import { InventoryInboundPhotoService } from './inventory-inbound-photo.service';
 import { assertStocktakeScope, stocktakeMonth, validateStocktakeMonth } from './inventory-stocktake.rules';
 import { InventoryStocktakeSource } from './inventory-stocktake.source';
-import { InventoryStocktakeStore, type StocktakeLedger } from './inventory-stocktake.store';
+import { InventoryStocktakeStore, ReadonlyInventoryStocktakeStore, type StocktakeLedger } from './inventory-stocktake.store';
 
 export interface StocktakePhotoTarget {
   month: string;
@@ -37,7 +37,7 @@ const hash = (value: string | Buffer) => createHash('sha256').update(value).dige
 export class InventoryStocktakePhotoService {
   private readonly photoDir: string;
   private readonly inFlight = new Map<string, { fingerprint: string; task: Promise<StocktakePhoto> }>();
-  private photoIndex?: { revision: string; owners: Map<string, PhotoOwner> };
+  private photoIndex?: { revision: string | WeakRef<StocktakeLedger>; owners: Map<string, PhotoOwner> };
 
   constructor(
     private readonly store: InventoryStocktakeStore,
@@ -133,11 +133,19 @@ export class InventoryStocktakePhotoService {
   // The stocktake ledger is replaced atomically. Load its attachment bindings once per revision
   // so opening a sheet does not parse the entire ledger for each visible thumbnail.
   private owners(): Map<string, PhotoOwner> {
-    const stat = statSync(this.store.path, { bigint: true, throwIfNoEntry: false });
-    const revision = stat ? [stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].join(':') : 'absent';
-    if (this.photoIndex?.revision === revision) return this.photoIndex.owners;
+    const ledger = this.store instanceof ReadonlyInventoryStocktakeStore ? this.store.read() : undefined;
+    let revision: string | WeakRef<StocktakeLedger>;
+    if (ledger) {
+      if (this.photoIndex?.revision instanceof WeakRef && this.photoIndex.revision.deref() === ledger)
+        return this.photoIndex.owners;
+      revision = new WeakRef(ledger);
+    } else {
+      const stat = statSync(this.store.path, { bigint: true, throwIfNoEntry: false });
+      revision = stat ? [stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].join(':') : 'absent';
+      if (this.photoIndex?.revision === revision) return this.photoIndex.owners;
+    }
     const owners = new Map<string, PhotoOwner>();
-    for (const sheet of this.store.read().sheets)
+    for (const sheet of (ledger ?? this.store.read()).sheets)
       for (const { inventory, photos } of sheet.lines)
         for (const photo of photos || [])
           if (inventory.building === sheet.building) owners.set(photo.id, { month: sheet.month, inventory });

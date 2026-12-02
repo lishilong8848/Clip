@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .lighthouse_ai import AssistantError, BUSINESS_QUERY, MODEL_QUESTION, explicit_general_question, safe_data, safe_text
 from .lighthouse_pending import NOTICE_TYPES, pending_status, visible
-from .lighthouse_sources import SCOPES, record_codes, record_title
+from .lighthouse_sources import SCOPES, record_codes, record_title, snapshot_limitation
 
 TZ = dt.timezone(dt.timedelta(hours=8))
 QUERY_TIME_GUIDANCE = (
@@ -113,7 +113,7 @@ DOMAINS = (
     ("followups", r"跟进记录|维修跟进", "维修跟进", "一条跟进是一条跟进记录，不是一个维修项目。"),
     ("repair_notices", r"检修", "检修计划与通告", "未发=待开始计划；未结束=已开始检修通告；泛问检修工作才补充维修项目，分别计数。"),
     ("notices", r"维保|变更|轮巡|调整|通告", "其他通告", "按维保/变更/检修/轮巡/调整/上下电分别查询；计划、未结束及历史记录分开。"),
-    ("mops", r"维护单|MOP", "维护单", "维护单、生成文件与维保通告是不同对象，不混计。"),
+    ("mops", r"维护单(?!位|价|元)|MOP", "维保单", "维保单也叫维护单（MOP）；生成的文件与维保通告分别查询、分别计数。"),
     ("orders", r"SOP|工单|操作步骤", "SOP及工单", "SOP是模板，工单是执行实例，步骤不是工单；查询时区分模板/工单/步骤。"),
     ("batches", r"机柜|包间|上下电待办|正式电|测试电", "机柜上下电", "区分机柜存量状态、操作次数、待办批次及批次内机柜数。"),
     ("water", r"水耗|水表|用水", "水耗", "耗水量需单位和日期；已录入水耗不是未完成任务。"),
@@ -132,6 +132,7 @@ DOMAINS = (
 def business_domains(text):
     if explicit_general_question(text):
         return set()
+    text = re.sub(r'维保单(?!位|价|元)', '维护单', text)
     found = {key for key, pattern, _, _ in DOMAINS if re.search(pattern, text, re.I)}
     if found & {"events", "repair_notices"} and not re.search(r"维保|变更|轮巡|调整|上电通告|下电通告|其他通告", text):
         found.discard("notices")
@@ -168,6 +169,28 @@ def named_clarification_reply(question, previous):
     return False
 
 
+_FLOOR_FILTER = r'(?:[A-EH](?:\s*[、,，/和与]\s*[A-EH])*\s*[楼栋]|110(?:KV)?站|园区|全部楼栋|所有楼栋)'
+_SHIFT_FILTER = r'(?:长白班|白班|夜班|早班|晚班|中班)'
+_READ_FILTER = re.compile(rf'(?:那么|那)?(?P<mode>只看|仅看|也看|再加上)?\s*(?P<floor>{_FLOOR_FILTER})?'
+                          rf'\s*(?P<shift>{_SHIFT_FILTER})?(?:的)?(?:呢)?[?？。！!\s]*', re.I)
+
+
+def read_filter(text):
+    """A short, subjectless floor or shift question; never an action or a device name."""
+    text = text.strip()
+    match = _READ_FILTER.fullmatch(text) if len(text) <= 32 else None
+    return match if match and (match['floor'] or match['shift']) else None
+
+
+def replace_read_filter(base, filters):
+    if filters['mode'] not in ('也看', '再加上'):
+        if filters['floor']:
+            base = re.sub(_FLOOR_FILTER, '', base, flags=re.I)
+        if filters['shift']:
+            base = re.sub(_SHIFT_FILTER, '', base)
+    return base
+
+
 def effective_question(turn):
     latest = turn["question"]
     prompt = turn.get("prompt") or latest
@@ -197,6 +220,8 @@ def query_refinement(text):
     text = text.strip()
     if len(text) > 150 or MODEL_QUESTION.fullmatch(text) or re.search(r"你是谁|你(?:还有|能|会|是).*能力|什么(?:模型|能力)|你好|翻译|写一|解释一下", text):
         return False
+    if read_filter(text):
+        return True
     if re.fullmatch(r'(?:请|需要|可以|那就|帮我)?(?:联网|上网)(?:查(?:询|一下)?|搜(?:索|一下)?|核对(?:一下)?|核实(?:一下)?)?[。！!？?\s]*', text):
         return True
     # A bare read retry names no subject or date; it only repeats the already authorized question.
@@ -252,11 +277,20 @@ def query_result_state(result):
     contract = source_field_contract(result.get('api_id'), result.get('source_kind'))
     if contract:
         source_note = ' 程序字段口径（不是当前记录或权限依据）：' + json.dumps(contract, ensure_ascii=False, separators=(',', ':'))
+    limitation = snapshot_limitation(result, raw)
+    if limitation == 'unavailable':
+        return "unavailable", "来源快照尚未就绪，不能把资料缺失解释为零条。" + source_note
+    if limitation == 'partial':
+        return "partial", "这是待更新的快照，只能说明上次读取的情况，当前数量待核对。" + source_note
     if result.get("scope_warning") or result.get("complete") is False or result.get("truncated") and "_raw" not in result:
         return "partial", "结果不完整，不能按已展示条数报全量或回答没有记录。" + source_note
     if isinstance(raw, dict):
-        if raw.get("available") is False:
-            return "unavailable", "此次资料未取得，不代表没有记录。" + source_note
+        if raw.get("warnings") or raw.get("schema_warnings"):
+            return "partial", "来源存在资料警告，完整数量未知；不能把缺失资料当零条。" + source_note
+        if raw.get("list_complete") is False:
+            return "partial", "当前名单未完整保留；统计完整性另看complete和count，不能把已展示样本当完整名单。" + source_note
+        if raw.get("complete") is False:
+            return "partial", "当前明细尚未读全，不能把已展示的条目当作完整名单。" + source_note
         collected = raw.get("query_completeness")
         if isinstance(collected, dict):
             lists = collected.get("lists")
@@ -269,20 +303,14 @@ def query_result_state(result):
             if lists and all(item.get("count") == 0 for item in lists.values()):
                 return "empty", "本次授权范围和筛选条件已完整读取，结果确认为零；不代表其他范围或日期没有记录。" + source_note
             return "found", "已完整读取本次筛选的记录；记录数、去重人数、作答题次和题目数量须分别报告。" + source_note
-        if raw.get("snapshot_exists") is False or raw.get("source_snapshot_ready") is False:
-            return "unavailable", "来源快照尚未就绪，不能把资料缺失解释为零条。" + source_note
-        if raw.get("warnings") or raw.get("schema_warnings"):
-            return "partial", "来源存在资料警告，完整数量未知；不能把缺失资料当零条。" + source_note
-        if raw.get("list_complete") is False:
-            return "partial", "当前名单未完整保留；统计完整性另看complete和count，不能把已展示样本当完整名单。" + source_note
         for key in ("records", "ongoing"):
             rows, meta = raw.get(key), raw.get(key + "_pagination")
             if isinstance(rows, list) and isinstance(meta, dict) and (
                     meta.get("has_more") or meta.get("next_cursor") not in (None, "")
-                    or type(meta.get("total")) is int and meta["total"] > len(rows)
+                    or type(meta.get("total")) is int and meta["total"] != len(rows)
                     or type(meta.get("page")) is int and meta["page"] > 1):
                 return "partial", "当前工作台列表只是一页，请保留楼栋、类型及日期条件补读缺失页；计划与进行中通告分别计数。"
-        if (raw.get("complete") is False or raw.get("truncated") or raw.get("has_more")
+        if (raw.get("truncated") or raw.get("has_more")
                 or raw.get("next_offset") is not None or raw.get("next_cursor") not in (None, "")):
             return "partial", "资料尚未读取完整，保留原查询条件继续读取后页；不能按当前名单或total推断完整人数。" + source_note
         lists = [raw[key] for key in ("records", "items", "rows", "tasks", "pending", "ongoing", "participants") if isinstance(raw.get(key), list)]
@@ -291,6 +319,8 @@ def query_result_state(result):
                 return "empty", "本次条件已完整读取，结果确认为零；范围与来源日期仍以本次查询为准。" + source_note
             return "empty_page", "本次筛选或当前页没有记录，不等于全库没有。先检查分页、日期和业务分类；若有search/keyword可换一次核心词，必须保留用户的楼栋、日期、状态约束。不要反复调用同一查询。" + source_note
         if lists:
+            if len(lists) == 1 and type(raw.get("total")) is int and raw["total"] < len(lists[0]):
+                return "partial", "返回的明细超过接口声明的总数，当前数量待核对。" + source_note
             if (type(raw.get("total")) is int and raw["total"] > max(map(len, lists))
                     or type(raw.get("page")) is int and raw["page"] > 1
                     or type(raw.get("remaining")) is int and raw["remaining"] > 0):
@@ -322,7 +352,7 @@ def query_has_pending_pages(api_id, result):
             or result.get('scope_warning') or result.get('truncated') and '_raw' not in result
             or not isinstance(data, dict) or data.get('available') is False or data.get('complete') is False
             or data.get('truncated') or data.get('snapshot_only') or data.get('warnings') or data.get('schema_warnings')
-            or data.get('snapshot_exists') is False or data.get('source_snapshot_ready') is False):
+            or snapshot_limitation(result, data)):
         return False
     for key, pagination, position, _, _ in QUERY_PAGE_SCHEMAS.get(api_id, ()):
         rows, meta = data.get(key), data.get(pagination) if pagination else data
@@ -389,7 +419,7 @@ async def collect_query_pages(operation, invoke, *, first_result=None, max_pages
             raise AssistantError("分页范围不完整或内容已截断，完整数量未知。", 502)
         data = result.get("_raw", result.get("data"))
         if (not isinstance(data, dict) or data.get("available") is False or data.get("complete") is False or data.get("truncated")
-                or data.get("snapshot_exists") is False or data.get("source_snapshot_ready") is False):
+                or snapshot_limitation(result, data)):
             raise AssistantError("来源快照缺失或不完整，不能按零条统计。", 503)
         if data.get("warnings") or data.get("schema_warnings"):
             raise AssistantError("来源报告了资料警告，完整数量待核对。", 503)
@@ -672,8 +702,12 @@ async def collect_events(actor, query: EventQuery, invoke, *, item_limit=20):
                 if not result.get("ok") or result.get("truncated") and "_raw" not in result:
                     raise AssistantError("事件数据未完整返回")
                 data = result.get("_raw", result.get("data"))
-                if not isinstance(data, dict) or not isinstance(data.get("records"), list) or not data.get("snapshot_exists"):
+                limitation = snapshot_limitation(result, data)
+                if (not isinstance(data, dict) or not isinstance(data.get("records"), list) or not data.get("snapshot_exists")
+                        or limitation == 'unavailable'):
                     raise AssistantError("事件月份资料尚未初始化，无法确认数量")
+                if limitation == 'partial':
+                    warnings.append("事件来源标记为待更新，当前数量尚未核实")
                 if data.get("config_missing"):
                     warnings.append("事件来源配置不完整，使用已有本地快照")
                 failed = data.get("last_failed") or {}
@@ -832,7 +866,7 @@ async def collect_notices(actor, query: NoticeQuery, invoke):
                               **{key: data[key] for key in ("last_loaded_at", "last_refreshed_at", "source_freshness", "payload_version") if key in data}})
             if (data.get("complete") is False or data.get("available") is False or data.get("warnings")
                     or data.get("schema_warnings") or result.get("scope_warning") or result.get("complete") is False
-                    or result.get("available") is False or data.get("snapshot_exists") is False or data.get("source_snapshot_ready") is False):
+                    or snapshot_limitation(result, data)):
                 raise AssistantError("通告来源尚未完整返回，完整数量未知。", 503)
         return result
 
@@ -889,7 +923,9 @@ async def collect_notice_sends(actor, start_date, end_date, invoke, *, work_type
                 result = await asyncio.wait_for(invoke({"api_id": "GET /api/history-summary",
                     "params": {"scope": scope, "month": month.strftime("%Y-%m"), "work_type": "all"}}), min(10, remaining))
                 data = result.get("_raw", result.get("data"))
-                if not result.get("ok") or result.get("truncated") and "_raw" not in result or not isinstance(data, dict) or not isinstance(data.get("days"), list):
+                if (not result.get("ok") or result.get("truncated") and "_raw" not in result
+                        or not isinstance(data, dict) or not isinstance(data.get("days"), list)
+                        or snapshot_limitation(result, data) or data.get("complete") is False or result.get("complete") is False):
                     raise AssistantError("通告发送历史未完整返回，不能按零条统计。")
                 for day in data["days"]:
                     when = event_date(day.get("date")) if isinstance(day, dict) else None

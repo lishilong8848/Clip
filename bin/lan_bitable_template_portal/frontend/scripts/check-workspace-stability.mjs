@@ -97,22 +97,17 @@ try{
   loggedIn=true;
   await page.goto(home+'?view=handover');
   await page.evaluate(()=>{window.fixtureHidden=false;document.dispatchEvent(new Event('visibilitychange'));});
-  await page.getByRole('button',{name:'A楼审核',exact:true}).waitFor();
+  await page.locator('iframe[title="A楼交接班审核页"]').waitFor();
   user.open_id='ou_stability_b';user.name='另一位隔离账号';holdHandover=true;
+  const newLinks=page.waitForRequest(r=>new URL(r.url()).pathname==='/api/handover-links');
   await page.evaluate(()=>window.dispatchEvent(new Event('auth-account-changed')));
   await page.getByRole('button',{name:'账户菜单：'+user.name,exact:true}).waitFor();
-  assert.equal(await page.getByRole('button',{name:'A楼审核',exact:true}).count(),0,'old account review links were retained');
-  const dialog=page.getByRole('dialog',{name:'交接班审核'});
-  await dialog.waitFor({state:'hidden'});
-  const newLinks=page.waitForRequest(r=>new URL(r.url()).pathname==='/api/handover-links');
-  await page.goto(home+'?view=handover');
   await newLinks;
-  await dialog.waitFor();
-  await dialog.locator('.n-spin').waitFor();
-  assert.equal(await dialog.getByRole('button',{name:'A楼审核'}).count(),0);
+  await page.locator('.handover-review .n-spin').waitFor();
+  assert.equal(await page.locator('iframe').count(),0,'old account review iframe was retained');
   assert(pendingHandover,'opening review as the new account must read its own links');
   await pendingHandover.fulfill({json:{ok:true,data:{scope_options:[{value:'A',label:'A楼'}],links:{}}}});
-  await page.getByText('当前授权楼栋暂无已配置的审核链接',{exact:true}).waitFor();
+  await page.getByText('A楼暂未配置审核链接',{exact:true}).waitFor();
   assert.deepEqual(errors,[]);
   console.log('PASS: background-tab recovery, hidden invalidation, logout/auth race and account-isolated handover links. No real business requests.');
 }catch(error){console.error((await page.locator('body').innerText()).slice(-1500));await page.screenshot({path:path.join(output,'stability-failure.png'),fullPage:true});throw error;}

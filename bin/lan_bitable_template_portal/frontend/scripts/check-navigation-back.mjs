@@ -13,6 +13,12 @@ await new Promise(resolve=>reservation.listen(0,'127.0.0.1',resolve));
 const port=reservation.address().port;
 await new Promise(resolve=>reservation.close(resolve));
 const base=`http://127.0.0.1:${port}`;
+const workspaceEntry='/assets/workspace-v2/index.html';
+function legacyUrl(target){
+  const url=new URL(target,base);
+  url.searchParams.set('frontend','legacy');
+  return url.href;
+}
 const output=path.join(root,'output/playwright/navigation');
 await fs.mkdir(output,{recursive:true});
 const localPython=path.join(root,'bin/.venv',process.platform==='win32'?'Scripts/python.exe':'bin/python');
@@ -24,13 +30,54 @@ try {
   for(let i=0;i<60;i++){try{if((await fetch(base+'/api/health')).ok)break}catch{}if(i===59)throw Error(log);await new Promise(r=>setTimeout(r,250))}
   browser=await chromium.launch({headless:true});
   page=await browser.newPage({viewport:{width:1440,height:900}});
-  await page.route('**/workbench-lite?**',async route=>{
+  page.setDefaultTimeout(8000);
+  await page.route('**/*',route=>new URL(route.request().url()).origin===base?route.fallback():route.abort());
+  await page.route(base+'/workbench-lite?**',async route=>{
     if(new URL(route.request().url()).searchParams.has('_assistant_frame'))return route.fallback();
     return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'bin/lan_bitable_template_portal/frontend/dist/index.html'),'utf8')});
   });
   const errors=[];
   page.on('pageerror',error=>{errors.push(error.message);console.error('[NavigationPageError]',page.url(),error.stack);});
   page.on('console',message=>{if(['warning','error'].includes(message.type())&&message.text().includes('Teleport'))errors.push(message.text());});
+  const goLegacy=target=>page.goto(legacyUrl(target));
+  const waitLegacy=async target=>{
+    const expected=new URL(legacyUrl(target));expected.searchParams.sort();
+    await page.waitForURL(url=>{url.searchParams.sort();return url.href===expected.href;});
+  };
+  const waitWorkspace=(target,scope)=>page.waitForURL(url=>
+    url.pathname===workspaceEntry&&url.searchParams.get('__page')===target&&
+    (scope===undefined||url.searchParams.get('scope')===scope));
+  const pushLegacy=target=>page.evaluate(url=>{history.pushState({},'',url);window.dispatchEvent(new Event('popstate'));},legacyUrl(target));
+
+  // The unqualified entry now uses the V2 shell. Check its actual cabinet controls
+  // before testing the classic header and back buttons through the legacy entry.
+  await page.goto(base+'/cabinet-power');
+  await waitWorkspace('/cabinet-power');
+  const cabinet=page.locator('.cab-desk');
+  await cabinet.getByRole('heading',{name:/^(?:园区|[A-E]楼)机柜工作台$/}).waitFor();
+  const defaultCabinetTitle=await cabinet.getByRole('heading',{level:1}).innerText();
+  await page.goto(base+'/cabinet-power?scope=E');
+  await waitWorkspace('/cabinet-power','E');
+  await cabinet.getByRole('heading',{name:'E楼机柜工作台',exact:true}).waitFor();
+  await Promise.all([
+    page.waitForResponse(response=>{
+      const url=new URL(response.url());
+      return response.ok()&&url.pathname==='/api/cabinet-power/batches'&&url.searchParams.get('scope')==='E'
+        &&url.searchParams.get('page_size')==='20'&&url.searchParams.get('status')==='todo';
+    }),
+    cabinet.getByRole('button',{name:'查看待办',exact:true}).click(),
+  ]);
+  await waitWorkspace('/cabinet-power/batches','E');
+  await page.getByRole('heading',{name:'用电待办',exact:true}).waitFor();
+  await page.locator('.cabinet-batch-page').getByRole('button',{name:'返回',exact:true}).click();
+  await waitWorkspace('/cabinet-power','E');
+  await cabinet.getByRole('heading',{name:'E楼机柜工作台',exact:true}).waitFor();
+  const overview=cabinet.getByRole('navigation',{name:'机柜楼栋切换'}).getByRole('button',{name:/楼栋总览|五楼总览/});
+  await overview.click();
+  await page.waitForURL(url=>url.pathname===workspaceEntry&&url.searchParams.get('__page')==='/cabinet-power'
+    &&url.searchParams.get('view')==='overview'&&!url.searchParams.has('scope'));
+  await cabinet.getByRole('heading',{name:'园区机柜工作台',exact:true}).waitFor();
+  console.log(JSON.stringify({workspace:'cabinet',defaultCabinetTitle,batchReturnScope:'E',overview:true}));
   async function surface(){
     if(new URL(page.url()).pathname!=='/workbench-lite')return page;
     const element=page.locator('iframe[title="通告管理"]');
@@ -101,47 +148,45 @@ try {
     ['/cabinet-power/batches?scope=E&mode=new&origin=cabinet','/cabinet-power?scope=E'],
   ];
   for(const [target,expected] of targets){
-    await page.goto(base+'/cabinet-power');
+    await goLegacy('/cabinet-power');
     await page.getByRole('heading',{name:'机柜上下电',exact:true}).waitFor();
-    await page.evaluate(url=>{history.pushState({},'',url);window.dispatchEvent(new Event('popstate'))},target);
+    await pushLegacy(target);
     const back=await assertBack(target);
     await assertOriginalHeader(target);
     await page.screenshot({path:path.join(output,`page-${targets.findIndex(item=>item[0]===target)}.png`)});
     await back.click();
-    await page.waitForURL(base+expected);
-    assert.equal(new URL(page.url()).pathname+new URL(page.url()).search,expected,target);
+    await waitLegacy(expected);
   }
-  await page.goto(base+'/cabinet-power');
-  await page.evaluate(()=>location.assign('/workbench-lite?scope=D&work_type=maintenance'));
-  await page.waitForURL(base+'/workbench-lite?scope=D&work_type=maintenance');
+  await goLegacy('/workbench-lite?scope=D&work_type=maintenance');
+  await waitLegacy('/workbench-lite?scope=D&work_type=maintenance');
   await assertBack('workbench');
   await assertOriginalHeader('workbench');
   await page.screenshot({path:path.join(output,'workbench.png')});
   await (await surface()).locator('#lite-back-link').click();
-  await page.waitForURL(base+'/?entry=maintenance');
-  await page.goto(base+'/');
+  await waitLegacy('/?entry=maintenance');
+  await goLegacy('/');
   await page.getByRole('button',{name:'进入维护管理',exact:true}).click();
   await page.getByRole('heading',{name:'选择楼栋进入维护管理',exact:true}).waitFor();
   await page.getByRole('button',{name:'进入维护管理：D楼',exact:true}).click();
   await (await surface()).locator('#lite-back-link').click();
-  await page.waitForURL(base+'/?entry=maintenance');
+  await waitLegacy('/?entry=maintenance');
   await page.getByRole('heading',{name:'选择楼栋进入维护管理',exact:true}).waitFor();
   await page.locator('.vnet-back-button').click();
-  await page.waitForURL(base+'/');
+  await waitLegacy('/');
   await page.getByRole('button',{name:'进入容量管理',exact:true}).click();
   await page.getByRole('heading',{name:'选择容量管理模板',exact:true}).waitFor();
   await page.getByRole('button',{name:'选择水耗管理',exact:true}).click();
   await page.getByRole('heading',{name:'选择楼栋进入水耗管理',exact:true}).waitFor();
   await page.locator('.vnet-back-button').click();
-  await page.waitForURL(base+'/?entry=capacity');
+  await waitLegacy('/?entry=capacity');
   await page.getByRole('button',{name:'选择机柜管理',exact:true}).click();
   await page.getByRole('heading',{name:'机柜上下电',exact:true}).waitFor();
   await page.locator('.vnet-back-button').click();
-  await page.waitForURL(base+'/?entry=capacity');
-  await page.goto(base+'/workbench-lite?scope=D&work_type=maintenance');
-  await page.goto(base+'/workbench-lite?scope=D&work_type=change');
+  await waitLegacy('/?entry=capacity');
+  await goLegacy('/workbench-lite?scope=D&work_type=maintenance');
+  await goLegacy('/workbench-lite?scope=D&work_type=change');
   await (await surface()).locator('#lite-back-link').click();
-  await page.waitForURL(base+'/?entry=change');
+  await waitLegacy('/?entry=change');
   const entryPages={
     maintenance:'选择楼栋进入维护管理', maintenance_mop:'选择楼栋进入 MOP 填写',
     change:'选择楼栋进入变更管理', repair:'选择楼栋进入检修通告管理',
@@ -151,29 +196,29 @@ try {
     adjust:'选择楼栋进入设备调整', handover:'选择楼栋打开交接班审核页',
   };
   for(const [entry,title] of Object.entries(entryPages)){
-    await page.goto(base+'/?entry='+entry);
+    await goLegacy('/?entry='+entry);
     await page.getByRole('heading',{name:title,exact:true}).waitFor();
     await assertBack(entry);
   }
-  await page.goto(base+'/?entry=risk_inspection');
+  await goLegacy('/?entry=risk_inspection');
   await page.getByRole('heading',{name:'选择楼栋进入专项排查',exact:true}).waitFor();
   await (await assertBack('risk inspection returns to special tasks')).click();
-  await page.waitForURL(base+'/?entry=special');
+  await waitLegacy('/?entry=special');
   await page.getByRole('heading',{name:'专项任务',exact:true}).waitFor();
   await (await assertBack('special tasks return home')).click();
-  await page.waitForURL(base+'/');
+  await waitLegacy('/');
   await page.locator('.module-special').waitFor();
-  await page.goto(base+'/repair-management?scope=D');
+  await goLegacy('/repair-management?scope=D');
   for(let i=0;i<3;i++){
     await assertBack('repair management cached');
     await page.getByRole('button',{name:'检修状态',exact:true}).click();
-    await page.waitForURL(base+'/repair-status?scope=D');
+    await waitLegacy('/repair-status?scope=D');
     await (await assertBack('repair status cached')).click();
-    await page.waitForURL(base+'/repair-management?scope=D');
+    await waitLegacy('/repair-management?scope=D');
   }
   for(const width of [1920,1280,1024,390]){
     await page.setViewportSize({width,height:900});
-    await page.goto(base+'/cabinet-power/batches?scope=E&status=todo');
+    await goLegacy('/cabinet-power/batches?scope=E&status=todo');
     await assertBack(`viewport ${width}`);
     assert(await page.locator('#page-navigation').evaluate(node=>node.scrollWidth<=node.clientWidth+1));
     await page.screenshot({path:path.join(output,`viewport-${width}.png`)});
@@ -186,7 +231,7 @@ try {
   }}}));
   for(const width of [1440,1024,390]){
     await page.setViewportSize({width,height:700});
-    await page.goto(base+'/cabinet-power/batches?scope=E&status=todo');
+    await goLegacy('/cabinet-power/batches?scope=E&status=todo');
     await page.getByText('滚动检查批次20',{exact:true}).waitFor();
     await page.evaluate(()=>window.scrollTo(0,400));
     await page.waitForFunction(()=>window.scrollY>200);
@@ -199,7 +244,7 @@ try {
   }}}));
   for(const width of [1440,1024,921,390]){
     await page.setViewportSize({width,height:800});
-    await page.goto(base+'/?scope=D&mode=events');
+    await goLegacy('/?scope=D&mode=events');
     await page.locator('#page-navigation .scope-switch').waitFor();
     assert.equal(await page.locator('#page-navigation .user-chip').innerText(),'南通基地设施运行管理超长测试账户名称');
     await assertBack(`full toolbar ${width}`);
@@ -215,11 +260,11 @@ try {
   await page.unroute('**/api/auth/status*');
   await page.setViewportSize({width:1440,height:900});
   for(const route of ['/signature?record_id=fixture','/drill-management/print?scope=D','/daily-tasks/morning-meeting/print?scope=D']){
-    await page.goto(base+'/repair-management?scope=D');
+    await goLegacy('/repair-management?scope=D');
     await assertBack('before standalone page');
-    await page.evaluate(url=>{history.pushState({},'',url);window.dispatchEvent(new Event('popstate'));},route);
+    await pushLegacy(route);
     await page.locator('#page-navigation').waitFor({state:'hidden'});
-    await page.evaluate(()=>{history.pushState({},'','/repair-management?scope=D');window.dispatchEvent(new Event('popstate'));});
+    await pushLegacy('/repair-management?scope=D');
     await assertBack('after standalone page');
   }
   await page.route('**/api/engineer/mop/bootstrap?*',route=>route.fulfill({json:{ok:true,data:{
@@ -230,14 +275,14 @@ try {
   await page.route('**/api/engineer/mop/preview?*',route=>route.fulfill({json:{ok:true,data:{
     local_file:{path:'fixture.xlsx'},sheets:[{name:'导航测试表',is_cover:true,row_count:0,column_count:0,rows:[]}],
   }}}));
-  await page.goto(base+'/engineer/mop?scope=E');
+  await goLegacy('/engineer/mop?scope=E');
   await page.getByRole('button',{name:'打开填写',exact:true}).click();
   await page.locator('.preview-head').waitFor();
   await (await assertBack('MOP preview')).click();
   await page.locator('.preview-head').waitFor({state:'hidden'});
   assert.equal(new URL(page.url()).pathname,'/engineer/mop','preview back must not leave the MOP page');
   await assertBack('MOP binding');
-  await page.goto(base+'/');
+  await goLegacy('/');
   await page.getByRole('button',{name:'申请楼栋权限',exact:true}).click();
   await (await assertBack('permission request')).click();
   await page.getByRole('button',{name:'进入维护管理',exact:true}).waitFor();
@@ -250,7 +295,7 @@ try {
   await page.getByRole('heading',{name:'工单返回测试',exact:true}).waitFor();
   await (await assertBack('work order')).click();
   await page.waitForURL(base+'/polling-work-order?token=fixture');
-  await page.goto(base+'/');
+  await goLegacy('/');
   await page.getByRole('button',{name:'进入维护管理',exact:true}).waitFor();
   assert.equal(await page.locator('.vnet-back-button:visible').count(),0,'home has no back button');
   assert.deepEqual(errors,[]);
@@ -261,6 +306,7 @@ try {
   console.log(JSON.stringify({ok:true,pages:targets.length+1,errorPages:2,restoredEntryPages:Object.keys(entryPages).length}));
 } catch(error) {
   if(page&&!page.isClosed())await page.screenshot({path:path.join(output,'failure.png')});
+  if(page&&!page.isClosed())console.error('[NavigationState]',page.url(),(await page.locator('body').innerText({timeout:2000}).catch(()=> '')).slice(0,800));
   console.error(log.slice(-1600));throw error;
 } finally {
   await browser?.close();

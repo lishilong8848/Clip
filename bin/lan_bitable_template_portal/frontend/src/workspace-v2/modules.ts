@@ -18,18 +18,18 @@ export const modules: ModuleEntry[] = [
   ...['维保通告', '变更通告', '检修通告', '设备轮巡', '设备调整', '上下电通告'].map((label, i) => ({ id: NOTICE_IDS[i], label, group: '通告办理', path: '/workbench-lite?work_type=' + NOTICE_IDS[i], icon: 'notice' })),
   { id: 'notice_timeline', label: '通告时间台账', group: '通告办理', path: '/notice-timeline', icon: 'notice' },
   { id: 'engineer_mop', label: '维保单办理', group: '运行管理', path: '/engineer/mop', icon: 'wrench' },
-  { id: 'repair_management', label: '维修项目', group: '运行管理', path: '/repair-management', icon: 'wrench' },
+  { id: 'repair_management', label: '维修跟进', group: '运行管理', path: '/repair-management', icon: 'wrench' },
   { id: 'critical_guard', label: '重保管理', group: '运行管理', path: '/critical-guard', icon: 'shield' },
   { id: 'risk_inspection', label: '专项排查', group: '专项功能', path: '/risk-inspections', icon: 'shield' },
   { id: 'tool_management', label: '工具管理', group: '专项功能', path: '/risk-inspections?view=tool-self-check', icon: 'wrench' },
   { id: 'eop_scenarios', label: 'EOP 场景维护', group: '专项功能', path: '/eop-scenarios', icon: 'book' },
-  { id: 'daily', label: '每日任务', group: '运行管理', path: '/daily-tasks', icon: 'task' },
+  { id: 'daily', label: '每日任务', group: '待下架功能', path: '/daily-tasks', icon: 'task' },
   { id: 'daily_inspection', label: '日常巡检', group: '运行管理', path: '/daily-inspection', icon: 'activity' },
   { id: 'inventory_stocktake', label: '盘点与预警', group: '库存管理', path: '/stocktake', icon: 'task' },
   { id: 'cabinet', label: '机柜管理', group: '设备与资源', path: '/cabinet-power', icon: 'server' },
   { id: 'water', label: '水耗管理', group: '设备与资源', path: '/water-management', icon: 'water' },
-  { id: 'plan_convergence', label: '计划收敛审查', group: '专项功能', path: '/plan-convergence', icon: 'scan' },
-  { id: 'drills', label: '演练管理', group: '学习与资料', path: '/drill-management', icon: 'activity' },
+  { id: 'plan_convergence', label: '计划收敛审查', group: '待下架功能', path: '/plan-convergence', icon: 'scan' },
+  { id: 'drills', label: '演练记录处理', group: '运行值守', path: '/drill-management', icon: 'activity' },
   { id: 'learning', label: '画像学练', group: '学习与资料', path: '/learning', icon: 'book' },
   { id: 'knowledge', label: '共享知识库', group: '学习与资料', path: '/knowledge-base', icon: 'library' },
   { id: 'documents', label: '南通文件', group: '学习与资料', path: '/document-library', icon: 'documents' },
@@ -62,6 +62,8 @@ export function moduleForRoute(url: URL): string {
   if (url.pathname === '/') {
     if (url.searchParams.get('mode') === 'events') return 'event';
     if (['handover', 'assistant', 'sops'].includes(url.searchParams.get('view') || '')) return url.searchParams.get('view')!;
+    if (!url.searchParams.get('mode') && (url.searchParams.get('view') || 'home') === 'home' &&
+      (url.searchParams.get('entry') === 'pre_shift' || url.searchParams.get('pre_shift') === '1')) return 'pre_shift';
     return '';
   }
   if (url.pathname === '/repair-status') return 'repair_management';
@@ -73,7 +75,7 @@ export function moduleForRoute(url: URL): string {
 }
 export function moduleUrl(module: ModuleEntry, scope: string): string {
   const url = new URL(module.path, window.location.origin);
-  if (!['accounts', 'assistant', 'knowledge', 'documents', 'links', 'life_guide', 'signatures', 'handover', 'work_handover', 'learning', 'eop_scenarios', 'dingtalk_sync', 'inventory_stocktake', zhihangDataModule.id].includes(module.id) && scope) url.searchParams.set('scope', scope);
+  if (!['accounts', 'assistant', 'knowledge', 'documents', 'links', 'life_guide', 'signatures', 'work_handover', 'learning', 'eop_scenarios', 'dingtalk_sync', 'inventory_stocktake', zhihangDataModule.id].includes(module.id) && scope) url.searchParams.set('scope', scope);
   return url.pathname + url.search;
 }
 export function beijingDate(): string {

@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { affectsScope, BUSINESS_COMMITTED, type BusinessChange } from '../../api/businessChanges';
+import { readIdentityVersion } from '../../api/readCache';
 import TeamLearningDetail from './TeamLearningDetail.vue';
 import { BookOpenCheck, ChevronDown, ChevronRight, ListChecks, Pencil } from 'lucide-vue-next';
 import RecordViewSwitch from '../../components/RecordViewSwitch.vue';
@@ -11,7 +13,7 @@ import WorkbenchQuestionReview from './WorkbenchQuestionReview.vue';
 import type { Role, ScopeOption } from './recipes';
 import type { WorkItem } from './sources';
 import type { CalendarItem, SealStatus } from './WorkbenchDailyLayout.vue';
-import { noticeTileLabel, statusTone, taskStatus, taskTileKey, taskTilePriority, taskTileStyle } from './taskTiles';
+import { noticeTileLabel, statusTone, taskDeadline, taskIsRunning, taskStart, taskStatus, taskTileKey, taskTilePriority, taskTileStyle } from './taskTiles';
 
 const props=defineProps<{user:Dict;scope:string;scopeLabel:string;scopes:ScopeOption[];role:Role;clock:number;tasks:WorkItem[];
   readBootstrap:(signal:AbortSignal)=>Promise<Dict>;
@@ -23,15 +25,17 @@ const period=ref<'day'|'week'|'month'>('week');
 const view=ref<'cards'|'table'>('table');
 const periods=[{id:'day',label:'今日'},{id:'week',label:'本周'},{id:'month',label:'本月'}] as const;
 const filters=[
-  {id:'all',label:'全部'},{id:'late',label:'逾期'},{id:'soon',label:'今明截止'},
+  {id:'today',label:'今日待办'},
+  {id:'all',label:'全部'},{id:'late',label:'逾期'},{id:'soon',label:'今日截止'},
   {id:'running',label:'进行中'},{id:'planned',label:'未开始'},{id:'seal',label:'封网'},
-  {id:'today',label:'今日待办'},{id:'repairs',label:'未完维修'},
+  {id:'repairs',label:'未完维修'},
 ] as const;
 export type OverviewFilter = typeof filters[number]['id'];
 const filter=defineModel<OverviewFilter>('filter',{required:true});
 const category=ref('');
 const pageLimit=ref(8);
 const today=computed(()=>beijingDate(props.clock));
+const showSummary=computed(()=>!category.value&&(filter.value==='all'||filter.value==='today'));
 const canSeeCampus=computed(()=>props.role==='manager'||props.user.category==='manager');
 const canSeeBuilding=computed(()=>!['guest','temporary'].includes(props.user.role)&&!!props.scope);
 const canSeePersonal=computed(()=>!['guest','temporary'].includes(props.user.role));
@@ -56,42 +60,40 @@ const dateFormat=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month
 const timeFormat=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
 const timeText=(value:number)=>timeFormat.format(value);
 const dateOnly=(value?:string|number)=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value);
-const startAt=(item:WorkItem)=>todoTimestamp(item.noticeWindow?.start||item.scheduledAt||item.time);
-const deadline=(item:WorkItem)=>item.dueAt??todoTimestamp(item.noticeWindow?.end);
-const running=(item:WorkItem)=>item.kind==='notices'?item.ongoing===true:item.kind==='events'||item.ongoing||/进行中|处理中|维修中/.test(item.status);
-const planned=(item:WorkItem)=>item.kind==='notices'&&!running(item);
+const planned=(item:WorkItem)=>item.kind==='notices'&&!item.ongoing;
 const tomorrow=computed(()=>beijingDate(props.clock+86400000));
 function urgency(item:WorkItem){
-  const due=deadline(item);
+  const due=taskDeadline(item);
   if(due===undefined)return 4;
   return due<=props.clock?0:beijingDate(due)===today.value?1:beijingDate(due)===tomorrow.value?2:3;
 }
 function needsAttention(item:WorkItem){
-  const due=deadline(item);
+  const due=taskDeadline(item);
   return !!item.urgentEvent||(item.kind!=='pre_shift'&&due!==undefined&&due<=props.clock+2*3600000);
 }
 function matchesPeriod(item:WorkItem){
-  const from=startAt(item), end=deadline(item);
+  const from=taskStart(item), end=taskDeadline(item);
   if(planned(item)){
     const due=urgency(item);
     return (due===1||due===2)&&end!==undefined&&end>=range.value.start&&end<range.value.end;
   }
   if (end!==undefined&&end<=props.clock) return true;
-  if (running(item)||item.kind==='repair_management') return from===undefined||from<range.value.end;
+  if (taskIsRunning(item)) return true;
+  if (item.kind==='repair_management') return from===undefined||from<range.value.end;
   if (from===undefined&&end===undefined)return true;
   return (from??end!)<range.value.end&&(end??from!)>=range.value.start;
 }
 function sortRows(a:WorkItem,b:WorkItem){
-  return Number(needsAttention(b))-Number(needsAttention(a))||urgency(a)-urgency(b)||(deadline(a)??Infinity)-(deadline(b)??Infinity)
+  return Number(needsAttention(b))-Number(needsAttention(a))||urgency(a)-urgency(b)||(taskDeadline(a)??Infinity)-(taskDeadline(b)??Infinity)
     ||Number(!!b.urgentEvent)-Number(!!a.urgentEvent)||a.title.localeCompare(b.title,'zh-CN');
 }
 function timing(item:WorkItem){
-  const due=deadline(item);
+  const due=taskDeadline(item);
   if(due!==undefined){
     const when=item.kind==='tool_external'||dateOnly(item.noticeWindow?.end)?dateFormat.format(due):timeText(due);
     return ['已逾期','今日截止','明日截止','截止'][urgency(item)]+' '+when;
   }
-  const raw=item.noticeWindow?.start||item.scheduledAt||item.time, start=startAt(item);
+  const raw=item.noticeWindow?.start||item.scheduledAt||item.time, start=taskStart(item);
   return start===undefined?'':dateOnly(raw)?dateFormat.format(start):timeText(start);
 }
 const highLevel=new Set(['events','event_notices','critical_guard','risk_inspection']);
@@ -122,8 +124,8 @@ const matchesFilter=(item:WorkItem,value:OverviewFilter)=>{
     case 'today':return props.todayTask(item);
     case 'repairs':return item.kind==='repair_management';
     case 'late':return urgency(item)===0;
-    case 'soon':return urgency(item)===1||urgency(item)===2;
-    case 'running':return running(item);
+    case 'soon':return urgency(item)===1;
+    case 'running':return taskIsRunning(item);
     case 'planned':return planned(item);
     case 'seal':return false;
     default:return true;
@@ -149,9 +151,9 @@ const sealCard=computed(()=>canSeeCampus.value?'campus':'building');
 const visibleCards=computed(()=>categoryCards.value.map(card=>({...card,
   rows:card.rows.filter(item=>matchesFilter(item,filter.value)),
   seals:!category.value&&card.id===sealCard.value&&(filter.value==='all'||filter.value==='seal')?sealRows.value:[],
-  teamSummary:!category.value&&filter.value==='all'&&canReadTeam.value&&card.id===sealCard.value&&hasTeamSummary.value,
+  teamSummary:showSummary.value&&canReadTeam.value&&card.id===sealCard.value&&hasTeamSummary.value,
 })).filter(card=>card.rows.length||card.seals.length||card.teamSummary||
-  (filter.value==='all'&&card.id==='personal'&&(hasPersonalLearning.value||hasQuestionReviews.value||hasPersonalDuty.value))));
+  (showSummary.value&&card.id==='personal'&&(hasPersonalLearning.value||hasQuestionReviews.value||hasPersonalDuty.value))));
 const businessPriority:Record<string,number>={
   seal:5,repair_management:6,
   pre_shift:7,inspection:8,cabinet:9,engineer_mop:10,water:11,drills:12,
@@ -173,7 +175,7 @@ const periodModules=computed(()=>visibleCards.value.flatMap(card=>{
   const modules=[...groups].map(([kind,rows])=>group(kind,kind==='planned'?'未开始通告':label(rows[0]),rows));
   if(card.seals.length)modules.push(group('seal','封网',[],card.seals));
   if(card.teamSummary)modules.push(group('team','画像学练情况汇总'));
-  if(!category.value&&filter.value==='all'&&card.id==='personal'){
+  if(showSummary.value&&card.id==='personal'){
     if(hasQuestionReviews.value)modules.push(group('question','待处理题目'));
     if(learningEntry.value)modules.push(group('my-learning','我的画像学练'));
     if(hasPersonalDuty.value)modules.push(group('inspection','日常巡检'));
@@ -196,7 +198,7 @@ const categories=computed(()=>{
 function tableStatus(item:WorkItem){
   const urgent=urgency(item);
   if(urgent===0)return {text:'逾期',tone:'late'};
-  if(urgent===1||urgent===2)return {text:'今明截止',tone:'soon'};
+  if(urgent===1)return {text:'今日截止',tone:'soon'};
   const status=taskStatus(item)||(planned(item)?'未开始':'待处理');
   return {text:status,tone:statusTone(status)};
 }
@@ -208,7 +210,7 @@ const expanded=ref<Partial<Record<string,boolean>>>({});
 const plannedOpen=ref(false);
 watch([period,filter],()=>{expanded.value={};plannedOpen.value=filter.value==='planned';});
 watch([period,filter,category],()=>{pageLimit.value=8;});
-watch(()=>props.scope,()=>{filter.value='all';category.value='';expanded.value={};plannedOpen.value=false;});
+watch(()=>props.scope,()=>{filter.value='today';category.value='';expanded.value={};plannedOpen.value=false;});
 watch(categories,values=>{if(category.value&&!values.some(entry=>entry.key===category.value))category.value='';});
 const issuerScopes=computed(()=>new Set(props.scopes.map(item=>item.value)));
 type Count = {done:number;total:number;pending:number;late:number;checking:number;upcoming:number};
@@ -223,12 +225,41 @@ const learningEntry=computed<WorkItem|undefined>(()=>{
 const reviewQueue=ref<Dict>({}), reviewOpen=ref(false), reviewPage=ref(1), reviewRefresh=ref(0);
 const reviewDayPart=computed(()=>Math.floor(props.clock/90000));
 const canReviewQuestions=computed(()=>canReadPersonalLearning.value&&!props.user.impersonation);
+let reviewRead:AbortController|undefined;
+function questionResolved(questionId:string){
+  reviewRead?.abort();
+  const current=reviewQueue.value;
+  if(current.items?.some((item:Dict)=>item.question_id===questionId)){
+    const items=current.items.filter((item:Dict)=>item.question_id!==questionId);
+    reviewQueue.value={...current,items,total:Math.max(0,current.total-1)};
+    if(!items.length&&reviewPage.value>1)reviewPage.value--;
+  }
+  reviewRefresh.value++;
+}
+function onBusinessCommitted(event:Event){
+  const receipt=(event as CustomEvent<BusinessChange>).detail;
+  if(!receipt || receipt.identity!==readIdentityVersion() || !receipt.sources.includes('learning'))return;
+  if(receipt.questionId){
+    if(canReviewQuestions.value)questionResolved(receipt.questionId);
+    return;
+  }
+  // The team summary covers every authorized building, even while viewing one floor.
+  const scopes=props.scopes.map(option=>option.value);
+  if((canReadTeam.value && affectsScope(receipt.scopes,'ALL',scopes))
+    || (canReadPersonalLearning.value && affectsScope(receipt.scopes,props.scope,scopes)))revision.value++;
+}
+function onEditorSaved(questionId:string){
+  if(reviewQueue.value.items?.some((item:Dict)=>item.question_id===questionId))questionResolved(questionId);
+}
+onMounted(()=>window.addEventListener(BUSINESS_COMMITTED,onBusinessCommitted));
+onBeforeUnmount(()=>window.removeEventListener(BUSINESS_COMMITTED,onBusinessCommitted));
+watch(learningIdentity,()=>{reviewRead?.abort();reviewQueue.value={};reviewOpen.value=false;reviewPage.value=1;},{flush:'sync'});
 watch([canReviewQuestions,reviewPage,reviewRefresh,reviewDayPart,learningIdentity],async([permitted,page],_old,onCleanup)=>{
   if(!permitted){reviewQueue.value={};reviewOpen.value=false;return;}
-  const request=new AbortController();
+  const request=new AbortController();reviewRead=request;
   onCleanup(()=>request.abort());
   try {
-    const data=await readWorkbenchRequest('/api/learning/issues/workbench-questions?page='+page,request.signal);
+    const data=await readWorkbenchRequest('/api/learning/issues/workbench-questions?page='+page,request.signal,reviewOpen.value);
     if(request.signal.aborted)return;
     if(!Array.isArray(data.items)||!Number.isInteger(data.total)||data.total<0)return;
     if(page>1&&!data.items.length&&data.total>0){reviewPage.value=page-1;return;}
@@ -413,7 +444,7 @@ watch(counts,value=>emit('metrics',value),{immediate:true});
       :allowed="issuerScopes" @close="teamOpen=false" @summary="applyTeamSummary" />
   </section>
   <WorkbenchQuestionReview v-if="reviewOpen" :show="reviewOpen" :queue="reviewQueue" @close="reviewOpen=false"
-    @refresh="page=>reviewPage=page" @saved="reviewRefresh++" />
+    @refresh="page=>reviewPage=page" @saved="onEditorSaved" />
 </template>
 
 <style scoped>
@@ -520,6 +551,8 @@ button.personal-duty-row{cursor:pointer}
 :global([data-v2-theme="dark"]) .overview-categories svg{color:hsl(var(--category-hue) 65% 70%)}
 .overview-categories button[aria-pressed=true],.overview-categories button:hover{background:var(--desk-blue-wash);color:var(--desk-blue)}
 .overview-categories b,.status-filters b{font-variant-numeric:tabular-nums}
+.overview-categories{gap:5px;padding:6px 0}
+.overview-categories button{min-height:34px;border:1px solid var(--desk-line);border-inline-start:3px solid hsl(var(--category-hue) 50% 48%);border-radius:6px}
 .status-filters{gap:0 7px;border-bottom:1px solid var(--desk-line)}
 .status-filters button[aria-pressed=true]{color:var(--desk-blue);background:transparent;box-shadow:inset 0 -3px var(--desk-primary)}
 .status-filters button:hover{background:var(--desk-blue-wash)}
@@ -537,13 +570,15 @@ button.personal-duty-row{cursor:pointer}
 .desk-record[data-urgent=true] .record-title i,.desk-record:is([data-tone=late],[data-tone=soon]) .record-title i{visibility:visible;color:var(--cf-danger,#aa2922)}
 .desk-record[data-tone=soon] .record-title i{color:var(--cf-warning,#99591d)}
 .record-title>span,.record-kind,.record-scope,.record-status{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.record-title>span,.period-entry .period-title{max-inline-size:28em}
 .record-status{justify-self:start;max-width:100%;padding:3px 8px;border-radius:6px;background:var(--desk-well);font-size:.78rem}
 .record-status[data-tone=late]{color:var(--cf-danger,#a92924);background:color-mix(in srgb,currentColor 12%,transparent)}
 .record-status[data-tone=soon]{color:var(--cf-warning,#985517);background:color-mix(in srgb,currentColor 12%,transparent)}
 .record-status[data-tone=running]{color:var(--desk-blue);background:var(--desk-blue-wash)}
 .record-more{display:flex;align-items:center;gap:4px;min-height:36px;border:0;background:transparent;color:var(--desk-blue);font:inherit;font-size:.78rem;cursor:pointer}
 .period-grid[data-view=table]{margin-top:8px}
-.period-grid[data-view=table] .period-card[data-module=team]{background:transparent;box-shadow:none;border:0;padding:4px 0}
+.period-grid .period-card{border-inline-start:3px solid var(--tile-accent);box-shadow:none}
+.period-grid[data-view=table] .period-card[data-module=team]{background:transparent;box-shadow:none;border:1px solid var(--desk-line);border-inline-start:3px solid var(--tile-accent);padding:5px 9px}
 .period-grid[data-view=table] .period-card[data-module=team] .learning-open{color:var(--desk-blue)}
 .period-grid[data-view=table] .period-card[data-module=team] :is(.learning-kpis,meter){display:none}
 @media(max-width:650px){

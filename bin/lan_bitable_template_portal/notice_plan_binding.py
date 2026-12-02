@@ -76,28 +76,28 @@ def binding_match(service, payload, *, ongoing_items=(), professions=None, selec
     optional_key = _title_key(base_title, ordered_buildings) if base_title is not None else ''
     direction = payload.get('notice_type') if work == 'power' and payload.get('notice_type') in ('上电通告','下电通告') else ''
     month = service._current_month_label()
-    history = {row['source_record_id'] for row in service._state_store.historical_plan_bindings(work)
-               if _title_key(row['title'], ordered_buildings) == key
-               and profession_visible(professions, row.get('specialty'))
-               and _compatible(service, row, buildings, specialty, cycle, direction)}
     candidates = service.list_bindable_source_items(scope=scope, work_type=work, month=month,
         ongoing_items=list(ongoing_items), strict_month=True, limit=None, include_linked=True,
         include_unavailable=True, professions=professions)
+    compatible = [row for row in candidates if _compatible(service, row, buildings, specialty, cycle, direction)]
     exact, aliases, suggestions, selected_item = {}, {}, {}, None
-    for row in candidates:
-        if not _compatible(service, row, buildings, specialty, cycle, direction):
-            continue
+    for row in compatible:
         source = row['source_record_id']
         if source == selected:
             selected_item = row
         candidate_key = _title_key(row['title'], ordered_buildings)
         if candidate_key == key:
             exact[source] = row
-        elif source in history:
-            # The same verified source ID must still exist in this month's compatible candidates.
-            aliases[source] = row
         elif optional_key and candidate_key == optional_key:
             suggestions[source] = row
+    history = set()
+    if not exact:
+        # Current exact matches always take precedence over historical aliases.
+        history = {row['source_record_id'] for row in service._state_store.historical_plan_bindings(work)
+                   if _title_key(row['title'], ordered_buildings) == key
+                   and profession_visible(professions, row.get('specialty'))
+                   and _compatible(service, row, buildings, specialty, cycle, direction)}
+        aliases = {row['source_record_id']: row for row in compatible if row['source_record_id'] in history}
     # Past bindings and title annotations alone do not establish a current plan.
     # An explicitly unplanned notice may start independently even with an identical current title.
     confirmed = {} if unplanned else exact or aliases

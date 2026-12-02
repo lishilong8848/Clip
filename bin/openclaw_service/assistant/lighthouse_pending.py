@@ -7,7 +7,7 @@ import time
 from urllib.parse import urlencode
 
 from .lighthouse_ai import AssistantError, safe_text
-from .lighthouse_sources import SCOPES, codes, record_codes, record_title, unfinished
+from .lighthouse_sources import SCOPES, codes, record_codes, record_title, snapshot_limitation, unfinished
 
 NOTICE_TYPES = {"maintenance": "维保", "change": "变更", "repair": "检修", "power": "上下电", "polling": "轮巡", "adjust": "调整"}
 DONE = {"completed", "cancelled", "deleted", "synced", "submitted", "uploaded", "stopped", "archived"}
@@ -199,6 +199,8 @@ async def collect_pending(actor, query, invoke, read_cached, *, groups_only=None
         data = result.get("_raw", result.get("data"))
         if not isinstance(data, dict):
             raise AssistantError("此模块未返回有效数据。", 502)
+        if snapshot_limitation(result, data) or result.get("complete") is False:
+            raise AssistantError("此模块的资料尚未就绪或待更新，无法确认当前数量。", 503)
         return data
 
     async def pages(api, params, key, mode="page", pagination=""):
@@ -209,8 +211,6 @@ async def collect_pending(actor, query, invoke, read_cached, *, groups_only=None
             rows = data.get(key)
             if not isinstance(rows, list):
                 raise AssistantError("此模块未返回有效列表。", 502)
-            if pagination and data.get("source_snapshot_ready") is False:
-                raise AssistantError("通告资料正在初始化，暂不能判断完整数量。", 503)
             mark = tuple(str(row.get("record_id") or row.get("active_item_id") or row.get("batch_id") or row.get("id") or "") for row in rows)
             meta = data.get(pagination) or data
             total = int(meta.get("total", len(rows)))
@@ -218,6 +218,8 @@ async def collect_pending(actor, query, invoke, read_cached, *, groups_only=None
                 raise AssistantError("分页内容不完整，未将部分数据当作全量。", 502)
             seen_pages.add(mark)
             result.extend(rows)
+            if "total" in meta and len(result) > total:
+                raise AssistantError("分页明细超过声明的总数，完整数量待核对。", 502)
             if len(result) >= total and not meta.get("has_more"):
                 return result, data
             page += 1

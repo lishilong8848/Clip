@@ -69,17 +69,19 @@ class EventNoticeDelivery:
         target=row.get('target_record_id')
         return self.store.web_event_dependencies((),[target])[2].get(target) if target else None
 
-    def _closed_for_delivery(self, row, operation=None):
-        if row.get('delete_requested') or self._delete_status(row):
+    def _closed_for_delivery(self, row, operation=None, *, dependencies=None):
+        if row.get('delete_requested'):
             return True
-        from .event_priority import NAMESPACE
-
+        target=row.get('target_record_id')
+        if target and dependencies is None:
+            dependencies=self.store.web_event_dependencies((),[target])
+        if target and dependencies[2].get(target):
+            return True
         if (operation and operation['intent']['action']=='end'
                 and row.get('state')=='ended'
                 and operation['sequence']==row.get('lifecycle_sequence')):
             return False
-        target=row.get('target_record_id')
-        lifecycle=self.store.get_document(NAMESPACE,target) if target else None
+        lifecycle=dependencies[1].get(target) if target else None
         return row.get('state') in ('ended','deleted') or (lifecycle or {}).get('state')=='ended'
 
     def preference(self,open_id):return self.store.get_document(PREFS,open_id) or {'robot_ids':[],'revision':0}
@@ -160,12 +162,14 @@ class EventNoticeDelivery:
             if set(row['access_scopes'])-set(scopes) or row.get('created_by') not in ('',actor) and not row.get('operations') and not row.get('target_record_id'):
                 raise PortalError('无权发送该事件。')
             if row['state']=='deleted':raise PortalError('事件已删除。')
-            if self._closed_for_delivery(row):
+            latest_id=row['operations'][-1] if row['operations'] else ''
+            deps=self.store.web_event_dependencies([latest_id],[row['target_record_id']]) if row.get('target_record_id') else None
+            if self._closed_for_delivery(row,dependencies=deps):
                 raise PortalError('目标事件已结束，请刷新并核对事件记录。')
             if action=='start' and row['operations']:raise PortalError('本事件已有新增任务，请重试原任务或发送更新。')
             if action!='start' and not (row['operations'] or row.get('target_record_id')):raise PortalError('请先发送本事件的新增通告。')
-            if row['operations']:
-                latest=self.store.get_document(OPS,row['operations'][-1]) or {}
+            if latest_id:
+                latest=(deps[0].get(latest_id) if deps is not None else self.store.get_document(OPS,latest_id)) or {}
                 if (latest.get('intent',{}).get('action')=='end'
                         and latest.get('state')=='pending'):
                     raise PortalError('结束通告正在发送，请查看或重试原任务。')
@@ -221,13 +225,20 @@ class EventNoticeDelivery:
             'targets':[{'channel':target['channel'],'name':target.get('name') or '飞书I3群',**(op['receipts'].get(target['channel']+':'+target['id']) or {'state':'pending'})} for target in op['targets']]} if op else None
         return value
 
-    def _receipt(self,op,target,receipt):
+    def _receipt(self,op,target,receipt,*,task_id=None):
         identity=op['operation_id'];event_id=op['intent']['event_id'];key=target['channel']+':'+target['id']
         with self.lock('event:'+event_id):
-            current=self.store.get_document(OPS,identity);row=self.get(event_id)
+            current=self.store.get_document(OPS,identity)
             current['receipts'][key]=receipt
+            delivered=(task_id is not None and receipt.get('state')=='sent' and all(
+                current['receipts'].get(t['channel']+':'+t['id'],{}).get('state')=='sent' for t in current['targets']))
+            if delivered:
+                current['state']='sent'
             documents={(OPS,identity):current}
-            apply_receipt=receipt.get('state')=='sent' and not self._closed_for_delivery(row,op)
+            apply_receipt=receipt.get('state')=='sent'
+            if apply_receipt:
+                row=self.get(event_id)
+                apply_receipt=not self._closed_for_delivery(row,op)
             if apply_receipt:
                 before=self.system_fields(row)
                 stamp=receipt.get('sent_at') or time.time()
@@ -249,6 +260,10 @@ class EventNoticeDelivery:
             with STATE_LOCK:
                 if apply_receipt:documents.update(self._priority_documents(row,op['created_at']))
                 self.store.put_documents_atomic(documents)
+            if delivered:
+                # Finish under the event lock so a subsequent retry can requeue safely.
+                self.store.mark_outbox_event(task_id,'done',count_attempt=False)
+            return delivered
 
     def _priority(self,row):
         from .event_priority import STATE_LOCK
@@ -264,44 +279,45 @@ class EventNoticeDelivery:
         document={'state':'ended' if row['state'] in ('ended','deleted') else 'active','target_record_id':row.get('target_record_id',''),
             'web_event_id':row['event_id'],'first_delivered_at':row.get('first_sent_at') or row.get('created_at'),
             'summary':summary,'updated_at':time.time()}
-        previous=self.store.get_document(event_priority.NAMESPACE,key) or {}
-        if key!=webkey and previous and previous.get('web_event_id')!=row['event_id'] and (operation_created_at is None or previous.get('updated_at',0)>operation_created_at):
-            document=previous
+        if key!=webkey:
+            previous=self.store.get_document(event_priority.NAMESPACE,key) or {}
+            if previous and previous.get('web_event_id')!=row['event_id'] and (operation_created_at is None or previous.get('updated_at',0)>operation_created_at):
+                document=previous
         documents={(event_priority.NAMESPACE,key):document}
         if key!=webkey:documents[(event_priority.NAMESPACE,webkey)]={**document,'state':'redirect'}
         return documents
 
-    def _send_target(self,op,target):
+    def _send_target(self,op,target,save):
         if (self.get(op['intent']['event_id']) or {}).get('state')=='deleted':return
         key=target['channel']+':'+target['id'];previous=op['receipts'].get(key) or {}
         if previous.get('state') in ('sent','failed','uncertain'):return
         if target.get('invalid'):
-            self._receipt(op,target,{'state':'failed','reason':target['invalid']});return
+            save(target,{'state':'failed','reason':target['invalid']});return
         if target['channel']=='dingtalk':
             digest=hashlib.sha256(('web-event:'+op['operation_id']+':'+target['id']).encode()).hexdigest()
             result=self.ding.deliver(digest,target,op['intent']['text'],operation_id='web-event:'+op['operation_id'])
-            self._receipt(op,target,{'state':result['state'],'reason':result.get('reason',''),'sent_at':result.get('first_sent_at'), 'delivery_id':digest})
+            save(target,{'state':result['state'],'reason':result.get('reason',''),'sent_at':result.get('first_sent_at'), 'delivery_id':digest})
             return
         from upload_event_module.services import robot_webhook as bot
         if not target.get('name'):
-            self._receipt(op,target,{'state':'failed','reason':'Qt尚未配置飞书I3事件群。'});return
+            save(target,{'state':'failed','reason':'Qt尚未配置飞书I3事件群。'});return
         chat_id=previous.get('chat_id')
         if previous.get('state')=='posting' and chat_id:
             from .feishu_delivery import PublicFeishuSender
             identity=str(uuid.uuid5(uuid.NAMESPACE_URL,'web-event:'+op['operation_id']+':feishu:'+chat_id+':'+str(target.get('attempt',0))))
             saved=self.store.get_document('feishu_public_delivery',PublicFeishuSender.route_key(chat_id,'chat_id',identity)) or {}
             if saved.get('status')=='sent':
-                self._receipt(op,target,{'state':'sent','chat_id':chat_id,'sent_at':(saved.get('receipt') or {}).get('accepted_at') or time.time()});return
+                save(target,{'state':'sent','chat_id':chat_id,'sent_at':(saved.get('receipt') or {}).get('accepted_at') or time.time()});return
             if saved.get('status')!='not_sent':
-                self._receipt(op,target,{'state':'uncertain','reason':'上次群消息结果未确认，请先核对群消息。'});return
+                save(target,{'state':'uncertain','reason':'上次群消息结果未确认，请先核对群消息。'});return
         if not chat_id:
             chat_id,error=bot._find_chat_id_by_name(target['name'])
-            if error:self._receipt(op,target,{'state':'pending','reason':'飞书I3群暂未就绪，后台将重试。'});return
-        self._receipt(op,target,{'state':'posting','chat_id':chat_id})
+            if error:save(target,{'state':'pending','reason':'飞书I3群暂未就绪，后台将重试。'});return
+        save(target,{'state':'posting','chat_id':chat_id})
         identity=str(uuid.uuid5(uuid.NAMESPACE_URL,'web-event:'+op['operation_id']+':feishu:'+chat_id+':'+str(target.get('attempt',0))))
         ok,_,results=bot._deliver_many('text',{'text':op['intent']['text']},[chat_id],'chat_id',identity)
         attempt=results[0] if results else {};state='sent' if ok else 'failed' if attempt.get('failure_kind') in ('not_sent','blocked','bot_unavailable') else 'uncertain'
-        self._receipt(op,target,{'state':state,'chat_id':chat_id,'sent_at':time.time() if ok else None,
+        save(target,{'state':state,'chat_id':chat_id,'sent_at':time.time() if ok else None,
             'reason':'' if ok else '飞书群消息未送达，请检查应用和群权限后重试原消息。','message_uuid':identity})
 
     def claim_messages(self,limit=5):
@@ -333,11 +349,20 @@ class EventNoticeDelivery:
                     targets=[target for target in op['targets'] if target['channel']!='dingtalk']
                 else:
                     targets=op['targets']
+                # Sibling receipts share a document; serialize their commits, not the sends.
+                receipt_lock=threading.Lock()
+                settled=False
+                def save_receipt(target,receipt):
+                    nonlocal settled
+                    with receipt_lock:
+                        if self._receipt(op,target,receipt,task_id=task['id']):
+                            settled=True
                 with ThreadPoolExecutor(max_workers=max(1,min(21,len(op['targets']))),thread_name_prefix='event-groups') as pool:
-                    futures=[pool.submit(self._send_target,op,target) for target in targets]
+                    futures=[pool.submit(self._send_target,op,target,save_receipt) for target in targets]
                     for future in futures:
                         try:future.result()
                         except Exception:pass
+                if settled:return
                 with self.lock('event:'+op['intent']['event_id']):
                     current=self.store.get_document(OPS,op['operation_id'])
                     states=[current['receipts'].get(t['channel']+':'+t['id'],{}).get('state','pending') for t in op['targets']]
@@ -539,18 +564,17 @@ class EventNoticeDelivery:
                         row=self.get(row['event_id'])
                         if (row.get('state')=='deleted' or row.get('delete_requested') or self._delete_status(row)
                                 or row.get('sync_state') not in ('pending','retry')):continue
-                        row['last_sync_attempt']=time.time();self.store.put_document(NS,row['event_id'],row)
-                    snapshot=copy.deepcopy(row);fields=self.metadata_fields(snapshot)
-                    target=row.get('target_record_id')
+                        snapshot=row
+                        target=row.get('target_record_id')
+                        fields=self.metadata_fields(snapshot)
+                        intent=row.get('create_intent')
+                        attempt={**row,'last_sync_attempt':time.time()}
+                        if fields and not target and not intent:
+                            intent={'fields':dict(fields),'client_token':str(uuid.uuid4()),'created_at':time.time()}
+                            attempt['create_intent']=intent
+                        self.store.put_document(NS,row['event_id'],attempt)
                     if not fields and not target:continue
                     if not target:
-                        # Freeze the first create body and client token across restarts.
-                        with self.lock('event:'+row['event_id']):
-                            current=self.get(row['event_id'])
-                            if not current.get('create_intent'):
-                                current['create_intent']={'fields':fields,'client_token':str(uuid.uuid4()),'created_at':time.time()}
-                                self.store.put_document(NS,row['event_id'],current)
-                            intent=current['create_intent']
                         ok,target=create_bitable_record_fields('事件通告',intent['fields'],client_token=intent['client_token'],audit_action='事件资料自动新增')
                         if not ok or not isinstance(target,str) or not re.fullmatch(r'rec[A-Za-z0-9_-]+',target):
                             raise PortalError('多维表新增尚未完成，消息发送不受影响。')

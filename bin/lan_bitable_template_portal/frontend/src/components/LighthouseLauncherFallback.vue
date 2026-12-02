@@ -2,7 +2,7 @@
   <Teleport :to="pageHost || 'body'">
     <button class="assistant-entry-fallback" :class="{'assistant-fallback-inline':pageHost,'assistant-fallback-above-nav':mobileNavigation && !pageHost}" type="button" :disabled="!error"
       :title="error ? '助手加载失败，刷新页面重试' : '正在载入灯塔助手'"
-      :aria-label="error ? '助手加载失败，刷新页面重试' : '正在载入灯塔助手'" @click="confirmation?.request()">
+      :aria-label="error ? '助手加载失败，刷新页面重试' : '正在载入灯塔助手'" @click="confirmation?.request(true)">
       <Bot v-if="error" :size="26" /><Loader2 v-else :size="26" class="spin" /><span>{{ error ? '刷新重试' : '加载中' }}</span>
     </button>
   </Teleport>

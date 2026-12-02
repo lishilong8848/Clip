@@ -354,6 +354,13 @@ class FeishuDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(caught.exception.uncertain)
         self.token.assert_not_called()
 
+    async def test_rejects_a_card_prepared_by_a_different_application(self):
+        with self.assertRaisesRegex(FeishuDeliveryError, '图片所属飞书应用已切换'):
+            await send_agent_message(self.runtime, 'oc_original', STATIC, receive_id_type='chat_id',
+                                     expected_app_id=PREVIOUS_APP_ID)
+        self.post.assert_not_awaited()
+        self.token.assert_not_called()
+
     async def test_ambiguous_and_inactive_person_are_blocked_not_fallback(self):
         from openclaw_service.assistant.lighthouse_ai import AssistantError
         self.messenger.recipient_open_id.side_effect = AssistantError('fixture', category='feishu_recipient_ambiguous')

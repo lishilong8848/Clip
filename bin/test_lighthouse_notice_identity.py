@@ -6,9 +6,11 @@ contracts we depend on (workbench_lite helpers, identity_utils,
 MaintenancePortalService._target_status_is_finished) are the real implementations.
 """
 import copy
+import datetime as dt
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -171,7 +173,12 @@ class BindingFieldsTests(unittest.TestCase):
             "active_item_id": "act-1", "target_record_id": "rec-target-1",
             "source_binding_only": True,
         })
-        fields = binding_fields(ACTOR, op, {"q1": {"ongoing": [ONGOING_RECORD]}}, 0)
+        # The unspecified source month defaults to the current month in UTC+8.
+        instant = dt.datetime(2026, 9, 30, 16, 5, tzinfo=dt.timezone.utc)
+        with patch("openclaw_service.assistant.lighthouse_notice_identity.dt", wraps=dt) as clock:
+            clock.datetime.now.side_effect = instant.astimezone
+            fields = binding_fields(ACTOR, op, {"q1": {"ongoing": [ONGOING_RECORD]}}, 0)
+            clock.datetime.now.assert_called_once_with(dt.timezone(dt.timedelta(hours=8)))
         self.assertEqual(op["body"]["source_binding_only"], True)
         self.assertEqual(op["body"]["source_record_id"], "")
         self.assertEqual(op["body"]["target_record_id"], "rec-target-1")

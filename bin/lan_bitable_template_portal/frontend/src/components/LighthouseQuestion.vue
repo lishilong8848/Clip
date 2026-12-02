@@ -6,10 +6,11 @@
   </form>
 </template>
 <script setup lang="ts">
-import {computed,defineAsyncComponent,ref} from 'vue';
+import {computed,ref} from 'vue';
+import { asyncResourceComponent } from '../asyncResourceComponent';
 import {Check} from 'lucide-vue-next';
 import type {Dict} from '../api/client';
-const LighthouseStructuredField=defineAsyncComponent(()=>import('./LighthouseStructuredField.vue'));
+const LighthouseStructuredField=asyncResourceComponent(()=>import('./LighthouseStructuredField.vue'));
 const props=defineProps<{id:string;question:Dict;disabled:boolean}>();
 const emit=defineEmits<{reply:[answer:string]}>();
 const selected=ref<string|string[]>(''),answer=ref<string|number|null>('');

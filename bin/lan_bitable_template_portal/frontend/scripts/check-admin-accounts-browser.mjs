@@ -70,7 +70,8 @@ async function newPage() {
     if (url.pathname === '/api/auth/status') return ok({
       logged_in: true,
       user: { open_id: actor.open_id, name: actor.name, role: actor.role, can_manage_accounts: actor.can_manage_accounts,
-        level: policyLevel, home_scope: actor.home_scope, modules: actor.can_manage_accounts ? ['accounts'] : [], login_method: 'feishu' },
+        level: policyLevel, home_scope: actor.home_scope, modules: actor.can_manage_accounts
+          ? ['accounts', ...(actor.role === 'admin' ? ['handover_settings'] : [])] : [], login_method: 'feishu' },
       scope_options: scopeOptions,
     });
     if (url.pathname === '/api/health') return route.fulfill({ json: { ok: true, service: 'clipflow_backend', instance_id: 'isolated-admin-accounts' } });
@@ -244,10 +245,10 @@ try {
   const otherToggle = page.getByRole('button', { name: '其他设置', exact: true });
   await otherToggle.click();
   assert.equal(await otherToggle.getAttribute('aria-expanded'), 'true');
-  await page.getByRole('button', { name: '交接班链接', exact: true }).click();
+  await page.getByRole('button', { name: '交接班链接配置', exact: true }).click();
   await page.waitForURL(url => url.pathname === '/admin/settings' && url.searchParams.get('tab') === 'handover');
   await page.goto(origin + '/admin/settings?tab=handover&frontend=legacy');
-  await page.getByRole('button', { name: '交接班链接', exact: true }).waitFor();
+  await page.getByRole('button', { name: '交接班链接配置', exact: true }).waitFor();
   assert.equal(await page.getByRole('button', { name: '其他设置', exact: true }).getAttribute('aria-expanded'), 'true');
   await page.getByRole('button', { name: '返回首页', exact: true }).click();
   await page.waitForURL(url => url.origin === origin && url.pathname === '/');

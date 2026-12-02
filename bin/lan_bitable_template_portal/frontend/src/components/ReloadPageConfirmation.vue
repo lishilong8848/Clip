@@ -5,6 +5,7 @@
 <script setup lang="ts">
 import { ref } from 'vue';
 import { requestPageReload } from '../navigation';
+import { hasEditedInputs } from '../pageResources';
 import ConfirmDialog from './ConfirmDialog.vue';
 
 const open = ref(false);
@@ -12,7 +13,7 @@ let pending: (() => void) | undefined;
 
 function request(resourceFailure = false): void {
   requestPageReload(proceed => {
-    if(resourceFailure === true){proceed();return;}
+    if(resourceFailure && !hasEditedInputs()){proceed();return;}
     pending = proceed;
     open.value = true;
   }, resourceFailure);

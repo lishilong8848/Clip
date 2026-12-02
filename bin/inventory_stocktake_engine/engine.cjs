@@ -103,7 +103,7 @@ function instantiate(options, authority) {
   imported('reflect-metadata');
   const { HttpService } = imported('@nestjs/axios');
   const { InventoryWorkflowGateway } = moduleOf('inventory-workflow.gateway');
-  const { InventoryStocktakeStore } = moduleOf('inventory-stocktake.store');
+  const { InventoryStocktakeStore, ReadonlyInventoryStocktakeStore } = moduleOf('inventory-stocktake.store');
   const { InventoryInboundPhotoService } = moduleOf('inventory-inbound-photo.service');
   const { InventoryStocktakePhotoService } = moduleOf('inventory-stocktake-photo.service');
   const { InventoryStocktakeService } = moduleOf('inventory-stocktake.service');
@@ -118,7 +118,10 @@ function instantiate(options, authority) {
 
   const http = new HttpService();
   const gateway = new InventoryWorkflowGateway(http);
-  const store = new InventoryStocktakeStore(options.store);
+  // The previous verified ZIP can still be mounted while the portable host is updating.
+  const Store = options.mode === 'readonly' && ReadonlyInventoryStocktakeStore
+    ? ReadonlyInventoryStocktakeStore : InventoryStocktakeStore;
+  const store = new Store(options.store);
   if (options.mode === 'readonly') required(existsSync(options.store), 'Readonly ledger snapshot is absent');
   // The canonical reader checks ledger format before any worker starts.
   store.read();
@@ -187,7 +190,7 @@ function instantiate(options, authority) {
     authority.bind(generation, 'generation', stocktakeBuildings, businessAuthorizationIdentityKey);
     authority.bind(bulk, 'bulk', stocktakeBuildings, businessAuthorizationIdentityKey);
   }
-  return { sheets, photos, bulk, sync, generation, renderer, reminders };
+  return { store, sheets, photos, bulk, sync, generation, renderer, reminders };
 }
 
 const roles = new Set(['admin', 'inventory_admin', 'building_admin', 'professional_admin', 'professional_engineer', 'site_member']);
@@ -241,7 +244,9 @@ function routes(app, options, services, inflight) {
         : hasBusinessPermissionSomewhere(principal, { module, action });
       const permitted = actions.find(available);
       if (!permitted) throw new ForbiddenException('无该楼栋或操作的盘点权限');
-      const result = await handler(input, scoped(principal, permitted), actor, req);
+      const invoke = () => handler(input, scoped(principal, permitted), actor, req);
+      const result = await (safe && options.mode === 'readonly' && services.store.withSnapshot
+        ? services.store.withSnapshot(invoke) : invoke());
       if (Buffer.isBuffer(result)) {
         res.set('X-Content-Type-Options', 'nosniff').type('image/jpeg').status(200).send(result);
       } else if (result == null) {

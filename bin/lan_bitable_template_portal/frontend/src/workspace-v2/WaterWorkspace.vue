@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { useUsagePage } from '../usageNavigation';
 
-import { computed, defineAsyncComponent, h, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, h, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { asyncResourceComponent } from '../asyncResourceComponent';
 import { NButton, NDataTable, NDrawer, NModal, NPagination, NTag, useDialog, type DataTableColumns } from 'naive-ui';
 import { Activity, ArrowLeft, ArrowRight, ChartNoAxesCombined, CheckCircle2, ChevronRight, CircleAlert, ClipboardList, Download, Droplets, Plus, RefreshCw, Search, SlidersHorizontal, X } from 'lucide-vue-next';
 import { ApiError, requestBinaryJson, requestJson, type Dict } from './client';
@@ -15,7 +16,7 @@ import WaterDeskAbnormal from './WaterDeskAbnormal.vue';
 import { logicalUrl } from './version';
 import { currentEmbedded as waterEmbedded } from './embeddedContext';
 import { validWaterDate, waterDay, waterDefaultFilters, waterImageMime, waterNumber, waterNumberText, waterPhotoCount, waterQuery, waterRecordState, waterScopes, waterTrend, type WaterDraft, type WaterFilters, type WaterPhoto } from './water';
-const MotionChart=defineAsyncComponent(()=>import('./MotionChart.vue'));
+const MotionChart=asyncResourceComponent(()=>import('./MotionChart.vue'));
 const props=defineProps<{scope:string;scopeOptions:{value:string;label:string}[];initialView?:string}>();
 const emit=defineEmits<{'switch-scope':[scope:string];status:[message:string]}>();
 const dialog=useDialog();

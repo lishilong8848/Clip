@@ -478,7 +478,7 @@ def fields_for(work, draft, action):
     return result
 
 
-def build_items(service, scope, work, ongoing, current=None):
+def build_items(service, scope, work, ongoing, current=None, *, selected_keys=None):
     if work not in (*TYPES, "all"):
         raise PortalError("事件通告仍须在 Qt 中发送。")
     current = current or now()
@@ -488,22 +488,35 @@ def build_items(service, scope, work, ongoing, current=None):
     month_records = (service._workbench_records(scope=scope, month=month, source_snapshot=snapshot)
                      if any(kind != "maintenance" for kind in kinds) else [])
     memory_cache = {}
+    ongoing_by_kind = {}
+    for item in ongoing:
+        ongoing_by_kind.setdefault(service._item_work_type(item), []).append(item)
     result = [item for kind in kinds for item in _build_kind_items(
-        service, scope, kind, ongoing, current, snapshot, month_records, memory_cache)]
+        service, scope, kind, ongoing_by_kind.get(kind, ()), current, snapshot, month_records, memory_cache, selected_keys)]
     for item in result:
         _normalize_item_notice_sop(item)
     return result
 
 
-def _build_kind_items(service, scope, work, ongoing, current, snapshot, month_records, memory_cache):
+def _build_kind_items(service, scope, work, ongoing, current, snapshot, month_records, memory_cache, selected_keys):
     month = f"{current.month}月"
     records = (snapshot.get("records") or []) if work == "maintenance" else month_records
     rows = [r for r in records if service._record_work_type(r) == work]
     summary = service._work_status_by_records(rows, scope=scope)
     linked = service._state_store.notice_sources_with_targets(work, [str(r.get("record_id") or "") for r in rows])
+    by_source = {}
+    for active in ongoing:
+        by_source.setdefault(canonical_source_record_id(active), []).append(active)
     result, included_targets = [], set()
     for record in rows:
         source_id = str(record.get("record_id") or "")
+        matches = by_source.get(source_id, ())
+        active = matches[0] if len(matches) == 1 else None
+        target_id = canonical_target_record_id(active or {})
+        key = fingerprint([work, source_id, target_id])[:12]
+        wanted = selected_keys is None or key in selected_keys
+        if not wanted and not active:
+            continue
         serialized = service._serialize_record(record, summary, memory_cache)
         if set(serialized.get("building_codes") or []) != {scope}:
             continue
@@ -515,45 +528,47 @@ def _build_kind_items(service, scope, work, ongoing, current, snapshot, month_re
             continue
         if work in {"polling", "adjust", "power"} and not matches_month(service, record, month):
             continue
-        active = [r for r in ongoing if service._item_work_type(r) == work and canonical_source_record_id(r) == source_id]
-        if len(active) > 1:
+        if len(matches) > 1:
             blocked = "发现多个进行中关联，请先在网页核验。"
-        active = active[0] if len(active) == 1 else None
-        target_id = canonical_target_record_id(active or {})
         if active and (not target_id or is_local_record_id(target_id) or target_id == source_id):
             blocked = "首条发送结果尚未确认，请在网页继续原任务。"
         if not active and (source_id in linked or serialized.get("target_record_id")
                            or canonical_target_record_id(serialized.get("work_summary") or {})):
             blocked = "存在首条发送关联但未在未结束列表中，请先核验原记录。"
         if active:
-            item = ongoing_item(service, scope, work, active)
             included_targets.add(target_id)
+        if not wanted:
+            continue
+        if active:
+            item = ongoing_item(service, scope, work, active)
         else:
             selected = {"title": serialized.get("title") or service._maintenance_title(record), "source_record_id": source_id, "work_type": work}
             # The native version uses the source without local work-summary overrides.
             source = (service._serialize_record(record, building_memory_cache=memory_cache)
                       if work in {"polling", "adjust", "power"} else serialized)
-            data = prefill_record(service, record, selected, scope=scope, month=month, work_type=work, source=source)
+            data = prefill_record(service, record, selected, scope=scope, month=month, work_type=work,
+                                  source=source, recommendations=False)
             body = {**data["draft"], "scope": scope, "work_type": work, "action": "start", "manual": False,
                     "record_id": source_id, "source_record_id": source_id, "source_month": month}
             if work in {"polling", "adjust", "power"} and not blocked:
                 body["planned_notice_version"] = data["version"]
             item = {"title": selected["title"], "action": "start", "draft": body,
                     "version": fingerprint(record.get("raw_fields") or record.get("display_fields") or record)}
-        item.update(key=fingerprint([work, source_id, target_id])[:12], window=window, status=status,
+        item.update(key=key, window=window, status=status,
                     blocked=blocked, selected=False, fields=fields_for(work, item["draft"], item["action"]))
         result.append(item)
     # Independent notices have no plan row but still belong in the pending list.
     for active in ongoing:
-        if service._item_work_type(active) != work or canonical_target_record_id(active) in included_targets:
-            continue
         target = canonical_target_record_id(active)
-        if not target or is_local_record_id(target):
+        if not target or target in included_targets or is_local_record_id(target):
+            continue
+        key = fingerprint([work, canonical_source_record_id(active), target])[:12]
+        if selected_keys is not None and key not in selected_keys:
             continue
         item = ongoing_item(service, scope, work, active)
         if set(item["draft"].get("building_codes") or []) != {scope}:
             continue
-        item.update(key=fingerprint([work, canonical_source_record_id(active), target])[:12], window="已开始未结束（含较早开始的通告）", status="进行中", blocked="",
+        item.update(key=key, window="已开始未结束（含较早开始的通告）", status="进行中", blocked="",
                     selected=False, fields=fields_for(work, item["draft"], "update"))
         result.append(item)
     return sorted(result, key=lambda item: (bool(item["blocked"]), item["action"] != "update", item["title"], item["key"]))

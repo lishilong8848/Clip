@@ -73,8 +73,10 @@
               <div v-if="current.type!=='interview'" class="lp-options" role="group" aria-label="作答选项">
                 <button v-for="(o,i) in current.options" :key="o.id" :aria-pressed="draft.option_ids.includes(o.id)" :disabled="locked || busy || loading" @click="chooseOption(o.id)"><b>{{ String.fromCharCode(65+Number(i)) }}</b><span>{{ o.text }}</span></button>
               </div>
-              <div v-else class="lp-interview"><label class="lp-field">我的回答<textarea v-model="draft.answer_text" :disabled="locked || busy || loading" rows="3" @input="draft.operation_id=uid()" /></label>
-                <div class="lp-tools"><span>掌握程度</span><button v-for="(label, rating) in ratingLabels" :key="rating" class="lp-btn" :aria-pressed="draft.self_rating===rating" :disabled="locked || busy || loading" @click="draft.self_rating=rating; draft.operation_id=uid()">{{ label }}</button></div></div>
+              <LearningAnswerImages v-else :key="draftKey()" :pictures="currentAnswerPictures" :editable="!locked" :disabled="busy || loading" @change="changeAnswerPictures">
+                <div class="lp-interview"><label class="lp-field">我的回答<textarea v-model="draft.answer_text" :disabled="locked || busy || loading" rows="3" maxlength="12000" @input="draft.operation_id=uid()" /></label>
+                  <div class="lp-tools"><span>掌握程度</span><button v-for="(label, rating) in ratingLabels" :key="rating" class="lp-btn" :aria-pressed="draft.self_rating===rating" :disabled="locked || busy || loading" @click="draft.self_rating=rating; draft.operation_id=uid()">{{ label }}</button></div></div>
+              </LearningAnswerImages>
               <Teleport to="body" :disabled="embedded || !v2Mobile || !!modalKind || confirm.open">
               <div class="lp-answer-actions" :class="{ 'lp-mobile-answer': !embedded && v2Mobile && !modalKind && !confirm.open }" role="group" aria-label="答题操作"><span>{{ !canAnswer ? '只读题单' : draftRestored ? '草稿已恢复' : practice ? '复习作答' : current.invalid ? '题目已失效' : current.attempt ? '已记录作答' : '首次作答' }}</span>
                 <div class="lp-tools"><button class="lp-btn" :disabled="busy || loading || !index" @click="v2Question(index-1)">上一题</button>
@@ -95,7 +97,7 @@
                 <button v-for="a in current.answer.attachments || []" :key="a.id" class="lp-btn" @click="showAttachment(a)">{{ a.name }}</button>
               </div>
               <div v-if="v2NotesOpen" class="notes lp-notes"><label class="lp-field">学习笔记<textarea v-model="note" rows="2" :readonly="!canAnswer" :disabled="busy" /></label><button v-if="canAnswer" class="lp-btn" :disabled="busy || !noteDirty" @click="saveNotes()">保存笔记</button></div>
-              <details v-if="current.attempt" class="lp-attempts"><summary>作答记录（{{ attemptRecords(current).length }}）</summary><div v-for="(a,i) in attemptRecords(current)" :key="i" class="lp-line"><b>{{ a.label }}</b><span>{{ a.resultText }} · {{ a.selectedText }}</span><small>{{ timeLabel(a.submitted_at) }}</small></div></details>
+              <details v-if="current.attempt" class="lp-attempts"><summary>作答记录（{{ attemptRecords(current).length }}）</summary><div v-for="(a,i) in attemptRecords(current)" :key="i"><div class="lp-line"><b>{{ a.label }}</b><span>{{ a.resultText }} · {{ a.selectedText }}</span><small>{{ timeLabel(a.submitted_at) }}</small></div><LearningAnswerImages v-if="a.pictures.length" :pictures="a.pictures" /></div></details>
             </article>
           </template>
         </PageCanvas>

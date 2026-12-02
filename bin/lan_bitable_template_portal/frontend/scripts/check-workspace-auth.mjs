@@ -22,6 +22,7 @@ try{
     if(!url.pathname.startsWith('/api/'))return route.continue();
     const ok=data=>route.fulfill({json:{ok:true,data}});
     if(url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'auth-motion-fixture'}});
+    if(url.pathname==='/api/usage/events'&&request.method()==='POST')return ok({accepted:true});
     if(url.pathname==='/api/auth/status')return ok({logged_in:loggedIn,user:loggedIn?{open_id:'ou_auth_fixture',personnel_record_id:'rec_auth_fixture',name:'登录验收',login_method:'password',role:'user',level:'L4',modules:['learning','knowledge','cabinet','maintenance','repair_management']}: {},scope_options:loggedIn?[{value:'A',label:'A楼'}]:[],login_url:'/api/auth/login'});
     if(url.pathname==='/api/auth/password/people')return ok({items:[{id:'rec_auth_fixture',name:'登录验收',employee_no:'fixture',can_reset_password:true,login_method:'password',selectable:true,needs_setup:false}]});
     if(url.pathname==='/api/auth/login'&&request.method()==='GET')return route.fulfill({status:204});

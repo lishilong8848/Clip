@@ -77,7 +77,8 @@ class NoticeSendCountsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["complete"])
 
     async def test_failed_or_truncated_source_is_not_zero(self):
-        for payload in ({"ok": False}, {"ok": True, "data": {}}, {"ok": True, "truncated": True, "data": {"days": []}}):
+        for payload in ({"ok": False}, {"ok": True, "data": {}}, {"ok": True, "truncated": True, "data": {"days": []}},
+                        {"ok": True, "_raw": {"days": [], "stale": True}}):
             async def bad(_op): return payload
             result = await collect_notice_sends(self.actor, "2026-10-03", "2026-10-03", bad)
             self.assertIsNone(result["count"])

@@ -31,16 +31,19 @@
   </section>
 </template>
 <script setup lang="ts">
-import { computed,defineAsyncComponent,onBeforeUnmount,onMounted,ref,watch } from 'vue';
+import { computed,onBeforeUnmount,onMounted,ref,watch } from 'vue';
+import { asyncResourceComponent } from '../asyncResourceComponent';
 import { NAlert,NButton,NEmpty,NModal,NSkeleton,NSpin,NTag } from 'naive-ui';
 import { ChevronRight,RefreshCw,X } from 'lucide-vue-next';
 import { requestJson,type Dict } from './client';
+import { affectsScope,BUSINESS_COMMITTED,type BusinessChange } from '../api/businessChanges';
+import { readIdentityVersion } from '../api/readCache';
 import { todoTimeLabel } from './todoTime';
 import { requestEmbeddedChange } from './navigation';
 import { widget } from './dashboard/layout';
 import { todoCatalog,todoSelection,todoSources,sortTodos,type TodoKind,type TodoRow,type TodoSource } from './businessTodos';
 import TodoKindPicker from './TodoKindPicker.vue';
-const ModuleWidget=defineAsyncComponent(()=>import('./ModuleWidget.vue'));
+const ModuleWidget=asyncResourceComponent(()=>import('./ModuleWidget.vue'));
 const props=defineProps<{user:Dict;scopes:{value:string;label:string}[];scope:string;selectedScopes?:string[];selection?:TodoKind[];widgetId:string;preferencesBusy?:boolean}>();
 const emit=defineEmits<{selection:[value:TodoKind[]]}>();
 type SourceState=TodoSource & {rows:TodoRow[];error:string;note:string};
@@ -76,6 +79,16 @@ async function loadGroup(kind:TodoKind,reset=false){
   if(!disposed&&!controller.signal.aborted){group.ready=true;group.loading=false;}
 }
 function refresh(){for(const kind of selected.value)void loadGroup(kind,true);}
+function committed(event:Event){
+  const change=(event as CustomEvent<BusinessChange>).detail;
+  if(disposed || document.hidden || change?.identity!==readIdentityVersion())return;
+  const allowed=props.scopes.map(item=>item.value);
+  const showing=props.selectedScopes?.length?props.selectedScopes:[props.scope];
+  if(!showing.some(scope=>affectsScope(change.scopes,scope,allowed)))return;
+  for(const kind of selected.value){
+    if(change.sources.includes(kind) || (kind==='notices' && change.sources.includes('event_notices')))void loadGroup(kind,true);
+  }
+}
 function openRow(row:TodoRow){active.value=row;}
 function closeHandler(){if(!active.value)return;const kind=active.value.kind;requestEmbeddedChange(props.widgetId+'-action',()=>{active.value=null;void loadGroup(kind,true);});}
 function visibility(){if(!document.hidden)refresh();else for(const controller of controllers.values())controller.abort();}
@@ -84,8 +97,8 @@ watch(()=>JSON.stringify([props.scope,props.user.open_id,props.user.modules,prop
   for(const controller of controllers.values())controller.abort();controllers.clear();states.value={};active.value=null;selected.value=todoSelection(props.selection,props.user);refresh();
 });
 watch(selected,kinds=>{for(const [kind,controller] of controllers)if(!kinds.includes(kind)){controller.abort();controllers.delete(kind);delete states.value[kind];}for(const kind of kinds)if(!states.value[kind])void loadGroup(kind);},{immediate:true,deep:true});
-onMounted(()=>{window.addEventListener('clipflow-business-changed',refresh);document.addEventListener('visibilitychange',visibility);timer=window.setInterval(()=>{if(active.value&&!document.hidden)void loadGroup(active.value.kind,true);},15000);});
-onBeforeUnmount(()=>{disposed=true;clearInterval(timer);for(const controller of controllers.values())controller.abort();window.removeEventListener('clipflow-business-changed',refresh);document.removeEventListener('visibilitychange',visibility);});
+onMounted(()=>{window.addEventListener(BUSINESS_COMMITTED,committed);window.addEventListener('clipflow-business-changed',refresh);document.addEventListener('visibilitychange',visibility);timer=window.setInterval(()=>{if(active.value&&!document.hidden)void loadGroup(active.value.kind,true);},15000);});
+onBeforeUnmount(()=>{disposed=true;clearInterval(timer);for(const controller of controllers.values())controller.abort();window.removeEventListener(BUSINESS_COMMITTED,committed);window.removeEventListener('clipflow-business-changed',refresh);document.removeEventListener('visibilitychange',visibility);});
 </script>
 <style>
 /* Keep ordered tasks as full-width rows even inside a multi-column dashboard. */

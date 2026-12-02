@@ -236,8 +236,12 @@ def filter_workbench(payload, modules):
     allowed = set(modules)
     if NOTICE_MODULES <= allowed or not isinstance(payload, dict):
         return payload
+    return copy.deepcopy(_visible_workbench(payload, allowed))
+
+
+def _visible_workbench(payload, allowed):
     from .workbench_lite import _item_work_type
-    result = copy.deepcopy(payload)
+    result = dict(payload)
     for key in ("records", "ongoing", "closed", "undo_actions", "items"):
         if isinstance(result.get(key), list):
             result[key] = [row for row in result[key] if _item_work_type(row) in allowed]
@@ -246,23 +250,31 @@ def filter_workbench(payload, modules):
             result[key] = {kind: count for kind, count in result[key].items() if kind in allowed}
     if "change" not in allowed:
         result.pop("zhihang_change_records", None)
-    if isinstance(result.get("days"), list):
-        result["days"] = [filter_workbench({"daily_summary": day}, modules)["daily_summary"] for day in result["days"]]
-        result["days"] = [day for day in result["days"] if day["items"]]
-    summary = result.get("daily_summary")
-    if isinstance(summary, dict):
+    def visible_day(summary, ongoing_count=None):
         items = [row for row in summary.get("items", []) if _item_work_type(row) in allowed]
-        summary["items"] = items
-        summary["stats"] = {"started": sum(bool(row.get("started_at")) for row in items),
-                            "updated": sum(any(action.get("action") == "update" for action in row.get("actions", [])) for row in items),
-                            "ended": sum(row.get("status") == "已结束" for row in items),
-                            "ongoing": sum(result["ongoing_type_counts"].values()) if "ongoing_type_counts" in result else sum(bool(row.get("started_at")) and row.get("status") != "已结束" for row in items)}
+        stats = {
+            "started": sum(bool(row.get("started_at")) for row in items),
+            "updated": sum(any(action.get("action") == "update" for action in row.get("actions", [])) for row in items),
+            "ended": sum(row.get("status") == "已结束" for row in items),
+            "ongoing": ongoing_count if ongoing_count is not None else
+                sum(bool(row.get("started_at")) and row.get("status") != "已结束" for row in items),
+        }
+        return {**summary, "items": items, "stats": stats}
+
+    if isinstance(result.get("days"), list):
+        days = (visible_day(day) for day in result["days"])
+        result["days"] = [day for day in days if day["items"]]
+    if isinstance(result.get("daily_summary"), dict):
+        counts = result.get("ongoing_type_counts")
+        result["daily_summary"] = visible_day(result["daily_summary"], sum(counts.values()) if isinstance(counts, dict) else None)
     return result
 
 
 def filter_overview(payload, modules):
-    result = copy.deepcopy(payload)
+    result = dict(payload)
     allowed = set(modules)
+    if result.get("scopes"):
+        result["scopes"] = {scope: dict(row) for scope, row in result["scopes"].items()}
     for row in (result.get("scopes") or {}).values():
         for kind in NOTICE_MODULES | {"event"}:
             if kind not in allowed:
@@ -273,9 +285,12 @@ def filter_overview(payload, modules):
         row["ongoing_title_count"] = sum(row.get(kind + "_ongoing", 0) for kind in NOTICE_MODULES & allowed)
         if not NOTICE_MODULES <= allowed:
             row.pop("closed_today", None)
-    if "prepared_workbenches" in result:
-        result["prepared_workbenches"] = {scope: filter_workbench(data, modules) for scope, data in result["prepared_workbenches"].items()}
-    return result
+    if "prepared_workbenches" in result and not NOTICE_MODULES <= allowed:
+        result["prepared_workbenches"] = {
+            scope: _visible_workbench(data, allowed) if isinstance(data, dict) else data
+            for scope, data in result["prepared_workbenches"].items()
+        }
+    return copy.deepcopy(result)
 
 
 async def module_denial(request, controller, runtime):

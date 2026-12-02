@@ -2,6 +2,7 @@
 import datetime as dt
 import re
 from collections import defaultdict
+from contextlib import closing
 
 from openclaw_service.assistant.lighthouse_ai import AssistantError
 from upload_event_module.config import EVENT_NOTICE_FIELDS
@@ -9,7 +10,7 @@ from upload_event_module.services.handlers.base import notice_field_text
 
 from . import portal_service as portal
 from .module_access import allowed_modules, engineer_professions, profession_codes, profession_visible, record_profession
-from .notice_history import BUILDING_FIELDS, NoticeHistory, SCOPES, ZONE, digest, normalize_edit
+from .notice_history import BUILDING_FIELDS, NoticeHistory, SCOPES, ZONE, _record_with_schema, digest, normalize_edit
 from .notice_history_relations import _Relations
 from .workbench_lite import NOTICE_TYPE_BY_WORK_TYPE, WORK_TYPE_LABELS
 
@@ -144,7 +145,7 @@ class NoticeTimeline(NoticeHistory):
 
     def _read(self, work, record_id):
         with self._remote(self._target(work)) as remote:
-            fields, row = remote.fields(), remote.get(record_id)
+            fields, row = _record_with_schema(remote, record_id)
         if not row or row.get('record_id') != record_id:
             raise AssistantError('关联记录已不存在，请核对原关联。', 409)
         return fields, row
@@ -515,14 +516,27 @@ class NoticeTimeline(NoticeHistory):
         return row
 
     def _notice_receipts(self, record_id):
+        record_id = str(record_id or '').strip()
+        if not record_id or not self.store.db_path.exists():
+            return []
         actions = {'start': '开始', 'update': '更新', 'end': '结束'}
         times = {}
-        for op in self.store.list_notice_remote_operations_for_target(record_id, limit=100):
-            action = (op.get('request') or {}).get('action') or op.get('operation_type')
+        # The general operation listing is capped. A long-running notice still needs its last update/end.
+        with self.store._lock, closing(self.store._connect()) as db:
+            self.store._ensure_schema_locked(db)
+            rows = db.execute("""SELECT operation_type,
+                CASE WHEN json_valid(request_json) THEN json_extract(request_json, '$.action') END AS action,
+                CASE WHEN json_valid(result_json) AND json_type(result_json, '$.dingtalk_first_sent_at') IN ('integer','real')
+                     THEN json_extract(result_json, '$.dingtalk_first_sent_at') END AS ding,
+                CASE WHEN json_valid(result_json) AND json_type(result_json, '$.robot_sent_at') IN ('integer','real')
+                     THEN json_extract(result_json, '$.robot_sent_at') END AS feishu
+                FROM notice_remote_operations WHERE target_record_id=? ORDER BY created_at, updated_at""",
+                (record_id,)).fetchall()
+        for row in rows:
+            action = row['action'] or row['operation_type']
             if action not in actions:
                 continue
-            result = op.get('result') or {}
-            for channel, stamp in (('钉钉', result.get('dingtalk_first_sent_at')), ('飞书', result.get('robot_sent_at'))):
+            for channel, stamp in (('钉钉', row['ding']), ('飞书', row['feishu'])):
                 if isinstance(stamp, (float, int)) and 0 < stamp <= 4133980800:
                     label = channel + actions[action]
                     times[label] = max(stamp, times.get(label, 0)) if action == 'update' else min(stamp, times.get(label, stamp))

@@ -17,6 +17,8 @@ from bin.test_lighthouse_model_failover import profile
 from openclaw_service.assistant import lighthouse_model_health as quality
 from openclaw_service.assistant.lighthouse_ai import AssistantError, CustomModel, LighthouseAssistant, NAMESPACE
 from openclaw_service.assistant.lighthouse_api import PortalAPICatalog
+from openclaw_service.assistant.lighthouse_context import task_context
+from openclaw_service.assistant.lighthouse_knowledge import KnowledgeBase
 from openclaw_service.assistant.lighthouse_knowledge_answer import answer_company
 from openclaw_service.assistant.lighthouse_model import LighthouseModel
 from openclaw_service.assistant.lighthouse_openclaw import profile_model
@@ -24,10 +26,17 @@ from openclaw_service.assistant.lighthouse_queries import PortalOperation
 from openclaw_service.assistant.lighthouse_review import AnswerReviewer
 
 
+BUSINESS_QUERY = '查询D楼维修工单和记录值'
+DOCUMENT_QUERY = '核对D楼设备适用规程'
+DOCUMENT_ANSWER = '适用规程要求先核对设备状态。[1]'
+REPAIRED_ANSWER = '维修工单的记录值为7。[1]'
+
+
 class QualityIntegrationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.enterContext(patch('socket.socket.connect', side_effect=AssertionError('Network forbidden')))
-        self.actor = {'id': 'quality-integration', 'scopes': ['D']}
+        self.actor = {'id': 'quality-integration', 'scopes': ['D'],
+                      'modules': ['assistant', 'repair_management', 'knowledge']}
         self.store = agent_fixtures.Store(Path('unused-quality-integration.sqlite3'))
         self.profiles = [profile('current'), profile('backup')]
         self.store.put_document(NAMESPACE, 'model', {'enabled': True, 'models': [], 'image_input_default_version': 1})
@@ -35,13 +44,15 @@ class QualityIntegrationTests(unittest.IsolatedAsyncioTestCase):
             'enabled': True, 'models': self.profiles, 'active_model_id': 'current',
             'shared_models_linked': True, 'image_input_default_version': 1})
         self.model = CustomModel(self.store, client=Mock())
-        self.model.complete = Mock(return_value=json.dumps({'answer': 'The synthetic rule applies.[1]', 'queries': [], 'gaps': []}))
+        self.model.complete = Mock(return_value=json.dumps({'answer': DOCUMENT_ANSWER, 'queries': [], 'gaps': []}))
         self.assistant = LighthouseAssistant(self.store, lambda *_: [], model=self.model)
         self.knowledge = SimpleNamespace(
-            search=Mock(return_value={'items': [{'name': 'Synthetic rule', 'document_id': 'fixture-doc',
-                'version': 1, 'ordinal': 0, 'location': 'paragraph 1', 'text': 'The synthetic rule applies.',
+            search=Mock(return_value={'items': [{'name': '设备规程', 'document_id': 'fixture-doc',
+                'version': 1, 'ordinal': 0, 'location': '第1段', 'text': '适用规程要求先核对设备状态。',
                 'url': '/knowledge-base?document=fixture-doc'}], 'warning': ''}),
+            configuration=lambda: {'approved_origins': ['https://fixture.invalid']},
             evidence_current=Mock(return_value=True))
+        self.knowledge.model_allowed = Mock(side_effect=lambda profile: KnowledgeBase.model_allowed(self.knowledge, profile))
         app = FastAPI()
 
         @app.get('/api/repair-management/records')
@@ -62,15 +73,20 @@ class QualityIntegrationTests(unittest.IsolatedAsyncioTestCase):
     def selected_profile(self, identity='current'):
         return self.assistant.model_for(self.actor).profile(identity)
 
-    def turn(self, *, automatic=True):
-        return {'question': 'Inspect the applicable equipment rule', 'operation_id': 'quality-integration-op',
+    def turn(self, kind='knowledge', *, automatic=True):
+        question = {'knowledge': DOCUMENT_QUERY, 'business': BUSINESS_QUERY,
+                    'mixed': BUSINESS_QUERY + '，并对照公司规程核对适用条件'}[kind]
+        commands = [{'kind': 'tool', 'id': 'company_documents'}] if kind == 'knowledge' else []
+        return {'question': question, 'operation_id': 'quality-integration-op', 'owner': self.actor['id'],
+                'scopes': ['D'], 'access_scopes': ['D'], 'access_modules': self.actor['modules'],
+                'submitted_commands': commands, '_task_context': task_context(question, None, self.actor),
                 '_profile': {**self.selected_profile(), '_automatic_selection': automatic}}
 
     def intent(self, turn, kind='knowledge'):
         return {'kind': kind, 'query': turn['question'], 'continued': False,
                 'task_type': {'knowledge': 'document', 'mixed': 'mixed', 'business': 'statistics'}[kind],
-                'business_query': 'Inspect the synthetic records' if kind == 'mixed' else '',
-                'document_query': turn['question'] if kind == 'mixed' else '', 'attempts': 1}
+                'business_query': BUSINESS_QUERY if kind == 'mixed' else '',
+                'document_query': DOCUMENT_QUERY if kind == 'mixed' else '', 'attempts': 1}
 
     def cool_all(self):
         health = quality.model_health(self.assistant)
@@ -86,9 +102,14 @@ class QualityIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.cool_all()
         for kind in ('knowledge', 'mixed'):
             with self.subTest(kind=kind):
+                turn = self.turn(kind)
                 with self.assertRaises(AssistantError) as raised:
-                    await self.answer(self.turn(), kind)
+                    await self.answer(turn, kind)
                 self.assertEqual(raised.exception.status, 503)
+                self.assertEqual(turn['task_type'], 'document' if kind == 'knowledge' else 'mixed')
+                if kind == 'mixed':
+                    self.assertEqual(turn['_task_context']['branch_queries'], {
+                        'business_query': BUSINESS_QUERY, 'document_query': DOCUMENT_QUERY})
         self.model.complete.assert_not_called()
         self.knowledge.search.assert_not_called()
         self.portal._invoke.assert_not_awaited()
@@ -107,7 +128,8 @@ class QualityIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.model.complete.call_args.kwargs['profile']['id'], 'current')
         self.assertEqual(turn['_actual_profile']['id'], 'current')
         self.assertNotIn('_quality_review', turn)
-        self.assertIn('synthetic rule', result['answer'])
+        self.assertEqual(result['answer'], DOCUMENT_ANSWER)
+        self.assertEqual(result['sources'][0]['data']['document_id'], 'fixture-doc')
         self.unexpected_agent.assert_not_called()
 
     async def test_automatic_stateless_choice_uses_document_quality_and_actual_profile(self):
@@ -115,15 +137,20 @@ class QualityIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(quality.record_task_quality(self.assistant, self.actor, {'task_type': 'document'},
                 self.selected_profile('backup'), score=100, evidence='deterministic_eval', confirmed=True))
         turn = self.turn()
-        await self.answer(turn)
+        result = await self.answer(turn)
         self.assertEqual(turn['task_type'], 'document')
+        self.model.complete.assert_called_once()
         self.assertEqual(self.model.complete.call_args.kwargs['profile']['id'], 'backup')
         self.assertEqual(turn['_actual_profile'], self.model.complete.call_args.kwargs['profile'])
+        self.knowledge.model_allowed.assert_called_with(turn['_actual_profile'])
+        self.assertEqual(result['answer'], DOCUMENT_ANSWER)
 
     async def test_stateless_generation_clears_previous_phase_quality_review(self):
         turn = self.turn(automatic=False)
-        turn['_quality_review'] = {'status': 'needs_review'}
-        await answer_company(self.engine, self.actor, turn, turn['question'], self.emit, self.authorize)
+        turn.update(task_type='document', _quality_review={'status': 'needs_review'})
+        result = await answer_company(self.engine, self.actor, turn, turn['question'], self.emit, self.authorize)
+        self.model.complete.assert_called_once()
+        self.assertEqual(result['answer'], DOCUMENT_ANSWER)
         self.assertNotIn('_quality_review', turn)
         self.assertEqual(turn['_actual_profile']['id'], 'current')
 
@@ -138,7 +165,7 @@ class QualityIntegrationTests(unittest.IsolatedAsyncioTestCase):
             reviewed_profiles.append(agents[-1].profile['id'])
             if len(reviewed_profiles) == 1:
                 return {**result, 'answer_review': {'status': 'needs_repair', 'repairs': 0,
-                    'issues': ['The synthetic answer omitted the returned value.']}}
+                    'issues': ['答复遗漏了查到的记录值。']}}
             return {**result, 'answer_review': {'status': 'passed', 'repairs': 0}}
 
         reviewer.run = AsyncMock(side_effect=review)
@@ -156,13 +183,13 @@ class QualityIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     owner.assertTrue(read['ok'])
                     owner.assertEqual(len(self.validators), 1)
                     with owner.assertRaises(ModelRetry):
-                        await self.validators[0]('The synthetic record was returned.[1]')
+                        await self.validators[0]('已查到这张维修工单。[1]')
                     owner.assertEqual(reviewer.run.await_count, 1)
                     if switch:
                         self.profile = quality.select_task_profile(owner.assistant, owner.actor, self.kwargs['turn'],
                             self.profile, attempted={quality.profile_key(self.profile)}, initial=False)
                         owner.assertEqual(self.profile['id'], 'backup')
-                    final = await self.validators[0]('The synthetic record has value 7.[1]')
+                    final = await self.validators[0](REPAIRED_ANSWER)
                     yield SimpleNamespace(event_kind='agent_run_result', result=SimpleNamespace(output=final))
                 yield events()
 
@@ -173,15 +200,20 @@ class QualityIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         self.engine.agent_factory = factory
         self.engine.answer_reviewer = reviewer
-        turn = self.turn(automatic=False)
-        turn['question'] = 'Inspect the synthetic repair records and their value'
+        turn = self.turn('business', automatic=False)
         turn['_quality_review'] = {'status': 'needs_review'}
         result = await self.answer(turn, 'business')
         self.portal._invoke.assert_awaited_once()
+        reader, operation, _ = self.portal._invoke.call_args.args
+        self.assertEqual(reader['id'], self.actor['id'])
+        self.assertEqual(reader['scopes'], ['D'])
+        self.assertEqual(operation['api_id'], 'GET /api/repair-management/records')
+        self.assertEqual(operation['params']['scope'], 'D')
         self.model.complete.assert_not_called()
         self.assertEqual(reviewer.run.await_count, 2)
         self.assertEqual(reviewed_profiles, ['current', 'backup' if switch else 'current'])
         self.assertEqual(result['answer_review'], {'status': 'corrected', 'repairs': 1})
+        self.assertEqual(result['answer'], REPAIRED_ANSWER)
         self.assertEqual(turn['_profile']['id'], 'current')
         self.assertEqual(turn['_actual_profile'], agents[-1].profile)
         return turn

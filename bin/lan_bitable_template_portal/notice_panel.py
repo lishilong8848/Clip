@@ -723,8 +723,9 @@ class NoticePanel:
         works = {str((item.get("draft") or {}).get("work_type") or "") for item in selected}
         if not works or not works <= self._owner_modules(doc):
             raise PortalError("无权办理所选类型的通告。")
+        keys = {item["key"] for item in selected}
         return {row["key"]: row for work in sorted(works)
-                for row in build_items(self.runtime.service, doc["scope"], work, ongoing)
+                for row in build_items(self.runtime.service, doc["scope"], work, ongoing, selected_keys=keys)
                 if (row.get("draft") or {}).get("work_type") == work}
 
     def _preview(self, doc):

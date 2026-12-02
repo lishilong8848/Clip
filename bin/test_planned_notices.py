@@ -145,6 +145,15 @@ class PlannedNativeTests(unittest.TestCase):
         self.assertFalse(binding_match(self.service, self.manual_start(building_codes=['B']))['required'])
         self.assertFalse(binding_match(self.service, self.manual_start(title='另一台设备临时巡查'))['required'])
 
+    def test_exact_current_plan_skips_historical_scan_but_rechecks_current_binding(self):
+        payload = self.manual_start()
+        store = self.service._state_store
+        with patch.object(store, 'historical_plan_bindings', side_effect=AssertionError('unexpected history scan')):
+            result = binding_match(self.service, payload, selected='source-1')
+            self.assertTrue(result['required'] and result['selection_valid'])
+            with patch.object(store, 'notice_sources_with_targets', return_value={'source-1'}):
+                self.assertFalse(binding_match(self.service, payload, selected='source-1')['selection_valid'])
+
     def test_historical_alias_only_uses_confirmed_bound_notice(self):
         old = dict(self.manual_start(), title='冷机例保', source_record_id='recMonthly',
                    target_record_id='recPrevious', status='结束')

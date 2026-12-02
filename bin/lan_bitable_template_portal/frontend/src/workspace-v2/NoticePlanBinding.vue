@@ -10,7 +10,10 @@
     <div v-if="expanded" class="v2-plan-options">
       <NRadioGroup v-if="!form.values.source_record_id" :value="form.values.manual_binding_choice" :disabled="locked" aria-label="计划关联方式" @update:value="value=>$emit('mode',String(value))"><NRadio value="bind">关联计划</NRadio><NRadio value="unbound" :disabled="match?.required">独立通告</NRadio></NRadioGroup>
       <div v-if="form.values.source_record_id||form.values.manual_binding_choice==='bind'" class="v2-plan-picker" :class="{'has-recommendation':!form.values.source_record_id}">
-        <NSelect :value="choice" filterable clearable remote :loading="loading" :options="options" aria-label="源表计划事项" placeholder="输入计划名称搜索并选择" :disabled="locked" @update:value="value=>$emit('update:choice',value)" @search="$emit('search',$event)" />
+        <button type="button" class="v2-plan-trigger" :disabled="locked" aria-label="源表计划事项" :aria-expanded="pickerOpen" aria-haspopup="dialog" @click="pickerOpen=true">
+          <span>{{chosenPlan?.title||chosenPlan?.label||'选择计划通告'}}</span><ChevronDown :size="16" aria-hidden="true"/>
+        </button>
+        <NoticeCandidatePicker v-model:show="pickerOpen" kind="计划通告" :value="choice" :options="options" :loading="loading" :error="searchError" remote @search="$emit('search',$event)" @choose="$emit('update:choice',$event)"/>
         <NButton :disabled="locked||loading||!choice||choice===form.values.source_record_id" @click="$emit('confirm')">确认关联</NButton>
         <div v-if="!match&&!form.values.source_record_id" class="v2-plan-recommendation" role="status"><span><small>推荐选择</small><strong>{{loading?'正在核对候选':recommendation?.label||'暂无唯一的高匹配计划，请搜索选择'}}</strong></span><NButton v-if="recommendation" size="small" secondary :disabled="locked||loading||choice===recommendation.value" aria-label="应用推荐计划" data-v2-navigation @click="$emit('update:choice',recommendation.value)">{{choice===recommendation.value?'已选择':'应用'}}</NButton></div>
       </div>
@@ -18,12 +21,16 @@
   </section>
 </template>
 <script setup lang="ts">
-import {computed} from 'vue';
-import {NButton,NRadio,NRadioGroup,NSelect,NTag} from 'naive-ui';
+import {computed,ref} from 'vue';
+import {NButton,NRadio,NRadioGroup,NTag} from 'naive-ui';
+import {ChevronDown} from 'lucide-vue-next';
+import NoticeCandidatePicker from './NoticeCandidatePicker.vue';
 import type {NoticeForm} from './noticeForm';
-const props=defineProps<{form:NoticeForm;expanded:boolean;choice:string|null;options:{label:string;value:string;title?:string;building?:string;cycle?:string}[];loading:boolean;locked:boolean;match?:Record<string,any>|null;matchError?:string}>();
+const props=defineProps<{form:NoticeForm;expanded:boolean;choice:string|null;options:{label:string;value:string;title?:string;building?:string;cycle?:string;status?:string}[];loading:boolean;locked:boolean;searchError?:string;match?:Record<string,any>|null;matchError?:string}>();
 defineEmits<{toggle:[];retry:[];recommend:[];mode:[value:string];search:[value:string];'update:choice':[value:string|null];confirm:[]}>();
 const undecided=computed(()=>!props.form.values.source_record_id&&!['bind','unbound'].includes(props.form.values.manual_binding_choice));
+const pickerOpen=ref(false);
+const chosenPlan=computed(()=>props.options.find(row=>row.value===props.choice));
 function nameKey(value:string){return value.normalize('NFKC').replace(/^EA118(?:[_-]?C01)?(?:数据中心|机房|园区)?/i,'').replace(/[\s、，。:：;；()【】\[\]]/gu,'').replace(/通告$/,'').toLocaleLowerCase('zh-CN');}
 const recommendation=computed(()=>{
   const title=nameKey(String(props.form.values.title||''));
@@ -38,6 +45,8 @@ const recommendation=computed(()=>{
 });
 </script>
 <style>
+.v2-plan-trigger{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;min-height:38px;padding:6px 10px;text-align:left;font:inherit;line-height:1.5;background:var(--v2-bg);color:inherit;border:1px solid var(--v2-border);border-radius:7px;cursor:pointer}
+.v2-plan-trigger>span{min-width:0;overflow-wrap:anywhere}.v2-plan-trigger>svg{flex:none;color:var(--v2-muted)}
 .v2-plan-choice-hint{display:inline-flex;gap:6px;flex-wrap:wrap;font-size:12px;line-height:1.5;color:var(--v2-muted);max-width:100%}.v2-plan-choice-hint>span{font-weight:400}.v2-plan-binding .needs-choice::after{content:'';position:absolute;inset:-3px;border:2px solid var(--v2-blue);border-radius:inherit;pointer-events:none;animation:v2-plan-attention 1.8s ease-in-out infinite}.v2-plan-binding .needs-choice{position:relative}
 @keyframes v2-plan-attention{0%,100%{opacity:.15;transform:scale(.98)}50%{opacity:.8;transform:scale(1.03)}}
 @media(prefers-reduced-motion:reduce){.v2-plan-binding .needs-choice::after{animation:none;opacity:.6}}

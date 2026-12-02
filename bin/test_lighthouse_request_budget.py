@@ -212,7 +212,8 @@ class RequestBudgetTests(unittest.TestCase):
         self.rejects(self.payload('数' * 22000), {})
 
     def test_whole_old_rounds_only_with_exact_current_tool_receipt(self):
-        payload = self.payload(tools=[{'type': 'function', 'function': {'name': 'read', 'parameters': {'type': 'object'}}}])
+        payload = self.payload('只核对A楼2026-10-25白班，沿用原筛选。',
+                               tools=[{'type': 'function', 'function': {'name': 'read', 'parameters': {'type': 'object'}}}])
         current = [payload['messages'][-1],
                    {'role': 'assistant', 'tool_calls': [{'id': 'current-call', 'type': 'function',
                     'function': {'name': 'read', 'arguments': '{"page":2,"task":"do not replay"}'}}]},
@@ -230,11 +231,16 @@ class RequestBudgetTests(unittest.TestCase):
         self.assertEqual(result['messages'][-len(current):], current)
         self.assertEqual(result['tools'], payload['tools'])
         self.assertLess(len(result['messages']), len(payload['messages']))
-        self.assertIn('并非完整记录', result['messages'][1]['content'])
+        summary = result['messages'][1]
+        self.assertEqual(summary['role'], 'user')
+        omitted = json.loads(summary['content'])
+        self.assertIs(omitted['historical_only'], True)
+        self.assertNotIn('old round 0', summary['content'])
         retained = result['messages'][2:-len(current)]
-        self.assertEqual(len(retained) % 4, 0)
-        for i in range(0, len(retained), 4):
-            self.assertIn(retained[i:i + 4], [old[j:j + 4] for j in range(0, len(old), 4)])
+        count = omitted['omitted_rounds']
+        self.assertGreater(count, 0)
+        self.assertTrue(retained)
+        self.assertEqual(retained, old[4 * count:])
         calls, receipts = [], []
         for message in result['messages']:
             calls.extend(call['id'] for call in message.get('tool_calls', []))
@@ -259,14 +265,25 @@ class RequestBudgetTests(unittest.TestCase):
                 self.rejects(payload, {'model': payload['model'], 'context_window': 149952})
 
     def test_multibyte_old_rounds_fit_near_the_combined_budget(self):
-        old = [{'role': role, 'content': '数' * 2000}
-               for _ in range(12) for role in ('user', 'assistant')]
+        old = [{'role': role, 'content': f'旧记录-{i}-{role}：' + '数' * 2000}
+               for i in range(12) for role in ('user', 'assistant')]
         for length in (37000, 38000):
-            payload = self.payload('x' * length)
-            payload['messages'][1:1] = old
-            result = self.fits(payload, {})
-            self.assertEqual(result['messages'][-1], payload['messages'][-1])
-            self.assertIn('部分历史对话已省略', result['messages'][1]['content'])
+            with self.subTest(length=length):
+                payload = self.payload('仅D楼2026-10-25白班，保留原筛选。' + 'x' * length)
+                payload['messages'][1:1] = old
+                result = self.fits(payload, {})
+                self.assertEqual(result['messages'][0], payload['messages'][0])
+                self.assertEqual(result['messages'][-1], payload['messages'][-1])
+                summary = result['messages'][1]
+                self.assertEqual(summary['role'], 'user')
+                omitted = json.loads(summary['content'])
+                self.assertIs(omitted['historical_only'], True)
+                self.assertNotIn('旧记录-0-', summary['content'])
+                retained = result['messages'][2:-1]
+                count = omitted['omitted_rounds']
+                self.assertGreater(count, 0)
+                self.assertTrue(retained)
+                self.assertEqual(retained, old[2 * count:])
 
     def test_sdk_summary_bypass_still_compacts_or_rejects(self):
         payload = self.payload('x' * 150042)

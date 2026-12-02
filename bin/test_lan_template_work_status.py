@@ -13866,7 +13866,8 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
                     return_value={"mock_external": False, "real_write_allowed": True, "reason": ""},
                 ), patch(
                     "lan_bitable_template_portal.server.query_record_by_id",
-                    return_value=(True, {"fields": {"名称": "A楼结束回退测试", "变更状态": "进行中"}}),
+                    return_value=(True, {"fields": {"名称": "A楼结束回退测试", "变更状态": "进行中",
+                        "阿里确认截图": [{"file_token": "fixture-undo-confirmation"}]}}),
                 ) as query_record, patch(
                     "lan_bitable_template_portal.server.update_bitable_record_by_payload",
                     return_value=(True, "更新成功"),
@@ -14791,7 +14792,7 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
                 manager = PortalAuthManager()
                 # Candidate identities are trusted HR records: LI_SHILONG is the
                 # L0 super-admin and the building candidate is an E-floor engineer.
-                self._attach_portal_hr(manager, {
+                self._attach_current_account_hr(manager, {
                     "candidate-building": self._person(
                         "candidate-building", "candidate-building", "E楼", ["E"], "暖通工程师"),
                 })
@@ -14860,7 +14861,8 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
     def test_notice_identity_binding_updates_shared_ongoing_and_source_status(self):
         self.enterContext(patch.object(
             PortalRuntime.auth_manager, "account_profile",
-            return_value={"role": "admin", "modules": ["maintenance", "change", "repair", "power"]},
+            return_value={"role": "admin", "enabled": True, "scope_rules": ["A"],
+                          "modules": ["maintenance", "change", "repair", "power"]},
         ))
         class _BindingService:
             def __init__(self):
@@ -24608,7 +24610,9 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
             service = self._new_temp_service(Path(tmp), _ChangeRefreshService)
             service._repair_snapshots_enabled = True
 
-            result = service.refresh_change_source()
+            with patch("lan_bitable_template_portal.portal_service.config.app_token", "fixtureBase"), \
+                    patch("lan_bitable_template_portal.portal_service.config.table_id_biangeng", "fixtureChange"):
+                result = service.refresh_change_source()
 
             self.assertTrue(result["change_target_refreshed"])
             visible = service._state_store.list_visible_qt_active_items()

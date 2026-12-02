@@ -1,7 +1,7 @@
 import { logicalUrl, workspaceUrl, WORKSPACE_ENTRY } from './version';
 import { moduleForRoute, modules, NOTICE_IDS, zhihangDataModule } from './modules';
 import { currentEmbedded } from './embeddedContext';
-import { loadResource, reloadWithFreshAssets } from '../pageResources';
+import { hasEditedInputs, loadResource, reloadWithFreshAssets } from '../pageResources';
 export type NavigateOptions = { replace?: boolean; hard?: boolean; bypassGuard?: boolean; legacy?: boolean };
 const pagePaths = new Set(['/', '/admin/settings', '/admin/history-memory', '/signature', '/signature-management',
   '/engineer/mop', '/repair-management', '/repair-status', '/learning', '/plan-convergence', '/life-guide',
@@ -92,9 +92,13 @@ export function canReloadPage() {
 export function loadPageResource<T>(load: () => Promise<T>): Promise<T> {
   return loadResource(load, canReloadPage);
 }
-export function requestPageReload(confirm: (proceed: () => void) => void) {
-  if (!guards.size) confirm(reloadWithFreshAssets);
-  else if (allowNavigation(toAbsoluteUrl(window.location.href), reloadWithFreshAssets)) reloadWithFreshAssets();
+export function requestPageReload(confirm: (proceed: () => void) => void, resourceFailure = false) {
+  const proceed = resourceFailure ? reloadWithFreshAssets : () => window.location.reload();
+  if (!guards.size) confirm(proceed);
+  else if (allowNavigation(toAbsoluteUrl(window.location.href), proceed)) {
+    if (hasEditedInputs()) confirm(proceed);
+    else proceed();
+  }
 }
 window.addEventListener('popstate', event => {
   const next = window.location.href;

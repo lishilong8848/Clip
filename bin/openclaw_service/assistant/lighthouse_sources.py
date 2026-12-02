@@ -15,6 +15,19 @@ from urllib.parse import urlencode
 from .lighthouse_ai import AssistantError, PENDING_QUERY, is_business_query, safe_data, safe_text
 
 SCOPES = frozenset({"110", "A", "B", "C", "D", "E", "H"})
+
+
+def snapshot_limitation(result, data):
+    """Explicit source flags take precedence over counts, including a claimed complete zero."""
+    envelopes = [value for value in (result, data) if isinstance(value, dict)]
+    if any(value.get(flag) is False for value in envelopes
+           for flag in ('available', 'snapshot_exists', 'source_snapshot_ready')):
+        return 'unavailable'
+    if any(value.get('stale') is True for value in envelopes):
+        return 'partial'
+    return ''
+
+
 MODULES = [
     ("通告与事件", "/?entry=notice"), ("维修单与跟进", "/?entry=repair_management"),
     ("机柜上下电", "/cabinet-power"), ("水耗管理", "/?entry=water"),

@@ -148,7 +148,7 @@ if(process.argv.includes('--preview')){
           const options=page.locator('.n-base-select-menu .n-base-select-option');
           await options.first().waitFor();
           assert.deepEqual((await options.allTextContents()).map(label=>label.trim()).sort(),
-            ['账号与权限','交接班链接','MOP 配置','飞书智能体','钉钉推送','开发问题与更新记录'].sort());
+            ['账号与权限','交接班链接配置','MOP 配置','飞书智能体','钉钉推送','开发问题与更新记录'].sort());
         }
         if(account.id==='global')await page.screenshot({path:path.join(output,'mobile.png')});
         if(['global','supervisor','event-only'].includes(account.id)){

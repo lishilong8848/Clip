@@ -13,7 +13,7 @@ const person={recordId:'fixture-person',openId:'fixture-person',name:'核盘测�
 const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+cCgoAAAAASUVORK5CYII=','base64');
 const launchChannel=process.env.PLAYWRIGHT_CHANNEL || 'chrome';
 
-function fixture() {
+export function fixture() {
   const state={account:'fixture-1',write:true,buildings:['A楼','B楼','110站'],denied:0,sheetDenied:false,writes:[],reads:[],sheets:new Map()};
   function session(){
     const buildings=state.buildings,actions=['read','export',...(state.write?['create','update','confirm','delete']:[])];
@@ -95,6 +95,7 @@ async function start(mode,port=0) {
   await server.listen();const base='http://127.0.0.1:'+server.httpServer.address().port;
   return {state,server,base};
 }
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
 const preview=process.argv.includes('--preview');
 if(preview){
   const {base}=await start('legacy',Number(process.env.PORT||0));
@@ -280,4 +281,5 @@ for(const mode of ['legacy','workspace']){
   finally{await ctx.close();await server.close()}
 }
 }finally{await browser.close()}
+}
 }

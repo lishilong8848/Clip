@@ -176,9 +176,11 @@ def _live_result(previous, result, *, incomplete=False):
     return result
 
 
+_REFERENCE_OBJECT = r'(?:这(?:个|条|张)?|(?:上面|上边|刚才)(?:的|这条|这张)?)\s*(?:卡片|消息|提醒|通告)?'
 _REFERENCE_EXPLANATION = re.compile(
-    r'(?:这(?:个|条|张)?|上面(?:这条|这张)?)\s*(?:(?:卡片|消息|提醒)\s*)?'
-    r'(?:是\s*(?:什么|啥)|什么意思|啥意思|是?怎么回事)[呀啊呢吗？?。！!\s]*'
+    r'(?:(?:请问|请|麻烦|帮我)\s*)*(?:'
+    + _REFERENCE_OBJECT + r'\s*(?:是\s*(?:什么|啥)(?:意思)?|什么意思|啥意思|是?怎么回事|怎么理解|(?:要|该)?怎么处理|需要我做什么)'
+    + r'|(?:解释|解读|说明)(?:一下|下)?\s*' + _REFERENCE_OBJECT + r')(?:呀|啊|呢|吗|嘛|呗|吧|[？?。！!\s])*'
 )
 
 
@@ -194,7 +196,8 @@ def parse_message(payload, app_id, bot_id, *, inbox=None):
             (message.get("message_id"), r"om_[A-Za-z0-9]+"), (message.get("chat_id"), r"oc_[A-Za-z0-9]+"),
             (ids.get("open_id"), r"ou_[A-Za-z0-9]+"))):
         return None
-    mentions = message.get("mentions") or []
+    mentions = [entry for entry in message.get("mentions") or []
+                if isinstance(entry, dict) and isinstance(entry.get('id'), dict)]
     root, thread = str(message.get('root_id') or ''), str(message.get('thread_id') or '')
     parent = str(message.get('parent_id') or '')
     if any(value and not re.fullmatch(pattern, value) for value, pattern in
@@ -210,9 +213,17 @@ def parse_message(payload, app_id, bot_id, *, inbox=None):
     elif message.get("message_type") == "post":
         post = content.get("zh_cn") or content
         lines = [str(post.get('title') or '')]
+        known_keys = {entry['key'] for entry in mentions if isinstance(entry.get('key'), str) and entry['key']}
+        mention_keys = {entry['id']['open_id']: entry['key'] for entry in mentions
+                        if isinstance(entry['id'].get('open_id'), str) and isinstance(entry.get('key'), str)}
         for row in post.get('content', []):
             fragments = []
             for cell in row:
+                if cell.get('tag') == 'at':
+                    user_id = cell.get('user_id')
+                    key = (user_id if user_id in known_keys else mention_keys.get(user_id)) if isinstance(user_id, str) else ''
+                    fragments.append(key or '[提及人员]')
+                    continue
                 if cell.get('tag') not in {'text', 'a', 'md'}:
                     continue
                 text = str(cell.get('text') or '')
@@ -230,7 +241,7 @@ def parse_message(payload, app_id, bot_id, *, inbox=None):
         name = '' if (mention.get('id') or {}).get('open_id') == bot_id else str(mention.get('name') or '被提及人员')
         question = question.replace(key, name)
         unaddressed = unaddressed.replace(key, '')
-    unaddressed = unaddressed.strip()
+    unaddressed = unaddressed.strip(' \t\r\n\u00a0,，、:：')
     question = unaddressed if _REFERENCE_EXPLANATION.fullmatch(unaddressed) else question.strip()
     from .feishu_assistant_files import parse_resources, parse_audio_resource
     try:
@@ -1518,10 +1529,18 @@ class FeishuAssistant:
             return '我识别到了引用，但暂时读不到原消息。请发卡片标题或正文，我帮你说明。'
         except (TimeoutError, OSError):
             return '读取引用消息暂时超时，请稍后重试。'
-        deadline = re.fullmatch(r'维保通告到期未发\s*·\s*(\d+)\s*项(?:（预览）)?', text.splitlines()[0].strip())
+        title = text.partition('\n')[0].strip()
+        deadline = re.fullmatch(r'维保通告到期未发\s*·\s*(\d+)\s*项(?:（预览）|\(预览\))?', title)
         if kind == 'interactive' and deadline:
+            handled = '确认某项已完成后，可点该项的“已完成”，本月将停止提醒该项。' if '已完成' in text.splitlines() else ''
             return (f'这是维保通告截止提醒。卡片列出了 {deadline[1]} 项截至出卡时仍未发送通告的计划，'
-                    '各项的到期日期或时间写在名称下方。具体办理状态以灯塔通告办理中的记录为准。')
+                    '按楼栋汇总，每项名称旁标有截止日期。具体办理状态可在灯塔的通告办理中核对。' + handled)
+        if kind == 'interactive' and title == '本卡维保提醒已处理':
+            return '这张卡片里的维保提醒都已标记处理，本月不再提醒对应事项。要核对通告是否已发送，请查看灯塔的通告办理记录。'
+        if kind == 'interactive' and title == '工具自检待审核' and '签名并确认' in text.splitlines():
+            return ('这是工具自检的审核请求。请先核对卡片里的工具、检查人和检查结论。'
+                    '“签名并确认”表示用已登记签名确认这份记录。即使检查结论为“不合格·转检修”，也可以确认该结论。'
+                    + ('如记录需要重填，可点“驳回”退给检查人。' if '驳回' in text.splitlines() else ''))
         label = '卡片' if kind == 'interactive' else '消息'
         return f'你问的是这条飞书{label}。以下是原文摘录。\n\n{text}'
 

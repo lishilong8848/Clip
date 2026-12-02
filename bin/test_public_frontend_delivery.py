@@ -4,8 +4,10 @@ import asyncio
 import gzip
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -34,6 +36,16 @@ class FrontendDeliveryTests(unittest.TestCase):
             self.assertIsNone(auth.get_session("cookie-A"))
             self.assertEqual(auth.account_profile("A")["modules"], [])
 
+    def test_session_resolution_can_refresh_a_profile_already_read_in_this_request(self):
+        from lan_bitable_template_portal.portal_auth import PortalAuthManager, request_profile_read
+        auth = object.__new__(PortalAuthManager)
+        auth._account_profile = Mock(return_value={"enabled": True, "scope_rules": ["A"]})
+        with request_profile_read(auth):
+            self.assertEqual(auth.account_profile("reader")["scope_rules"], ["A"])
+            auth._account_profile.return_value = {"enabled": False, "scope_rules": []}
+            self.assertFalse(auth._session_profile("reader")["enabled"])
+            self.assertEqual(auth.account_profile("reader")["scope_rules"], [])
+
     def test_scoped_home_redirect_preserves_explicit_frontend_without_changing_scope(self):
         controller = FastAPIPortalController(host='127.0.0.1', port=18766)
         with patch.object(controller, '_root_oauth_callback_response', return_value=None):
@@ -61,6 +73,7 @@ class FrontendDeliveryTests(unittest.TestCase):
                 ('res-test.css', 'text/css', 'public, max-age=86400'),
                 ('app-v2-1234Ab_c.js', 'text/javascript', 'public, max-age=31536000, immutable'),
                 ('res-v2-FAz12345.css', 'text/css', 'public, max-age=31536000, immutable'),
+                ('index-1234Ab_c.js', 'text/javascript', 'public, max-age=31536000, immutable'),
             ):
                 with self.subTest(name=name):
                     path = Path(temp) / name
@@ -75,6 +88,33 @@ class FrontendDeliveryTests(unittest.TestCase):
             missing = controller._static_file_response(Mock(headers={}), Path(temp) / 'part-v2-missing1.js')
             self.assertEqual(missing.status_code, 404)
             self.assertEqual(missing.headers['cache-control'], 'no-store')
+
+    def test_slow_cold_asset_does_not_block_a_cached_page_asset(self):
+        ctrl = FastAPIPortalController(host='127.0.0.1', port=18766)
+        with tempfile.TemporaryDirectory() as temp, patch('clipflow_backend.main.portal_static_roots', return_value=[Path(temp)]):
+            warm, cold = (Path(temp) / name for name in ('a-1234Ab_c.css', 'c-1234Ab_c.js'))
+            for path in (warm, cold):
+                path.write_bytes(b'test')
+            request = Mock(headers={})
+            self.assertEqual(ctrl._static_file_response(request, warm).body, b'test')
+            started, release = threading.Event(), threading.Event()
+            open_file = Path.open
+
+            def slow_open(path, *args, **kwargs):
+                if path == cold:
+                    started.set()
+                    release.wait(5)
+                return open_file(path, *args, **kwargs)
+
+            with patch.object(Path, 'open', slow_open), ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(ctrl._static_file_response, request, cold)
+                try:
+                    self.assertTrue(started.wait(2))
+                    other = pool.submit(ctrl._static_file_response, request, warm)
+                    self.assertEqual(other.result(timeout=1).body, b'test')
+                finally:
+                    release.set()
+                self.assertEqual(first.result(timeout=2).body, b'test')
 
     def test_v2_upgrade_rotates_names_away_from_the_old_flat_generation(self):
         source = (Path(__file__).parent / 'lan_bitable_template_portal/frontend/vite.workspace-v2.config.ts').read_text(encoding='utf-8')

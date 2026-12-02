@@ -5,9 +5,9 @@
 </template>
 
 <script setup lang="ts">
-import { defineAsyncComponent } from 'vue';
+import { asyncResourceComponent } from '../asyncResourceComponent';
 
 defineProps<{ scope?: string; view?: string; releaseId?: string; toolView?: string; toolSession?: string; toolAsset?: string; toolOrder?: string }>();
-const RiskInspectionPage = defineAsyncComponent(() => import('./RiskInspectionPage.vue'));
-const ToolSelfCheckPage = defineAsyncComponent(() => import('./ToolSelfCheckPage.vue'));
+const RiskInspectionPage = asyncResourceComponent(() => import('./RiskInspectionPage.vue'));
+const ToolSelfCheckPage = asyncResourceComponent(() => import('./ToolSelfCheckPage.vue'));
 </script>

@@ -56,11 +56,11 @@ try{
  assert(popup.width<=700 && popup.x>=header.x && popup.x+popup.width<=header.x+header.width+1,'grouped settings fit inside the header width');
  assert(popup.y>=header.y+header.height && popup.x<=trigger.x+trigger.width && popup.x+popup.width>=trigger.x,'menu stays below and anchored to its trigger');
  const settings={
-  permissions:'账号与权限',status:'后台状态',handover:'交接班链接',mop:'MOP 配置',
+  permissions:'账号与权限',status:'后台状态',handover:'交接班链接配置',mop:'MOP 配置',
   feishu:'飞书智能体',dingtalk:'钉钉推送',development:'开发问题与更新记录',pressure:'高级诊断'
  };
  const entries=await settingsPanel.getByRole('button').evaluateAll(nodes=>nodes.map(el=>el.dataset.navEntry));
- assert.deepEqual(entries.sort(),[...Object.keys(settings).map(key=>'settings:'+key),'signatures','zhihang_data'].sort(),
+ assert.deepEqual(entries.sort(),[...Object.keys(settings).filter(key=>key!=='handover').map(key=>'settings:'+key),'signatures','zhihang_data'].sort(),
   'first open shows every granted administration entry and excludes ungranted history');
  assert.deepEqual(await main.boundingBox(),initial,'opening the menu does not displace content');
  await page.keyboard.press('Escape');assert(await group.evaluate(el=>el===document.activeElement));

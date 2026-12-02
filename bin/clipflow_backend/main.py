@@ -18,6 +18,7 @@ import logging
 import mimetypes
 import os
 import re
+import stat as filemode
 import subprocess
 import sys
 import tempfile
@@ -34,7 +35,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
-from starlette.middleware.gzip import GZipMiddleware
+from clipflow_backend.http_compression import PortalGZipMiddleware
 from lan_bitable_template_portal.polling_work_orders import (
     PollingWorkOrderService,
     POLLING_SOP_MAX_FILE_BYTES,
@@ -789,6 +790,8 @@ class FastAPIPortalController:
         install_daily_inspection(app, self, PortalRuntime)
         from lan_bitable_template_portal.workbench_calendar import install_workbench_calendar
         install_workbench_calendar(app, self, PortalRuntime)
+        from lan_bitable_template_portal.handover_review_read import install_handover_review
+        install_handover_review(app, self, PortalRuntime)
         from lan_bitable_template_portal.cold_source_monitor import install_cold_source_monitor
         install_cold_source_monitor(app, self, PortalRuntime)
         from lan_bitable_template_portal.plan_convergence_routes import install_plan_convergence_routes
@@ -844,6 +847,7 @@ class FastAPIPortalController:
                 return await guard_request(request, call_next)
 
         async def guard_request(request: Request, call_next):
+            started = time.perf_counter()
             from lan_bitable_template_portal.portal_auth import TopicExecution, topic_execution
             delegated = getattr(request.state, 'lighthouse_topic_execution', None)
             if delegated is not None:
@@ -863,7 +867,6 @@ class FastAPIPortalController:
             if denial is not None:
                 return denial
             group = self._endpoint_group(request)
-            started = time.perf_counter()
             rate_limited = False
             if not self._rate_limit_exempt(request, group):
                 allowed, retry_after = self._consume_rate_limit(request, group)
@@ -920,7 +923,7 @@ class FastAPIPortalController:
 
         # Keep compression outside the request-timing middleware so cancelled
         # streaming responses do not surface as false application errors.
-        app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
+        app.add_middleware(PortalGZipMiddleware, minimum_size=1024, compresslevel=5)
 
         from lan_bitable_template_portal.portal_auth import PortalAuthUnavailableError
 
@@ -2070,37 +2073,25 @@ class FastAPIPortalController:
 
         @app.get("/api/auth/status")
         async def auth_status(request: Request):
-            session = await asyncio.to_thread(self._current_session, request)
+            from lan_bitable_template_portal.risk_inspection_routes import add_status_access
+
             next_path = str(
                 request.query_params.get("next") or self._request_target(request)
             )
-            # This is cheap session metadata; caching can revive a revoked identity.
-            payload = {
-                "ok": True,
-                "data": await asyncio.to_thread(PortalRuntime.auth_manager.public_status,
-                    session,
-                    next_path=next_path,
-                    redirect_uri=f"{self._request_base_url(request)}/api/auth/feishu/callback",
-                ),
-            }
-            status_user = payload['data'].get('user') or {}
-            # PublicGuard still denies internal diagnostics, even to an admin.
-            # Advertise that boundary before the UI starts its parallel reads.
-            payload['data']['backend_diagnostics_available'] = (
-                not request.scope.get('state', {}).get('clipflow_public_ingress', False)
-                and await asyncio.to_thread(PortalRuntime.auth_manager.is_admin, session)
-            )
-            if session:
-                from lan_bitable_template_portal.risk_inspection_routes import risk_task_access, tool_management_access, tool_management_enabled
-                if await asyncio.to_thread(risk_task_access, PortalRuntime, session):
-                    status_user['modules'] = list(dict.fromkeys([*status_user.get('modules', []), 'risk_inspection']))
-                    status_user['risk_inspection_assigned'] = True
-                status_user['tool_management_enabled']=False
-                status_user['tool_management_full_access']=False
-                if tool_management_enabled():
-                    if await asyncio.to_thread(tool_management_access, PortalRuntime, session, status_user):
-                        status_user['tool_management_enabled'] = True
-            response = self._json_response(request, session, payload)
+            redirect_uri = f"{self._request_base_url(request)}/api/auth/feishu/callback"
+            public_ingress = request.scope.get('state', {}).get('clipflow_public_ingress', False)
+
+            def read_status():
+                session = self._current_session(request)
+                auth = PortalRuntime.auth_manager
+                data = auth.public_status(session, next_path=next_path, redirect_uri=redirect_uri)
+                data['backend_diagnostics_available'] = not public_ingress and auth.is_admin(session)
+                if session and data.get('user'):
+                    add_status_access(PortalRuntime, session, data['user'])
+                return session, data
+
+            session, data = await asyncio.to_thread(read_status)
+            response = self._json_response(request, session, {"ok": True, "data": data})
             response.headers["Cache-Control"] = "no-store"
             return response
 
@@ -2733,6 +2724,61 @@ class FastAPIPortalController:
                 return self._json_ok(request, session, payload)
             except Exception as exc:
                 return self._portal_error_response(exc, default_status=403)
+
+        @app.get("/api/workbench/desk", include_in_schema=False)
+        async def workbench_desk(request: Request):
+            from lan_bitable_template_portal.module_access import NOTICE_MODULES, allowed_modules, filter_workbench
+
+            session = self._current_session(request)
+            if session is None:
+                return self._auth_required_response()
+            section = request.query_params.get("sections", "")
+            month = request.query_params.get("month", "")
+            scopes = list(dict.fromkeys(request.query_params.get("scopes", "").split(",")))
+            if (section not in {"ongoing", "records"} or not re.fullmatch(r"(?:[1-9]|1[0-2])月", month)
+                    or any(scope not in (*BUILDING_SCOPE_CODES, "CAMPUS") for scope in scopes)):
+                return JSONResponse({"ok": False, "error": "工作台批量读取参数无效。"}, status_code=400)
+            auth = PortalRuntime.auth_manager
+            modules = allowed_modules(auth, session) & NOTICE_MODULES
+            if not modules:
+                return JSONResponse({"ok": False, "error": "当前账号无通告权限。"}, status_code=403)
+            partitions = {}
+            for scope in scopes:
+                if not auth.scope_allowed(session, scope):
+                    partitions[scope] = {"status": 403}
+            if len(partitions) == len(scopes):
+                return JSONResponse({"ok": False, "error": "当前账号无权读取所请求的楼栋。"}, status_code=403)
+            professional_scope = profession_query(auth, session)
+
+            def load_partitions():
+                ongoing = self._get_ongoing("ALL", require_available=True)
+                if section == "records":
+                    self._ensure_source_snapshot_background()
+                for scope in scopes:
+                    if scope in partitions:
+                        continue
+                    try:
+                        scoped_ongoing = [item for item in ongoing if PortalRuntime.service._scope_matches_item(scope, item)]
+                        self._reconcile_orphan_started_items(scope, scoped_ongoing)
+                        payload = PortalRuntime.service.query_records(
+                            scope=scope, month=month, sections=(section,), desk_list=True,
+                            ongoing_items=scoped_ongoing, ongoing_items_authoritative=True,
+                            allowed_work_types=modules, **professional_scope,
+                        )
+                        payload = filter_workbench(payload, modules)
+                        partitions[scope] = {**payload, "status": 200, "total": len(payload[section])}
+                    except Exception:
+                        logging.getLogger(__name__).exception("Workbench desk partition failed: %s", scope)
+                        partitions[scope] = {"status": 503}
+
+            try:
+                await asyncio.to_thread(load_partitions)
+            except Exception:
+                logging.getLogger(__name__).exception("Workbench desk snapshot unavailable")
+                return JSONResponse({"ok": False, "error": "通告数据暂不可读取。"}, status_code=503)
+            response = self._json_ok(request, session, {"partitions": partitions})
+            response.headers["Cache-Control"] = "no-store"
+            return response
 
         @app.get("/api/workbench/closed")
         async def workbench_closed(request: Request):
@@ -6058,15 +6104,19 @@ class FastAPIPortalController:
             if session is None:
                 return self._auth_required_response()
             try:
-                data = PortalRuntime.auth_manager.filter_handover_links(
-                    PortalRuntime.service.get_handover_links(), session
-                )
-                return self._json_ok(request, session, data)
+                from lan_bitable_template_portal.handover_review_read import links_for_request
+                data = links_for_request(PortalRuntime.auth_manager, PortalRuntime.service, session,
+                                         config_view=request.query_params.get("view") == "config")
+                if data is None:
+                    return JSONResponse({"ok": False, "error": "当前账号没有此交接班权限。"}, status_code=403)
+                response = self._json_ok(request, session, data)
+                response.headers["Cache-Control"] = "private, no-store"
+                return response
             except Exception as exc:
                 return self._portal_error_response(exc, default_status=500)
 
         @app.get("/api/auth/permissions")
-        async def auth_permissions(request: Request):
+        def auth_permissions(request: Request):
             admin_response, session = self._require_admin_response(request)
             if admin_response is not None:
                 return admin_response
@@ -6077,7 +6127,7 @@ class FastAPIPortalController:
                 return self._portal_error_response(exc, default_status=500)
 
         @app.get("/api/auth/permission-directory")
-        async def permission_directory(
+        def permission_directory(
             request: Request,
             q: str = "",
             refresh: bool = False,
@@ -6086,15 +6136,13 @@ class FastAPIPortalController:
             if admin_response is not None:
                 return admin_response
             try:
-                data = await asyncio.to_thread(
-                    self._account_directory().permission_people,
-                    force_refresh=bool(refresh),
-                    query=q,
-                )
+                data = self._account_directory().permission_people(force_refresh=bool(refresh), query=q)
                 actor_id = (session.get('user') or {}).get('open_id')
-                data['items'] = [item for item in data.get('items', []) if PortalRuntime.auth_manager.can_manage_account(actor_id, item.get('open_id'))]
+                auth = PortalRuntime.auth_manager
+                with auth.account_listing_read():
+                    data['items'] = [item for item in data.get('items', []) if auth.can_manage_account(actor_id, item.get('open_id'))]
+                    permissions = auth.get_permissions_payload()
                 data.update(total=len(data['items']), returned=len(data['items']), selectable_total=sum(bool(item.get('selectable')) for item in data['items']))
-                permissions = PortalRuntime.auth_manager.get_permissions_payload()
                 permission_by_open_id = {
                     str(item.get("open_id") or "").strip(): item
                     for item in permissions.get("users") or []
@@ -7986,6 +8034,7 @@ class FastAPIPortalController:
                 )
                 result = await asyncio.to_thread(
                     PortalRuntime.service.lookup_notice_target_candidates,
+                    view=payload.get("view") or "full",
                     work_type=payload.get("work_type") or "maintenance",
                     scope=lookup_scope,
                     title=payload.get("title") or "",
@@ -10305,6 +10354,7 @@ class FastAPIPortalController:
             return "light_read"
         if path in {
             "/api/workbench",
+            "/api/workbench/desk",
             "/api/records",
             "/api/bootstrap",
             "/api/scope-overview",
@@ -10733,51 +10783,48 @@ class FastAPIPortalController:
 
     def _static_file_response(self, request: Request, path: Path, *, html: bool = False) -> Response:
         resolved = Path(path).resolve()
-        allowed = False
-        for static_root in portal_static_roots():
-            try:
-                resolved.relative_to(static_root)
-                allowed = True
-                break
-            except ValueError:
-                continue
-        if not allowed or not resolved.is_file():
+        if not any(resolved.is_relative_to(root) for root in portal_static_roots()):
             return JSONResponse({"ok": False, "error": "Not Found"}, status_code=404, headers={"Cache-Control": "no-store"})
-        stat = resolved.stat()
+        try:
+            stat = resolved.stat()
+            if not filemode.S_ISREG(stat.st_mode):
+                raise FileNotFoundError
+        except (FileNotFoundError, NotADirectoryError):
+            return JSONResponse({"ok": False, "error": "Not Found"}, status_code=404, headers={"Cache-Control": "no-store"})
         cache_key = str(resolved)
-        immutable = bool(re.fullmatch(r"(?:app-v2|part-v2|res-v2|a|c|i)-[\w-]{8}\.(?:js|css)", resolved.name))
-        now = time.monotonic()
+        immutable = bool(re.fullmatch(r"(?:app-v2|part-v2|res-v2|index|a|c|i)-[\w-]{8}\.(?:js|css)", resolved.name))
         with self._static_cache_lock:
             cached = self._static_cache.get(cache_key)
-            if (
-                cached
-                and cached.get("mtime_ns") == stat.st_mtime_ns
-                and cached.get("size") == stat.st_size
-            ):
-                cached["last_access"] = now
-                entry = cached
-            else:
-                content = resolved.read_bytes()
-                etag = hashlib.sha1(
-                    f"{resolved}:{stat.st_mtime_ns}:{stat.st_size}".encode("utf-8")
-                ).hexdigest()
-                entry = {
-                    "mtime_ns": stat.st_mtime_ns,
-                    "size": stat.st_size,
-                    "content": content,
-                    "etag": f'"{etag}"',
-                    "content_type": "text/html; charset=utf-8"
-                    if html
-                    else ({".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
-                           ".json": "application/json", ".html": "text/html; charset=utf-8"}.get(resolved.suffix.lower())
-                          or mimetypes.guess_type(str(resolved))[0] or "application/octet-stream"),
-                    "last_access": now,
-                }
-                if len(content) <= int(getattr(self, "_static_cache_max_entry_bytes", 0) or 0):
-                    if immutable and len(content) >= 1024:
-                        entry["gzip_lock"] = threading.Lock()
-                    self._static_cache[cache_key] = entry
-                    self._prune_static_cache_locked()
+            entry = cached if cached and cached["mtime_ns"] == stat.st_mtime_ns and cached["size"] == stat.st_size else None
+            if entry is not None:
+                entry["last_access"] = time.monotonic()
+        if entry is None:
+            # A slow file on disk must not hold the lock for the other pages' assets.
+            try:
+                with resolved.open("rb") as asset:
+                    stat = os.fstat(asset.fileno())
+                    content = asset.read()
+            except (FileNotFoundError, NotADirectoryError):
+                return JSONResponse({"ok": False, "error": "Not Found"}, status_code=404, headers={"Cache-Control": "no-store"})
+            etag = hashlib.sha1(f"{resolved}:{stat.st_mtime_ns}:{stat.st_size}".encode("utf-8")).hexdigest()
+            entry = {
+                "mtime_ns": stat.st_mtime_ns, "size": len(content), "content": content, "etag": f'"{etag}"',
+                "content_type": "text/html; charset=utf-8" if html else
+                    ({".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+                      ".json": "application/json", ".html": "text/html; charset=utf-8"}.get(resolved.suffix.lower())
+                     or mimetypes.guess_type(str(resolved))[0] or "application/octet-stream"),
+                "last_access": time.monotonic(),
+            }
+            if len(content) <= self._static_cache_max_entry_bytes:
+                if immutable and len(content) >= 1024:
+                    entry["gzip_lock"] = threading.Lock()
+                with self._static_cache_lock:
+                    current = self._static_cache.get(cache_key)
+                    if current is cached:
+                        self._static_cache[cache_key] = entry
+                        self._prune_static_cache_locked()
+                    elif current and current["etag"] == entry["etag"]:
+                        entry = current
         headers = {
             "Content-Type": str(entry.get("content_type") or "application/octet-stream"),
             "ETag": str(entry.get("etag") or ""),
@@ -12253,7 +12300,7 @@ class FastAPIPortalController:
         }
 
     @staticmethod
-    def _get_ongoing(scope: str) -> list[dict]:
+    def _get_ongoing(scope: str, *, require_available: bool = False) -> list[dict]:
         active_rows: list[dict] = []
         active_rows_loaded = False
         active_qt_identity_keys: set[str] = set()
@@ -12494,6 +12541,8 @@ class FastAPIPortalController:
         except Exception as exc:
             PortalRuntime.last_ongoing_error = f"SQLite 进行中状态读取失败: {exc}"
             log_warning(PortalRuntime.last_ongoing_error)
+        if require_available:
+            raise PortalError("进行中通告快照不可读取。")
         return []
 
     def _reconcile_orphan_started_items(

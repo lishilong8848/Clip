@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from openpyxl import Workbook
 
 from bin import test_risk_inspection as fixtures
+from bin.lan_bitable_template_portal import risk_inspection_routes as access_routes
 from bin.lan_bitable_template_portal.module_access import module_denial
 from bin.lan_bitable_template_portal.risk_inspection_routes import install_risk_inspection_routes, risk_task_access
 
@@ -62,7 +63,7 @@ class TaskAccessTests(unittest.TestCase):
             db.execute("UPDATE risk_jobs SET status='done' WHERE kind='publish'")
         return data['id']
 
-    def auth_status(self, modules, granted):
+    def auth_status(self, modules, granted, *, admin=False, public_ingress=False):
         source = Path(__file__).parent / 'clipflow_backend' / 'main.py'
         handler = copy.deepcopy(next(node for node in ast.walk(ast.parse(source.read_text(encoding='utf-8-sig')))
                                     if isinstance(node, ast.AsyncFunctionDef) and node.name == 'auth_status'))
@@ -72,16 +73,20 @@ class TaskAccessTests(unittest.TestCase):
         controller = SimpleNamespace(_current_session=lambda request: session,
             _request_target=lambda request: '/', _request_base_url=lambda request: 'http://testserver',
             _json_response=lambda request, session, payload: SimpleNamespace(headers={}, payload=payload))
-        runtime = SimpleNamespace(auth_manager=SimpleNamespace(
-            public_status=lambda *args, **kwargs: copy.deepcopy(original), is_admin=lambda _: False))
+        tasks = SimpleNamespace(has_task_access=Mock(return_value=granted))
+        runtime = SimpleNamespace(risk_inspection_actor=Mock(return_value=self.people['alice']), risk_inspections=lambda: tasks,
+            auth_manager=SimpleNamespace(public_status=lambda *args, **kwargs: copy.deepcopy(original), is_admin=Mock(return_value=admin)))
         namespace = {'asyncio': asyncio, 'Request': object, 'PortalRuntime': runtime, 'self': controller}
         exec(compile(ast.Module(body=[handler], type_ignores=[]), str(source), 'exec'), namespace)
-        access = Mock(return_value=granted)
-        routes = SimpleNamespace(risk_task_access=access, tool_management_access=Mock(), tool_management_enabled=lambda: False)
-        with patch.dict(sys.modules, {'lan_bitable_template_portal.risk_inspection_routes': routes}):
-            response = asyncio.run(namespace['auth_status'](SimpleNamespace(query_params={}, scope={})))
-        access.assert_called_once_with(runtime, session)
+        with patch.dict(sys.modules, {'lan_bitable_template_portal.risk_inspection_routes': access_routes}), \
+                patch.object(access_routes, 'tool_management_enabled', return_value=False):
+            response = asyncio.run(namespace['auth_status'](SimpleNamespace(query_params={},
+                scope={'state': {'clipflow_public_ingress': public_ingress}})))
+        tasks.has_task_access.assert_called_once_with(self.people['alice'], '')
+        runtime.risk_inspection_actor.assert_called_once_with('ou_alice', '')
         self.assertEqual(response.headers['Cache-Control'], 'no-store')
+        self.assertEqual(response.payload['data']['backend_diagnostics_available'], admin and not public_ingress)
+        self.assertEqual(runtime.auth_manager.is_admin.call_count, 0 if public_ingress else 1)
         self.assertEqual(response.payload['data']['allowed_scopes'], ['C'])
         self.assertEqual(response.payload['data']['user']['scope_rules'], ['C'])
         self.assertEqual(original['user'], {'open_id': 'ou_alice', 'modules': modules, 'scope_rules': ['C']})
@@ -98,6 +103,71 @@ class TaskAccessTests(unittest.TestCase):
         user = self.auth_status([], False)
         self.assertEqual(user['modules'], [])
         self.assertNotIn('risk_inspection_assigned', user)
+
+    def test_auth_status_diagnostics_follow_ingress_for_the_same_admin(self):
+        for public in (False, True):
+            with self.subTest(public=public):
+                self.auth_status([], False, admin=True, public_ingress=public)
+
+    def test_status_access_shares_success_but_retries_a_failed_actor_for_tools(self):
+        actor = {**self.people['alice'], 'modules': ['tool_management'], '_tool_management_full_access': True}
+        tasks = SimpleNamespace(has_task_access=Mock(return_value=True))
+        runtime = SimpleNamespace(risk_inspection_actor=Mock(), risk_inspections=lambda: tasks, tool_management=Mock())
+        session = {'user': {'open_id': actor['open_id']}}
+        def status():
+            user = {**session['user'], 'modules': []}
+            access_routes.add_status_access(runtime, session, user)
+            return user
+        with patch.object(access_routes, 'tool_management_enabled', return_value=True):
+            runtime.risk_inspection_actor.side_effect = [RuntimeError('fixture directory unavailable'), actor]
+            with self.assertLogs(level='ERROR'):
+                first = status()
+            self.assertNotIn('risk_inspection_assigned', first)
+            self.assertTrue(first['tool_management_full_access'])
+            tasks.has_task_access.assert_not_called()
+            self.assertEqual(runtime.risk_inspection_actor.call_count, 2)
+            runtime.risk_inspection_actor.reset_mock(side_effect=True)
+            runtime.risk_inspection_actor.return_value = actor
+            tasks.has_task_access.side_effect = RuntimeError('fixture task store unavailable')
+            with self.assertLogs(level='ERROR'):
+                second = status()
+            self.assertTrue(second['tool_management_enabled'])
+            self.assertNotIn('risk_inspection_assigned', second)
+            runtime.risk_inspection_actor.assert_called_once()
+            tasks.has_task_access.side_effect = None
+            with patch('bin.lan_bitable_template_portal.tool_management.ToolManagement.available_to',
+                       side_effect=RuntimeError('fixture tool check unavailable')), self.assertLogs(level='ERROR'):
+                third = status()
+            self.assertTrue(third['risk_inspection_assigned'])
+            self.assertFalse(third['tool_management_enabled'])
+            self.assertFalse(third['tool_management_full_access'])
+            runtime.risk_inspection_actor.side_effect = access_routes.RiskError('停用', 403)
+            denied = status()
+            self.assertFalse(denied['tool_management_enabled'])
+            self.assertFalse(denied['tool_management_full_access'])
+            self.assertNotIn('risk_inspection_assigned', denied)
+            session['role'] = 'guest'
+            runtime.risk_inspection_actor.reset_mock()
+            self.assertFalse(status()['tool_management_enabled'])
+            runtime.risk_inspection_actor.assert_not_called()
+        runtime.tool_management.assert_not_called()
+
+    def test_impersonation_marker_only_applies_to_the_tool_access_check(self):
+        from bin.lan_bitable_template_portal.tool_management import SCRAP_APPROVERS
+        number, name = next(iter(SCRAP_APPROVERS.items()))
+        actor = {**self.people['alice'], 'employee_no': number, 'name': name, 'scope_rules': [], 'modules': ['tool_management']}
+        user = {'open_id': actor['open_id'], 'modules': []}
+        runtime = SimpleNamespace(risk_inspection_actor=Mock(return_value=actor), tool_management=Mock(),
+                                  risk_inspections=lambda: SimpleNamespace(has_task_access=lambda target, rid: True))
+        with patch.object(access_routes, 'tool_management_enabled', return_value=True):
+            for session, allowed in [({'source': 'admin_impersonation'}, False), ({'impersonation': {'id': 'fixture'}}, False),
+                                     ({'source': 'feishu'}, True)]:
+                current = dict(user)
+                access_routes.add_status_access(runtime, session, current)
+                self.assertEqual(current['tool_management_enabled'], allowed)
+                self.assertTrue(current['risk_inspection_assigned'])
+                self.assertNotIn('_tool_impersonation', actor)
+        self.assertEqual(runtime.risk_inspection_actor.call_count, 3)
 
     def test_directory_contains_people_without_module_or_matching_building(self):
         self.people['other']['modules'] = []

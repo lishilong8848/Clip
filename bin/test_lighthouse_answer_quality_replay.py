@@ -246,23 +246,36 @@ class AnswerQualityReplay(unittest.IsolatedAsyncioTestCase):
         incomplete = supported + ' 复核条件尚未核实。'
         needs_appendix = {'passed': False, 'issues': ['复核条件缺少依据。'],
                           'read_queries': ['QX03复核条件附录']}
+
+        def summarize_available(packet):
+            self.assertIs(packet['retrieval_stalled'], True)
+            self.assertIn('复核条件', packet['remaining_gaps'])
+            self.assertIn('复核条件缺少依据。', packet['review_feedback'])
+            self.assertEqual([document['name'] for document in packet['documents']], ['QX03-available.txt'])
+            self.assertIn('合成附录暂不可用', str(packet['topics']))
+            return envelope(incomplete)
+
         for channel in CHANNELS:
             with self.subTest(channel=channel):
                 search, calls = self.retrieval([[doc], AssistantError('合成附录暂不可用', 503)])
                 with search:
                     result, model, _ = await self.company(channel, 'QX03登记规则及复核条件是什么？', [
                         ('generate', envelope(supported, ['QX03复核条件附录'], ['复核条件'])),
-                        ('review', needs_appendix), ('review', needs_appendix),
-                        ('correction', incomplete),
+                        ('review', needs_appendix),
+                        ('generate', summarize_available),
                         ('review', verdict(incomplete, [(1, '登记在乙类清单'), (1, '复核条件另见附录')]))])
                 self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[1]['query'], 'QX03复核条件附录')
                 self.assertFalse(result['knowledge_retrieval']['complete'])
                 self.assertEqual(result['knowledge_retrieval']['repair_rounds'], 0)
                 self.assertIn(supported, result['answer'])
                 self.assertIn('复核条件尚未核实', result['answer'])
                 self.assertIn('合成附录暂不可用', result['answer'])
                 self.assertEqual(model.calls[0]['kind'], 'generate')
-                self.assertGreaterEqual(sum(call['kind'] == 'review' for call in model.calls), 2)
+                self.assertEqual([call['kind'] for call in model.calls], ['generate', 'review', 'generate', 'review'])
+                self.assertEqual([call['options']['profile']['id'] for call in model.calls],
+                                 ['writer', 'checker', 'writer', 'checker'])
+                self.assertEqual([source['data']['document_id'] for source in result['sources']], [doc])
                 self.assertFalse(model.calls[-1]['packet']['knowledge_retrieval']['complete'])
 
     async def test_requested_short_and_detailed_answers_reach_generation_and_review(self):

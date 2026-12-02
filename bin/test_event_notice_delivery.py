@@ -285,6 +285,42 @@ class EventDeliveryTests(unittest.TestCase):
             EventNoticeDelivery(self.runtime).process_metadata()
         self.assertEqual(len(calls),2);self.assertEqual(calls[0],calls[1])
 
+    def test_create_intent_committed_before_post_and_readback_required(self):
+        self.accept()
+        self.process()
+        def create(kind, fields, *, client_token, **kwargs):
+            intent = self.manager.get(self.event)['create_intent']
+            self.assertEqual((intent['fields'], intent['client_token']), (fields, client_token))
+            return True, 'recFixture'
+        with patch('upload_event_module.services.service_registry.create_bitable_record_fields', side_effect=create) as posted, \
+                patch('upload_event_module.services.service_registry.query_record_by_id', return_value=(False, {})):
+            self.manager.process_metadata()
+        posted.assert_called_once()
+        event = self.manager.get(self.event)
+        self.assertEqual((event['sync_state'], event['target_record_id']), ('retry', 'recFixture'))
+        self.assertEqual(self.manager.public(event)['delivery']['state'], 'sent')
+
+    def test_final_receipt_commit_failure_never_finishes_queue_or_resends_group_messages(self):
+        self.accept()
+        operation_id = '1' * 32
+        commit = self.store.put_documents_atomic
+        def interrupted(documents):
+            operation = documents.get((OPS, operation_id), {})
+            if operation.get('state') == 'sent':
+                raise OSError('fixture final receipt commit failed')
+            return commit(documents)
+        with patch.object(self.store, 'put_documents_atomic', side_effect=interrupted):
+            self.process()
+        task, = self.store.list_outbox_events(CHANNEL, status='deferred')
+        partial = self.store.get_document(OPS, operation_id)
+        self.assertEqual((partial['state'], len(partial['receipts'])), ('pending', 1))
+        self.store.mark_outbox_event(task['id'], 'pending', count_attempt=False)
+        self.process()
+        durable = self.store.get_document(OPS, operation_id)
+        self.assertEqual((durable['state'], len(durable['receipts'])), ('sent', 2))
+        self.assertEqual(len(self.store.list_outbox_events(CHANNEL, status='done')), 1)
+        self.assertEqual(len(self.calls), 2)
+
     def test_metadata_conflicts_and_other_buildings_do_not_overwrite(self):
         self.manager.save_metadata(self.event,'user',['D'],{'summary':'第一份资料'},{})
         result=self.manager.save_metadata(self.event,'user',['D'],{'summary':'过期页面资料'},{})

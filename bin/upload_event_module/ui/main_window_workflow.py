@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import (
 )
 
 from lan_bitable_template_portal.identity_utils import canonical_target_record_id
+from lan_bitable_template_portal.notice_undo_time import undo_time_text
 
 from ..logger import log_info, log_error, log_warning
 from ..config import SPECIALTY_FIRE
@@ -2440,11 +2441,9 @@ class MainWindowWorkflowMixin:
 
     @staticmethod
     def _format_undo_deleted_item(item: dict) -> str:
-        created = float((item or {}).get("undo_created_at") or (item or {}).get("created_at") or 0)
-        if created > 0:
-            time_text = time.strftime("%m-%d %H:%M", time.localtime(created))
-        else:
-            time_text = "--"
+        item = item or {}
+        created = item.get("undo_created_at_text") or undo_time_text(item.get("undo_created_at", item.get("created_at")))
+        time_text = "操作时间（北京时间）" + (created or "未记录")
         title = str((item or {}).get("title") or "未命名通告").strip()
         notice_type = str((item or {}).get("notice_type") or (item or {}).get("work_type") or "").strip()
         building = str((item or {}).get("building") or "").strip()

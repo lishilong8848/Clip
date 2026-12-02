@@ -42,9 +42,9 @@ export function hasCachedRead(key: string): boolean {
   const hit = entries.get(key);
   return !!hit && Date.now() - hit.at <= MAX_AGE_MS;
 }
-export function readCacheKey(path: string, origin: string, kind: 'list'|'people'|'quick' = 'list'): string {
+export function readCacheKey(path: string | URL, origin: string, kind: 'list'|'people'|'quick' = 'list'): string {
   if (!identity) return '';
-  const url = new URL(path, origin);
+  const url = typeof path === 'string' ? new URL(path, origin) : path;
   const allowed = kind === 'people'
     ? PEOPLE_PATHS.has(url.pathname) || /^\/api\/tool-self-check\/workspace\/[a-zA-Z0-9_-]+\/people$/.test(url.pathname)
     : (kind === 'quick' ? QUICK_PATHS : LIST_PATHS).has(url.pathname);
@@ -52,10 +52,12 @@ export function readCacheKey(path: string, origin: string, kind: 'list'|'people'
   url.searchParams.sort();
   return JSON.stringify([identity,kind,url.pathname,url.search]);
 }
-export function cachedRead(key: string): { data: Record<string, any>; at: number } | null {
+export function cachedRead(key: string, freshForMs?: number): { data: Record<string, any>; at: number } | null {
   const entry = entries.get(key);
   if (!entry) return null;
-  if (Date.now() - entry.at > MAX_AGE_MS) { entries.delete(key); bytes -= entry.json.length; return null; }
+  const age = Date.now() - entry.at;
+  if (age > MAX_AGE_MS) { entries.delete(key); bytes -= entry.json.length; return null; }
+  if (freshForMs !== undefined && age >= freshForMs) return null;
   entries.delete(key); entries.set(key, entry);
   return { data: JSON.parse(entry.json), at: entry.at };
 }
