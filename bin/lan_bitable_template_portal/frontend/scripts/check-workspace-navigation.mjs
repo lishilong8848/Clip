@@ -40,14 +40,14 @@ assert.deepEqual(navigationModules(['documents','signatures']).map(item=>item.id
 assert.deepEqual(navigationModules([]).map(item=>item.id),[],'signed-in users need a grant for each module');
 assert.equal(navigationModules(['learning']).some(item=>['knowledge','documents'].includes(item.id)),false);
 assert.equal(moduleUrl(modules.find(item=>item.id==='documents'),'H'),'/document-library');
-const specialIds=['risk_inspection','tool_management','eop_scenarios','plan_convergence','work_handover'];
+const specialIds=['risk_inspection','tool_management','eop_scenarios','dingtalk_sync','work_handover'];
 assert.deepEqual(modules.filter(item=>item.group==='专项功能').map(item=>item.id),specialIds);
 assert.equal(modules.find(item=>item.id==='learning').group,'学习与资料');
-for(const [id,route,scoped] of [['risk_inspection','/risk-inspections',true],['plan_convergence','/plan-convergence',true],['work_handover','/work-handover',false],['learning','/learning',false]]){
+for(const [id,route,scoped,group] of [['risk_inspection','/risk-inspections',true,'专项功能'],['plan_convergence','/plan-convergence',true,'待下架功能'],['work_handover','/work-handover',false,'专项功能'],['learning','/learning',false,'学习与资料']]){
   const entries=navigationModules([id]);
   assert.deepEqual(entries.map(item=>item.id),[id],id+': a module grant does not expose unrelated entries');
   const entry=entries.find(item=>item.id===id);
-  assert.equal(entry.group,id==='learning'?'学习与资料':'专项功能');
+  assert.equal(entry.group,group);
   assert.equal(modulePermission(id),id,id+': moving navigation never changes the required permission');
   assert.equal(moduleForRoute(logical(route)),id);
   assert.equal(moduleUrl(entry,'B'),route+(scoped?'?scope=B':''));

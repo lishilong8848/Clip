@@ -42,7 +42,6 @@
             <div class="v2-feature-grid">
               <NButton v-for="entry in branch.entries" :key="entry.key" class="v2-feature-entry" :data-nav-entry="entry.key" :bordered="false"
                 quaternary @click="emit('selectMenu',entry.key)">
-                <span class="v2-feature-icon"><component :is="entry.icon || group.icon" :size="20" /></span>
                 <span>{{ entry.label }}</span><ChevronRight :size="16" />
               </NButton>
             </div>

@@ -28,7 +28,7 @@
         <div class="topnav-links">
           <button v-for="entry in branch.entries" :key="entry.key" type="button" :data-nav-entry="entry.key"
             :aria-current="entry.key===selected?'page':undefined" @click="choose(entry.key)">
-            <component :is="entry.icon" v-if="entry.icon" :size="15" aria-hidden="true" /><span>{{ entry.label }}</span>
+            <span>{{ entry.label }}</span>
           </button>
         </div>
       </div>

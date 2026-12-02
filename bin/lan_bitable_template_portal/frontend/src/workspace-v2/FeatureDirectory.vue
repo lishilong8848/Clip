@@ -14,7 +14,6 @@
         <div class="directory-tray">
           <button v-for="item in group.entries" :key="item.key" type="button" :data-nav-entry="item.key" :aria-label="item.label"
             class="directory-link" @click="emit('select',item.key)">
-            <component :is="item.icon || group.icon" :size="17" aria-hidden="true"/>
             <span>{{ item.label }}</span><ChevronRight :size="13" aria-hidden="true"/>
           </button>
         </div>
@@ -50,7 +49,7 @@ watch(sections,list=>{if(category.value&&!list.some(group=>group.key===category.
 .directory-section:nth-child(even) .category-symbol{background:var(--soft-sky)}
 .directory-section h2{margin:0;font:700 18px/1.3 var(--soft-title);color:var(--v2-ink)}
 .directory-tray{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,160px),1fr));gap:3px 8px}
-.directory-link{min-width:0;display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:7px;align-items:center;text-align:start;padding:7px 5px;border:0;border-bottom:1px solid var(--soft-edge);font:inherit;color:var(--v2-ink);background:transparent;overflow-wrap:anywhere;cursor:pointer}
+.directory-link{min-width:0;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:7px;align-items:center;text-align:start;padding:7px 5px;border:0;border-bottom:1px solid var(--soft-edge);font:inherit;color:var(--v2-ink);background:transparent;overflow-wrap:anywhere;cursor:pointer}
 .directory-link:hover{color:var(--v2-blue);background:var(--soft-field)}.directory-link>svg{color:var(--v2-muted)}
 @media(min-width:1500px){.directory-results{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:720px){.directory-results{grid-template-columns:1fr}.directory-section{padding:10px}.directory-tray{grid-template-columns:repeat(2,minmax(0,1fr))}.directory-link{min-height:44px}.directory-tabs{flex-wrap:nowrap;overflow-x:auto}}

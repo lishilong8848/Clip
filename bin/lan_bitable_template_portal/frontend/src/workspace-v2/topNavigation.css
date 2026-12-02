@@ -73,7 +73,6 @@
   .topnav-branch + .topnav-branch {border-inline-start:1px solid var(--soft-edge)}
   .topnav-subtitle {margin:0;padding:5px 8px 3px;color:var(--v2-muted);font-size:12px;font-weight:650}
   .v2-topnav .topnav-links button {display:flex;align-items:center;gap:7px;width:100%;min-height:33px;padding:4px 8px;border-radius:6px;text-align:left;font-size:13px}
-  .topnav-links button>svg {flex:none}
   .topnav-links button>span {min-width:0;overflow-wrap:anywhere}
   .v2-topnav :is(.topnav-tab,.topnav-links button):hover:not([data-current=true],[aria-current=page],[aria-expanded=true]) {background:var(--soft-field)}
   .v2-topnav button:focus-visible {outline:2px solid var(--v2-blue);outline-offset:-2px}

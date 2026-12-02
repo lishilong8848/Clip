@@ -115,9 +115,9 @@ import { setUsageAccess } from '../usageEvents';
 import { provideUsage } from '../usageNavigation';
 import { usageRoute } from '../usageRoutes';
 
-import { computed, defineAsyncComponent, h, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, watch } from 'vue';
 import { NAlert, NAvatar, NButton, NConfigProvider, NDialogProvider, NDropdown, NEmpty, NMenu, NMessageProvider, NModal, NPopover, NResult, NSelect, NSpin, NTag, darkTheme, dateZhCN, zhCN } from 'naive-ui';
-import { Activity, ArrowLeft, Building2, ChevronDown, ChevronRight, ClipboardList, Droplets, Grid2X2, House, KeyRound, LogOut, Menu, MessageCircle, PanelLeft, Settings, ShieldCheck, UserRound, UsersRound, Ellipsis } from 'lucide-vue-next';
+import { Activity, ArrowLeft, Building2, ChevronDown, ChevronRight, ClipboardList, Droplets, Grid2X2, House, KeyRound, LogOut, Menu, MessageCircle, Settings, ShieldCheck, UserRound, Ellipsis } from 'lucide-vue-next';
 import { AUTH_EXPIRED_EVENT, ApiError, requestJson, setReadCacheIdentity, setImpersonationContext, invalidateReadCache, waitWithSignal, type Dict } from './client';
 import { canReadStocktake, setModulePermissions } from '../api/modulePermissions';
 import { modules, moduleIcons, modulePermission, navigationModules, moduleForRoute, moduleUrl, NOTICE_IDS, SOP_IDS, beijingDate, canManageZhihangData, canReviewHandover, zhihangDataModule, settingsPermissions } from './modules';
@@ -369,11 +369,11 @@ function selectApp(key:string){
 watch([route,identityKey,desktopNavigation],()=>{appsOpen.value=false;});
 
 const accountOptions=computed(()=>[
- ...(desktopNavigation.value?[{key:'profile',label:'个人信息',icon:()=>h(UserRound,{size:17})}]:[]),
- {key:'legacy',label:'切换旧版',icon:()=>h(PanelLeft,{size:17}),disabled:versionBusy.value},
+ ...(desktopNavigation.value?[{key:'profile',label:'个人信息'}]:[]),
+ {key:'legacy',label:'切换旧版',disabled:versionBusy.value},
  {type:'divider' as const,key:'divider'},
- {key:'switch',label:'切换账号',icon:()=>h(UsersRound,{size:17})},
- {key:'logout',label:'退出登录',icon:()=>h(LogOut,{size:17})},
+ {key:'switch',label:'切换账号'},
+ {key:'logout',label:'退出登录'},
 ]);
 function accountNodeProps(option:Dict){return {role:option.type==='divider'?'separator':'menuitem','aria-disabled':option.disabled?'true' as const:undefined};}
 function selectAccountAction(key:string){
