@@ -4,19 +4,21 @@ import re
 from urllib.parse import urlsplit
 from fastapi import Request
 from fastapi.responses import JSONResponse
+from starlette.background import BackgroundTask
 from .portal_service import PortalError
 from .module_access import require_module
 from upload_event_module.config import EVENT_LEVEL_OPTIONS, EVENT_SOURCE_OPTIONS, SPECIALTY_OPTIONS
 
 
-def parse_event_metadata(service, text, scopes):
+def parse_event_metadata(service, text, scopes, info=None):
     """Extract only identifiable event details; never invent missing values."""
     from upload_event_module.core.parser import extract_event_info
     from upload_event_module.services.handlers.event_notice import EventNoticeHandler
     from upload_event_module.time_parser import parse_single_datetime
     if not isinstance(text, str) or len(text.encode('utf-8')) > 15000:
         raise PortalError('事件原文过长或格式无效。')
-    handler=EventNoticeHandler(); info=extract_event_info(text) or {}
+    handler=EventNoticeHandler()
+    if info is None:info=extract_event_info(text) or {}
     section=lambda *labels: next((value for label in labels if (value:=handler._extract_section(text,label))), '')
     result={}
     summary=section('概述','告警描述','标题','名称')
@@ -92,29 +94,26 @@ def prepare_event(service,payload,job_id):
 
 
 def install_event_notice_web(app,controller,runtime):
-    from .event_notice_delivery import EventNoticeDelivery,NS,OPS,SCOPES,dispatch
+    from .event_notice_delivery import EventNoticeDelivery,NS,SCOPES
+    from . import event_notice_delivery
     manager=EventNoticeDelivery(runtime)
 
-    def legacy_listing(session,scope,refresh=False):
+    def legacy_listing(scope,refresh,granted,known):
         service=runtime.service
-        require_module(runtime.auth_manager,session,'event')
-        scope=controller._authorized_scope_or_error(session,scope)
-        from .account_policy import require_notice_delete
-        try:require_notice_delete(runtime.auth_manager,session,'event');can_delete=True
-        except Exception:can_delete=False
         rows={}
         ongoing=controller._get_ongoing(scope)
         for item in ongoing:
             if service._item_work_type(item)!='event':continue
             target=str(item.get('target_record_id') or item.get('record_id') or '')
-            if not target.startswith('rec'):continue
+            if not target.startswith('rec') or target in known:continue
             rows[target]=dict(item)
         from upload_event_module.config import get_field_config
         field_config=get_field_config('事件通告')
         for record in service._target_records_for_notice_type('事件通告','event',force_refresh=refresh):
+            if record['record_id'] in known:continue
             fields=record.get('display_fields') or {}
             codes=service._target_record_building_codes(fields,field_config)
-            if not codes or not service._scope_matches_buildings(scope,codes) or not all(runtime.auth_manager.scope_allowed(session,c) for c in codes):continue
+            if not codes or not service._scope_matches_buildings(scope,codes) or not set(codes)<=granted:continue
             target=record['record_id'];current=rows.get(target,{})
             operations=runtime.state_store.list_notice_remote_operations_for_target(target)
             latest=next((op for op in reversed(operations) if op.get('status')=='completed' and (op.get('result') or {}).get('robot_notice_type')=='事件通告'),{})
@@ -138,16 +137,20 @@ def install_event_notice_web(app,controller,runtime):
         items=[]
         for item in rows.values():
             codes=service._clean_building_codes(item.get('building_codes') or item.get('buildings') or item.get('building'))
-            if not codes or not service._scope_matches_buildings(scope,codes) or not all(runtime.auth_manager.scope_allowed(session,c) for c in codes):continue
+            if not codes or not service._scope_matches_buildings(scope,codes) or not set(codes)<=granted:continue
             items.append({key:item.get(key) for key in ('record_id','target_record_id','active_item_id','title','text','content','impact','progress','time_str','start_time','end_time','event_source','source','level','specialty','building','building_codes','ended','transfer_to_overhaul','recover_time','progress_time_base')})
-        return {'items':items,'levels':list(EVENT_LEVEL_OPTIONS),'sources':list(EVENT_SOURCE_OPTIONS),
-            'can_delete':can_delete,'user_id':str((session.get('user') or {}).get('open_id') or ''),
-            'scopes':[c for c in ('110','A','B','C','D','E','H') if runtime.auth_manager.scope_allowed(session,c) and (scope in ('ALL','CAMPUS') or scope==c)]}
-    def options(session,scope):
-        require_module(runtime.auth_manager,session,'event')
-        scope=controller._authorized_scope_or_error(session,scope)
-        allowed=[c for c in SCOPES if runtime.auth_manager.scope_allowed(session,c) and (scope in ('ALL','CAMPUS') or scope==c)]
+        return items
+
+    def scope_context(session,scope):
+        granted = {c for c in SCOPES if runtime.auth_manager.scope_allowed(session,c)}
+        if scope not in ('ALL','CAMPUS'):
+            scope=controller._authorized_scope_or_error(session,scope)
+        allowed=[c for c in SCOPES if c in granted and (scope in ('ALL','CAMPUS') or scope==c)]
         if not allowed:raise PortalError('当前楼栋范围不可用。')
+        return allowed, granted
+
+    def options(session,scope,context=None):
+        allowed,_ = context or scope_context(session,scope)
         from .account_policy import require_notice_delete
         try:require_notice_delete(runtime.auth_manager,session,'event');can_delete=True
         except PortalError:can_delete=False
@@ -156,26 +159,37 @@ def install_event_notice_web(app,controller,runtime):
                 'defaults':manager.preference(str((session.get('user') or {}).get('open_id') or '')),
                 'robots':[{key:r[key] for key in ('id','name','remark','scopes','types')} for r in manager.ding.config()['robots'] if r['enabled'] and (not r['types'] or '事件通告' in r['types']) and (not r['scopes'] or set(allowed)&set(r['scopes']))]}
 
-    def authorized(session,row,*,write=False):
+    def access_check(session,granted):
         from .module_access import professional_record_visible, session_engineer_professions
-
         actor=str((session.get('user') or {}).get('open_id') or '')
-        if row.get('created_by') and not row.get('operations') and not row.get('target_record_id') and row['created_by']!=actor:return False
-        scopes=row.get('access_scopes') or []
-        return (bool(scopes) and all(runtime.auth_manager.scope_allowed(session,code) for code in scopes)
-                and professional_record_visible(session_engineer_professions(runtime.auth_manager, session), row))
+        professions=session_engineer_professions(runtime.auth_manager,session)
+        def authorized(row):
+            if row.get('created_by') and not row.get('operations') and not row.get('target_record_id') and row['created_by']!=actor:
+                return False
+            scopes=row.get('access_scopes') or []
+            return bool(scopes) and set(scopes)<=granted and professional_record_visible(professions,row)
+        return authorized
+
+    def list_visible(row,authorized,scopes):
+        return bool(row and row.get('state')!='deleted' and (row.get('operations') or row.get('target_record_id'))
+                    and authorized(row) and set(row['access_scopes']).intersection(scopes))
 
     def listing(session,scope,refresh=False,local=False):
-        result=options(session,scope);warning=''
+        context=scope_context(session,scope)
+        result=options(session,scope,context);warning=''
+        authorized=access_check(session,context[1])
+        rows=[item['payload'] for item in runtime.state_store.list_documents(NS)]
         try:
-            old={'items':[]} if local else legacy_listing(session,scope,refresh)
-            known={item['payload'].get('target_record_id'):item['payload'] for item in runtime.state_store.list_documents(NS) if item['payload'].get('target_record_id')}
-            for item in old['items']:
+            old=[]
+            if not local:
+                known={r.get('target_record_id') for r in rows if r.get('target_record_id')}
+                old=legacy_listing(scope,refresh,context[1],known)
+            for item in old:
                 target=item['record_id']
-                if target in known:continue
                 identity='remote_'+target
                 with manager.lock('event:'+identity):
-                    if manager.get(identity):continue
+                    existing=manager.get(identity)
+                    if existing:continue
                     row=manager.new(identity,'',item['building_codes'])
                     row.update(state='ended' if item.get('ended') else 'active',target_record_id=target,progress_time_base=item.get('progress_time_base') or '',
                         text=item.get('text') or runtime.service.build_event_notice_text(status='结束' if item.get('ended') else '更新',title=item.get('title',''),source=item.get('event_source') or item.get('source',''),time_str=item.get('time_str',''),summary=item.get('content',''),impact=item.get('impact',''),progress=item.get('progress','')),
@@ -186,8 +200,16 @@ def install_event_notice_web(app,controller,runtime):
                     row['synced_fields']=manager.metadata_fields({**row,'target_record_id':''})
                     runtime.state_store.put_document(NS,identity,row)
         except Exception:warning='远端历史事件暂未完整返回，已保留本地记录；发送新消息不受影响。'
-        rows=[item['payload'] for item in runtime.state_store.list_documents(NS)]
-        result['items']=[manager.public(row) for row in rows if row.get('state')!='deleted' and authorized(session,row) and set(row['access_scopes'])&set(result['scopes']) and (row.get('operations') or row.get('target_record_id'))]
+        if not local:
+            rows=[item['payload'] for item in runtime.state_store.list_documents(NS)]
+        # A remote import can race the first record binding. The durable web identity owns that target.
+        web_targets={row['target_record_id'] for row in rows if row.get('target_record_id') and row['event_id'].startswith('web_')}
+        visible=[row for row in rows if not (row['event_id'].startswith('remote_') and row.get('target_record_id') in web_targets)
+                 and list_visible(row,authorized,result['scopes'])]
+        deps=runtime.state_store.web_event_dependencies([r['operations'][-1] for r in visible if r.get('operations')],
+                                                        [r.get('target_record_id') for r in visible])
+        result['items']=[manager.public(row,dependencies=deps) for row in sorted(visible,key=lambda r:r.get('updated_at') or r.get('created_at') or 0,reverse=True)
+                         if deps[2].get(row.get('target_record_id'))!='completed']
         result['warning']=warning
         return result
 
@@ -222,54 +244,71 @@ def install_event_notice_web(app,controller,runtime):
             if not isinstance(body,dict):raise PortalError('请求格式无效。')
             actor=str((session.get('user') or {}).get('open_id') or '')
             if not actor:raise PortalError('登录身份无效。')
-            context=await asyncio.to_thread(options,session,body.get('scope') or 'ALL')
+            scopes,granted=await asyncio.to_thread(scope_context,session,body.get('scope') or 'ALL')
+            authorized=await asyncio.to_thread(access_check,session,granted)
             action=request.path_params['action']
             if action=='parse':
-                data=await asyncio.to_thread(parse_event_metadata,runtime.service,body.get('text'),context['scopes'])
+                data=await asyncio.to_thread(parse_event_metadata,runtime.service,body.get('text'),scopes)
             elif action=='defaults':
+                context=await asyncio.to_thread(options,session,body.get('scope') or 'ALL',(scopes,granted))
                 ids=body.get('robot_ids',[])
                 if not isinstance(ids,list) or not set(ids)<={r['id'] for r in context['robots']}:raise PortalError('默认机器人不在当前可选范围内。')
                 data=await asyncio.to_thread(manager.save_preference,actor,ids,body.get('revision'))
             else:
                 identity=str(body.get('event_id') or '')
                 if not re.fullmatch(r'(?:web_[a-f0-9]{32}|remote_rec[A-Za-z0-9_-]+)',identity):raise PortalError('事件标识无效。')
+                if identity.startswith('remote_'):
+                    identity=await asyncio.to_thread(manager.canonical_id,identity)
                 row=await asyncio.to_thread(manager.get,identity)
-                if row and not authorized(session,row,write=True):raise PortalError('无权处理该事件。')
+                if row and (not authorized(row) or not set(scopes).intersection(row.get('access_scopes') or [])):
+                    raise PortalError('无权处理该事件。')
                 if not row and not identity.startswith('web_'):raise PortalError('请刷新事件后再操作。')
                 if action=='send':
                     try:
-                        mention_buildings=await asyncio.to_thread(event_mention_buildings,runtime.service,body.get('text') or '',context['scopes'],row,body.get('metadata_patch'),body.get('manual_fields'))
+                        mention_buildings=await asyncio.to_thread(event_mention_buildings,runtime.service,body.get('text') or '',scopes,row,body.get('metadata_patch'),body.get('manual_fields'))
                     except Exception:
                         mention_buildings=[]
-                    data=await asyncio.to_thread(manager.accept,identity,str(body.get('operation_id') or ''),actor,context['scopes'],body.get('action'),body.get('text'),mention_buildings=mention_buildings)
-                    if body.get('metadata_patch'):
-                        try:data=await asyncio.to_thread(manager.save_metadata,identity,actor,context['scopes'],body['metadata_patch'],body.get('metadata_base') or {})
-                        except PortalError as exc:data['metadata_save_warning']=str(exc)
-                    try:
-                        parsed=await asyncio.to_thread(parse_event_metadata,runtime.service,body.get('text'),context['scopes'])
-                        current=(await asyncio.to_thread(manager.get,identity)).get('metadata') or {}
-                        manual=body.get('manual_fields') if isinstance(body.get('manual_fields'),list) else []
-                        protected={key for key in manual if isinstance(key,str)}
-                        auto=body.get('auto_fields') if isinstance(body.get('auto_fields'),dict) else {}
-                        keys=set(parsed) | (set(auto) if body.get('action')=='start' else set())
-                        fill={key:parsed.get(key,'') for key in keys if key not in protected and
-                              (key not in current or key in auto and current.get(key)==auto[key]) and
-                              (key in parsed or key in auto and body.get('action')=='start')}
-                        if fill:data=await asyncio.to_thread(manager.save_metadata,identity,actor,context['scopes'],fill,current)
-                    except Exception:
-                        # Acceptance already succeeded; parsing never blocks sending.
-                        data['metadata_parse_warning']='自动识别暂未完成，可继续手动补充资料。'
+                    def prepare(row,info):
+                        warnings={}
+                        manual_issues={}
+                        if body.get('metadata_patch'):
+                            try:
+                                manager._apply_metadata(row,scopes,body['metadata_patch'],body.get('metadata_base') or {})
+                                manual_issues=row.get('metadata_issues') or {}
+                            except PortalError as exc:warnings['metadata_save_warning']=str(exc)
+                        try:
+                            parsed=parse_event_metadata(runtime.service,body.get('text'),scopes,info)
+                            current=row['metadata']
+                            manual=body.get('manual_fields')
+                            protected={k for k in manual if isinstance(k,str)} if isinstance(manual,list) else set()
+                            auto=body.get('auto_fields') if isinstance(body.get('auto_fields'),dict) else {}
+                            keys=set(parsed) | (set(auto) if body.get('action')=='start' else set())
+                            fill={k:parsed.get(k,'') for k in keys if k not in protected and
+                                  (k not in current or k in auto and current[k]==auto[k])}
+                            if fill:
+                                manager._apply_metadata(row,scopes,fill,current)
+                                row['metadata_issues'].update(manual_issues)
+                        except Exception:
+                            warnings['metadata_parse_warning']='自动识别暂未完成，可继续手动补充资料。'
+                        return warnings
+                    data=await asyncio.to_thread(manager.accept,identity,str(body.get('operation_id') or ''),actor,scopes,
+                        body.get('action'),body.get('text'),mention_buildings=mention_buildings,prepare_metadata=prepare,
+                        listing_check=lambda row:list_visible(row,authorized,scopes))
                 elif action=='metadata':
-                    data=await asyncio.to_thread(manager.save_metadata,identity,actor,context['scopes'],body.get('patch') or {},body.get('base') or {})
+                    data=await asyncio.to_thread(manager.save_metadata,identity,actor,scopes,body.get('patch') or {},body.get('base') or {})
                 elif action=='retry':
                     data=await asyncio.to_thread(manager.retry,identity,str(body.get('operation_id') or ''),body.get('confirm_uncertain') is True)
                 elif action=='delete':
                     from .account_policy import require_notice_delete
+                    from .module_access import session_engineer_professions
                     require_notice_delete(runtime.auth_manager,session,'event')
-                    data=await asyncio.to_thread(manager.delete,identity,actor)
+                    professions=await asyncio.to_thread(session_engineer_professions,runtime.auth_manager,session)
+                    data=await asyncio.to_thread(manager.delete,identity,actor,
+                        authorized=lambda r:authorized(r) and set(scopes).intersection(r.get('access_scopes') or []),
+                        professions=professions)
                 else:raise PortalError('操作不存在。')
-                dispatch(runtime)
-            return JSONResponse({'ok':True,'data':data},headers={'Cache-Control':'no-store'})
+            wake=BackgroundTask(event_notice_delivery.dispatch,runtime) if action in ('send','retry','metadata') else None
+            return JSONResponse({'ok':True,'data':data},headers={'Cache-Control':'no-store'},background=wake)
         except PortalError as exc:return JSONResponse({'ok':False,'error':str(exc)},status_code=409)
         except Exception:return JSONResponse({'ok':False,'error':'结果尚未完整返回，原消息与填写保留，请重试原操作。'},status_code=503)
     app.add_api_route('/api/workbench-events/{action}',mutation,methods=['POST'])

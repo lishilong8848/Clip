@@ -129,6 +129,7 @@ EXCLUDE_TOP_LEVEL = {
 
 
 EXCLUDE_DIR_NAMES = {
+    "dingtalk_automation",
     ".deepcode",
     ".agents",
     ".codex",
@@ -154,6 +155,7 @@ EXCLUDE_DIR_NAMES = {
 
 
 RUNTIME_DATA_DIR_PARTS = (
+    (".runtime",),
     ("bin", "data"),
     ("bin", "runtime"),
     ("bin", "resources", "knowledge_model"),
@@ -172,6 +174,11 @@ RUNTIME_DATA_SUFFIXES = {
     ".sqlite3-shm",
 }
 
+STOCKTAKE_ENGINE_FILES = {
+    "engine.cjs", "engine-runtime-win64.zip", "runtime-bundle-proof.json",
+    "unpack_runtime.py", "fixture.cjs", "reminder_authority.py", "stocktake_authority.py", "ledger_authority.cjs",
+}
+
 
 
 FORCE_PATCH_INCLUDE_FILES = {
@@ -187,6 +194,7 @@ FORCE_PATCH_INCLUDE_FILES = {
     Path("启动程序.bat"),
     Path("bin/refactored_main.py"),
     Path("bin/alarm_scan/__init__.py"),
+    Path("bin/alarm_scan/configuration.py"),
     Path("bin/alarm_scan/routes.py"),
     Path("bin/alarm_scan/receiver.py"),
     Path("bin/alarm_scan/scan.html"),
@@ -452,6 +460,11 @@ SMOKE_IMPORT_MODULES = [
     "upload_event_module.services.notice_cycle_warnings",
     "lan_bitable_template_portal.plan_convergence",
     "lan_bitable_template_portal.zhihang_data_routes",
+    "lan_bitable_template_portal.dingtalk_sync_routes",
+    "lan_bitable_template_portal.dingtalk_auto",
+    "lan_bitable_template_portal.dingtalk_export",
+    "lan_bitable_template_portal.dingtalk_sync",
+    "lan_bitable_template_portal.dingtalk_drill",
     "lan_bitable_template_portal.zhihang_data_sync",
     "lan_bitable_template_portal.zhihang_data_sources",
     "lan_bitable_template_portal.zhihang_h_drill",
@@ -1486,6 +1499,8 @@ def _is_development_only_path(path: Path, root: Path, *, relative_path: Path | N
         return True
     if parts[:2] == ("bin", "tests"):
         return True
+    if parts[:2] == ("bin", "inventory_stocktake_engine") and len(parts) > 2:
+        return len(parts) != 3 or parts[2] not in STOCKTAKE_ENGINE_FILES
     if len(parts) == 2 and parts[0] == "bin":
         if parts[1].startswith("test_") or parts[1] == "mock_lan_notice_pressure.py":
             return True
@@ -1603,6 +1618,14 @@ def _is_runtime_data_path(path: Path, root: Path | None = None, *, relative_path
 
     lowered_parts = tuple(str(part).lower() for part in parts)
 
+    if {"inventory-stocktake-photos", "stocktake-runtime-cache", "stocktake-local-authority"}.intersection(lowered_parts):
+        return True
+    name = path.name.lower()
+    if (name in {"inventory-stocktake-ledger.json", "stocktake-reminder-authority.json", "warehouse-responsibility.json"}
+            or name.startswith(("inventory-stocktake-ledger.json.", ".stocktake-authority-"))):
+        return True
+    if name == ".env" or (name.startswith(".env.") and name not in {".env.example", ".env.sample", ".env.template"}):
+        return True
     if "tool_management_archives" in lowered_parts[:-1]:
         return True
 
@@ -1655,6 +1678,22 @@ def _assert_no_runtime_data_in_output(root: Path, label: str) -> None:
         )
 
     log(f"{label}运行数据排除检查通过。")
+
+
+def _assert_stocktake_engine_in_output(root: Path) -> None:
+    relative = Path("bin/inventory_stocktake_engine")
+    if not ((PROJECT_ROOT / relative).exists() or
+            (PROJECT_ROOT / "bin/lan_bitable_template_portal/inventory_stocktake_portal.py").exists()):
+        return
+    engine = root / relative
+    missing = sorted(name for name in STOCKTAKE_ENGINE_FILES if not (engine / name).is_file())
+    if missing:
+        raise RuntimeError("库存盘点运行文件缺失：" + "、".join(missing))
+    archive = engine / "engine-runtime-win64.zip"
+    proof = json.loads((engine / "runtime-bundle-proof.json").read_text(encoding="utf8"))
+    if (proof.get("archive") != archive.name or proof.get("bytes") != archive.stat().st_size
+            or proof.get("sha256") != _hash_file(archive)):
+        raise RuntimeError("库存盘点运行包与随包摘要不一致。")
 
 
 def _assert_no_development_files_in_output(root: Path, label: str) -> None:
@@ -2185,8 +2224,12 @@ def _ensure_mcp_frontend_assets() -> None:
     if (frontend.parent / 'usage_pages.json').is_file():
         inputs.append(frontend.parent / 'usage_pages.json')  # Imported by both web builds.
     inputs += [path for path in (frontend / 'public').rglob('*') if path.is_file()]
+    stocktake_ui = frontend / 'stocktake-ui'
+    inputs += [p for folder in ('src', 'bundle') for p in (stocktake_ui / folder).rglob('*') if p.is_file()]
+    inputs += [p for p in stocktake_ui.glob('*') if p.suffix in ('.mjs', '.json')]
     inputs += list((frontend / 'scripts').glob('workspace-*.mjs'))
-    inputs += [path for path in (frontend / 'scripts').glob('prune-dist-assets.mjs') if path.is_file()]
+    inputs += [frontend / 'scripts' / name for name in ('prune-dist-assets.mjs', 'build-stocktake.mjs')
+               if (frontend / 'scripts' / name).is_file()]
     inputs += [path for path in frontend.iterdir() if path.is_file() and
                (path.name.startswith('vite.') or path.name in {'package.json', 'package-lock.json', 'index.html', 'assistant.html'})]
     entries = [frontend / 'dist/assistant.html', frontend / 'dist/index.html']
@@ -2834,6 +2877,7 @@ def copy_project(dist_dir: Path) -> None:
     _include_assistant_skills(PROJECT_ROOT, dist_dir)
     _assert_no_runtime_data_in_output(dist_dir, "完整构建产物")
     _assert_no_development_files_in_output(dist_dir, "完整构建产物")
+    _assert_stocktake_engine_in_output(dist_dir)
 
 
 
@@ -3069,6 +3113,7 @@ def build_patch(
         log(f"已补齐当前前端资源: {bundled_frontend_assets} 个。")
 
     _include_assistant_skills(PROJECT_ROOT, patch_dir)
+    _assert_stocktake_engine_in_output(patch_dir)
 
     deleted = 0
 

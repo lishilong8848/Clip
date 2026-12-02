@@ -8,6 +8,10 @@ MODULE_OPTIONS = [{"value": key, "label": label} for key, label in (
     ("maintenance", "维保通告"), ("change", "变更通告"), ("repair", "检修通告"),
     ("polling", "设备轮巡"), ("adjust", "设备调整"), ("power", "上下电通告"),
     ("event", "事件"), ("engineer_mop", "维保单办理"), ("repair_management", "维修项目"),
+    ("inventory_stocktake", "库存盘点 · 查看及导出"), ("inventory_stocktake_manage", "库存盘点 · 全部办理"),
+    ("inventory_stocktake_read", "库存盘点 · 仅查看"), ("inventory_stocktake_export", "库存盘点 · 导出"),
+    ("inventory_stocktake_create", "库存盘点 · 生成清单"), ("inventory_stocktake_update", "库存盘点 · 填写及照片"),
+    ("inventory_stocktake_confirm", "库存盘点 · 确认及完成"), ("inventory_stocktake_delete", "库存盘点 · 撤销批量确认"),
     ("cabinet", "机柜管理"), ("daily", "每日任务"), ("water", "水耗管理"),
     ("critical_guard", "重保管理"), ("risk_inspection", "专项排查"), ("drills", "演练管理"), ("learning", "画像学练"),
     ("plan_convergence", "计划收敛审查"), ("signatures", "签名管理"),
@@ -16,6 +20,7 @@ MODULE_OPTIONS = [{"value": key, "label": label} for key, label in (
     ("tool_management", "工具管理"), ("daily_inspection", "日常巡检"), ("cold_source", "冷源运行状态"),
     ("eop_scenarios", "EOP 场景维护"), ("documents", "南通文件"), ("sops", "SOP 步骤编辑"),
     ("pre_shift", "班前检查"), ("zhihang_data", "智航数据拉取"), ("dingtalk_settings", "钉钉推送"),
+    ("dingtalk_sync", "钉钉文档同步"),
     ("handover_settings", "交接班链接配置"), ("mop_settings", "MOP 配置"), ("feishu_settings", "飞书智能体配置"),
     ("release_journal", "开发问题与更新记录"), ("notice_history", "通告历史记忆"),
     ("notice_timeline", "通告时间台账"), ("notice_time_edit", "通告时间更正"),
@@ -120,6 +125,7 @@ PREFIXES = (
     ("/api/tool-self-check", "tool_management"),
     ("/api/work-handovers", "work_handover"), ("/work-handover", "work_handover"),
     ("/api/assistant/knowledge", "knowledge"), ("/knowledge-base", "knowledge"),
+    ("/api/inventory-management/stocktake", "inventory_stocktake"), ("/stocktake", "inventory_stocktake"),
     ("/api/document-library", "documents"), ("/document-library", "documents"),
     ("/api/release-journal", "release_journal"),
     ("/api/assistant/feishu-settings", "feishu_settings"),
@@ -146,6 +152,7 @@ PREFIXES = (
     ("/api/learning", "learning"), ("/learning", "learning"),
     ("/api/plan-convergence", "plan_convergence"), ("/plan-convergence", "plan_convergence"),
     ("/api/zhihang-data", "zhihang_data"), ("/zhihang-data", "zhihang_data"),
+    ("/api/dingtalk-sync", "dingtalk_sync"), ("/dingtalk-sync", "dingtalk_sync"),
     ("/api/link-directory", "links"), ("/link-directory", "links"), ("/life-guide", "life_guide"),
     ("/api/handover", "handover"), ("/api/change-", "change"), ("/api/repair-refresh", "repair"),
 )
@@ -153,6 +160,8 @@ PREFIXES = (
 
 def required_modules(path, work_type="", *, view="", tab="", method="GET"):
     path = path.rstrip("/") or "/"
+    if path == "/stocktake" or path == "/api/inventory-management/stocktake" or path.startswith("/api/inventory-management/stocktake/"):
+        return frozenset({"inventory_stocktake", "inventory_stocktake_read"})
     if path == "/risk-inspections" and view == "tool-self-check":
         return frozenset({"tool_management"})
     if path == "/admin/settings":

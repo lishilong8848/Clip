@@ -7,7 +7,6 @@ import type { Dict } from '../client';
 import { todoTimestamp } from '../businessTodos';
 import { beijingDate, eventPeriodRange } from '../eventPeriod';
 import { readWorkbenchRequest } from './useWorkbenchReads';
-import { requestLearning } from '../../api/learning';
 import WorkbenchQuestionReview from './WorkbenchQuestionReview.vue';
 import type { Role, ScopeOption } from './recipes';
 import type { WorkItem } from './sources';
@@ -15,9 +14,9 @@ import type { CalendarItem, SealStatus } from './WorkbenchDailyLayout.vue';
 import { noticeTileLabel, statusTone, taskStatus, taskTileKey, taskTilePriority, taskTileStyle } from './taskTiles';
 
 const props=defineProps<{user:Dict;scope:string;scopeLabel:string;scopes:ScopeOption[];role:Role;clock:number;tasks:WorkItem[];
+  readBootstrap:(signal:AbortSignal)=>Promise<Dict>;
   planState?:'loading'|'ok'|'stale'|'down'|'deny';sealStatus?:SealStatus;seals:CalendarItem[];partial:boolean;learningRevision:number;
-  inspectionState?:'loading'|'ok'|'stale'|'down'|'deny';action:(item:WorkItem)=>string; todayTask?:(item:WorkItem)=>boolean;
-  selection?:{filter:OverviewMetric}}>();
+  inspectionState?:'loading'|'ok'|'stale'|'down'|'deny';action:(item:WorkItem)=>string; todayTask:(item:WorkItem)=>boolean}>();
 export type OverviewMetric='today'|'late'|'soon'|'running'|'repairs';
 const emit=defineEmits<{task:[item:WorkItem];retry:[];retryInspection:[];metrics:[counts:Record<OverviewMetric,number>]}>();
 const period=ref<'day'|'week'|'month'>('week');
@@ -120,7 +119,7 @@ const sealRows=computed(()=>props.seals.filter(item=>{
 }).sort((a,b)=>(todoTimestamp(a.start)??0)-(todoTimestamp(b.start)??0)));
 const matchesFilter=(item:WorkItem,value:OverviewFilter)=>{
   switch(value){
-    case 'today':return props.todayTask?.(item)??false;
+    case 'today':return props.todayTask(item);
     case 'repairs':return item.kind==='repair_management';
     case 'late':return urgency(item)===0;
     case 'soon':return urgency(item)===1||urgency(item)===2;
@@ -130,17 +129,25 @@ const matchesFilter=(item:WorkItem,value:OverviewFilter)=>{
     default:return true;
   }
 };
-const statusFilters=computed(()=>{
-  const rows=cards.value.flatMap(card=>card.rows).filter(item=>!category.value||taskTileKey(item)===category.value);
-  const seals=category.value?0:sealRows.value.length;
-  return filters.map(option=>({...option,count:option.id==='seal'?seals:
-    option.id==='all'?rows.length+seals:rows.filter(item=>matchesFilter(item,option.id)).length}))
-    .filter(option=>option.id==='today'||option.id==='repairs'?filter.value===option.id:
-      option.id!=='seal'||option.count>0||filter.value==='seal');
+const categoryCards=computed(()=>cards.value.map(card=>({...card,
+  rows:category.value?card.rows.filter(item=>taskTileKey(item)===category.value):card.rows,
+})));
+const counts=computed<Record<OverviewFilter,number>>(()=>{
+  const seal=category.value?0:sealRows.value.length;
+  const result={all:seal,seal,late:0,soon:0,running:0,planned:0,today:0,repairs:0};
+  for(const card of categoryCards.value) for(const item of card.rows){
+    result.all++;
+    for(const key of ['late','soon','running','planned','today','repairs'] as const)
+      if(matchesFilter(item,key))result[key]++;
+  }
+  return result;
 });
+const statusFilters=computed(()=>filters.map(option=>({...option,count:counts.value[option.id]}))
+  .filter(option=>option.id==='today'||option.id==='repairs'?filter.value===option.id:
+    option.id!=='seal'||option.count>0||filter.value==='seal'));
 const sealCard=computed(()=>canSeeCampus.value?'campus':'building');
-const visibleCards=computed(()=>cards.value.map(card=>({...card,
-  rows:card.rows.filter(item=>matchesFilter(item,filter.value)&&(!category.value||taskTileKey(item)===category.value)),
+const visibleCards=computed(()=>categoryCards.value.map(card=>({...card,
+  rows:card.rows.filter(item=>matchesFilter(item,filter.value)),
   seals:!category.value&&card.id===sealCard.value&&(filter.value==='all'||filter.value==='seal')?sealRows.value:[],
   teamSummary:!category.value&&filter.value==='all'&&canReadTeam.value&&card.id===sealCard.value&&hasTeamSummary.value,
 })).filter(card=>card.rows.length||card.seals.length||card.teamSummary||
@@ -186,12 +193,6 @@ const categories=computed(()=>{
   return [...entries.values()].sort((a,b)=>(taskTilePriority[a.key]??businessPriority[a.key]??(a.key.startsWith('notices:')?4:20))
     -(taskTilePriority[b.key]??businessPriority[b.key]??(b.key.startsWith('notices:')?4:20)));
 });
-const metricCounts=computed<Record<OverviewMetric,number>>(()=>{
-  const rows=cards.value.flatMap(card=>card.rows);
-  return {today:props.tasks.filter(item=>props.todayTask?.(item)).length,late:rows.filter(item=>matchesFilter(item,'late')).length,
-    soon:rows.filter(item=>matchesFilter(item,'soon')).length,running:rows.filter(item=>matchesFilter(item,'running')).length,
-    repairs:rows.filter(item=>matchesFilter(item,'repairs')).length};
-});
 function tableStatus(item:WorkItem){
   const urgent=urgency(item);
   if(urgent===0)return {text:'逾期',tone:'late'};
@@ -208,12 +209,6 @@ const plannedOpen=ref(false);
 watch([period,filter],()=>{expanded.value={};plannedOpen.value=filter.value==='planned';});
 watch([period,filter,category],()=>{pageLimit.value=8;});
 watch(()=>props.scope,()=>{filter.value='all';category.value='';expanded.value={};plannedOpen.value=false;});
-watch(()=>props.selection,value=>{
-  if(!value)return;
-  category.value='';
-  if(value.filter==='today')period.value='day';
-  filter.value=value.filter;
-},{flush:'post'});
 watch(categories,values=>{if(category.value&&!values.some(entry=>entry.key===category.value))category.value='';});
 const issuerScopes=computed(()=>new Set(props.scopes.map(item=>item.value)));
 type Count = {done:number;total:number;pending:number;late:number;checking:number;upcoming:number};
@@ -233,7 +228,7 @@ watch([canReviewQuestions,reviewPage,reviewRefresh,reviewDayPart,learningIdentit
   const request=new AbortController();
   onCleanup(()=>request.abort());
   try {
-    const data=await requestLearning({signal:request.signal},'/issues/workbench-questions?page='+page);
+    const data=await readWorkbenchRequest('/api/learning/issues/workbench-questions?page='+page,request.signal);
     if(request.signal.aborted)return;
     if(!Array.isArray(data.items)||!Number.isInteger(data.total)||data.total<0)return;
     if(page>1&&!data.items.length&&data.total>0){reviewPage.value=page-1;return;}
@@ -274,7 +269,7 @@ watch([()=>props.scope,period,today,canReadTeam,canReadPersonalLearning,canSeePe
     if(!validTeamScopes(data.scopes))throw new Error('学练汇总楼栋未核验');
     applyTeamSummary(data.summary);
   }).catch(cause=>{if(!signal.aborted)teamError.value=[401,403].includes(cause?.status)?'当前账号无权查看学练汇总':'学练汇总读取失败';}));
-  if(canReadPersonalLearning.value&&canSeePersonal.value)requests.push(read('/api/learning/bootstrap',{}).then(async boot=>{
+  if(canReadPersonalLearning.value&&canSeePersonal.value)requests.push(props.readBootstrap(signal).then(async boot=>{
     if(signal.aborted)return;
     if(!boot.self_person?.id||!issuerScopes.value.has(boot.self_scope)||!['ALL','CAMPUS',boot.self_scope].includes(scope))return;
     if(period.value==='day'&&boot.daily_exemption?.status==='exempt')return;
@@ -286,7 +281,7 @@ watch([()=>props.scope,period,today,canReadTeam,canReadPersonalLearning,canSeePe
   }));
   await Promise.allSettled(requests);
 },{immediate:true});
-watch(metricCounts,counts=>emit('metrics',counts),{immediate:true});
+watch(counts,value=>emit('metrics',value),{immediate:true});
 </script>
 
 <template>

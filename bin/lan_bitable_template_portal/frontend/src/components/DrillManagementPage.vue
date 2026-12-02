@@ -704,6 +704,8 @@ let statusPollStartVersion = -1;
 let statusPollObservedVersion = -1;
 let disposed = false;
 const readLifetime = new AbortController();
+let bootstrapRead: AbortController | undefined;
+let previewRead: AbortController | undefined;
 let printStyle: HTMLStyleElement | null = null;
 let restoringHistory = false;
 let stablePageUrl = `${window.location.pathname}${window.location.search}`;
@@ -936,14 +938,17 @@ function resolveDiscardPrompt(confirmed: boolean): void {
 }
 
 async function loadBootstrap(): Promise<void> {
-  if (loading.value || disposed) return;
+  if (disposed) return;
+  bootstrapRead?.abort();
+  const read = bootstrapRead = new AbortController();
   loading.value = true;
   error.value = "";
   try {
     const query = new URLSearchParams({ month: selectedMonth.value });
     if (activeScope.value) query.set("scope", activeScope.value);
-    const data = await requestJson(`/api/drills/bootstrap?${query.toString()}`, { cache: "reload", signal: readLifetime.signal });
-    if (disposed) return;
+    if (viewMode.value === "building") query.set("include_execution", "1");
+    const data = await requestJson(`/api/drills/bootstrap?${query.toString()}`, { cache: "no-store", signal: read.signal });
+    if (disposed || read.signal.aborted) return;
     loadedMonth.value = selectedMonth.value;
     stablePageUrl = `${window.location.pathname}${window.location.search}`;
     bootstrap.value = data;
@@ -956,24 +961,25 @@ async function loadBootstrap(): Promise<void> {
     if (viewMode.value === "admin" && !selectedDrillId.value && drills.value.length) selectedDrillId.value = String(drills.value[0].drill_id || "");
     if (viewMode.value === "admin" && selectedDrill.value) resetConfigDraft(selectedDrill.value.configuration || {});
     if (viewMode.value === "building") {
-      await Promise.all([loadPeople(), refreshList()]);
-      if (disposed) return;
+      await Promise.all([loadPeople(), data.includes_execution === true ? undefined : refreshList()]);
+      if (disposed || read.signal.aborted) return;
       if (selectedDrillId.value && !buildingDrills.value.some((item) => String(item.drill_id) === selectedDrillId.value)) selectedDrillId.value = "";
       if (!selectedDrillId.value && buildingDrills.value.length) selectedDrillId.value = String(buildingDrills.value[0].drill_id || "");
       if (selectedDrillId.value) await loadExecution();
     }
   } catch (caught) {
-    if (!disposed) setFailure(caught, "演练数据读取失败");
+    if (!disposed && !read.signal.aborted) setFailure(caught, "演练数据读取失败");
   } finally {
-    loading.value = false;
+    if (bootstrapRead === read) loading.value = false;
   }
 }
 
 async function refreshList(): Promise<void> {
+  const scope=activeScope.value, month=selectedMonth.value;
   const query = new URLSearchParams({ month: selectedMonth.value });
   if (activeScope.value) query.set("scope", activeScope.value);
   const data = await requestJson(`/api/drills?${query.toString()}`, { cache: "reload", signal: readLifetime.signal });
-  if (disposed) return;
+  if (disposed || scope !== activeScope.value || month !== selectedMonth.value) return;
   drills.value = arrayFrom(data.items || data.drills);
   if (viewMode.value === "admin" && selectedDrill.value && !hasUnsavedChanges.value) {
     resetConfigDraft(selectedDrill.value.configuration || {});
@@ -1015,7 +1021,7 @@ async function loadPeople(options: { force?: boolean; refresh?: boolean } = {}):
     const query = new URLSearchParams({ scope, month: selectedMonth.value });
     if (options.refresh) query.set("refresh_people", "1");
     const data = await requestJson(`/api/drills/bootstrap?${query.toString()}`, { cache: "no-store", signal: readLifetime.signal });
-    if (disposed) return false;
+    if (disposed || scope !== activeScope.value) return false;
     if (!Array.isArray(data.people)) throw new Error("人员目录响应不完整");
     people.value = uniquePeople(data.people);
     peopleScopeLoaded.value = scope;
@@ -1054,6 +1060,8 @@ async function refreshSignaturePeople(): Promise<void> {
 
 async function loadExecution(options: { silent?: boolean } = {}): Promise<void> {
   if (!selectedDrillId.value || !activeScope.value) return;
+  const id=selectedDrillId.value, scope=activeScope.value;
+  const current=()=>!disposed && id===selectedDrillId.value && scope===activeScope.value;
   if (!options.silent) {
     loading.value = true;
     error.value = "";
@@ -1061,7 +1069,7 @@ async function loadExecution(options: { silent?: boolean } = {}): Promise<void> 
   try {
     const query = new URLSearchParams({ scope: activeScope.value, create: "1" });
     const data = await requestJson(`/api/drills/${encodeURIComponent(selectedDrillId.value)}/execution?${query.toString()}`, { cache: "no-store", signal: readLifetime.signal });
-    if (disposed) return;
+    if (!current()) return;
     const remoteDrill = apiResultDrill(data);
     if (remoteDrill) mergeDrill(remoteDrill);
     const incoming = normalizeExecution(data.execution || data.data || {}, selectedDrill.value, activeScope.value);
@@ -1082,11 +1090,11 @@ async function loadExecution(options: { silent?: boolean } = {}): Promise<void> 
       ensureExecutionSelectionShape();
     }
     scheduleStatusPoll();
-    if (!preserveDraft) await loadPreview(activeSheet.value, { silent: true });
+    if (!preserveDraft) void loadPreview(activeSheet.value, { silent: true });
   } catch (caught) {
-    if (!disposed && !options.silent) setFailure(caught, "演练执行记录读取失败");
+    if (current() && !options.silent) setFailure(caught, "演练执行记录读取失败");
   } finally {
-    if (!options.silent) loading.value = false;
+    if (current() && !options.silent) loading.value = false;
   }
 }
 
@@ -1465,15 +1473,19 @@ function clearStatusPoll(resetKey = false): void {
 
 async function loadPreview(sheet: SheetKind, options: { silent?: boolean } = {}): Promise<void> {
   if (!selectedDrillId.value || !activeScope.value) return;
+  previewRead?.abort();
+  const read = previewRead = new AbortController();
+  const id=selectedDrillId.value, scope=activeScope.value;
+  const current=()=>!disposed && !read.signal.aborted && id===selectedDrillId.value && scope===activeScope.value && activeSheet.value===sheet;
   if (!options.silent) previewLoading.value = true;
   previewError.value = "";
   try {
-    const data = await requestJson(`/api/drills/${encodeURIComponent(selectedDrillId.value)}/preview?scope=${encodeURIComponent(activeScope.value)}&sheet=${sheet}`, { cache: "no-store", signal: readLifetime.signal });
-    if (!disposed && activeSheet.value === sheet) previewModel.value = data.model || data.preview || data;
+    const data = await requestJson(`/api/drills/${encodeURIComponent(id)}/preview?scope=${encodeURIComponent(scope)}&sheet=${sheet}`, { cache: "no-store", signal: read.signal });
+    if (current()) previewModel.value = data.model || data.preview || data;
   } catch (caught) {
-    if (!disposed && !options.silent) previewError.value = caught instanceof Error ? caught.message : "表格预览读取失败";
+    if (current() && !options.silent) previewError.value = caught instanceof Error ? caught.message : "表格预览读取失败";
   } finally {
-    if (!options.silent) previewLoading.value = false;
+    if (previewRead === read) previewLoading.value = false;
   }
 }
 
@@ -2063,6 +2075,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true;
+  bootstrapRead?.abort();
+  previewRead?.abort();
   readLifetime.abort();
   clearStatusPoll(true);
   window.removeEventListener("beforeunload", handleBeforeUnload);

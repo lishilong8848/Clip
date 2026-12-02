@@ -65,6 +65,20 @@ STATION_DUTY_ACCOUNT_NUMBER = "91038"
 
 TOPIC_EXECUTION = ContextVar('lighthouse_topic_execution', default=None)
 _ACCOUNT_READ = ContextVar('account_listing_read', default=None)
+_REQUEST_PROFILE = ContextVar('portal_read_request_profile', default=None)
+
+
+@contextmanager
+def request_profile_read(auth):
+    # Only a single ordinary GET may reuse its own first principal's profile.
+    # Clearing also retires the snapshot for copied contexts in background tasks.
+    state = {'auth': auth}
+    token = _REQUEST_PROFILE.set(state)
+    try:
+        yield
+    finally:
+        state.clear()
+        _REQUEST_PROFILE.reset(token)
 TOPIC_NAMESPACE = 'lighthouse_topics'
 TOPIC_GRANTS = 'lighthouse_topic_grants'
 
@@ -616,6 +630,16 @@ class PortalAuthManager:
             return shared.profile(self._account_profile(identity))
         read = self._account_read_state()
         if read is None:
+            state = _REQUEST_PROFILE.get()
+            if state and state.get('auth') is self and identity:
+                now = time.monotonic()
+                cached = state.get('snapshot')
+                if cached and cached[0] == identity and now < cached[2]:
+                    return copy.deepcopy(cached[1])
+                profile = self._account_profile(identity)
+                if state.get('auth') is self and (not cached or cached[0] == identity):
+                    state['snapshot'] = (identity, copy.deepcopy(profile), now + 1)
+                return profile
             return self._account_profile(identity)
         if identity not in read['profiles']:
             read['profiles'][identity] = self._account_profile(identity)
@@ -1962,6 +1986,19 @@ class PortalAuthManager:
         session_id = str(session_id or "").strip()
         if not session_id:
             return None
+        state = _REQUEST_PROFILE.get()
+        if state and state.get('auth') is self:
+            cached = state.get('session')
+            if (cached and cached[0] == session_id and time.monotonic() < cached[1]
+                    and time.time() < float(cached[2].get("expires_at") or 0)):
+                return copy.deepcopy(cached[2])
+            session = self._read_session(session_id)
+            if session and state.get('auth') is self:
+                state['session'] = (session_id, time.monotonic() + 1, copy.deepcopy(session))
+            return session
+        return self._read_session(session_id)
+
+    def _read_session(self, session_id: str) -> dict[str, Any] | None:
         with self._lock:
             now = time.time()
             self._cleanup_expired_locked(now)

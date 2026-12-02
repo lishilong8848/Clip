@@ -37,6 +37,7 @@ class AssignmentTests(unittest.TestCase):
     def remote(self):
         cloud = RiskCloud(self.store, Path(self.temp.name) / 'never-read',
                           lambda p: 'on_' + p['id'], lambda: 'https://example.test')
+        cloud._credentials = Mock(return_value=('cli_fixtureQt', 'fixture-secret'))
         self.addCleanup(cloud.close)
         cloud.http.request = Mock(side_effect=AssertionError('real transport forbidden'))
         cloud.request = Mock(side_effect=AssertionError('cloud access forbidden'))

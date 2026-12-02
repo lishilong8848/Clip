@@ -6,15 +6,17 @@ import { ApiError, requestJson, waitWithSignal, type Dict } from './client';
 import { registerNavigationGuard } from './navigation';
 
 type Option = { label:string; value:string };
+type Receipt = { label:string; at:string };
+type TimeValue = { name:string; display:string };
 type Row = { record_id:string; work_type:string; title:string; building:string; profession:string; status:string;
-  start_time:string; end_time:string; sent_at:string; photo_count:number };
+  start_time:string; end_time:string; sent_at:string; photo_count:number; receipts?:Receipt[]; time_fields?:TimeValue[] };
 type Attachment = { name:string; url:string; preview_url?:string };
 type Field = { id:string; name:string; type:number; value:unknown; display:string; editable:boolean; reason:string;
   affects:string[]; attachments:Attachment[] };
 type Group = { key:string; label:string; fields:Field[] };
 type Operation = { operation_id:string; status:string; message:string; steps:{ label:string; status:string; error?:string }[] };
 type Detail = { record:Row; revision:string; groups:Group[]; editable:boolean; warnings:string[];
-  deliveries:{ label:string; at:string }[]; pending_operation?:Operation };
+  deliveries:Receipt[]; pending_operation?:Operation };
 type Submission = { scope:string; work_type:string; record_id:string; operation_id:string; expected_revision:string;
   changes:{ target:Record<string,string|null> }; reason:string };
 type Attempt = { payload?:Submission; result?:Operation };
@@ -28,6 +30,7 @@ const rows = ref<Row[]>([]), scopes = ref<Option[]>([]), types = ref<Option[]>([
 const page = ref(1), total = ref(0), pageSize = ref(20), warnings = ref<string[]>([]), listError = ref(''), busy = ref(false);
 const selected = ref<Row>(), detail = ref<Detail>(), detailBusy = ref(false), detailError = ref(''), saving = ref(false);
 const needsRefresh = ref(false), saved = ref('');
+const previewHidden = ref(false);
 const currentScope = ref('ALL');
 const draft = ref<Record<string,string>>({}), reason = ref(''), attempt = ref<Attempt>(), confirming = ref(false), photos = ref(false);
 let listRequest:AbortController|undefined, detailRequest:AbortController|undefined;
@@ -37,6 +40,12 @@ const gallery = computed(()=>detail.value?.groups.flatMap(group=>group.fields.fl
 const displayGroups = computed(()=>detail.value?.groups.map(group=>({...group,fields:group.fields.filter(field=>field.type!==17)}))
   .filter(group=>group.fields.length) || []);
 const fields = computed(()=>detail.value?.groups.find(item=>item.key==='target')?.fields.filter(field=>field.editable) || []);
+const receipts = computed(()=>detail.value?.deliveries ?? selected.value?.receipts ??
+  (selected.value?.sent_at?[{label:'实际发送',at:selected.value.sent_at}]:[]));
+const previewTimes = computed(()=>selected.value?.time_fields?.length?selected.value.time_fields:[
+  { name:'业务开始',display:selected.value?.start_time || '' },
+  { name:'业务结束',display:selected.value?.end_time || '' },
+]);
 const mayResume = computed(()=>!props.user?.impersonation &&
   (detail.value?.editable || props.user?.modules?.includes('notice_time_edit')));
 const localDate = (field:Field) => {
@@ -122,7 +131,8 @@ async function readDetail() {
   } catch(error) {
     if(!request.signal.aborted) {
       const status=(error as {status?:number}).status;
-      if(status===401 || status===403){
+      if(status===401 || status===403 || status===404){
+        previewHidden.value=true;
         detail.value=undefined;
         attempt.value=undefined;
         draft.value={};
@@ -138,6 +148,7 @@ async function readDetail() {
 
 function open(row:Row) {
   selected.value=row;
+  previewHidden.value=false;
   detail.value=undefined;
   draft.value={};
   reason.value='';
@@ -287,7 +298,7 @@ onBeforeUnmount(()=>{listRequest?.abort();detailRequest?.abort();removeGuard();}
       <NDrawerContent :title="selected?.title || '通告详情'" :closable="!saving">
         <NAlert v-if="saved" type="success" role="status">{{ saved }}</NAlert>
         <NAlert v-if="detailError" type="error" role="alert">{{ detailError }}</NAlert>
-        <div v-if="detailBusy&&!detail" class="timeline-empty"><NSpin size="small"/>读取详情中…</div>
+        <p v-if="detailBusy&&!detail" class="timeline-muted" role="status">正在核对最新字段和关联记录…</p>
         <NButton v-if="detailError&&!detail" size="small" @click="readDetail">重新读取详情</NButton>
         <section v-if="attempt" class="timeline-detail-section" aria-label="同步状态" role="status">
           <h2>{{ saving?'正在同步':stateLabel(attempt.result?.status || 'pending') }}</h2>
@@ -297,12 +308,16 @@ onBeforeUnmount(()=>{listRequest?.abort();detailRequest?.abort();removeGuard();}
           <NButton v-if="attempt.result" size="small" quaternary :disabled="saving||!mayResume"
             @click="dialogs.warning({title:'停止剩余同步？',positiveText:'停止',negativeText:'继续核对',onPositiveClick:()=>continueSave(true)})">停止剩余同步</NButton>
         </section>
+        <section v-if="detail || (!previewHidden && receipts.length)" class="timeline-detail-section"><h2>发送回执</h2>
+          <dl v-if="receipts.length" class="timeline-fields"><div v-for="item in receipts" :key="item.label"><dt>{{ item.label }}</dt><dd>{{ item.at }}</dd></div></dl>
+          <p v-else class="timeline-muted">暂无可核验的发送回执</p>
+        </section>
+        <section v-if="selected&&!detail&&!previewHidden" class="timeline-detail-section" aria-label="已同步的时间字段">
+          <h2>已同步的时间字段</h2>
+          <dl class="timeline-fields"><div v-for="field in previewTimes" :key="field.name"><dt>{{ field.name }}</dt><dd>{{ field.display || '—' }}</dd></div></dl>
+        </section>
         <template v-if="detail">
           <NAlert v-if="detail.warnings.length" type="warning">{{ detail.warnings.join(' · ') }}</NAlert>
-          <section class="timeline-detail-section"><h2>发送回执</h2>
-            <dl v-if="detail.deliveries.length" class="timeline-fields"><div v-for="item in detail.deliveries" :key="item.label"><dt>{{ item.label }}</dt><dd>{{ item.at }}</dd></div></dl>
-            <p v-else class="timeline-muted">暂无可核验的发送回执</p>
-          </section>
           <section v-for="group in displayGroups" :key="group.key" class="timeline-detail-section">
             <h2>{{ group.label }}</h2>
             <dl class="timeline-fields">

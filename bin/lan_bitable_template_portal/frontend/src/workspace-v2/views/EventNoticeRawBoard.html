@@ -19,8 +19,8 @@
       <small>{{error?'暂未取得操作权限，请重试读取。':'正在读取权限和默认机器人，完成后即可发送。'}}</small>
     </div>
     <template v-else>
-      <EventNoticeRawCard :key="context+':new'" creation :initial-text="pendingText" :options="options" :scope="scope" @changed="changed" @accepted="pendingText=''" />
-      <EventDeskBrowser :key="context" :ongoing="ongoing" :history="history" :loading="loading" :failed="!!error" :title-of="historyTitle" :date-of="historyDate">
+      <EventNoticeRawCard :key="context+':new'" creation :initial-text="pendingText" :options="options" :scope="scope" @changed="changed" @accepted="accepted" />
+      <EventDeskBrowser :key="context" :ongoing="ongoing" :accepted-id="acceptedId" :history="history" :loading="loading" :failed="!!error" :title-of="historyTitle" :date-of="historyDate">
         <template #month><label class="evt-month">历史月份 <input v-model="month" type="month" /></label></template>
         <template #record="{row}"><EventNoticeRawCard :row="row" :scope="scope" :options="options" @changed="changed" /></template>
       </EventDeskBrowser>

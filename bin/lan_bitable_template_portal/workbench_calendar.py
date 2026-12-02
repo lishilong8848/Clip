@@ -16,7 +16,7 @@ from upload_event_module.building_normalizer import extract_building_codes
 
 from .cabinet_guest import is_cabinet_guest
 from .module_access import allowed_modules, engineer_professions, professional_record_visible, record_profession
-from .personnel_source import ROSTER_NAMESPACE, TABLE_ID as PERSONNEL_TABLE, daily_roster, observed_on_day
+from .personnel_source import TABLE_ID as PERSONNEL_TABLE, daily_roster, observed_on_day
 from .pre_shift_checks import windows
 
 TZ = dt.timezone(dt.timedelta(hours=8))
@@ -61,23 +61,23 @@ def month_dates(month):
         day += dt.timedelta(days=1)
 
 
-def change_window(item, day, today, *, conflict=False):
-    actual_start = timestamp(item.get('actualStartDate')) if day <= today else None
-    if conflict and day <= today and not actual_start:
-        return None
+def change_periods(item):
     planned_start = timestamp(item.get('plannedDelayStartDate') or item.get('startDate'))
     planned_end = timestamp(item.get('plannedDelayEndDate') or item.get('endDate')) or planned_start
-    start = actual_start or planned_start
-    end = (timestamp(item.get('actualEndDate')) or planned_end or actual_start) if actual_start else planned_end
-    if not start or not end:
+    actual_start = timestamp(item.get('actualStartDate'))
+    actual_end = timestamp(item.get('actualEndDate')) or planned_end or actual_start
+
+    def period(start, end):
+        if not start or not end:
+            return None
+        return start, end if end > start else start + dt.timedelta(minutes=1)
+    return period(planned_start, planned_end), period(actual_start, actual_end)
+
+
+def clip_period(period, bounds):
+    if not period or not overlap(period, bounds):
         return None
-    if end <= start:
-        end = start + dt.timedelta(minutes=1)
-    work_hours = not actual_start or (conflict and end - start > dt.timedelta(hours=12))
-    begin = dt.datetime.combine(day, dt.time(9 if work_hours else 0), TZ)
-    finish = dt.datetime.combine(day, dt.time(18), TZ) if work_hours else begin + dt.timedelta(days=1)
-    clipped = (max(start, begin), min(end, finish))
-    return clipped if clipped[0] < clipped[1] else None
+    return max(period[0], bounds[0]), min(period[1], bounds[1])
 
 
 def sealing_windows(scopes, records):
@@ -121,26 +121,32 @@ def public_schedule(month, scopes, month_data, seals_data, changes_data, today):
             risk = ' '.join(str(item.get(field) or '') for field in ('level','type','title','riskSummary'))
             elevated = bool(re.search(r'中风险|中等风险|中级|较高风险|高风险|重大|严重|高危|MEDIUM|HIGH|CRITICAL|(?:I|L|P)[12](?![A-Z0-9])', risk, re.I)
                             or set(re.split(r'[\s,，、/|;；]+', risk)).intersection({'中','中等','中危','高','高等'}))
-            changes.append((item, title[:240], authorized, elevated))
+            planned, actual = change_periods(item)
+            changes.append((item, title[:240], authorized, elevated, planned, actual))
 
     for day in month_dates(month):
         key = day.isoformat()
         midnight = dt.datetime.combine(day, dt.time(), TZ)
         day_window = (midnight, midnight + dt.timedelta(days=1))
+        work_window = (midnight.replace(hour=9), midnight.replace(hour=18))
         sealing = [(item, window) for item, window in seals if overlap(window, day_window)]
         days[key]['items'].extend(item for item, _ in sealing)
         windows = []
-        for item, title, authorized, elevated in changes:
-            window = change_window(item, day, today)
+        for item, title, authorized, elevated, planned, actual in changes:
+            use_actual = day <= today and actual is not None
+            window = clip_period(actual, day_window) if use_actual else clip_period(planned, work_window)
             if window:
-                windows.append((item, title, authorized, elevated, window))
-        for index, (item, title, authorized, elevated, window) in enumerate(windows):
-            compare = change_window(item, day, today, conflict=True)
+                # A past plan alone cannot establish an actual sealing conflict.
+                compare = window if day > today or use_actual else None
+                if use_actual and actual[1] - actual[0] > dt.timedelta(hours=12):
+                    compare = clip_period(actual, work_window)
+                windows.append((item, title, authorized, elevated, window, compare))
+        for index, (item, title, authorized, elevated, window, compare) in enumerate(windows):
             relevant_seals = [(seal['title'], seal_window) for seal, seal_window in sealing
                               if not seal['scopes'] or set(seal['scopes']).intersection(authorized)]
             conflicts = [name for name, seal_window in relevant_seals if compare and overlap(compare, seal_window)]
-            related = [name for other, (_, name, _, other_risk, other_window) in enumerate(windows)
-                       if other != index and elevated and other_risk and overlap(window, other_window)]
+            related = ([name for other, (_, name, _, other_risk, other_window, _) in enumerate(windows)
+                        if other != index and other_risk and overlap(window, other_window)] if elevated else [])
             notes = [f'与封网 {name} 冲突' for name in conflicts]
             notes += [f'当日有封网 {name}' for name, _ in relevant_seals if name not in conflicts]
             notes += [f'与变更 {name} 时段重叠' for name in related]
@@ -224,16 +230,20 @@ def read_roster(service, month, today, *, cached_only=False, today_only=False):
     rows, covered = [], []
     dates = [day for day in (first-dt.timedelta(days=1), *month_dates(month))
              if day <= today and (not today_only or day >= today-dt.timedelta(days=1))]
+    live = None
+    if dates and dates[-1] == today and not cached_only:
+        try:
+            live = daily_roster(service, today.isoformat())
+        except Exception:
+            pass
+    history = dates if live is None else dates[:-1]
+    snapshots = (service._state_store.get_daily_roster_snapshots(history[0].isoformat(), history[-1].isoformat())
+                 if history else {})
     for day in reversed(dates):
         date = day.isoformat()
-        snapshot = None
-        if day == today and not cached_only:
-            try:
-                snapshot = daily_roster(service, date)
-            except Exception:
-                pass
+        snapshot = live if day == today else None
         if snapshot is None:
-            snapshot = service._state_store.get_document(ROSTER_NAMESPACE, date) or {}
+            snapshot = snapshots.get(date) or {}
             if snapshot.get('source') != PERSONNEL_TABLE or snapshot.get('app_id') != config.app_id or not observed_on_day(snapshot.get('observed_at'), date):
                 continue
         if snapshot.get('date') != date or snapshot.get('complete') is not True:
@@ -392,9 +402,8 @@ def read_panorama_seals(service, year):
 
 def read_changes(service):
     store = service._state_store
-    snapshot = store.get_source_scope_snapshot('ALL')
-    meta = snapshot.get('meta') or {}
-    if meta.get('snapshot_mode') == 'per_source' and 'change' not in (snapshot.get('source_versions') or meta.get('source_versions') or {}):
+    snapshot = store.get_source_table_scope_snapshot('change', 'ALL')
+    if not snapshot.get('exists'):
         snapshot = store.get_source_scope_snapshot('ALL', prefer_independent=False)
     if not snapshot.get('exists'):
         return None

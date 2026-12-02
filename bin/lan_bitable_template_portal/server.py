@@ -3930,22 +3930,23 @@ class PortalRuntime:
             if fresh:
                 PortalRuntime.payload_cache.pop(key, None)
             cached = PortalRuntime.payload_cache.get(key)
-            if cached and cached[0] > now:
-                return copy.deepcopy(cached[1])
-            inflight = PortalRuntime.payload_cache_inflight.get(key)
-            if inflight is None:
-                inflight = threading.Event()
-                PortalRuntime.payload_cache_inflight[key] = inflight
-                PortalRuntime.payload_cache_inflight_started[key] = now
-                owner = True
-            else:
-                owner = False
+            if not cached or cached[0] <= now:
+                inflight = PortalRuntime.payload_cache_inflight.get(key)
+                owner = inflight is None
+                if owner:
+                    inflight = threading.Event()
+                    PortalRuntime.payload_cache_inflight[key] = inflight
+                    PortalRuntime.payload_cache_inflight_started[key] = now
+        # Stored snapshots are replaced, never mutated. Copying a large list
+        # for one caller need not hold the lock for all buildings and pages.
+        if cached and cached[0] > now:
+            return copy.deepcopy(cached[1])
         if not owner:
             inflight.wait(timeout=30)
             with PortalRuntime.payload_cache_lock:
                 cached = PortalRuntime.payload_cache.get(key)
-                if cached and cached[0] > time.monotonic():
-                    return copy.deepcopy(cached[1])
+            if cached and cached[0] > time.monotonic():
+                return copy.deepcopy(cached[1])
         try:
             payload = builder()
         except Exception:
@@ -3986,11 +3987,12 @@ class PortalRuntime:
                     if event is not None:
                         event.set()
             return payload
+        snapshot = copy.deepcopy(payload)
         with PortalRuntime.payload_cache_lock:
             completed_at = time.monotonic()
             PortalRuntime.payload_cache[key] = (
                 completed_at + float(PortalRuntime.payload_cache_ttl_s),
-                copy.deepcopy(payload),
+                snapshot,
             )
             PortalRuntime._prune_payload_cache_locked(completed_at)
             if owner:
@@ -10679,6 +10681,12 @@ class PortalRuntime:
         building_codes = MaintenancePortalService._building_codes_from_value(
             fields.get(field_config.get("building") or "楼栋")
         )
+        if payload.get("_web_event_delete"):
+            from .module_access import professional_record_visible
+            bound = payload["_web_event_delete"]
+            if (target_record_id != bound["target"] or set(building_codes) - set(bound["scopes"])
+                    or not professional_record_visible(bound.get("professions"), {"fields": fields})):
+                return False, "事件目标、楼栋或专业已变化，请核对绑定记录后再删除。"
         if building_codes and not MaintenancePortalService._scope_matches_buildings(
             payload.get("scope"), building_codes
         ):
@@ -14521,7 +14529,10 @@ class PortalRuntime:
             setattr(notice_payload, "_clipflow_defer_robot_message", True)
 
         if action_type == "upload":
-            dedupe_key = cls._local_upload_dedupe_key(data, notice_type)
+            from .qt_event_delivery import RECREATED_START
+            qt_generation = RECREATED_START.get()
+            # Only a server-confirmed replacement starts a separate archive lineage.
+            dedupe_key = qt_generation or cls._local_upload_dedupe_key(data, notice_type)
             lock = cls._local_upload_lock_for_key(dedupe_key) if dedupe_key else None
 
             def _run_create_once() -> dict:
@@ -14566,7 +14577,8 @@ class PortalRuntime:
                             payload=notice_payload,
                         ),
                     )
-                    operation = cls._adopt_matching_event_remote_operation(operation)
+                    if not qt_generation:
+                        operation = cls._adopt_matching_event_remote_operation(operation)
                 if operation.get("conflict"):
                     return {
                         "ok": False,
@@ -16005,6 +16017,9 @@ class PortalRuntime:
                 if current in (None, "", [], {}):
                     payload[key] = copy.deepcopy(value)
             resolved_target = str(identity.get("target_record_id") or "").strip()
+            if payload.get("_web_event_delete") and resolved_target and resolved_target != target_record_id:
+                return {"ok": False, "conflict": True, "remote_deleted": False,
+                        "message": "网页事件的目标绑定已变化，请刷新后核对。"}
             if ((work_type or identity.get("work_type")) in {"maintenance", "change", "repair", "power", "polling", "adjust"}
                     and target_record_id and not is_local_record_id(target_record_id)
                     and resolved_target and resolved_target != target_record_id):

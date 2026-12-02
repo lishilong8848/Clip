@@ -134,7 +134,7 @@
           <aside class="editor-routing">
             <header class="editor-section-title"><Link2 :size="18" /><h2>关联与接收</h2></header>
             <div data-notice-section="relations"><NoticeRelations ref="relations" :key="formKey" :form="form" :action="action" :locked="locked" :verify-plan="verifyBeforeStart" :finished="bindingFinished" @busy="busy=$event" @bound="associationBound" /></div>
-        <NoticePlanBinding v-if="form.detailMode==='ongoing'||form.values.manual_binding_required||form.sourceOptions.length" :form="form" :expanded="sourceExpanded" v-model:choice="sourceChoice" :options="sourceOptions" :loading="sourceLoading" :locked="locked" @toggle="toggleSource" @mode="chooseSourceMode" @search="searchSources" @confirm="bindSource" />
+        <NoticePlanBinding v-if="form.detailMode==='ongoing'||form.values.manual_binding_required||form.sourceOptions.length||bindingQuery" :form="form" :expanded="sourceExpanded" v-model:choice="sourceChoice" :options="sourceOptions" :loading="sourceLoading" :locked="locked" :match="bindingMatch" :match-error="bindingError" @retry="bindingRetry++" @toggle="toggleSource" @mode="chooseSourceMode" @search="searchSources" @confirm="bindSource" @recommend="confirmSuggestedSource" />
           <NoticeDingTalkPicker v-if="!verifyBeforeStart&&!bindingFinished" v-model="form.values.dingtalk_robot_ids" :work-type="form.values.work_type" :notice-type="form.values.notice_type" :target-record-id="form.values.target_record_id" :buildings="form.values.building_codes" :disabled="locked" @selected-names="selectedDingNames=$event" />
             <div v-if="form.values.target_record_id" role="region" aria-label="通告推荐标签"><NoticeAlertTags :record-id="form.values.target_record_id" :work-type="form.values.work_type" /></div>
           </aside>
@@ -339,6 +339,57 @@ const action=ref('start'),sop=ref<Dict>({}),sopField=ref<Dict>({}),photos=ref<Di
 const sourceChoice=ref<string|null>(null),sourceOptions=ref<{label:string;value:string;title?:string;building?:string;cycle?:string}[]>([]),sourceLoading=ref(false),sourceExpanded=ref(false);
 function toggleSource(){sourceExpanded.value=!sourceExpanded.value;if(sourceExpanded.value)void loadSources();}
 function chooseSourceMode(value:string){if(!form.value||locked.value||!['bind','unbound'].includes(value))return;form.value.values.manual_binding_choice=value;sourceChoice.value=null;if(value==='bind')void loadSources();persist();}
+const bindingMatch=ref<Dict|null>(null),bindingError=ref(''),bindingRetry=ref(0);
+const bindingQuery=computed(()=>{
+  const current=form.value,v=current?.values;
+  if(!editing.value||!v||action.value!=='start'||v.target_record_id||!(v.manual_binding_required||v.manual==='1'||current?.detailMode==='manual'))return '';
+  const title=String(v.title||v.name||'').trim();
+  if(!title)return '';
+  return new URLSearchParams({binding_match:'1',scope:v.scope||props.scope,work_type:v.work_type,
+    title,building_codes:(v.building_codes||[]).join(','),notice_type:v.notice_type||'',
+    specialty:v.specialty||'',maintenance_cycle:v.maintenance_cycle||''}).toString();
+});
+let confirmedSuggestion:{form:NoticeForm;query:string}|undefined;
+watch([bindingQuery,bindingRetry],([query],_,onCleanup)=>{
+  bindingMatch.value=null;bindingError.value='';
+  const current=form.value;
+  if(confirmedSuggestion && current===confirmedSuggestion.form && query && query!==confirmedSuggestion.query){
+    current.values.source_record_id='';current.values.manual_binding_choice='';
+    if(current.values.work_type==='repair')current.values.repair_management_record_id='';
+    sourceChoice.value=null;confirming.value=false;
+    confirmedSuggestion=undefined;
+  }
+  if(!query||!current)return;
+  const controller=new AbortController();
+  const timer=window.setTimeout(async()=>{
+    try{
+      const match=await requestJson('/api/workbench/source-options?'+query,{cache:'no-store',signal:controller.signal});
+      if(controller.signal.aborted||form.value!==current)return;
+      bindingMatch.value=match;
+      if((match.required||match.recommended)&&!current.values.source_record_id){
+        sourceExpanded.value=true;
+        if(match.required&&current.values.manual_binding_choice==='unbound')current.values.manual_binding_choice='';
+      }
+    }catch(error){if(!controller.signal.aborted)bindingError.value=(error as Error).message;}
+  },300);
+  onCleanup(()=>{window.clearTimeout(timer);controller.abort();});
+});
+function bindingIssue(){
+  if(!bindingQuery.value)return '';
+  if(bindingError.value)return '计划核对失败，请重试。';
+  if(!bindingMatch.value)return '正在核对本期计划。';
+  if(bindingMatch.value.required&&!form.value?.values.source_record_id)return '此通告须先确认绑定计划。';
+  return '';
+}
+function confirmSuggestedSource(){
+  const selected=bindingMatch.value?.recommended;
+  if(!selected||!form.value||locked.value)return;
+  sourceChoice.value=selected.source_record_id;
+  if(!sourceOptions.value.some(row=>row.value===sourceChoice.value)){
+    sourceOptions.value.unshift({label:selected.title,value:selected.source_record_id});
+  }
+  bindSource();
+}
 const sopStatus=ref<Dict|null>(null);
 const rebindOpen=ref(false),rebindError=ref(''),rebindSop=ref<Dict>({});
 let rebindAttempt:{key:string;id:string}|undefined;
@@ -424,10 +475,20 @@ let pollingJobId='', fastPollUntil=0;
 const snapshot=()=>JSON.stringify({values:form.value?.values,sop:sop.value,photos:photos.value,aliPhotos:aliPhotos.value,action:action.value});
 const dirty=computed(()=>!!form.value&&(snapshot()!==saved.value||pendingPhotos.value>0));
 function query(){return new URLSearchParams({scope:props.scope,work_type:kind.value,month:applied.value.month,search:applied.value.search,profession_view:applied.value.specialty||'all',sections:'records,ongoing',records_page:String(pages.value.planned),records_page_size:'20',ongoing_page:String(pages.value.ongoing),ongoing_page_size:'20',...(selectedBuildings.value?{buildings:selectedBuildings.value.join(',')}:{})});}
+// A successful receipt displays the next list item inside the editor.
+const listCovered=computed(()=>changeOpen.value||historyOpen.value||recordsOpen.value||(editing.value&&!succeeded.value));
+let deferredListRead:'normal'|'fresh'|null=null;
+watch(listCovered,covered=>{if(!covered&&deferredListRead)void load();});
 async function load(fresh=false){
   if(props.recordOnly)return;
   if(kind.value==='event'){listAbort?.abort();loading.value=false;return;}
-  if(!props.active||disposed||document.hidden)return;
+  if(!props.active||disposed)return;
+  if(listCovered.value||document.hidden){
+    if(fresh||!deferredListRead)deferredListRead=fresh?'fresh':'normal';
+    return;
+  }
+  fresh=fresh||deferredListRead==='fresh';
+  deferredListRead=null;
   listAbort?.abort();const c=new AbortController();listAbort=c;loading.value=true;error.value='';
   try{
     const read=(q:URLSearchParams)=>requestJson('/api/workbench?'+q,{signal:c.signal,timeoutMs:16000,...(fresh?{fresh:true}:{})});
@@ -594,6 +655,7 @@ async function saveDraft(){
 function preview(){
   if(!form.value||locked.value)return;
   attempted.value=true;issueTarget.value=null;detailError.value=validateNotice(form.value,action.value,sop.value,photos.value);
+  if(bindingIssue()){detailError.value=bindingIssue();issueTarget.value={target:'binding',label:'核对计划'};}
   if(verifyBeforeStart.value||needsOriginalNotice(form.value,action.value)){locateOriginal();return;}
   if(pendingPhotos.value){detailError.value='还有图片未上传成功，请重试或移除后再预览。';issueTarget.value={target:siteUpload.value?.pending?'photos':'ali',label:'处理未上传图片'};}
   if(!detailError.value&&action.value==='end'&&form.value.groupId){
@@ -630,7 +692,7 @@ async function submit(){
   busy.value=true;detailError.value='';
   try{
     if(!frozen){
-      const issue=validateNotice(form.value,action.value,sop.value,photos.value);
+      const issue=bindingIssue()||validateNotice(form.value,action.value,sop.value,photos.value);
       if(issue)throw new Error(issue);
       operationId=planPreviewOperationId||createRepairOperationId('v2-notice');
       frozen=noticeCommand(form.value,action.value,operationId,draftVersion,sop.value,photos.value,aliPhotos.value);
@@ -697,21 +759,26 @@ async function pollJob(){
   }
 }
 async function retryJob(){if(!job.value||busy.value)return;busy.value=true;detailError.value='';try{applyJobReceipt(await requestJson('/api/jobs/'+encodeURIComponent(job.value.job_id)+'/retry',{method:'POST',body:'{}'}));fastPollUntil=Date.now()+8000;void pollJob();}catch(e){detailError.value=String((e as Error).message);}finally{busy.value=false;}}
+let sopDirectorySequence=0;
 async function loadSops(q=''){
   if(!form.value)return;
   const current=form.value,s=sopScope.value;
   if(!s)return;
+  const sequence=++sopDirectorySequence;
+  const isCurrent=()=>!disposed&&sequence===sopDirectorySequence&&form.value===current&&sopScope.value===s;
   sopField.value={...sopField.value,directory_loading:true,notice_scope:s,work_type:current.values.work_type};
   try{
-    const sops=await requestJson('/api/polling-sops?'+new URLSearchParams({scope:s,work_type:current.values.work_type}));
-    const people=await requestPeople('/api/signatures/people?'+new URLSearchParams({limit:'200',q}));
-    if(form.value!==current||sopScope.value!==s)return;
+    const [sops,people]=await Promise.all([
+      requestJson('/api/polling-sops?'+new URLSearchParams({scope:s,work_type:current.values.work_type})),
+      requestPeople('/api/signatures/people?'+new URLSearchParams({limit:'200',q})),
+    ]);
+    if(!isCurrent())return;
     const combined=new Map<string,Dict>((sopField.value.people||[]).map((p:Dict)=>[p.record_id,p]));
     for(const p of people.people||[])combined.set(p.record_id,p);
     combined.set('h_duty_account',{record_id:'h_duty_account',name:'H楼值班账号'});
     sopField.value={notice_scope:s,directory_scope:s,work_type:current.values.work_type,sops:sops.items||[],people:[...combined.values()]};
-  }catch(e){if(form.value===current)sopField.value.directory_error=(e as Error).message;}
-  finally{if(form.value===current)sopField.value.directory_loading=false;}
+  }catch(e){if(isCurrent())sopField.value.directory_error=(e as Error).message;}
+  finally{if(isCurrent())sopField.value.directory_loading=false;}
 }
 const safePhoto=(photo:Dict)=>/^\/api\/(?:notice-images\/[a-f0-9]{32}|change-confirmations\/[\w-]+\/screenshot\/preview(?:\?[^#]*)?)$/.test(String(photo.preview_url||''))?photo.preview_url:'';
 
@@ -758,6 +825,7 @@ async function associationBound(result:Dict){
 function bindSource(){
   if(!form.value||!sourceChoice.value||locked.value)return;
   const current=form.value,selected=sourceChoice.value;
+  if(bindingQuery.value)confirmedSuggestion={form:current,query:bindingQuery.value};
   if(!current.values.target_record_id){
     if(current.values.manual!=='1'&&current.detailMode!=='manual'&&current.detailMode!=='ongoing'){
       const open=()=>{saved.value=snapshot();editing.value=false;void openRecord({record_id:selected,work_type:current.values.work_type,_request_scope:current.values.scope},false,'start');};
@@ -896,11 +964,16 @@ watch(()=>JSON.stringify([props.url,props.active,props.scope,props.selectedScope
   if(nextContext!==listContext){pages.value={planned:1,ongoing:1};data.value={};listContext=nextContext;}
   if(params.value.has('records_page')||params.value.has('pending_page'))pages.value.planned=pageNumber(params.value.get('records_page')||params.value.get('pending_page'));
   if(params.value.has('ongoing_page'))pages.value.ongoing=pageNumber(params.value.get('ongoing_page'));
-  void load();
-  if(params.value.has('active_item_id')||params.value.has('record_id'))void openRecord(null,true,requestedAction());
+  openRoute();
 });
 function requestedAction(){const value=params.value.get('notice_action')||'';return ['start','update','end'].includes(value)?value:'';}
-onMounted(()=>{void load();if(params.value.has('active_item_id')||params.value.has('record_id'))void openRecord(null,true,requestedAction());if(params.value.has('change_confirmation')&&moreOptions.value.some(o=>o.key==='change'))changeOpen.value=true;document.addEventListener('visibilitychange',visibility);window.addEventListener('beforeunload',beforeUnload);window.addEventListener('resize',measureViewport);});
+function openRoute(){
+  if(!props.active)return;
+  if(params.value.has('active_item_id')||params.value.has('record_id'))void openRecord(null,true,requestedAction());
+  if(params.value.has('change_confirmation')&&moreOptions.value.some(o=>o.key==='change'))changeOpen.value=true;
+  void load();
+}
+onMounted(()=>{openRoute();document.addEventListener('visibilitychange',visibility);window.addEventListener('beforeunload',beforeUnload);window.addEventListener('resize',measureViewport);});
 watch(undoOpen,value=>{if(!value)window.clearTimeout(undoTimer);});
 onBeforeUnmount(()=>{persist();disposed=true;stopGuard();listAbort?.abort();detailAbort?.abort();syncAbort?.abort();window.clearTimeout(timer);window.clearTimeout(sourceTimer);window.clearTimeout(undoTimer);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('beforeunload',beforeUnload);window.removeEventListener('resize',measureViewport);});
 

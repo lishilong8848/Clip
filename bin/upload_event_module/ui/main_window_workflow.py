@@ -956,6 +956,8 @@ class MainWindowWorkflowMixin:
             return
         current = dict(card.data(Qt.ItemDataRole.UserRole) or {})
         claimed = self._upload_operation_for_record(current)
+        if not claimed and current.get("origin") == "clipboard_recreated_after_delete":
+            return
         if (claimed and claimed != operation_id) or current.get("_event_delivery_receipt_id") == operation_id:
             return
         current.update(_event_delivery_pending=message or "正在发送事件群消息", _event_wait_job_id=operation_id,
@@ -1002,6 +1004,8 @@ class MainWindowWorkflowMixin:
             current = dict(item.data(Qt.ItemDataRole.UserRole) or {})
             operation_id = key[0]
             pending = self._upload_operation_for_record(current)
+            if not pending and current.get("origin") == "clipboard_recreated_after_delete":
+                return {"ok": True, "ignored": True}
             if (pending and pending != operation_id) or current.get("_event_delivery_receipt_id") == operation_id:
                 return {"ok": True, "ignored": True}
             if not pending and (current.get("_event_delivery_receipt_id")
@@ -2630,6 +2634,15 @@ class MainWindowWorkflowMixin:
         """删除活动列表项；未上传条目只移除本地显示。"""
         data_dict = dict(data_dict or {})
         active_item_id = str(data_dict.get("active_item_id") or "").strip()
+        if (data_dict.get("notice_type") == "事件通告"
+                and (data_dict.get("_event_delivery_pending") or
+                     (data_dict.get("_event_delivery_sent") and not canonical_target_record_id(data_dict)))):
+            src, item = self._find_active_item_by_active_item_id(active_item_id)
+            widget = self._safe_item_widget(src, item)
+            if widget and hasattr(widget, "cancel_delete_visual"):
+                widget.cancel_delete_visual()
+            self.show_message("事件正在发送或归档，请等待多维记录同步并刷新后再删除。")
+            return
         if self._is_screenshot_dialog_active():
             record_id = (data_dict or {}).get("record_id")
             list_widget, item = (
@@ -2690,6 +2703,19 @@ class MainWindowWorkflowMixin:
         )
 
         def _remove_from_qt() -> None:
+            list_widget_now, item_now = (
+                self._find_active_item_by_active_item_id(active_item_id)
+                if active_item_id
+                else (None, None)
+            )
+            if not item_now or not self._is_valid_list_item(item_now):
+                list_widget_now, item_now = self._find_active_item_by_record_id(record_id)
+            if item_now and self._is_valid_list_item(item_now) and data_dict.get("notice_type") == "事件通告":
+                current = item_now.data(Qt.ItemDataRole.UserRole) or {}
+                deleted_target = canonical_target_record_id(data_dict)
+                if deleted_target and canonical_target_record_id(current) != deleted_target:
+                    # Clipboard projection may already have reused the card ID before this callback.
+                    return
             if preserve_sibling_upload:
                 if bool(data_dict.get("_queued_upload_requested")):
                     self.pending_update_after_upload.pop(record_id, None)
@@ -2710,15 +2736,6 @@ class MainWindowWorkflowMixin:
                         )
                     except Exception:
                         pass
-            list_widget_now, item_now = (
-                self._find_active_item_by_active_item_id(active_item_id)
-                if active_item_id
-                else (None, None)
-            )
-            if not item_now or not self._is_valid_list_item(item_now):
-                list_widget_now, item_now = self._find_active_item_by_record_id(
-                    record_id
-                )
             if item_now and self._is_valid_list_item(item_now):
                 self._remove_active_item_widget_only(list_widget_now, item_now)
             cache_deleted = False
@@ -2749,6 +2766,9 @@ class MainWindowWorkflowMixin:
                 self.show_message(error or "删除失败。")
                 return
             _remove_from_qt()
+            if preserve_sibling_upload:
+                self.show_message("已移除此重复显示项，原事件和对应多维记录仍保留。")
+                return
             self._remember_delete_undo(data_dict, result or {})
             if bool((result or {}).get("remote_deleted")):
                 log_info(f"UI操作: 删除事件(同步删除多维), Record ID: {record_id}")

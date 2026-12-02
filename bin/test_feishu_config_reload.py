@@ -64,6 +64,10 @@ class ConfigReloadTests(unittest.IsolatedAsyncioTestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        from bin.test_feishu_assistant_settings import install_fixture_qt
+        self.select_qt = install_fixture_qt(self, self.root)
+        self.enterContext(patch('lan_bitable_template_portal.feishu_assistant_settings.unprotect_key', side_effect=decrypt))
+        self.enterContext(patch('lan_bitable_template_portal.feishu_assistant_settings.protect_key', side_effect=lambda s: 'fixture:' + s))
         self.db_path = self.root / 'portal.sqlite3'
         with closing(sqlite3.connect(self.db_path)) as db, db:
             db.execute('CREATE TABLE preserved(kind TEXT PRIMARY KEY,payload TEXT)')
@@ -86,6 +90,7 @@ class ConfigReloadTests(unittest.IsolatedAsyncioTestCase):
         # Unexpected network activity is a test failure, including token requests.
         self.enterContext(patch('httpx.AsyncClient', side_effect=AssertionError('network forbidden')))
         self.run = self.enterContext(patch.object(self.bot, '_run', AsyncMock(side_effect=self.park)))
+        self.addAsyncCleanup(asyncio.get_running_loop().shutdown_default_executor)
         self.addAsyncCleanup(self.bot.close)
         self.write(config())
 
@@ -102,6 +107,7 @@ class ConfigReloadTests(unittest.IsolatedAsyncioTestCase):
         return process
 
     def write(self, value):
+        self.select_qt(value['app_id'], decrypt(value['secret_cipher']))
         atomic_json(self.bot.config_path, value)
 
     def message(self, identity='om_Fixture', *, state='pending', reply=None):
@@ -124,7 +130,7 @@ class ConfigReloadTests(unittest.IsolatedAsyncioTestCase):
     def request(self, bridge, body=None):
         async def receive():
             return {'type': 'http.request', 'body': json.dumps(body or {
-                'kind': 'ready', 'bot_id': 'ou_Ready'}).encode(), 'more_body': False}
+                'kind': 'ready', 'app_id': self.bot.config['app_id'], 'bot_id': 'ou_Ready'}).encode(), 'more_body': False}
         return Request({'type': 'http', 'method': 'POST', 'path': '/', 'client': ('127.0.0.1', 1),
                         'headers': [(b'authorization', ('Bearer ' + bridge).encode())]}, receive)
 
@@ -201,6 +207,88 @@ class ConfigReloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.bot_id, 'ou_Ready')
         self.assertNotEqual(self.bot.secret, old_bridge)
 
+    async def test_foreign_or_unidentified_callback_never_enters_business_handlers(self):
+        await self.bot.start()
+        handler = AsyncMock(return_value={'ok': True})
+        self.runtime.learning_weekly_cards = SimpleNamespace(callback=handler)
+        self.bot.bot_id = 'ou_Original'
+        for app in ('cli_previous', '', None):
+            for kind in ('ready', 'message', 'learning_weekly', 'change_screenshot_confirm',
+                         'signature_usage', 'maintenance_deadline_complete', 'tool_review',
+                         'learning_question_issue', 'sharing_exercise'):
+                with self.subTest(app=app, kind=kind):
+                    if kind == 'ready':
+                        body = {'kind': 'ready', 'app_id': app, 'bot_id': 'ou_Wrong'}
+                    else:
+                        body = {'header': {'app_id': app, 'event_type': 'im.message.receive_v1' if kind == 'message'
+                                           else 'card.action.trigger'}, 'event': {'action': {'value': {'kind': kind}}}}
+                    response = await self.bot.receive(self.request(self.bot.secret, body))
+                    self.assertEqual(response.status_code, 403)
+        self.assertEqual(self.bot.bot_id, 'ou_Original')
+        self.assertEqual(self.rows(), {})
+        handler.assert_not_awaited()
+        body = {'header': {'app_id': self.bot.config['app_id'], 'event_type': 'card.action.trigger'},
+                'event': {'action': {'value': {'kind': 'learning_weekly'}}}}
+        self.assertEqual((await self.bot.receive(self.request(self.bot.secret, body))).status_code, 200)
+        handler.assert_awaited_once_with(body, self.bot.config['app_id'])
+
+    async def test_qt_only_rotation_rebinds_worker_and_quarantines_old_inbox(self):
+        from lan_bitable_template_portal.feishu_assistant_worker import worker_credentials
+        await self.bot.start()
+        old_bridge, old_messenger = self.bot.secret, self.bot.messenger
+        self.bot.sessions['ou_Old'] = 'fixture-session'
+        old_messenger.token, old_messenger.expires = 'fixture-old-token', float('inf')
+        self.message()
+        old_inbox = self.bot.inbox
+        snapshot = self.root / 'feishu_assistant_active.json'
+        with patch('openclaw_service.assistant.lighthouse_ai.unprotect_key', side_effect=decrypt):
+            self.assertEqual(worker_credentials(snapshot), ('cli_fixtureA', 'fixture-secret-A', old_bridge))
+            self.select_qt('cli_fixtureB', 'fixture-secret-B')
+            with self.assertRaises(AssistantError):
+                worker_credentials(snapshot)
+            with self.assertRaises(AssistantError):
+                await old_messenger.headers()
+            self.assertTrue(await self.bot._refresh_config(force=True))
+            self.assertEqual(worker_credentials(snapshot), ('cli_fixtureB', 'fixture-secret-B', self.bot.secret))
+            self.assertNotEqual(old_bridge, self.bot.secret)
+            self.assertEqual(self.rows(old_inbox)['om_Fixture'][0], 'stopped')
+            self.assertEqual(self.rows(), {})
+            self.assertEqual(self.bot.sessions, {})
+            self.assertEqual((await self.bot.receive(self.request(old_bridge))).status_code, 403)
+
+    async def test_callbacks_use_read_only_checks_while_qt_writer_is_busy(self):
+        await self.bot.start()
+        qt_db = self.root / 'qt' / 'lan_portal_state.sqlite3'
+        custom = self.bot.config_path
+        original = custom.read_bytes()
+        self.bot.messenger.token, self.bot.messenger.expires = 'fixture-token', float('inf')
+        for path in (custom, qt_db.with_name('feishu_assistant.json')):
+            self.bot.config_path = self.bot.messenger.config_path = path
+            for case in ('current', 'rotated-app', 'rotated-secret', 'disabled'):
+                with self.subTest(path=path.name, case=case):
+                    pair = ('cli_fixtureB' if case == 'rotated-app' else 'cli_fixtureA',
+                            'fixture-secret-B' if case == 'rotated-secret' else 'fixture-secret-A')
+                    self.select_qt(*pair)
+                    path.write_bytes(original)
+                    if case == 'disabled':
+                        atomic_json(path, {**self.bot.config, 'enabled': False})
+                    before = path.read_bytes()
+                    self.bot.bot_id = ''
+                    with closing(sqlite3.connect(qt_db)) as writer:
+                        writer.execute('BEGIN IMMEDIATE')
+                        response = await asyncio.wait_for(self.bot.receive(self.request(self.bot.secret)), 2)
+                        if case == 'current':
+                            self.assertEqual(response.status_code, 200)
+                            self.assertEqual(self.bot.bot_id, 'ou_Ready')
+                            self.assertEqual(await asyncio.wait_for(self.bot.messenger.headers(), 2),
+                                             {'Authorization': 'Bearer fixture-token'})
+                        else:
+                            self.assertEqual(response.status_code, 503)
+                            self.assertFalse(self.bot.bot_id)
+                            with self.assertRaises(AssistantError):
+                                await asyncio.wait_for(self.bot.messenger.headers(), 2)
+                    self.assertEqual(path.read_bytes(), before)
+
     async def test_changed_revision_blocks_every_round_and_cached_token_before_reload(self):
         await self.bot.start()
         old = self.bot.messenger
@@ -224,6 +312,20 @@ class ConfigReloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.bot.receive(self.request(self.bot.secret))).status_code, 503)
         await self.bot._refresh_config(force=True)
         self.assertTrue(await self.bot._configuration_current())
+
+    async def test_qt_switch_during_directory_pagination_stops_before_next_page(self):
+        await self.bot.start()
+        messenger = self.bot.messenger
+        messenger.token, messenger.expires = 'fixture-token', float('inf')
+        async def first_page(*args, **kwargs):
+            self.select_qt('cli_fixtureB', 'fixture-secret-B')
+            return SimpleNamespace(json=lambda: {'code': 0, 'data': {
+                'items': [], 'has_more': True, 'page_token': 'fixture-page-two'}})
+        messenger.http = SimpleNamespace(post=AsyncMock(side_effect=first_page), aclose=AsyncMock())
+        with self.assertRaises(AssistantError):
+            await messenger.personnel_directory()
+        messenger.http.post.assert_awaited_once()
+        self.assertEqual(messenger.directory_records, {})
 
     async def test_revision_change_during_token_request_never_publishes_old_token(self):
         await self.bot.start()
@@ -293,7 +395,8 @@ class ConfigReloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.bot.process)
         self.assertIsNone(self.bot.messenger)
         self.assertEqual(self.rows(inbox), before)
-        self.write({**config(), 'secret_cipher': 'invalid fixture cipher'})
+        self.select_qt('', '')
+        atomic_json(self.bot.config_path, {**config(), 'secret_cipher': 'invalid fixture cipher'})
         self.assertFalse(await self.bot._refresh_config(force=True))
         self.assertEqual(len(self.processes), 1)
         self.write(config(secret='fixture-fixed'))

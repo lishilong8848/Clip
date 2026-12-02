@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fastapi import Request, Response
+from lan_bitable_template_portal.module_access import professional_record_visible, profession_query
 
 
 class WorkbenchShellTests(unittest.IsolatedAsyncioTestCase):
@@ -35,6 +36,7 @@ class WorkbenchShellTests(unittest.IsolatedAsyncioTestCase):
             'PortalRuntime': runtime, 'urlencode': urlencode, 'portal_index_file': lambda: Path('fixture-index.html'),
             'NOTICE_TYPE_BY_WORK_TYPE': {'maintenance': '维保通告'}, 'SCOPE_OPTIONS': [{'value': 'E', 'label': 'E楼'}],
             'PENDING_PAGE_SIZE': 24, 'ONGOING_PAGE_SIZE': 18, 'BUILDING_OPEN_ID_MAP': {}, '_current_month_label': lambda: '10月',
+            'profession_query': profession_query, 'professional_record_visible': professional_record_visible,
             'render_workbench_lite': renderer}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), '<native-workbench-route>', 'exec'), namespace)
         request = Request({'type': 'http', 'method': 'GET', 'path': path, 'scheme': 'http', 'server': ('fixture', 80),

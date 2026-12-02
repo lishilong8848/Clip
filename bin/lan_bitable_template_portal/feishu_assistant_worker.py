@@ -1,10 +1,24 @@
-"""One SDK long connection, isolated from the portal event loop and Qt."""
+"""One SDK long connection, authenticated with the current Qt application."""
 import argparse
 import hashlib
 import json
 import logging
 from pathlib import Path
 import sys
+
+
+def worker_credentials(path):
+    from openclaw_service.assistant.lighthouse_ai import unprotect_key
+    from .feishu_assistant_settings import channel_credentials
+    snapshot = json.loads(path.read_text(encoding="utf-8"))
+    live = json.loads(path.with_name("feishu_assistant.json").read_bytes())
+    if any(live.get(key) != snapshot.get(key) for key in ('app_id', 'secret_cipher', 'enabled', 'bridge_cipher')):
+        raise ValueError("飞书长连接快照已失效")
+    app, secret = channel_credentials(live)
+    bridge = unprotect_key(live['bridge_cipher'])
+    if not bridge:
+        raise ValueError("飞书长连接缺少私有桥接信息")
+    return app, secret, bridge
 
 
 def main():
@@ -18,14 +32,14 @@ def main():
     target = urlsplit(args.callback)
     if target.scheme != "http" or target.hostname != "127.0.0.1" or target.path != "/api/assistant/feishu-event":
         raise ValueError("Invalid private callback")
-    from openclaw_service.assistant.lighthouse_ai import unprotect_key
     from openclaw_service.protocol import InstanceLock
-    config = json.loads(args.config.read_text(encoding="utf-8"))
-    from .feishu_assistant_settings import validate_app_id
-    validate_app_id(config.get('app_id'))
-    secret, bridge = unprotect_key(config["secret_cipher"]), unprotect_key(config["bridge_cipher"])
+    app, secret, bridge = worker_credentials(args.config)
+    def require_current():
+        if worker_credentials(args.config) != (app, secret, bridge):
+            raise ValueError("飞书应用已切换")
+
     lock = InstanceLock()
-    lock.name = "Local\\ClipFlowFeishuAssistant-" + hashlib.sha256(config["app_id"].encode()).hexdigest()[:24]
+    lock.name = "Local\\ClipFlowFeishuAssistant-" + hashlib.sha256(app.encode()).hexdigest()[:24]
     with lock:
         import httpx
         # The local callback never leaves loopback. TLS loading is not needed here.
@@ -33,17 +47,20 @@ def main():
         # ingest is given a hard 2s budget.
         local = httpx.Client(trust_env=False, verify=False, timeout=2)
         cloud = httpx.Client(timeout=15)
+        require_current()
         response = cloud.post("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
-            json={"app_id": config["app_id"], "app_secret": secret}).json()
+            json={"app_id": app, "app_secret": secret}).json()
         if response.get("code") != 0 or not response.get("tenant_access_token"):
             raise RuntimeError("消息应用认证失败")
+        require_current()
         bot = cloud.get("https://open.feishu.cn/open-apis/bot/v3/info/", headers={"Authorization": "Bearer " + response["tenant_access_token"]}).json()
         bot_id = (bot.get("bot") or bot.get("data", {}).get("bot") or {}).get("open_id")
         if bot.get("code") != 0 or not bot_id:
             raise RuntimeError("请为飞书应用启用机器人能力并发布应用")
         cloud.close()
+        require_current()
         headers = {"Authorization": "Bearer " + bridge}
-        local.post(args.callback, headers=headers, json={"kind": "ready", "bot_id": bot_id}).raise_for_status()
+        local.post(args.callback, headers=headers, json={"kind": "ready", "app_id": app, "bot_id": bot_id}).raise_for_status()
         import lark_oapi as lark
 
         def received(data):
@@ -90,7 +107,8 @@ def main():
         logger.addFilter(SafeLogs())
         print("[ClipFlow][FeishuAssistant] 开始连接飞书智能体；请订阅 im.message.receive_v1 与 card.action.trigger。群聊新问题需 @机器人；已建立的话题可继续回复，免 @ 需应用获授接收群消息权限。", flush=True)
         try:
-            lark.ws.Client(config["app_id"], secret, event_handler=handler, log_level=lark.LogLevel.INFO).start()
+            require_current()
+            lark.ws.Client(app, secret, event_handler=handler, log_level=lark.LogLevel.INFO).start()
         finally:
             local.close()
 

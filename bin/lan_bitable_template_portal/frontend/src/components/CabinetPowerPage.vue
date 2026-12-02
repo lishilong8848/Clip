@@ -318,10 +318,11 @@ const tab = ref('overview'), tabs = computed(() => [{ key: 'overview', label: 'å
 const rackState = ref(''), rackRoom = ref(''), rackSearch = ref(''), rackPage = ref(1);
 const racksLoading = ref(false);
 const rackRooms = computed(() => (overview.value.rooms || []).filter((r: Dict) => tab.value !== 'carrier' || r.carrier));
-const stateRacks = computed(() => (overview.value.racks || []).filter((r: Dict) => (!rackState.value || r.state === rackState.value || rackState.value === 'powered' && ['formal','test'].includes(r.state)) && (!rackRoom.value || r.room === rackRoom.value) && r.rack.includes(rackSearch.value.toUpperCase()) && rackRooms.value.some((room: Dict) => room.id === r.room)));
+const rackRoomIds = computed(() => new Set(rackRooms.value.map((room: Dict) => room.id)));
+const stateRacks = computed(() => (overview.value.racks || []).filter((r: Dict) => (!rackState.value || r.state === rackState.value || rackState.value === 'powered' && ['formal','test'].includes(r.state)) && (!rackRoom.value || r.room === rackRoom.value) && r.rack.includes(rackSearch.value.toUpperCase()) && rackRoomIds.value.has(r.room)));
 const paginationPages = (current: number,total: number) => [...new Set([1,total,...Array.from({length:5},(_,i)=>current+i-2)])].filter(p=>p>=1 && p<=total).sort((a,b)=>a-b);
 const rackPageNumbers = computed(() => paginationPages(rackPage.value,Math.max(1,Math.ceil(stateRacks.value.length/50))));
-watch(() => stateRacks.value.length, n => { rackPage.value = Math.min(rackPage.value,Math.max(1,Math.ceil(n/50))); });
+watch(() => tab.value === 'racks' || tab.value === 'carrier' ? stateRacks.value.length : 0, n => { rackPage.value = Math.min(rackPage.value,Math.max(1,Math.ceil(n/50))); });
 const unnumberedCount = (room: Dict) => room.unlocated_counts?.[rackState.value || 'total'] || 0;
 const unnumberedRooms = computed(() => rackRooms.value.filter((room: Dict) => !rackSearch.value && (!rackRoom.value || room.id === rackRoom.value) && unnumberedCount(room)));
 watch([rackState,rackRoom,rackSearch,tab],() => { rackPage.value = 1; });
@@ -561,7 +562,16 @@ function showRoomRecords(room: string): void { query.room = room; tab.value = 'r
 const mapSearch = ref(''), currentRoom = ref(''), layout = ref<Dict>({}), layoutLoading = ref(false), viewport = ref<HTMLElement>(), zoom = ref(1);
 const layoutCache = new Map<string,Dict>();
 watch(() => overview.value.version, (version, previous) => { if (previous && version !== previous) layoutCache.clear(); });
-const filteredRooms = computed(() => (overview.value.rooms || []).filter((r: Dict) => !mapSearch.value || (r.id + ' ' + r.name).includes(mapSearch.value) || (overview.value.racks || []).some((rack: Dict) => rack.room === r.id && rack.rack.includes(mapSearch.value.toUpperCase()))));
+const mapRoomsMatchingRack = computed(() => {
+  const rackSearch = mapSearch.value.toUpperCase();
+  const matchedRooms = new Set<string>();
+  for (const rack of overview.value.racks || []) {
+    if (rack.rack?.includes(rackSearch)) matchedRooms.add(rack.room);
+  }
+  return matchedRooms;
+});
+const filteredRooms = computed(() => (overview.value.rooms || []).filter((room: Dict) =>
+  !mapSearch.value || (room.id + ' ' + room.name).includes(mapSearch.value) || mapRoomsMatchingRack.value.has(room.id)));
 async function selectRoom(id: string): Promise<void> {
   if (!id) return;
   mapAbort?.abort(); const seq = ++mapSequence; currentRoom.value = id;

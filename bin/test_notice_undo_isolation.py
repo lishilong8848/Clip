@@ -56,6 +56,43 @@ class NoticeUndoIsolationTests(unittest.TestCase):
         self.assertTrue(matches(keys(self.ba), keys({**self.ba, 'active_item_id': 'old-ba'})))
         self.assertTrue(matches(keys(self.ba), {'maintenance:source:rec-shared-source'}))
 
+    def test_list_read_shortlists_once_and_uses_the_current_snapshot(self):
+        class CountedRows(list):
+            scans = 0
+
+            def __iter__(self):
+                self.scans += 1
+                return super().__iter__()
+
+        # Distinct executions share a plan. The active alias in the payload may
+        # differ from the outer row; tied rows retain their original priority.
+        row = {'payload': self.ba, 'active_item_id': 'qt-ba', 'updated_at': 1}
+        rows = CountedRows([{'payload': self.svg, 'updated_at': 2}, row,
+                            {**row, 'payload': {**self.ba, 'title': 'tied row'}},
+                            {**row, 'deleted_at': 3, 'updated_at': 4}])
+        undos = [
+            {'target_record_id': 'rec-ba'}, {'active_item_id': 'rec-svg'},
+            {'active_item_id': 'qt-ba'}, {'source_record_id': 'rec-shared-source'},
+            {'title': self.ba['title']}, {'target_record_id': 'unknown', 'title': self.ba['title']},
+        ]
+        checkpoints = [dict(fields, work_type='maintenance', scope='C', building_codes=['C'],
+                            identity_keys=[str(i)]) for i, fields in enumerate(undos)]
+        store = self.service._state_store
+        with patch.object(store, 'list_qt_active_items', return_value=rows), \
+                patch.object(store, 'list_notice_identities', return_value=[]), \
+                patch.object(store, 'list_notice_undo_actions', return_value=checkpoints) as read_undos:
+            self.assertEqual(self.service._annotate_undo_items([], scope='C'), [])
+            read_undos.assert_not_called()
+            result = self.service._available_undo_map('C')
+            self.assertEqual(rows.scans, 1)
+            expected = [self.service._enrich_ongoing_identity_item(
+                undo, scope='C', active_rows=rows, notice_identities=[]) for undo in checkpoints]
+            self.assertEqual(result, {str(i): item for i, item in enumerate(expected)})
+            self.assertEqual(result['0']['title'], self.ba['title'])
+            self.assertEqual(result['1']['title'], self.svg['title'])
+            row['payload'] = {**self.ba, 'title': '本轮更新的标题'}
+            self.assertEqual(self.service._available_undo_map('C')['0']['title'], '本轮更新的标题')
+
     def test_snapshot_prefers_target_and_never_falls_back_to_conflicting_target(self):
         row = lambda payload: dict(payload=payload, active_item_id=payload['active_item_id'],
                                    record_id=payload['record_id'], updated_at=10)

@@ -163,7 +163,7 @@ class UnifiedSettingsTests(unittest.TestCase):
         qt_module = importlib.import_module('upload_event_module.config')
         marker = self.root / 'feishu_assistant.json'
         marker.write_text(json.dumps({'app_id': PREVIOUS_APP, 'secret_cipher': 'retired'}))
-        self.settings.refresh_credentials = Mock()
+        self.settings.refresh_credentials = Mock(return_value=(self.settings.app_id, self.settings.app_secret))
         with patch('upload_event_module.utils.DATA_DIR', str(self.root)), \
              patch.object(qt_module, 'config', self.settings), \
              patch('upload_event_module.services.feishu_app_migration.sync_agent_config', side_effect=OSError('disk full')):
@@ -177,7 +177,7 @@ class UnifiedSettingsTests(unittest.TestCase):
         qt_module = importlib.import_module('upload_event_module.config')
         marker = self.root / 'feishu_assistant.json'
         marker.write_text(json.dumps({'app_id': PREVIOUS_APP, 'secret_cipher': 'retired'}))
-        self.settings.refresh_credentials = Mock()
+        self.settings.refresh_credentials = Mock(return_value=(self.settings.app_id, self.settings.app_secret))
         with patch('upload_event_module.utils.DATA_DIR', str(self.root)), \
              patch.object(qt_module, 'config', self.settings), \
              patch('upload_event_module.services.feishu_app_migration.sync_agent_config', return_value=False), \
@@ -249,7 +249,8 @@ class UnifiedSettingsTests(unittest.TestCase):
             write_settings(connection, {'feishu_app_id': 'cli_newQt', 'feishu_app_secret': 'new-secret'})
         import hashlib
         payload = {'app_id': TARGET_APP_ID, 'enabled': False, 'revision': hashlib.sha256(original).hexdigest()}
-        with patch('upload_event_module.utils.DATA_DIR', str(self.root)):
+        with patch('upload_event_module.utils.DATA_DIR', str(self.root)), \
+             patch.object(settings, 'qt_credentials', return_value=(TARGET_APP_ID, 'previous-secret')):
             with self.assertRaises(AssistantError):
                 settings.save_config(marker, payload, {})
         self.assertEqual(marker.read_bytes(), original)
@@ -265,6 +266,7 @@ class UnifiedSettingsTests(unittest.TestCase):
         import hashlib
         payload = {'app_id': TARGET_APP_ID, 'enabled': False, 'revision': hashlib.sha256(marker.read_bytes()).hexdigest()}
         with patch('upload_event_module.utils.DATA_DIR', str(self.root)), \
+             patch.object(settings, 'qt_credentials', return_value=(TARGET_APP_ID, 'current-secret')), \
              patch.object(settings, 'unprotect_key', return_value='current-secret'), \
              patch.object(settings, 'public_config', return_value={'enabled': False}):
             self.assertEqual(settings.save_config(marker, payload, {}), {'enabled': False})

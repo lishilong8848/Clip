@@ -57,7 +57,7 @@ class LanPortalStateStore:
     are migration inputs only and are never deleted or overwritten here.
     """
 
-    SCHEMA_VERSION = 41
+    SCHEMA_VERSION = 42
     _schema_process_lock = threading.RLock()
     _live_portal_restore_last: dict[str, float] = {}
     SOURCE_SCOPE_TABLES = {
@@ -184,6 +184,8 @@ class LanPortalStateStore:
         "idx_repair_snapshot_records_parent_sort",
         "idx_repair_snapshot_records_status_sort",
         "idx_water_consumption_scope_date",
+        "idx_water_scope_day",
+        "idx_water_series_day",
         "idx_water_consumption_filters",
         "idx_water_consumption_images_record",
         "idx_water_consumption_operations_updated",
@@ -1797,6 +1799,14 @@ class LanPortalStateStore:
             )
             """
         )
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_water_series_day
+            ON water_consumption_records(scope_code, meter, frequency, shift_name, statistic_date_key)
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_water_scope_day
+            ON water_consumption_records(scope_code, statistic_date_key)
+        """)
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS water_consumption_images (
@@ -4855,13 +4865,13 @@ class LanPortalStateStore:
                 "meta": {},
                 "updated_at": 0.0,
             }
-        independent = self.get_active_source_table_snapshots(scope)
+        independent = self.get_active_source_table_snapshots(scope) if prefer_independent else {}
         active_sources = {
             source_key: snapshot
             for source_key, snapshot in independent.items()
             if snapshot.get("exists")
         }
-        if active_sources and prefer_independent:
+        if active_sources:
             records: list[dict[str, Any]] = []
             zhihang_records: list[dict[str, Any]] = []
             warnings: list[str] = []
@@ -5936,8 +5946,8 @@ class LanPortalStateStore:
         if normalized_month:
             if not re.fullmatch(r"\d{4}-\d{2}", normalized_month):
                 raise ValueError("月份格式必须为 YYYY-MM。")
-            clauses.append("statistic_date_key LIKE ?")
-            params.append(f"{normalized_month}-%")
+            clauses.append("statistic_date_key GLOB ?")
+            params.append(f"{normalized_month}-*")
         normalized_start = self._text(start_date)
         normalized_end = self._text(end_date)
         for field_name, value in (("开始日期", normalized_start), ("结束日期", normalized_end)):
@@ -5950,7 +5960,8 @@ class LanPortalStateStore:
             clauses.append("statistic_date_key<=?")
             params.append(normalized_end)
         if latest_only:
-            clauses.append("""
+            upper_bound = "AND newer.statistic_date_key<=?" if normalized_end else ""
+            clauses.append(f"""
                 NOT EXISTS (
                     SELECT 1 FROM water_consumption_records AS newer
                     WHERE newer.scope_code=current.scope_code
@@ -5958,10 +5969,11 @@ class LanPortalStateStore:
                       AND newer.frequency=current.frequency
                       AND newer.shift_name=current.shift_name
                       AND newer.statistic_date_key>current.statistic_date_key
-                      AND (?='' OR newer.statistic_date_key<=?)
+                      {upper_bound}
                 )
             """)
-            params.extend((normalized_end, normalized_end))
+            if normalized_end:
+                params.append(normalized_end)
         for column, value in (
             ("meter", meter),
             ("frequency", frequency),
@@ -5987,9 +5999,19 @@ class LanPortalStateStore:
                 ).fetchone()
                 rows = conn.execute(
                     f"""
+                    WITH current_page AS (
+                        -- Page first so preceding readings are looked up only for visible rows.
+                        SELECT record_id, scope_code, meter, frequency, shift_name,
+                               statistic_date_key, statistic_date_ms, payload_json
+                        FROM water_consumption_records AS current
+                        WHERE {where_sql}
+                        ORDER BY statistic_date_ms DESC, record_id DESC
+                        LIMIT ? OFFSET ?
+                    )
                     SELECT payload_json,
                         (SELECT previous.meter_value
-                         FROM water_consumption_records AS previous
+                         -- Seek in reading-time order; the date-key index would sort the meter's history.
+                         FROM water_consumption_records AS previous INDEXED BY idx_water_consumption_filters
                          WHERE previous.scope_code=current.scope_code
                            AND previous.meter=current.meter AND current.meter<>''
                            AND previous.frequency=current.frequency AND current.frequency<>''
@@ -6000,10 +6022,8 @@ class LanPortalStateStore:
                          ORDER BY previous.statistic_date_ms DESC,
                                   previous.source_updated_at DESC, previous.record_id DESC
                          LIMIT 1) AS previous_meter_value
-                    FROM water_consumption_records AS current
-                    WHERE {where_sql}
+                    FROM current_page AS current
                     ORDER BY statistic_date_ms DESC, record_id DESC
-                    LIMIT ? OFFSET ?
                     """,
                     (*params, limit, offset),
                 ).fetchall()
@@ -6068,7 +6088,7 @@ class LanPortalStateStore:
                 row = conn.execute(
                     f"""
                     SELECT payload_json
-                    FROM water_consumption_records
+                    FROM water_consumption_records INDEXED BY idx_water_consumption_filters
                     WHERE {' AND '.join(clauses)}
                     ORDER BY statistic_date_ms DESC, source_updated_at DESC,
                              record_id DESC
@@ -8458,6 +8478,25 @@ class LanPortalStateStore:
         payload = self._loads(str(row["payload_json"] or ""), {})
         return payload if isinstance(payload, dict) else None
 
+    def get_daily_roster_snapshots(self, first_day: str, last_day: str) -> dict[str, dict[str, Any]]:
+        from .personnel_source import ROSTER_NAMESPACE
+
+        if not self.db_path.exists():
+            return {}
+        with self._lock:
+            with closing(self._connect()) as conn:
+                self._ensure_schema_locked(conn)
+                rows = conn.execute(
+                    "SELECT key, payload_json FROM json_documents WHERE namespace=? AND key BETWEEN ? AND ?",
+                    (ROSTER_NAMESPACE, first_day, last_day),
+                ).fetchall()
+        snapshots = {}
+        for row in rows:
+            payload = self._loads(row["payload_json"], None)
+            if isinstance(payload, dict):
+                snapshots[row["key"]] = payload
+        return snapshots
+
     def get_workspace_layout(self, owner: str, device: str, page: str) -> dict[str, Any]:
         key = self._json([owner, device, page])
         return self.get_document("workspace_layout", key) or {"revision": 0, "value": None}
@@ -8646,6 +8685,34 @@ class LanPortalStateStore:
                     )
                 conn.commit()
 
+    def web_event_dependencies(self, operations, targets):
+        """Read only the latest requested receipts, lifecycles and exact-target delete outcomes."""
+        receipts, lifecycles, deletions = {}, {}, {}
+        if not self.db_path.exists():
+            return receipts, lifecycles, deletions
+        with self._lock, closing(self._connect()) as conn:
+            self._ensure_schema_locked(conn)
+            conn.execute("BEGIN")
+            for namespace, keys, result in (("web_event_deliveries", operations, receipts),
+                                             ("notice_event_priority", targets, lifecycles)):
+                keys = list(dict.fromkeys(k for k in keys if k))
+                for start in range(0, len(keys), 400):
+                    batch = keys[start:start+400]
+                    slots = ",".join("?" for _ in batch)
+                    for row in conn.execute(f"SELECT key,payload_json FROM json_documents WHERE namespace=? AND key IN ({slots})",
+                                            (namespace, *batch)):
+                        result[row["key"]] = self._loads(row["payload_json"], {})
+                    if namespace == "notice_event_priority":
+                        for row in conn.execute(f"""SELECT target_record_id,status,request_json,result_json
+                                FROM notice_remote_operations WHERE target_record_id IN ({slots})
+                                AND operation_type='delete' AND status IN ('remote_written','completed')""", batch):
+                            req = self._loads(row["request_json"], {})
+                            is_event = req.get("work_type") == "event" or (not req.get("work_type") and req.get("notice_type") == "事件通告")
+                            if (is_event and self._loads(row["result_json"], {}).get("remote_deleted")
+                                    and deletions.get(row["target_record_id"]) != "completed"):
+                                deletions[row["target_record_id"]] = row["status"]
+        return receipts, lifecycles, deletions
+
     def list_documents(
         self, namespace: str, *, key_prefix: str = ""
     ) -> list[dict[str, Any]]:
@@ -8715,6 +8782,21 @@ class LanPortalStateStore:
                 }
             )
         return documents
+
+    def list_drill_execution_statuses(self) -> list[dict[str, Any]]:
+        """List and count drills without decoding signatures or execution worksheets."""
+        if not self.db_path.exists():
+            return []
+        with self._lock, closing(self._connect()) as conn:
+            self._ensure_schema_locked(conn)
+            rows = conn.execute("""
+                SELECT json_extract(payload_json, '$.drill_id') AS drill_id,
+                       json_extract(payload_json, '$.scope') AS scope,
+                       json_extract(payload_json, '$.status') AS status,
+                       json_extract(payload_json, '$.last_error') AS last_error
+                FROM json_documents WHERE namespace='drill_execution' AND json_valid(payload_json)
+            """).fetchall()
+        return [dict(row) for row in rows]
 
     def list_document_meta(
         self, namespace: str, *, key_prefix: str = ""
@@ -10129,6 +10211,22 @@ class LanPortalStateStore:
                         f"AND source_record_id IN ({placeholders})", (work_type, *batch))
                     found.update(row[0] for row in rows)
         return found
+
+    def historical_plan_bindings(self, work_type: str) -> list[dict[str, Any]]:
+        """Only persisted source-to-target links are evidence of a planned notice."""
+        if not self.db_path.exists():
+            return []
+        with self._lock, closing(self._connect()) as conn:
+            self._ensure_schema_locked(conn)
+            rows = conn.execute("""
+                SELECT DISTINCT title, building_codes_json, source_record_id, notice_type,
+                       json_extract(payload_json, '$.specialty') AS specialty,
+                       json_extract(payload_json, '$.maintenance_cycle') AS maintenance_cycle
+                FROM notice_identity_map WHERE work_type=? AND deleted_at IS NULL
+                  AND source_record_id LIKE 'rec%' AND target_record_id LIKE 'rec%'
+                  AND source_record_id <> target_record_id AND title <> ''
+            """, (work_type,)).fetchall()
+        return [dict(row) | {'building_codes': self._loads(row['building_codes_json'], [])} for row in rows]
 
     def list_notice_identities(
         self,
@@ -13306,6 +13404,7 @@ class LanPortalStateStore:
     def enqueue_outbox_event(
         self, channel: str, payload: dict[str, Any] | None, *,
         documents: dict[tuple[str, str], dict[str, Any]] | None = None,
+        require_new_key: bool = False,
     ) -> int:
         channel = self._text(channel) or "default"
         normalized = dict(payload or {})
@@ -13313,6 +13412,11 @@ class LanPortalStateStore:
         with self._lock:
             with closing(self._connect()) as conn:
                 self._ensure_schema_locked(conn)
+                if require_new_key:
+                    conn.execute("BEGIN IMMEDIATE")
+                    if conn.execute("SELECT 1 FROM event_outbox WHERE channel=? AND idempotency_key=?",
+                                    (channel, normalized["idempotency_key"])).fetchone():
+                        return 0
                 event_id = self._enqueue_outbox_event_locked(
                     conn,
                     channel=channel,

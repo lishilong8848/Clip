@@ -1,4 +1,4 @@
-import { cachedRead, invalidateReadCache as clearCachedReads, READ_CACHE_UPDATED, readCacheGeneration, readCacheKey, saveRead, setReadCacheIdentity as identifyCachedReads } from './readCache';
+import { cachedRead, invalidateReadKey, invalidateReadCache as clearCachedReads, READ_CACHE_UPDATED, readCacheGeneration, readCacheKey, saveRead, setReadCacheIdentity as identifyCachedReads } from './readCache';
 export { READ_CACHE_UPDATED };
 export function invalidateReadCache(): void { clearCachedReads(); window.dispatchEvent(new Event('clipflow-read-cache-reset')); }
 export function setReadCacheIdentity(identity: string): void {
@@ -194,6 +194,7 @@ export async function requestJson(
   path: string,
   options: ApiRequestOptions = {},
   hooks: ApiClientHooks = {},
+  revalidate?: () => Promise<Dict>,
 ): Promise<Dict> {
   if (isAssistantPath(path)) await assistantClientId();
   const { fresh, ...request } = options;
@@ -201,31 +202,48 @@ export async function requestJson(
   if (impersonationContext && !['GET', 'HEAD'].includes(method) && path.startsWith('/api/workspace-layouts/')) {
     throw new ApiError('临时代登录只能查看布局，不能修改或自动迁移该人员的个人布局。', { status: 403 });
   }
-  if (method !== 'GET' && method !== 'HEAD' && (!path.startsWith('/api/assistant/') || /\/plans\/[^/]+\/confirm/.test(path))) invalidateReadCache();
+  const businessWrite = method !== 'GET' && method !== 'HEAD'
+    && !path.startsWith('/api/workspace-layouts/') && path !== '/api/usage/events'
+    && (!path.startsWith('/api/assistant/') || /\/plans\/[^/]+\/confirm/.test(path));
+  if (businessWrite) invalidateReadCache();
   const key = method === 'GET' && request.cache !== 'no-store' && request.credentials !== 'omit' && !new Headers(request.headers).has('Authorization')
     ? readCacheKey(path, window.location.origin) : '';
   // Explicit refresh also invalidates older in-flight reads before they return.
-  if (key && (fresh || request.cache === 'reload')) invalidateReadCache();
-  const stamp = readCacheGeneration();
+  if (key && (fresh || request.cache === 'reload')) invalidateReadKey(key);
+  const stamp = readCacheGeneration(key);
   const flightKey = key + ':' + stamp;
   const load = () => requestResponseJson(path, request, hooks, buildHeaders(request, true, path));
   if (!key || fresh || request.cache === 'reload') {
-    const data = await load(); saveRead(key, data, stamp); return data;
+    try {
+      const data = await load(); saveRead(key, data, stamp); return data;
+    } finally {
+      // A concurrent list read may have seen the pre-write state, even when
+      // the server committed the change and the client lost the receipt.
+      if (businessWrite) invalidateReadCache();
+    }
   }
   const hit = cachedRead(key);
   if (hit) {
     if (!request.signal?.aborted && Date.now() - hit.at > 3000) {
       let task = readRevalidations.get(flightKey);
       if (!task) {
-        task = requestResponseJson(path, { ...request, signal: undefined }, {}, buildHeaders(request, true, path))
-          .then(data => { saveRead(key, data, stamp); return data; })
+        task = (revalidate ? revalidate() : requestResponseJson(path, { ...request, signal: undefined }, {}, buildHeaders(request, true, path)))
+          .then(data => {
+            if (saveRead(key, data, stamp)) {
+              window.dispatchEvent(new CustomEvent(READ_CACHE_UPDATED, { detail: { path } }));
+            }
+            return data;
+          })
+          .catch(error => {
+            if (error.status === 403 && stamp === readCacheGeneration(key)) invalidateReadCache();
+            throw error;
+          })
           .finally(() => { if (readRevalidations.get(flightKey) === task) readRevalidations.delete(flightKey); });
         readRevalidations.set(flightKey, task);
       }
       void task.then(data => {
-        if (stamp !== readCacheGeneration() || request.signal?.aborted) return;
+        if (stamp !== readCacheGeneration(key) || request.signal?.aborted) return;
         hooks.onRevalidated?.(structuredClone(data));
-        window.dispatchEvent(new CustomEvent(READ_CACHE_UPDATED, { detail: { path } }));
       }).catch(() => undefined);
     }
     if (request.signal?.aborted) throw new ApiError('请求已取消。');
@@ -246,15 +264,19 @@ const readRevalidations = new Map<string, Promise<Dict>>();
 
 export async function requestPeople(path: string, options: ApiRequestOptions = {}): Promise<Dict> {
   const {signal, fresh, ...request} = options;
-  const key = readCacheKey(path, window.location.origin, true);
-  if (!key || fresh || request.cache === 'reload' || request.credentials === 'omit' || request.headers) {
-    if (fresh || request.cache === 'reload') invalidateReadCache();
+  const url = new URL(path, window.location.origin);
+  const force = fresh || request.cache === 'reload' || url.searchParams.get('refresh') === '1';
+  // The server receives refresh=1; its response belongs to the same directory and filters.
+  if (force && url.searchParams.get('refresh') === '1') url.searchParams.delete('refresh');
+  const key = readCacheKey(url.href, window.location.origin, 'people');
+  if (!key || (request.method || 'GET').toUpperCase() !== 'GET' || request.credentials === 'omit' || request.headers) {
     return requestJson(path, { ...request, signal, cache: 'no-store' });
   }
   signal?.throwIfAborted();
+  if (force) invalidateReadKey(key);
   const hit = cachedRead(key);
   if (hit && Date.now() - hit.at < 30_000) return hit.data;
-  const stamp = readCacheGeneration(), flightKey = key + ':' + stamp;
+  const stamp = readCacheGeneration(key), flightKey = key + ':' + stamp;
   let flight = readRevalidations.get(flightKey);
   if (!flight) {
     flight = requestJson(path, { ...request, cache: 'no-store' }).then(data => {
@@ -263,7 +285,7 @@ export async function requestPeople(path: string, options: ApiRequestOptions = {
         saveRead(key, data, stamp);
       return data;
     }).catch(error => {
-      if (error.status === 403 && stamp === readCacheGeneration()) invalidateReadCache();
+      if (error.status === 403 && stamp === readCacheGeneration(key)) invalidateReadCache();
       throw error;
     }).finally(() => { if (readRevalidations.get(flightKey) === flight) readRevalidations.delete(flightKey); });
     readRevalidations.set(flightKey, flight);
@@ -272,7 +294,7 @@ export async function requestPeople(path: string, options: ApiRequestOptions = {
     const cancel = () => reject(new DOMException('请求已取消。', 'AbortError'));
     signal?.addEventListener('abort', cancel, {once:true});
     void flight.then(data => {
-      if (signal?.aborted || stamp !== readCacheGeneration()) cancel();
+      if (signal?.aborted || stamp !== readCacheGeneration(key)) cancel();
       else resolve(structuredClone(data));
     },reject).finally(() => signal?.removeEventListener('abort',cancel));
   });

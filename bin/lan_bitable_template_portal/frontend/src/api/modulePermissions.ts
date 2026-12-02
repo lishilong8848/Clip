@@ -11,6 +11,10 @@ import { readonly, reactive } from "vue";
 
 export type ModuleId = string;
 
+export function canReadStocktake(grants: readonly string[]): boolean {
+  return grants.includes('inventory_stocktake') || grants.includes('inventory_stocktake_read');
+}
+
 export interface ModulePermissionState {
   modules: ModuleId[];
 }

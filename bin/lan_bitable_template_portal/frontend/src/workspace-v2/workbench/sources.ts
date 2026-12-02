@@ -1,3 +1,4 @@
+import { nextTick } from 'vue';
 import { eventI2OrHigher, eventStatusTone, isHighLevelEvent } from '../../eventManagementUtils';
 import { beijingDate } from '../modules';
 import { noticeListSpecialty } from '../noticeListMeta';
@@ -85,6 +86,8 @@ export function workbenchSources(ctx: HomeContext, get: TodoRead): Source[] {
         : ctx.selectedScopes;
     const available = todoSources(id,{...ctx,selectedScopes,home:true},get);
     if (!available.length) return [];
+    const firstPart=id==='notices'&&selectedScopes?.includes(ctx.user.home_scope)
+      ?available.findIndex(part=>part.id.startsWith(ctx.user.home_scope+':')):-1;
     return [{
       id,label:readOnly?'通告信息':labels[id],section:sections[id],url:urls[id],readOnly,
       async load(signal, pages, publish) {
@@ -108,7 +111,7 @@ export function workbenchSources(ctx: HomeContext, get: TodoRead): Source[] {
             if (!result.more) break;
           }
           return {rows:sortTodos(rows.filter(matches)),more:result?.more,note:result?.note,delayed:partial};
-        }),signal,publish);
+        }),signal,publish,firstPart);
       },
     }];
   });
@@ -282,7 +285,7 @@ export function workbenchSources(ctx: HomeContext, get: TodoRead): Source[] {
   return sources;
 }
 
-async function readParts(reads:(()=>Promise<SourceResult>)[], signal:AbortSignal, publish?:Publish):Promise<SourceResult> {
+async function readParts(reads:(()=>Promise<SourceResult>)[], signal:AbortSignal, publish?:Publish, firstPart=-1):Promise<SourceResult> {
   const finished = new Map<number, SourceResult>(), errors:unknown[]=[];
   const combine=(pending=false):SourceResult=>{
     const results = [...finished].sort(([a],[b])=>a-b).map(([,result])=>result);
@@ -294,7 +297,9 @@ async function readParts(reads:(()=>Promise<SourceResult>)[], signal:AbortSignal
     note:results.length===1?results[0]?.note:undefined,
     };
   };
-  const queue = reads.entries();
+  const parts=[...reads.entries()];
+  if(firstPart>0)parts.unshift(...parts.splice(firstPart,1));
+  const queue = parts.values();
   async function worker(){
     for(const [index,read] of queue){
       signal.throwIfAborted();
@@ -303,7 +308,9 @@ async function readParts(reads:(()=>Promise<SourceResult>)[], signal:AbortSignal
       if(publish&&finished.size+errors.length<reads.length)publish(combine(true));
     }
   }
-  await Promise.all(reads.length>1?[worker(),worker()]:[worker()]);
-  if(!finished.size)throw errors.find(error=>!accessDenied(error))??errors[0];
+  // Mount the visible calendar and shift readers before a second building takes a slot.
+  await Promise.all(reads.length>1?[worker(),nextTick(worker)]:[worker()]);
+  // A transport failure in a sibling partition must not restore cached denied rows.
+  if(!finished.size)throw errors.find(accessDenied)??errors[0];
   return combine();
 }

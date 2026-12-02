@@ -9,16 +9,15 @@ import { moduleForRoute, moduleIcons, moduleUrl, NOTICE_IDS } from '../modules';
 import { widget, type Widget } from '../dashboard/layout';
 import { preShiftHomeAccount, preShiftHomeVisible, preShiftSummary } from '../../preShiftUtils';
 import { requestEmbeddedChange, runNavigationAction } from '../navigation';
-import PreShiftCheck from '../dashboard/PreShiftCheck.vue';
+import type PreShiftCheckComponent from '../dashboard/PreShiftCheck.vue';
 import PeriodOverview, { type OverviewFilter, type OverviewMetric } from './PeriodOverview.vue';
 import WorkbenchDailyLayout from './WorkbenchDailyLayout.vue';
 import WorkbenchTaskRows from './WorkbenchTaskRows.vue';
-import ModuleWidget from '../ModuleWidget.vue';
 import RecordViewSwitch from '../../components/RecordViewSwitch.vue';
 import AsyncPageState from '../../components/AsyncPageState.vue';
 import { recipes, workbenchModules, workbenchRole, workbenchScopes, type ScopeOption } from './recipes';
 import { scopedUrl, workbenchPlanSource, workbenchSources, type Source, type SourceId, type WorkItem } from './sources';
-import { readWorkbenchRequest, useReadOnlyLayout, useWorkbenchReads } from './useWorkbenchReads';
+import { readWorkbenchRequest, useLearningBootstrap, useReadOnlyLayout, useWorkbenchReads } from './useWorkbenchReads';
 import { deskActionOrder, deskRole, deskSources, deskTaskVisible, inDeskScope } from './deskPolicy';
 import { todoTimestamp } from '../businessTodos';
 import { eventLevelTone } from '../../eventManagementUtils';
@@ -43,7 +42,7 @@ const checkScope=computed(()=>preShiftHomeAccount(props.user)?ownScope.value:'')
 const checkUser=computed(()=>props.user.home_scope===checkScope.value?props.user:{...props.user,home_scope:checkScope.value});
 const shift=ref('');
 const checkSnapshot=ref<Dict>();
-const checkPanel=ref<InstanceType<typeof PreShiftCheck>>();
+const checkPanel=ref<InstanceType<typeof PreShiftCheckComponent>>();
 const accountLevel=computed(()=>deskRole(props.user));
 const globalDesk=computed(()=>accountLevel.value==='L0'||accountLevel.value==='L1');
 const role=computed(()=>globalDesk.value?'manager':accountLevel.value==='L2'?'engineer':accountLevel.value==='L3'?'supervisor':
@@ -79,9 +78,11 @@ const readScopes=computed(()=>composite(dataScope.value)&&concreteScopes.value.l
   &&(dataScope.value==='CAMPUS'||!authorizedScopes.value.some(option=>option.value==='ALL'))
   ?concreteScopes.value.map(option=>option.value):undefined);
 const context=computed(()=>JSON.stringify([accessKey.value,dataScope.value]));
+const readBootstrap=useLearningBootstrap(context);
 const overviewFilter=ref<OverviewFilter>('all');
-const overviewSelection=ref<{filter:OverviewMetric}>();
 const lazy=(loader:()=>Promise<any>)=>defineAsyncComponent({loader,loadingComponent:AsyncPageState,errorComponent:AsyncPageState,delay:80,timeout:30000});
+const PreShiftCheck=lazy(()=>import('../dashboard/PreShiftCheck.vue'));
+const ModuleWidget=lazy(()=>import('../ModuleWidget.vue'));
 const NoticeWorkspace=lazy(()=>import('../NoticeWorkspace.vue'));
 const EventNoticeBoard=lazy(()=>import('../../components/EventNoticeBoard.vue'));
 const NoticeChangeConfirmations=lazy(()=>import('../NoticeChangeConfirmations.vue'));
@@ -141,7 +142,8 @@ const planMonths=computed(()=>[...new Set([beijingDate(clock.value).slice(0,7),
   ...eventPeriodRange('week','',clock.value).months,beijingDate(clock.value+86400000).slice(0,7)])]
   .map(month=>Number(month.slice(5))+'月'));
 const sources=computed<Source[]>(()=>[
-  ...workbenchSources(sourceContext.value,readWorkbenchRequest),
+  ...workbenchSources(sourceContext.value,(path,signal)=>path==='/api/learning/bootstrap'
+    ?readBootstrap(signal):readWorkbenchRequest(path,signal)),
   ...workbenchPlanSource(sourceContext.value,planMonths.value,readWorkbenchRequest),
   ...(canReadPreShift.value?[{
     id:'pre_shift' as const,label:'班前检查',section:'operations' as const,url:scopedUrl('/',{scope:checkScope.value}),
@@ -169,7 +171,18 @@ const sourceOrder=computed(()=>[...new Set<SourceId>([
 ])].sort((a,b)=>Number(a==='drills')-Number(b==='drills')));
 const orderedSources=computed(()=>sourceOrder.value.flatMap(id=>sources.value.filter(source=>source.id===id)));
 const sourceLabels=computed(()=>new Map(sources.value.map(source=>[source.id,source.label])));
-watch([context,orderedSources],()=>{for(const source of orderedSources.value) void load(source.id);},{immediate:true,flush:'post'});
+watch([context,orderedSources],([,list],_old,onCleanup)=>{
+  let current=true;
+  onCleanup(()=>{current=false;});
+  if(list[0]) void load(list[0].id,false,false,true);
+  // Child setup submits the visible agenda and roster before the remaining fan-out.
+  void nextTick(()=>{
+    if(!current)return;
+    const remaining=list.slice(1);
+    const alternate=remaining.find(source=>['events','notices','repair_management'].includes(source.id));
+    for(const source of remaining)void load(source.id,false,false,source===alternate);
+  });
+},{immediate:true,flush:'post'});
 type TaskView='all'|'today'|'previous-repairs'|'unread';
 const taskView=ref<TaskView>('all');
 const allTasks=computed(()=>orderedSources.value
@@ -504,7 +517,7 @@ function restoreFocus(){
 watch([context,selectedScope],()=>{
   activeCase.value=undefined;caseListOpen.value=false;caseSearch.value='';trigger=null;
   taskView.value='all'; activeGroup.value='';tileTrigger=null; allShortcuts.value=false;
-  overviewFilter.value='all';overviewSelection.value=undefined;
+  overviewFilter.value='all';
 },{flush:'sync'});
 
 function readDuty(data:Dict){
@@ -521,7 +534,6 @@ onMounted(()=>{dutyTimer=setInterval(updateClock,60000);});
 onActivated(()=>{
   updateClock();
   if(!dutyTimer)dutyTimer=setInterval(updateClock,60000);
-  for(const source of orderedSources.value)void load(source.id);
 });
 function pause(){
   clearInterval(dutyTimer);
@@ -556,6 +568,13 @@ function showQueue(view:TaskView){
   content.value?.focus({preventScroll:true});
 }
 const overviewCounts=ref<Record<OverviewMetric,number>>({today:0,late:0,soon:0,running:0,repairs:0});
+const overviewReadNote=computed(()=>{
+  const visible=orderedSources.value.map(source=>states.value[source.id]).filter(state=>state?.status!=='deny');
+  if(visible.some(state=>!state||state.status==='loading'))return '统计中 · 显示已读取项';
+  if(visible.some(state=>state?.status==='down'||state?.status==='stale'||state?.result?.more)||missingOwnership.value)
+    return '部分数据待更新 · 显示已读取项';
+  return '';
+});
 const metricItems:{id:OverviewMetric;label:string}[]=[
   {id:'today',label:'今日待办'},{id:'late',label:'逾期'},{id:'soon',label:'今明截止'},
   {id:'running',label:'进行中'},{id:'repairs',label:'未完维修'},
@@ -583,12 +602,13 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
       <template #summary>
         <section class="work-metrics" aria-label="待办概览">
           <button v-for="metric in metricItems" :key="metric.id" type="button" class="work-metric" :data-metric="metric.id"
-            :aria-pressed="overviewFilter===metric.id" :title="queueNote||undefined" @click="overviewSelection={filter:metric.id}">
+            :aria-pressed="overviewFilter===metric.id" :title="overviewReadNote||undefined" @click="overviewFilter=metric.id">
             <ClipboardList v-if="metric.id==='today'" class="metric-icon" :size="25" aria-hidden="true"/>
             <span>{{ metric.label }}</span>
-            <strong>{{ (allLoading||queueNote==='待办暂不可用')&&!overviewCounts[metric.id]?'—':overviewCounts[metric.id] }}</strong>
+            <strong>{{ overviewCounts[metric.id] }}</strong>
             <ChevronRight v-if="metric.id!=='today'" :size="16" aria-hidden="true"/>
           </button>
+          <small v-if="overviewReadNote" class="metric-read-note" role="status">{{ overviewReadNote }}</small>
         </section>
       </template>
       <template #shortcuts>
@@ -661,11 +681,11 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
         </ul>
       </section>
       </details>
-      <template #overview="{seals,sealStatus}"><PeriodOverview :key="accessKey" :user="user" :scope="dataScope" :scope-label="currentScopeLabel"
+      <template #overview="{seals,sealStatus}"><PeriodOverview :key="accessKey" :user="user" :scope="dataScope" :scope-label="currentScopeLabel" :read-bootstrap="readBootstrap"
         :scopes="concreteScopes" :role="role" :clock="clock" :tasks="periodTasks" :plan-state="states.notice_plans?.status"
         :seal-status="sealStatus" :seals="seals" :partial="!!queueNote && queueNote!=='暂无待办'" :action="actionLabel"
         :inspection-state="orderedSources.some(source=>source.id==='inspection')?states.inspection?.status||'loading':undefined"
-        v-model:filter="overviewFilter" :learning-revision="learningRevision" :selection="overviewSelection" :today-task="isTodayTask"
+        v-model:filter="overviewFilter" :learning-revision="learningRevision" :today-task="isTodayTask"
         @metrics="overviewCounts=$event" @task="openItem" @retry="load('notice_plans',true)"
         @retry-inspection="load('inspection',true)" /></template>
     </WorkbenchDailyLayout>
@@ -709,6 +729,7 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
 .task-desk .work-metric{position:relative;min-height:74px;min-width:0;display:flex;align-items:center;justify-content:center;gap:clamp(4px,1vw,15px);padding:8px 6px;border:0;background:transparent;color:var(--desk-ink);font-size:clamp(12px,1.35vw,19px);font-weight:650;white-space:nowrap}
 .work-metric strong{font-size:clamp(21px,2.7vw,39px);line-height:1;font-weight:740;font-variant-numeric:tabular-nums}
 .work-metric svg{flex:none}
+.metric-read-note{grid-column:1/-1;padding:2px 8px;color:var(--desk-muted);font-size:.75rem;text-align:end;border-top:1px solid var(--desk-line)}
 .work-metric:nth-child(n+3)::before{content:"";position:absolute;left:0;height:45%;border-inline-start:1px solid var(--desk-line)}
 .task-desk .work-metric[aria-pressed=true]{background:linear-gradient(112deg,var(--desk-primary),color-mix(in srgb,var(--desk-primary) 80%,#0032b8));color:#fff}
 .task-desk .work-metric[data-metric=late]:not([aria-pressed=true]){color:var(--cf-danger,#bc3029)}

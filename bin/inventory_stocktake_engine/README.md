@@ -1,0 +1,60 @@
+# 灯塔库存盘点本机引擎
+
+盘点规则、账本、生成任务、批量确认和撤销、照片水印、结果回写及提醒在灯塔运行。首次发布包源自 173000，后续在本目录的 `development/src` 编辑及重建。灯塔绑定代码处理宿主授权、回环 HTTP、独立持久目录、能力开关和原生页面链接。
+
+## 宿主启动
+
+1. `unpack_runtime.py <engine-runtime-win64.zip> <SHA256> <私有缓存目录>` 校验与解包。SHA-256 由随包的 `runtime-bundle-proof.json` 提供。缓存名绑定内容摘要，更新时使用新的内容目录。便携整包和补丁仅包含 `engine.cjs`、`ledger_authority.cjs`、`fixture.cjs`、`reminder_authority.py`、`stocktake_authority.py`、`unpack_runtime.py`、运行时 ZIP 和摘要 JSON。其余构建和验收文件放在灯塔源码管理目录。
+2. Windows 启动 `<解包目录>/node.exe <本目录>/engine.cjs`，把 `STOCKTAKE_ENGINE_RUNTIME` 指向解包目录。其他系统以同版本受信 Node 执行相同 JavaScript，原生 Chromium 和中文字体按宿主部署并验收。将子进程 stdout 的 `{"ready":true,"port":...}` 作为服务就绪记录。宿主必须持有管道 stdin 并设 `STOCKTAKE_ENGINE_SUPERVISED=1`。关闭 stdin 请求有序退出，等待 stdout 的 `{"stopped":true}` 及进程退出。
+3. 设置 `STOCKTAKE_ENGINE_PORT=0`，由系统分配仅监听 `127.0.0.1` 的端口。`STOCKTAKE_ENGINE_KEY` 是宿主启动时生成的 32 字节随机数的小写十六进制表示。`STOCKTAKE_ENGINE_STORE` 指向目标私有持久目录中的 `inventory-stocktake-ledger.json`。图片按原约定存入同级的 `inventory-stocktake-photos/`。
+4. 宿主从灯塔会话核验身份和页面权限，再将业务请求转发给子进程。仅转发本目录列出的 API。调用时覆盖 `Authorization: Bearer <STOCKTAKE_ENGINE_KEY>` 和 `X-Stocktake-Principal`。后一项是 UTF-8 的 `{ "principal": {...}, "actor": "..." }` 再作 base64url 编码，全部由宿主写入。禁止从浏览器透传任何内部认证头或权限对象。
+
+`principal` 至少有 `role`、稳定 `accountId`、`purchaseBuilding`（可为 `null`），楼栋限制由 `buildings` 提供。可提供 `displayName`、`authorizationVersion`、`specialties` 和相同结构的 `effectiveAuthorization`。适用管理员、库房管理员、楼栋管理员和已授予盘点权限的专业主体系。引擎按账号、楼栋、专业、操作和当前任务核验。`actor` 可省略，此时由账号键生成稳定摘要。若要核对旧系统已受理请求，需要宿主提供该操作原认证身份绑定，禁止重放失败单自动推断。浏览器的 `scope=focus` 仅用于灯塔页面，业务 HTTP 和存储沿用 `sample`、`review`。
+
+| 方法 | 端点 | 返回或权限 |
+| --- | --- | --- |
+| GET | `/health` | 仅内部认证；返回模式与冻结版本 |
+| GET | `/api/inventory-management/stocktake/overview` | `month`，楼栋范围、生成状态 |
+| GET | 同前缀 `sheet`、`export` | `month`、`building`、`scope`，台账快照；未生成 `200` 空响应，导出另有权限 |
+| GET | 同前缀 `people` | `query`、`limit`，在职身份 |
+| GET | 同前缀 `photo` | `month`、`building`、`recordId`、`scope=sample`、`id`、`variant`，流转带水印 JPEG |
+| GET | 同前缀 `bulk-status`、`sync-status` | 楼栋范围及原任务所有者核验，当前同步状态 |
+| POST | 同前缀 `generate`、`bulk-confirm`、`retry-sync` | `202`，用同一请求 ID 查原任务 |
+| POST | 同前缀 `start`、`draft`、`confirm`、`refresh-line`、`complete`、`bulk-undo` | 使用原业务字段和预期版本，保留整条回执和原 201 兼容 |
+| POST | 同前缀 `photo` | multipart，字段 `month`、`building`、`recordId`、`scope`、`source`、`clientMutationId` 和 `file` |
+
+## 运行边界
+
+库存读取、人员查询、结果回写和提醒共用灯塔 Qt 当前配置的飞书应用。宿主启动子进程时传入这一组凭据。库房多维表、人员表和结果表的标识只用于定位数据。主应用配置缺失时，正式盘点等待灯塔配置恢复。
+
+- `STOCKTAKE_ENGINE_MODE=fixture` 使用合成库存及人员，无正式飞书读写或推送。`readonly` 以指定快照提供已保存记录，禁止改变账本及后台任务。`active` 才允许正式写入本地持久目录，必须显式绑定 `STOCKTAKE_ENGINE_FEISHU_READ=true` 与灯塔自己的飞书配置。
+- 自动生成 `STOCKTAKE_ENGINE_AUTO_GENERATE=true`、结果同步 `STOCKTAKE_ENGINE_RESULT_SYNC=true`、提醒 `STOCKTAKE_ENGINE_REMINDERS=true` 各自显式开启。未启自动生成时，已接受的手动生成和恢复任务仍运行。结果同步需要明示结果 Base 和表 ID，提醒需要目标授权身份目录。只有在旧进程相同功能的写入关闭、停写快照验证完成后才可启用生产能力。
+- `STOCKTAKE_ENGINE_NOTICE_RESPONSIBILITIES` 指向灯塔运维维护的私有责任人文件，格式为 `{"appId":"cli_...","warehouseResponsibleByBuilding":{"A楼":["ou_..."]}}`。宿主每约 30 秒调用 `refresh_reminder_roster(auth, seed_path, snapshot_path, app_id)`，仅为显式责任名单中可用的真实账号生成提醒。查看资格接受旧模块 `inventory_stocktake` 或新仅读模块 `inventory_stocktake_read`，同时核对当前应用、在职状态及显式楼栋授权（含 ALL）。只有 `inventory_stocktake_manage` 的账号没有提醒资格。仅有 CAMPUS 不授予具体楼栋；工程师须有可识别的专业，提醒数量、未确认数量和链接由其可见盘点项决定。把私有快照路径传入子进程的 `STOCKTAKE_ENGINE_NOTICE_PRINCIPALS`。快照 70 秒过期。配置缺失、撤权及应用身份不一致时，提醒按待配置或待核对处理，页面仍可办理盘点。目标 `STOCKTAKE_ENGINE_PUBLIC_URL` 必须是 HTTPS 公开入口。提醒深链为 `/stocktake?scope=focus|review&month=YYYY-MM&building=楼栋&filter=pending`。
+- 飞书应用需要明确的库房三表配置和在职人员 Base/Wiki 及表绑定，也可使用同源的合法链接。人员配置采用 `FEISHU_ACTIVE_EMPLOYEE_*`，兼容原 `FEISHU_PERSONNEL_MOVEMENT_*`、`FEISHU_ORG_*`、`FEISHU_ORGANIZATION_*` 别名。权限快照、账号、真实数据与照片留在私有持久目录。新照片依赖宿主 Chromium/Edge 和可渲染中文的字体。
+- 同一台机器上的同一实际账本路径只能启动一个写实例。Windows 以独占命名管道实现，Linux 使用抽象本地 socket。进程异常终止也会由操作系统释放。启动另一个实例前必须完成旧进程退出；跨主机不要把同一账本通过网络共享同时写入。
+
+## 历史接管与本机任务恢复
+
+取得独占写锁后，引擎先核查账本是否属于此安装、此账本路径、此模式及当前飞书应用。Windows 正式模式的检查点位于当前宿主用户的 LocalAppData/ClipFlow/stocktake-local-authority，须由宿主保护，禁止随外来账本复制或覆盖。检查点只有在全新账本上自动建立。每次持久事务先登记候选 SHA-256，再使用账本原有的原子替换，成功后提交检查点。若在两次提交之间中断，重启比较实际字节，只有前一已提交状态或该事务的候选状态可以继续。
+
+本机新受理的生成、批量确认在同一账本事务中记录任务 ID、原变更号、受理账号或内置调度身份、授权快照摘要、月份、楼栋和请求预期版本。宿主提供授权版本号时一并保留。批量任务保留原明细版本和专业授权快照。检查点验证受理时的授权与数据完整性；恢复不会从姓名推导身份，也不会将旧身份重新授予当前人员。
+
+既有账本缺少本安装检查点、路径或应用变化、内容被替换或回退时，历史文件不变，按只读方式提供查询。所有写请求被拒绝，批量、生成、结果同步和提醒均不启动。就绪回执的 `mode` 表示宿主请求的模式，`effectiveMode` 为实际能力，降级原因为 `readOnlyReason=unverified-ledger`。内部 `/health` 的 `mode` 也返回实际模式。已核对的迁移需要另行建立可信交接；本引擎不提供对现有历史账本补发本机凭证的开关。
+
+## 灯塔源码重建
+
+在 `development/src/server/modules/inventory-management` 修改业务。相对依赖与共享接口保留在同一源码闭包，`development/package-lock.json` 锁定编译与运行依赖。构建过程复用原部署的 TypeScript 选项，生成仅含引擎入口实际调用的闭包，曾迁移的源码 SHA 可在 `development/frozen-source-provenance.json` 核查。以下命令只用灯塔仓库与标准工具。
+
+```powershell
+Set-Location .\development
+npm ci --ignore-scripts --no-audit --no-fund
+npm run build -- ..\.stocktake-runtime-test ..\.stocktake-runtime-test.zip
+Set-Location ..
+$proof = Get-Content .\.stocktake-runtime-test.proof.json -Raw | ConvertFrom-Json
+$env:STOCKTAKE_ENGINE_RUNTIME = (python .\unpack_runtime.py .\.stocktake-runtime-test.zip $proof.sha256 .\.stocktake-runtime-cache).Trim()
+& "$env:STOCKTAKE_ENGINE_RUNTIME/node.exe" .\verify_engine.cjs --graceful-only
+& "$env:STOCKTAKE_ENGINE_RUNTIME/node.exe" .\verify_takeover.cjs
+python .\verify_reminder_authority.py --runtime "$env:STOCKTAKE_ENGINE_RUNTIME"
+```
+
+开发检查通过后，由发布流程同时更新 `engine-runtime-win64.zip` 和 `runtime-bundle-proof.json`。摘要文件的 `archive` 应与发布包名一致。原始 173000 内包提取入口仍可用于追溯历史发布物。独立合成测试核查启动及楼栋权限、生成与重复请求、水印图片、逐行及批量确认、撤销还原草稿、重启历史、只读访问、退出交接，以及责任人变更、撤权、配置缺失、应用变化和鉴权失败。

@@ -1371,6 +1371,31 @@ def send_text_to_chat_id(text: str, chat_id: str) -> tuple[bool, str]:
     return send_impl(text, chat_id)
 
 
+class _NoticeActiveRowIndex:
+    """Shortlist a single Qt snapshot for repeated undo lookups in one list read."""
+
+    def __init__(self, rows: list[dict[str, Any]]):
+        self.rows = rows
+        self.positions: dict[str, list[int]] = {}
+        for position, row in enumerate(rows):
+            payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+            values = {
+                str(row.get("active_item_id") or ""), str(payload.get("active_item_id") or ""),
+                str(row.get("record_id") or ""), str(payload.get("record_id") or ""),
+                str(payload.get("target_record_id") or ""), str(payload.get("source_record_id") or ""),
+                str(payload.get("title") or "").strip(),
+            }
+            for value in values:
+                if value:
+                    self.positions.setdefault(value, []).append(position)
+
+    def candidates(self, identity: dict[str, Any]) -> list[dict[str, Any]]:
+        keys = [identity[key] for key in ("target_record_id", "active_item_id", "source_record_id") if identity[key]]
+        positions = {i for key in keys or [identity["title"]] for i in self.positions.get(key, ())}
+        # Preserve original order for ties in the authoritative snapshot matcher.
+        return [self.rows[i] for i in sorted(positions)]
+
+
 class MaintenancePortalService(RepairOperationsMixin):
     _memory_lock = threading.RLock()
     _summary_lock = threading.RLock()
@@ -31792,6 +31817,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         scope: str = "ALL",
         active_rows: list[dict[str, Any]] | None = None,
         notice_identities: list[dict[str, Any]] | None = None,
+        active_index: _NoticeActiveRowIndex | None = None,
     ) -> dict[str, Any]:
         enriched = normalize_notice_identity_payload(
             copy.deepcopy(item) if isinstance(item, dict) else {}
@@ -31803,6 +31829,8 @@ class MaintenancePortalService(RepairOperationsMixin):
         )
         work_type = enriched["work_type"]
         identity = self._undo_identity_from_context(enriched, action_type="delete")
+        if active_index is not None:
+            active_rows = active_index.candidates(identity)
         qt_snapshot = self._find_qt_active_snapshot(identity, active_rows)
         qt_payload = normalize_notice_identity_payload(
             qt_snapshot.get("payload")
@@ -32112,12 +32140,14 @@ class MaintenancePortalService(RepairOperationsMixin):
             )
         except Exception:
             notice_identities = None
+        active_index = _NoticeActiveRowIndex(active_rows) if active_rows and len(undo_items) > 1 else None
         for undo in undo_items:
             enriched_undo = self._enrich_ongoing_identity_item(
                 undo,
                 scope=scope,
                 active_rows=active_rows,
                 notice_identities=notice_identities,
+                active_index=active_index,
             )
             if self._item_work_type(enriched_undo) == WORK_TYPE_EVENT:
                 continue
@@ -32147,6 +32177,8 @@ class MaintenancePortalService(RepairOperationsMixin):
     def _annotate_undo_items(
         self, items: list[dict[str, Any]], *, scope: str = "ALL", professions=None
     ) -> list[dict[str, Any]]:
+        if not items:
+            return []
         undo_map = self._available_undo_map(scope, professions=professions)
         annotated: list[dict[str, Any]] = []
         for item in items or []:
@@ -37315,6 +37347,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         limit: int | None = 200,
         include_linked: bool = False,
         strict_month: bool = False,
+        include_unavailable: bool = False,
         professions: tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
         from .module_access import professional_record_visible
@@ -37348,7 +37381,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                 if not matches_month(self, record, month or self._current_month_label()):
                     continue
             source_record_id = str(record.get("record_id") or "").strip()
-            if not source_record_id or source_record_id in ongoing_source_ids:
+            if not source_record_id or (not include_unavailable and source_record_id in ongoing_source_ids):
                 continue
             if (
                 work_type == WORK_TYPE_REPAIR
@@ -37358,7 +37391,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                 continue
             serialized = self._serialize_record(record, summary_by_record, building_memory_cache)
             progress = str(serialized.get("source_progress") or "").strip()
-            if not self._source_progress_allows_start(progress):
+            if not include_unavailable and not self._source_progress_allows_start(progress):
                 continue
             if query and not self._source_record_matches_search(record, query):
                 continue
@@ -37381,11 +37414,16 @@ class MaintenancePortalService(RepairOperationsMixin):
                     "source_record_id": source_record_id,
                     "work_type": work_type,
                     "title": title or source_record_id,
+                    "building_codes": building_codes,
+                    "notice_type": serialized.get("notice_type") or "",
                     "building": self._building_label_from_codes(building_codes),
                     "specialty": specialty,
                     "progress": progress or DEFAULT_MAINTENANCE_STATUS,
                     "maintenance_cycle": str(fields.get("维护周期") or record.get("maintenance_cycle") or ""),
-                    "requires_verification": bool(work_type == WORK_TYPE_REPAIR and self._repair_target_record_id(record)),
+                    "requires_verification": bool(work_type == WORK_TYPE_REPAIR and self._repair_target_record_id(record)
+                        or include_unavailable and (source_record_id in ongoing_source_ids
+                            or not self._source_progress_allows_start(progress) or self._source_progress_is_ongoing(progress)
+                            or canonical_target_record_id(serialized.get("work_summary") or {}))),
                 }
             )
         items.sort(
@@ -45053,6 +45091,9 @@ class MaintenancePortalService(RepairOperationsMixin):
                 and job.get('phase') not in {'failed', 'cancelled'} for job in self._jobs.values())
         if callable(guard) and not existing_submission:
             guard(request_payload)
+        if not existing_submission:
+            from .notice_plan_binding import validate_manual_start
+            validate_manual_start(self, request_payload)
         with self._jobs_lock:
             if operation_id:
                 for existing in self._jobs.values():

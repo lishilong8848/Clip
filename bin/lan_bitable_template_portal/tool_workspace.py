@@ -238,26 +238,43 @@ class ToolWorkspaceMixin:
         return (asset.get(f'{kind}_cycle') == '每月'
                 and bool(submissions.get((asset['id'], kind), set()) - {order_id}))
 
-    def _workspace_asset_state(self, db, actor, asset, kind):
-        batch = db.execute("""SELECT work.id,work.scope,work.kind,work.supervisor,work.manager,work.owner,work.workspace_direct,
+    @staticmethod
+    def _workspace_active_batches(db, asset_id=None):
+        query = """SELECT work.asset_id,work.id,work.scope,work.kind,work.supervisor,work.manager,work.owner,work.workspace_direct,
                   work.revision,work.outcome,work.submitted_at,work.asset,item.session_id
             FROM tool_work_orders work JOIN tool_workspace_items item ON item.order_id=work.id
-            WHERE work.asset_id=? AND work.outcome<>'cancelled' AND
+            WHERE work.outcome<>'cancelled' AND
                 (work.submitted_at IS NULL OR EXISTS (SELECT 1 FROM tool_work_sync
-                    WHERE order_id=work.id AND synced<revision))
-            ORDER BY work.submitted_at IS NOT NULL,work.month,work.id LIMIT 1""", (asset["id"],)).fetchone()
+                    WHERE order_id=work.id AND synced<revision))"""
+        if asset_id is not None:
+            query += " AND work.asset_id=?"
+        query += " ORDER BY work.submitted_at IS NOT NULL,work.month,work.id"
+        if asset_id is not None:
+            return db.execute(query + " LIMIT 1", (asset_id,))
+        return db.execute(query)
+
+    def _workspace_batch_plan(self, db, actor, asset, batch, *, leaders=None):
+        if (batch['scope'] != asset['scope'] and not batch['submitted_at'] and not batch['outcome']
+                and self.workspace_can_review(db, actor, {'scope': asset['scope']}, leaders=leaders)):
+            return {'mode': 'transfer', 'order_id': batch['id'], 'revision': batch['revision'],
+                    'problem': '原楼栋有未完成的办理记录，移交后可重新办理。'}
+        if batch["scope"] != asset["scope"] or not self.visible(db, actor, batch, leaders=leaders):
+            return {"mode": "blocked", "problem": "工具已有办理记录，请由原楼栋或获授权人员处理。"}
+        return {"mode": "resume", "workspace_id": batch["session_id"],
+                "problem": "归档待同步" if batch["submitted_at"] else "已有办理记录"}
+
+    def _workspace_asset_state(self, db, actor, asset, kind):
+        batch = self._workspace_active_batches(db, asset['id']).fetchone()
         if batch:
-            if (batch['scope'] != asset['scope'] and not batch['submitted_at'] and not batch['outcome']
-                    and self.workspace_can_review(db, actor, {'scope': asset['scope']})):
-                return {'mode': 'transfer', 'order_id': batch['id'], 'revision': batch['revision'],
-                        'problem': '原楼栋有未完成的办理记录，移交后可重新办理。'}
-            if batch["scope"] != asset["scope"] or not self.visible(db, actor, batch):
-                return {"mode": "blocked", "problem": "工具已有办理记录，请由原楼栋或获授权人员处理。"}
-            return {"mode": "resume", "workspace_id": batch["session_id"],
-                    "problem": "归档待同步" if batch["submitted_at"] else "已有办理记录"}
-        if self._workspace_legacy_overlaps(db, asset["id"], kind):
+            return self._workspace_batch_plan(db, actor, asset, batch)
+        pending = self._workspace_legacy_overlaps(db, asset["id"], kind)
+        return self._workspace_unassigned_plan(pending, not pending and self.tool_available(db, asset))
+
+    @staticmethod
+    def _workspace_unassigned_plan(pending_legacy, available):
+        if pending_legacy:
             return {"mode": "blocked", "problem": "旧批次正在归档，可在办理记录查看。"}
-        if not self.tool_available(db, asset):
+        if not available:
             return {"mode": "blocked", "problem": "工具在检修、报废审批中或已全部报废。"}
         return {"mode": "direct"}
 
@@ -339,10 +356,22 @@ class ToolWorkspaceMixin:
 
         self._workspace_access(actor)
         with self.connect() as db:
+            db.execute('BEGIN')
             assets = []
             submissions, monthly_reset_at = self._workspace_monthly_submissions(db, clock().date())
+            batches = {}
+            for active in self._workspace_active_batches(db):
+                batches.setdefault(active['asset_id'], active)
+            dispositions = {r['asset_id']: r for r in self._tool_dispositions(db)}
+            pending_legacy = {(r['asset_id'], r['kind']) for r in db.execute("""
+                SELECT DISTINCT i.asset_id,s.kind FROM tool_workspace_items i
+                JOIN tool_workspace_sessions s ON s.id=i.session_id
+                WHERE i.order_id='' AND s.status='pending'""")}
+            leaders = json.loads(self.state(db, 'leaders') or '{}') if batches else None
             for row in db.execute("SELECT * FROM tool_inventory WHERE active=1"):
                 asset = self._workspace_inventory_asset(row)
+                # This is already the current inventory row, including an unclassified tool.
+                asset.setdefault('profession', '')
                 if not can_scope(actor, asset.get("scope")):
                     continue
                 if not self._tool_profession_visible(db, actor, asset):
@@ -354,8 +383,14 @@ class ToolWorkspaceMixin:
                     continue
                 kind, reason = self._workspace_kind(asset)
                 monthly_locked = self._workspace_monthly_locked(submissions, asset, kind)
-                plan = self._workspace_asset_state(db, actor, asset, kind) if kind and not monthly_locked else {}
-                selectable = not monthly_locked and (plan.get('mode') == 'direct' or bool(kind and self.tool_available(db, asset)))
+                plan = {}
+                selectable = False
+                if kind and not monthly_locked:
+                    selectable = self.tool_available(db, asset, dispositions=dispositions)
+                    if asset['id'] in batches:
+                        plan = self._workspace_batch_plan(db, actor, asset, batches[asset['id']], leaders=leaders)
+                    else:
+                        plan = self._workspace_unassigned_plan((asset['id'], kind) in pending_legacy, selectable)
                 if not selectable:
                     reason = '本月已填写' if monthly_locked else reason or "工具在检修、报废审批中或已全部报废。"
                 elif kind == 'self' and 'template_attachment' in asset and not asset['template_attachment']:

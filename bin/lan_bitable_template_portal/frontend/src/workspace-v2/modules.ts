@@ -1,4 +1,5 @@
 import { Activity, BookOpen, Bot, CircleAlert, ClipboardList, Droplets, FolderOpen, Library, Link, ScanLine, Server, Settings, ShieldCheck, Signature, Wrench } from 'lucide-vue-next';
+import { canReadStocktake } from '../api/modulePermissions';
 
 export type ModuleEntry = { id: string; label: string; group: string; path: string; icon: string; permission?: string };
 export const moduleIcons = { event: CircleAlert, notice: ClipboardList, wrench: Wrench, shield: ShieldCheck, task: ClipboardList, server: Server, water: Droplets, scan: ScanLine, activity: Activity, book: BookOpen, library: Library, documents: FolderOpen, link: Link, signature: Signature, assistant: Bot, settings: Settings };
@@ -24,6 +25,7 @@ export const modules: ModuleEntry[] = [
   { id: 'eop_scenarios', label: 'EOP 场景维护', group: '专项功能', path: '/eop-scenarios', icon: 'book' },
   { id: 'daily', label: '每日任务', group: '运行管理', path: '/daily-tasks', icon: 'task' },
   { id: 'daily_inspection', label: '日常巡检', group: '运行管理', path: '/daily-inspection', icon: 'activity' },
+  { id: 'inventory_stocktake', label: '盘点与预警', group: '库存管理', path: '/stocktake', icon: 'task' },
   { id: 'cabinet', label: '机柜管理', group: '设备与资源', path: '/cabinet-power', icon: 'server' },
   { id: 'water', label: '水耗管理', group: '设备与资源', path: '/water-management', icon: 'water' },
   { id: 'plan_convergence', label: '计划收敛审查', group: '专项功能', path: '/plan-convergence', icon: 'scan' },
@@ -32,6 +34,7 @@ export const modules: ModuleEntry[] = [
   { id: 'knowledge', label: '共享知识库', group: '学习与资料', path: '/knowledge-base', icon: 'library' },
   { id: 'documents', label: '南通文件', group: '学习与资料', path: '/document-library', icon: 'documents' },
   { id: 'links', label: '多维表导航', group: '学习与资料', path: '/link-directory', icon: 'link' },
+  { id: 'dingtalk_sync', label: '钉钉文档同步', group: '专项功能', path: '/dingtalk-sync', icon: 'documents' },
   { id: 'life_guide', label: '参考人生指南', group: '学习与资料', path: '/life-guide', icon: 'book' },
   { id: 'signatures', label: '签名管理', group: '账号与协作', path: '/signature-management', icon: 'signature' },
   { id: 'handover', label: '交接班审核', group: '账号与协作', path: '/?view=handover', icon: 'task' },
@@ -45,7 +48,8 @@ export { settingsPermissions } from '../adminToolsUtils';
 export function navigationModules(permitted: string[], toolManagement = permitted.includes('tool_management'), _inspectionHistory = false): ModuleEntry[] {
   const notices=NOTICE_IDS.filter(id=>permitted.includes(id));
   return modules.flatMap(item=>{
-    if(!permitted.includes(item.permission||item.id) || item.id==='tool_management'&&!toolManagement || item.id==='assistant')return [];
+    const allowed=item.id==='inventory_stocktake' ? canReadStocktake(permitted) : permitted.includes(item.permission||item.id);
+    if(!allowed || item.id==='tool_management'&&!toolManagement || item.id==='assistant')return [];
     if(!NOTICE_IDS.includes(item.id))return [item];
     if(item.id!==notices[0])return [];
     return [{id:'notices',label:'通告办理',group:'运行管理',path:'/workbench-lite?work_type='+(notices.length===1?notices[0]:'all'),icon:'notice'}];
@@ -69,7 +73,7 @@ export function moduleForRoute(url: URL): string {
 }
 export function moduleUrl(module: ModuleEntry, scope: string): string {
   const url = new URL(module.path, window.location.origin);
-  if (!['accounts', 'assistant', 'knowledge', 'documents', 'links', 'life_guide', 'signatures', 'handover', 'work_handover', 'learning', 'eop_scenarios', zhihangDataModule.id].includes(module.id) && scope) url.searchParams.set('scope', scope);
+  if (!['accounts', 'assistant', 'knowledge', 'documents', 'links', 'life_guide', 'signatures', 'handover', 'work_handover', 'learning', 'eop_scenarios', 'dingtalk_sync', 'inventory_stocktake', zhihangDataModule.id].includes(module.id) && scope) url.searchParams.set('scope', scope);
   return url.pathname + url.search;
 }
 export function beijingDate(): string {

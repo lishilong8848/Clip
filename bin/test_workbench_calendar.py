@@ -84,26 +84,44 @@ class WorkbenchCalendarTests(unittest.IsolatedAsyncioTestCase):
         day = now.date().isoformat()
         snapshot = {'date': day, 'app_id': config.app_id, 'source': TABLE_ID, 'complete': True,
                     'observed_at': now.timestamp(), 'people': [{'name': '甲', 'scope': 'A', 'shift': '白'}]}
-        service = SimpleNamespace(_state_store=SimpleNamespace(get_document=lambda namespace, date: snapshot))
+        snapshots = Mock(return_value={day: snapshot})
+        service = SimpleNamespace(_state_store=SimpleNamespace(get_daily_roster_snapshots=snapshots))
         with patch('lan_bitable_template_portal.workbench_calendar.daily_roster', side_effect=OSError):
             rows, covered = read_roster(service, day[:7], now.date())
             self.assertEqual(covered, [day])
             self.assertEqual(rows[0]['dutyStaffActual'], ['甲'])
+            first = now.date().replace(day=1) - dt.timedelta(days=1)
+            snapshots.assert_called_once_with(first.isoformat(), day)
             snapshot['observed_at'] -= 86400
             self.assertEqual(read_roster(service, day[:7], now.date()), ([], []))
 
+    def test_overnight_actual_change_uses_work_hours_only_for_long_conflicts(self):
+        rows = [{'title': title, 'buildings':['A楼'], 'actualStartDate': start,
+                 'actualEndDate':'2026-11-18T06:00:00+08:00'}
+                for title,start in [('长时变更','2026-11-17T16:00:00+08:00'),
+                                    ('短时变更','2026-11-17T20:00:00+08:00')]]
+        seals = [{'sealingName':'凌晨封网','buildings':['A'],'startDate':'2026-11-18T03:00:00+08:00',
+                  'endDate':'2026-11-18T05:00:00+08:00'}]
+        items = public_schedule('2026-11', {'A'}, [], seals, rows, dt.date(2026,11,18))['2026-11-18']['items']
+        self.assertEqual([(x['title'],x['kind']) for x in items],
+                         [('凌晨封网','封网'),('长时变更','提醒'),('短时变更','冲突')])
+
     def test_change_calendar_uses_saved_combined_snapshot_until_independent_table_is_ready(self):
-        new = {'exists': True, 'meta': {'snapshot_mode': 'per_source'}, 'source_versions': {'maintenance': 1}}
+        new = {'exists': False, 'records': []}
         old = {'exists': True, 'records': [{'record_id': 'rec-change', 'display_fields': {}}]}
-        lookup = lambda _, prefer_independent=True: new if prefer_independent else old
-        service = SimpleNamespace(_state_store=SimpleNamespace(get_source_scope_snapshot=lookup),
+        independent = Mock(return_value=new)
+        combined = Mock(return_value=old)
+        service = SimpleNamespace(_state_store=SimpleNamespace(get_source_table_scope_snapshot=independent, get_source_scope_snapshot=combined),
                                   _record_work_type=lambda _: 'change', _change_progress_value=lambda _: '',
                                   _change_time_range=lambda _: ('2026-11-18 09:00', '2026-11-18 10:00', None),
                                   _change_title=lambda _: '测试变更', _change_record_building_codes=lambda _: ['D'],
                                   _repair_management_plain_text=lambda value: value or '')
         self.assertEqual([row['source_id'] for row in read_changes(service)], ['rec-change'])
-        new.update(source_versions={'change': 1}, records=[])
+        independent.assert_called_once_with('change', 'ALL')
+        combined.assert_called_once_with('ALL', prefer_independent=False)
+        new['exists'] = True
         self.assertEqual(read_changes(service), [])
+        combined.assert_called_once()
 
     def test_handover_uses_previous_night_and_never_reuses_day_staff_for_tomorrow(self):
         staff = [

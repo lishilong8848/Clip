@@ -1,12 +1,18 @@
 <template>
   <section class="v2-notice-field-section v2-plan-binding" data-notice-section="binding">
-    <div class="v2-notice-tools"><h2>计划事项</h2><NTag v-if="!undecided" size="small" :type="form.values.source_record_id?'info':'default'" :bordered="false">{{form.values.source_record_id?'已关联计划':form.values.manual_binding_choice==='unbound'?'已选择独立通告':'待确认所选计划'}}</NTag><NButton :disabled="locked" :aria-expanded="expanded" :aria-describedby="undecided?'v2-plan-choice-hint':undefined" :class="{'needs-choice':undecided}" data-v2-navigation @click="$emit('toggle')">{{expanded?'收起':form.values.source_record_id?'更换关联':'选择办理方式'}}</NButton><span v-if="undecided" id="v2-plan-choice-hint" class="v2-plan-choice-hint" role="alert"><strong>独立通告 · 未关联计划</strong><span>请选择“关联计划”或“独立通告”，确认本次办理方式。</span></span></div>
+    <div class="v2-notice-tools"><h2>计划事项</h2><NTag v-if="!undecided" size="small" :type="form.values.source_record_id?'info':'default'" :bordered="false">{{form.values.source_record_id?'已关联计划':form.values.manual_binding_choice==='unbound'?'已选择独立通告':'待确认所选计划'}}</NTag><NButton :disabled="locked" :aria-expanded="expanded" :aria-describedby="undecided?'v2-plan-choice-hint':undefined" :class="{'needs-choice':undecided}" data-v2-navigation @click="$emit('toggle')">{{expanded?'收起':form.values.source_record_id?'更换关联':'选择办理方式'}}</NButton><span v-if="undecided&&!match?.required" id="v2-plan-choice-hint" class="v2-plan-choice-hint" role="alert"><strong>独立通告 · 未关联计划</strong><span>请选择“关联计划”或“独立通告”，确认本次办理方式。</span></span></div>
+    <div v-if="match?.reason&&!form.values.source_record_id&&(match.required||form.values.manual_binding_choice!=='unbound')" class="v2-plan-recommendation" role="status">
+      <span><small>{{match.reason}}</small><strong v-if="match.recommended">{{[match.recommended.title,match.recommended.building,match.recommended.maintenance_cycle].filter(Boolean).join(' · ')}}</strong></span>
+      <NButton v-if="match.recommended" size="small" type="primary" :disabled="locked" @click="$emit('recommend')">确认绑定此计划</NButton>
+      <NButton v-if="match.required&&form.values.manual_binding_choice!=='bind'" size="small" :disabled="locked" @click="$emit('mode','bind')">手动选择计划</NButton>
+    </div>
+    <div v-if="matchError" role="alert">{{ matchError }} <NButton size="small" @click="$emit('retry')">重新核对</NButton></div>
     <div v-if="expanded" class="v2-plan-options">
-      <NRadioGroup v-if="!form.values.source_record_id" :value="form.values.manual_binding_choice" :disabled="locked" aria-label="计划关联方式" @update:value="value=>$emit('mode',String(value))"><NRadio value="bind">关联计划</NRadio><NRadio value="unbound">独立通告</NRadio></NRadioGroup>
+      <NRadioGroup v-if="!form.values.source_record_id" :value="form.values.manual_binding_choice" :disabled="locked" aria-label="计划关联方式" @update:value="value=>$emit('mode',String(value))"><NRadio value="bind">关联计划</NRadio><NRadio value="unbound" :disabled="match?.required">独立通告</NRadio></NRadioGroup>
       <div v-if="form.values.source_record_id||form.values.manual_binding_choice==='bind'" class="v2-plan-picker" :class="{'has-recommendation':!form.values.source_record_id}">
         <NSelect :value="choice" filterable clearable remote :loading="loading" :options="options" aria-label="源表计划事项" placeholder="输入计划名称搜索并选择" :disabled="locked" @update:value="value=>$emit('update:choice',value)" @search="$emit('search',$event)" />
         <NButton :disabled="locked||loading||!choice||choice===form.values.source_record_id" @click="$emit('confirm')">确认关联</NButton>
-        <div v-if="!form.values.source_record_id" class="v2-plan-recommendation" role="status"><span><small>推荐选择</small><strong>{{loading?'正在核对候选':recommendation?.label||'暂无唯一的高匹配计划，请搜索选择'}}</strong></span><NButton v-if="recommendation" size="small" secondary :disabled="locked||loading||choice===recommendation.value" aria-label="应用推荐计划" data-v2-navigation @click="$emit('update:choice',recommendation.value)">{{choice===recommendation.value?'已选择':'应用'}}</NButton></div>
+        <div v-if="!match&&!form.values.source_record_id" class="v2-plan-recommendation" role="status"><span><small>推荐选择</small><strong>{{loading?'正在核对候选':recommendation?.label||'暂无唯一的高匹配计划，请搜索选择'}}</strong></span><NButton v-if="recommendation" size="small" secondary :disabled="locked||loading||choice===recommendation.value" aria-label="应用推荐计划" data-v2-navigation @click="$emit('update:choice',recommendation.value)">{{choice===recommendation.value?'已选择':'应用'}}</NButton></div>
       </div>
     </div>
   </section>
@@ -15,8 +21,8 @@
 import {computed} from 'vue';
 import {NButton,NRadio,NRadioGroup,NSelect,NTag} from 'naive-ui';
 import type {NoticeForm} from './noticeForm';
-const props=defineProps<{form:NoticeForm;expanded:boolean;choice:string|null;options:{label:string;value:string;title?:string;building?:string;cycle?:string}[];loading:boolean;locked:boolean}>();
-defineEmits<{toggle:[];mode:[value:string];search:[value:string];'update:choice':[value:string|null];confirm:[]}>();
+const props=defineProps<{form:NoticeForm;expanded:boolean;choice:string|null;options:{label:string;value:string;title?:string;building?:string;cycle?:string}[];loading:boolean;locked:boolean;match?:Record<string,any>|null;matchError?:string}>();
+defineEmits<{toggle:[];retry:[];recommend:[];mode:[value:string];search:[value:string];'update:choice':[value:string|null];confirm:[]}>();
 const undecided=computed(()=>!props.form.values.source_record_id&&!['bind','unbound'].includes(props.form.values.manual_binding_choice));
 function nameKey(value:string){return value.normalize('NFKC').replace(/^EA118(?:[_-]?C01)?(?:数据中心|机房|园区)?/i,'').replace(/[\s、，。:：;；()【】\[\]]/gu,'').replace(/通告$/,'').toLocaleLowerCase('zh-CN');}
 const recommendation=computed(()=>{

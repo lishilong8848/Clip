@@ -54,6 +54,20 @@ def make_active(app_id="cli_running", secret="running-secret", *, isolated=False
     }
 
 
+def install_fixture_qt(case, root, app='cli_running', secret='running-secret'):
+    """Keep the canonical Qt database separate from the portal's private mirror."""
+    from upload_event_module.services.feishu_app_migration import MIGRATION_MARKER, qt_settings_transaction, write_settings
+    qt_root = root / 'qt'
+    case.enterContext(patch('upload_event_module.utils.DATA_DIR', qt_root))
+    case.enterContext(patch('upload_event_module.config.CONFIG_FILE', str(qt_root / 'config.json')))
+
+    def select(app_id, app_secret):
+        with qt_settings_transaction(qt_root) as connection:
+            write_settings(connection, {'feishu_app_id': app_id, 'feishu_app_secret': app_secret, MIGRATION_MARKER: 2})
+    select(app, secret)
+    return select
+
+
 class SettingsRouteTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -61,8 +75,7 @@ class SettingsRouteTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.temp.name)
         self.config_path = self.root / "feishu_assistant.json"
         self.active = make_active()
-        self.qt = SimpleNamespace(app_id='cli_running', app_secret='running-secret', load=Mock())
-        self.enterContext(patch('upload_event_module.config.config', self.qt))
+        self.select_qt = install_fixture_qt(self, self.root)
         atomic_json(self.config_path, self.active)
         self.controller = SimpleNamespace(
             bound_port=18766,
@@ -100,8 +113,7 @@ class SettingsRouteTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.auth_manager.is_admin.return_value = True
 
     def seed_config(self, value):
-        self.qt.app_id = value['app_id']
-        self.qt.app_secret = _unprotect(value['secret_cipher'])
+        self.select_qt(value['app_id'], _unprotect(value['secret_cipher']))
         atomic_json(self.config_path, value)
 
     def file_content(self):
@@ -224,8 +236,7 @@ class SettingsRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("bridge_cipher", saved)
         self.assertTrue(saved["bridge_cipher"])
 
-        # The running channel config and runtime must stay untouched: settings take
-        # effect only on the next program restart.
+        # The transport reloads the saved revision on its next poll.
         self.assertEqual(self.channel.config, before)
         self.runtime.start.assert_not_called()
         self.runtime.restart.assert_not_called()
@@ -245,7 +256,7 @@ class SettingsRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.file_content()["secret_cipher"], original)
         self.assertEqual(self.file_content()["app_id"], "cli_running")
 
-    async def test_new_app_id_requires_secret(self):
+    async def test_web_settings_cannot_select_another_app_with_blank_secret(self):
         self.set_admin({"user": "admin"})
         self.seed_config(make_active())
         before = self.snapshot()
@@ -299,7 +310,9 @@ class SettingsRouteTests(unittest.IsolatedAsyncioTestCase):
 
         # Changing the app id forces isolated_inbox so old-app retries never
         # receive new-app credentials.
-        self.qt.app_id, self.qt.app_secret = 'cli_b', 'b-secret'
+        self.select_qt('cli_b', 'b-secret')
+        refreshed = await self.client.get(ROUTE)
+        self.assertEqual(refreshed.json()['data']['app_id'], 'cli_b')
         response = await self.client.post(ROUTE, headers={"origin": BASE}, json={
             "app_id": "cli_b", "enabled": True, "app_secret": "b-secret",
             "revision": self.revision()})
@@ -313,7 +326,8 @@ class SettingsRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(initial.json()["data"]["restart_required"])
 
         # Save a new secret for the same app -> file differs from running active.
-        self.qt.app_secret = 'rotated-secret'
+        self.select_qt('cli_running', 'rotated-secret')
+        self.assertTrue((await self.client.get(ROUTE)).json()['data']['restart_required'])
         response = await self.client.post(ROUTE, headers={"origin": BASE}, json={
             "app_id": "cli_running", "enabled": True, "app_secret": "rotated-secret",
             "revision": self.revision()})
@@ -342,6 +356,7 @@ class ConfigHelperTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "feishu_assistant.json"
         self.active = make_active()
+        self.select_qt = install_fixture_qt(self, self.path.parent)
         atomic_json(self.path, {})
         self.protect = patch("lan_bitable_template_portal.feishu_assistant_settings.protect_key",
                              new=_protect)
@@ -363,20 +378,22 @@ class ConfigHelperTests(unittest.TestCase):
         self.assertNotIn("bridge_cipher", data)
         self.assertNotIn("hidden-secret", json.dumps(data))
 
-    def test_missing_file_is_unconfigured_and_can_be_created(self):
+    def test_missing_custom_mirror_can_only_initialize_from_qt(self):
         self.path.unlink()
         original = public_config(self.path, {})
-        self.assertFalse(original['has_secret'])
-        self.assertEqual(original['app_id'], '')
-        saved = save_config(self.path, {"app_id": "cli_first", "enabled": True,
-            "app_secret": "fixture-secret", "revision": original['revision']}, {})
-        self.assertTrue(saved['has_secret'])
-        self.assertTrue(saved['restart_required'])
+        self.assertEqual(original['app_id'], 'cli_running')
+        self.assertTrue(original['has_secret'])
+        for app, secret in [('cli_other', 'fixture-other'), ('cli_running', 'wrong-secret')]:
+            with self.assertRaisesRegex(AssistantError, 'Qt'):
+                save_config(self.path, {'app_id': app, 'enabled': True, 'app_secret': secret,
+                                        'revision': original['revision']}, {})
+        self.assertEqual(self.revision(), original['revision'])
 
     def test_unreadable_bridge_is_rebuilt_without_changing_app_secret(self):
         original = make_active()
         original['bridge_cipher'] = 'fixture-from-other-computer'
         atomic_json(self.path, original)
+        public_config(self.path, self.active)
         save_config(self.path, {"app_id": original['app_id'], "enabled": True,
             "app_secret": "", "revision": self.revision()}, self.active)
         saved = json.loads(self.path.read_text(encoding='utf-8'))
@@ -391,6 +408,7 @@ class ConfigHelperTests(unittest.TestCase):
     def test_save_generates_bridge_when_missing(self):
         atomic_json(self.path, {"app_id": "cli_a", "enabled": True,
                                 "secret_cipher": _protect("s")})
+        self.select_qt("cli_a", "s")
         result = save_config(self.path, {"app_id": "cli_a", "enabled": True,
                                          "app_secret": "", "revision": self.revision()}, self.active)
         saved = json.loads(self.path.read_text(encoding="utf-8"))
@@ -401,6 +419,7 @@ class ConfigHelperTests(unittest.TestCase):
     def test_blank_secret_same_app_preserves_legacy_no_isolated_flag(self):
         atomic_json(self.path, {"app_id": "cli_a", "enabled": True,
                                 "secret_cipher": _protect("s"), "bridge_cipher": _protect("b")})
+        self.select_qt("cli_a", "s")
         save_config(self.path, {"app_id": "cli_a", "enabled": False, "app_secret": "",
                                 "revision": self.revision()}, self.active)
         saved = json.loads(self.path.read_text(encoding="utf-8"))
@@ -412,7 +431,7 @@ class ConfigHelperTests(unittest.TestCase):
         with self.assertRaises(AssistantError) as ctx:
             save_config(self.path, {"app_id": "cli_new", "enabled": True, "app_secret": "",
                                     "revision": self.revision()}, self.active)
-        self.assertIn("必须填写", str(ctx.exception))
+        self.assertIn("Qt", str(ctx.exception))
 
 
 class WorkerSnapshotTests(unittest.IsolatedAsyncioTestCase):
@@ -426,14 +445,23 @@ class WorkerSnapshotTests(unittest.IsolatedAsyncioTestCase):
         self.assistant = FeishuAssistant(self.controller, runtime, AsyncMock())
         self.assistant.root = self.root
 
-    async def test_start_worker_snapshots_running_config_not_newly_saved_config(self):
-        running = make_active("cli_running", "running-secret", isolated=True)
-        self.assistant.config = dict(running)
-        # A newer saved configuration is written to the runtime settings file but
-        # must NOT affect the snapshot produced for the running worker.
-        newer = make_active("cli_new", "new-secret", isolated=True)
-        atomic_json(self.assistant.config_path, newer)
+        self.select_qt = install_fixture_qt(self, self.root)
+        self.enterContext(patch('lan_bitable_template_portal.feishu_assistant_settings.unprotect_key', side_effect=_unprotect))
+        self.assistant.config = make_active(isolated=True)
+        atomic_json(self.assistant.config_path, self.assistant.config)
+        self.assistant._config_managed = True
+        self.assistant._config_revision = hashlib.sha256(self.assistant.config_path.read_bytes()).hexdigest()
+        self.assistant.messenger = FeishuMessenger(self.assistant.config)
 
+    async def test_stale_qt_worker_does_not_spawn_or_create_snapshot(self):
+        self.select_qt('cli_new', 'new-secret')
+        with patch("lan_bitable_template_portal.feishu_assistant.subprocess.Popen") as popen:
+            await self.assistant._start_worker()
+        popen.assert_not_called()
+        self.assertFalse((self.root / "feishu_assistant_active.json").exists())
+
+    async def test_start_worker_snapshots_current_qt_channel(self):
+        running = self.assistant.config
         fake_process = SimpleNamespace(pid=4242, poll=lambda: None,
                                        terminate=Mock(), wait=Mock())
         with patch("lan_bitable_template_portal.feishu_assistant.subprocess.Popen",
@@ -485,6 +513,8 @@ class FeishuAssistantStartTests(unittest.IsolatedAsyncioTestCase):
         atomic_json(self.assistant.config_path, value)
 
     async def _run_start(self, config):
+        install_fixture_qt(self, self.root, config['app_id'], _unprotect(config['secret_cipher']))
+        self.enterContext(patch("lan_bitable_template_portal.feishu_assistant_settings.unprotect_key", side_effect=_unprotect))
         self.write_config(config)
         guard = self.enterContext(patch(
             "lan_bitable_template_portal.portal_service.external_real_write_guard",
@@ -514,7 +544,7 @@ class FeishuAssistantStartTests(unittest.IsolatedAsyncioTestCase):
         guard, start_worker, run, unprotect, messenger = await self._run_start(config)
         guard.assert_not_called()
         start_worker.assert_not_called()
-        run.assert_not_called()
+        run.assert_called_once()  # Watch for a later valid Qt selection.
         unprotect.assert_not_called()
         messenger.assert_not_called()
         self.assertIsNone(self.assistant.inbox)

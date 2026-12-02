@@ -66,6 +66,8 @@ async function fixture(page,{dailyCard=false}={}){
   assert.equal(route.request().method(),'GET','loading a page never replays a business submission');
   if(url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'startup-fixture'}});
   const data=url.pathname==='/api/auth/status'?settings:
+   url.pathname==='/api/dingtalk-sync'?{can_automate:false,preview:null,source:'',target:''}:
+   url.pathname==='/api/notice-timeline'?{items:[],total:0,page:1,page_size:20,scope_options:settings.scope_options,profession_options:[],types:[],warnings:[]}:
    url.pathname==='/api/personal-calendar'?{month:url.searchParams.get('month'),days:{},unavailable:[],roster_dates:[]}:
    url.pathname==='/api/daily-inspection'?{duty:null,active:null,history:[],completed_rounds:0,round_limit:2}:
    url.pathname==='/api/eop-scenarios'?{items:[],updated_at:1,sync_status:'idle'}:
@@ -307,6 +309,16 @@ try {
  page.on('response',response=>{if(new URL(response.url()).pathname.startsWith('/assets/')&&!response.ok())missing.push(response.url());});
  const assetsRequested=new Set();
  const compressed=new Map();
+ let firstBusinessMs=null, businessStart=0, readPaths=new Set(), unavailable=new Set();
+ page.on('response',response=>{
+  const path=new URL(response.url()).pathname;
+  if(response.request().method()!=='GET'||!path.startsWith('/api/')||
+    /^\/api\/(?:auth\/status|health|workspace-layouts(?:\/|$))/.test(path))return;
+  if(response.ok()){
+    readPaths.add(path);
+    firstBusinessMs??=Math.round(performance.now()-businessStart);
+  }else unavailable.add(path);
+ });
  page.on('request',request=>{
   const url=new URL(request.url());
   if(url.pathname.startsWith('/assets/workspace-v2/')&&/\.(js|css)$/.test(url.pathname))assetsRequested.add(url.pathname);
@@ -314,6 +326,7 @@ try {
  for(const [id,route] of sites){
   assetsRequested.clear();
   const start=performance.now();
+  businessStart=start;firstBusinessMs=null;readPaths=new Set();unavailable=new Set();
   await page.goto(entry(route),{waitUntil:'domcontentloaded'});
   await page.waitForLoadState('networkidle',{timeout:15000});
   await mounted(page);
@@ -325,7 +338,7 @@ try {
    if(!compressed.has(pathname))compressed.set(pathname,gzipSync(await readFile(path.join(dist,pathname.slice(1)))).length);
    gzipBytes+=compressed.get(pathname);
   }
-  matrix[id]={requests:assetsRequested.size,gzipBytes};
+  matrix[id]={requests:assetsRequested.size,gzipBytes,firstBusinessMs,businessReads:readPaths.size,unavailable:[...unavailable]};
  }
  assert.deepEqual(missing,[]);
  await page.close();

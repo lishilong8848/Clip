@@ -32,8 +32,9 @@
       <div class="tool-bar"><NButton :disabled="busy" @click="addingTool=false">取消</NButton><NButton type="primary" :disabled="busy" @click="createTool">保存工具</NButton></div>
     </section>
 
-    <NSpin v-if="!order" :show="loading && !linkedSession">
-      <template v-if="board || linkedSession">
+    <NSpin v-if="!order" :show="openingInitialOrder || (loading && !linkedSession)">
+      <p v-if="openingInitialOrder" role="status">正在读取工单详情…</p>
+      <template v-else-if="board || linkedSession">
         <nav class="tool-nav" aria-label="工具管理分区">
           <NButton v-for="tab in tabs" :key="tab.value" :type="view === tab.value ? 'primary' : 'default'" :bordered="false"
             :aria-pressed="view === tab.value" :disabled="busy || !!workspace?.busy" @click="selectView(tab.value)">
@@ -320,7 +321,9 @@ interface Board {
 const outcomeOptions = [{ value: 'normal', label: '正常' }, { value: 'repair', label: '转检修' }, { value: 'scrap', label: '报废' }];
 const outcomeLabels: Record<string, string> = { normal: '正常', repair: '检修中', repaired: '检修完成', scrap: '待报废审批',
   scrapped: '已批准报废', rejected: '报废未通过' };
-const view = ref('workspace');
+const initialOrderId = /^[a-f0-9]{32}$/.test(props.toolOrder || '') ? props.toolOrder : undefined;
+const openingInitialOrder = ref(!!initialOrderId);
+const view = ref(props.toolView === 'followups' || initialOrderId ? 'followups' : 'workspace');
 const responsibilityOpen = ref(false);
 const historyAsset = ref('');
 const workspace = ref<InstanceType<typeof ToolWorkspace>>();
@@ -453,7 +456,9 @@ async function loadBoard(target = month.value) {
   loading.value = true;
   error.value = '';
   try {
-    const data = await requestJson(api + (target ? `?month=${encodeURIComponent(target)}` : ''), { signal: request.signal, cache: 'no-store' }) as Board;
+    const params = new URLSearchParams({ view: 'followups' });
+    if (target) params.set('month', target);
+    const data = await requestJson(api + '?' + params, { signal: request.signal, cache: 'no-store' }) as Board;
     if (!request.signal.aborted && !disposed) {
       board.value = data;
       month.value = data.month;
@@ -688,8 +693,7 @@ function beforeUnload(event: BeforeUnloadEvent) { if (dirty.value || busy.value 
 onMounted(() => {
   window.addEventListener('beforeunload', beforeUnload);
   void loadBoard();
-  if (props.toolView === 'followups' || /^[a-f0-9]{32}$/.test(props.toolOrder || '')) view.value = 'followups';
-  if (/^[a-f0-9]{32}$/.test(props.toolOrder || '')) void openOrder({ id: props.toolOrder! } as Order);
+  if (initialOrderId) void openOrder({ id: initialOrderId } as Order).finally(() => { openingInitialOrder.value = false; });
 });
 onBeforeUnmount(() => { disposed = true; reader?.abort(); unregister(); window.removeEventListener('beforeunload', beforeUnload); });
 

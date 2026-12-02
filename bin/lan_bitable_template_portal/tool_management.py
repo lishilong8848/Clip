@@ -741,10 +741,20 @@ class ToolManagement(ToolManagementLifecycle, ToolTemplateLibrary, ToolWorkspace
             return {'cleared_count': len(rows)}
 
     @staticmethod
-    def tool_available(db, asset):
-        state = db.execute("""SELECT COALESCE(SUM(CASE WHEN outcome='scrapped' THEN scrap_qty END),0),
-            MAX(ledger_deleted_at='' AND outcome IN ('repair','scrap')) FROM tool_work_orders WHERE asset_id=?""", (asset['id'],)).fetchone()
-        return not asset.get('retired') and not state[1] and state[0] < asset['quantity']
+    def _tool_dispositions(db, asset_id=None):
+        query = """SELECT asset_id, COALESCE(SUM(CASE WHEN outcome='scrapped' THEN scrap_qty END),0) AS scrapped,
+            MAX(ledger_deleted_at='' AND outcome IN ('repair','scrap')) AS blocked
+            FROM tool_work_orders WHERE outcome IN ('scrapped','repair','scrap')"""
+        if asset_id is not None:
+            query += " AND asset_id=?"
+        return db.execute(query + " GROUP BY asset_id", () if asset_id is None else (asset_id,))
+
+    @classmethod
+    def tool_available(cls, db, asset, *, dispositions=None):
+        state = (cls._tool_dispositions(db, asset['id']).fetchone() if dispositions is None
+                 else dispositions.get(asset['id']))
+        scrapped = state['scrapped'] if state else 0
+        return not asset.get('retired') and not (state and state['blocked']) and scrapped < asset['quantity']
 
     @staticmethod
     def planned_kinds(db, asset, today, count=lambda _: None, *, allow_reset=False):
@@ -939,32 +949,43 @@ class ToolManagement(ToolManagementLifecycle, ToolTemplateLibrary, ToolWorkspace
             self.check_revision(row, revision)
             return self._queue_tool_ledger_delete(db, actor, identity)
 
-    def list(self, actor, month=''):
+    def list(self, actor, month='', *, followups_only=False):
         self.access(actor)
         if not self.available_to(actor):
             raise RiskError('当前账号没有工具管理权限。', 403)
         current = clock().strftime('%Y-%m')
         month = month_key(month or current)
         with self.connect() as db:
-            rows = db.execute("""SELECT id,month,scope,kind,due,asset,supervisor,owner,owner_name,revision,actual,outcome,
+            db.execute('BEGIN')
+            followup = "(outcome IN ('repair','scrap','scrapped','rejected') OR repair_started_at<>'')"
+            selection = followup if followups_only else f"(month=? OR {followup} OR (?=? AND month<? AND submitted_at IS NULL AND outcome=''))"
+            rows = db.execute(f"""SELECT id,month,scope,kind,due,asset,supervisor,owner,owner_name,revision,actual,outcome,
                 submitted_at,manager,scrap_qty,reason,resolution,report_name,inspection_meta,
-                repair_started_at,resolved_at,workspace_direct FROM tool_work_orders
-                WHERE ledger_deleted_at='' AND (month=? OR outcome IN('repair','scrap','scrapped','rejected')
-                    OR repair_started_at<>'' OR (?=? AND month<? AND submitted_at IS NULL AND outcome=''))
-                ORDER BY month DESC,scope,due,kind""", (month, month, current, current)).fetchall()
+                repair_started_at,resolved_at,workspace_direct,{followup} AS is_followup FROM tool_work_orders
+                WHERE ledger_deleted_at='' AND {selection}
+                ORDER BY month DESC,scope,due,kind""", () if followups_only else (month, month, current, current))
             hidden_followups = {row[0] for row in db.execute('SELECT order_id FROM tool_work_audit WHERE action=?', (HIDE_FOLLOWUP,))}
             visible, followups = [], []
             for row in rows:
+                if followups_only and row['id'] in hidden_followups:
+                    continue
                 if not self.visible(db, actor, row):
                     continue
                 info = self.work_info(db, actor, row)
                 visible.append(info)
-                if row['id'] not in hidden_followups and (row['outcome'] in {'repair', 'scrap', 'scrapped', 'rejected'} or info['from_repair']):
+                if row['id'] not in hidden_followups and row['is_followup']:
                     followups.append(info | {'can_remove_followup': bool(self._can_remove_followup(db, actor, row, info['sync']))})
             admin = self.administrator(actor)
             all_scopes = admin and all(can_scope(actor, scope) for scope in BUILDINGS)
             archive = db.execute('SELECT created_at,needs_refresh FROM tool_work_archives WHERE month=?', (month,)).fetchone()
             templates = self.list_templates(db, admin)
+            board = {'month': month, 'followups': followups, 'can_create_orders': bool(self.order_creation_scopes(db, actor)),
+                     'templates': templates, 'can_manage_templates': admin, 'can_download_month': all_scopes,
+                     'archived_at': archive[0] if archive and all_scopes else None,
+                     'inventory_at': self.state(db, 'inventory_at'), 'inventory_error': self.state(db, 'inventory_error'),
+                     'actor_name': actor['name']}
+            if followups_only:
+                return board
             month_orders = [row for row in visible if row['month'] == month]
             carryovers = [row for row in visible if row['month'] < month and row['status'] in ('pending','review_pending')]
             waiting_sync = sum(any(job['state'] != 'done' for job in row['sync']) for row in month_orders)
@@ -979,15 +1000,9 @@ class ToolManagement(ToolManagementLifecycle, ToolTemplateLibrary, ToolWorkspace
                                      for raw in db.execute('SELECT * FROM tool_inventory WHERE active=1'))
                     if plan_count == 0:
                         archive_status = 'settled'
-            return {'month': month, 'orders': month_orders, 'carryovers': carryovers,
+            return {**board, 'orders': month_orders, 'carryovers': carryovers,
                     'plan_count': plan_count, 'waiting_sync': waiting_sync, 'archive_status': archive_status,
-                    'followups': followups,
-                    'can_create_orders': bool(self.order_creation_scopes(db, actor)),
-                    'templates': templates, 'can_manage_templates': admin, 'can_download_month': all_scopes,
-                    'archived_at': archive[0] if archive and all_scopes else None,
-                    'archive_updating': bool(archive and archive['needs_refresh'] and all_scopes),
-                    'inventory_at': self.state(db, 'inventory_at'), 'inventory_error': self.state(db, 'inventory_error'),
-                    'actor_name': actor['name']}
+                    'archive_updating': bool(archive and archive['needs_refresh'] and all_scopes)}
 
     def detail(self, actor, identity):
         with self.connect() as db:

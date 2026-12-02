@@ -1080,21 +1080,6 @@ const activeMopCellEditableValue = computed(() => {
   const position = activeMopCellPosition.value;
   return position ? editableCellValue(position.row, position.col) : "";
 });
-const activeMopCellInfo = computed(() => {
-  const position = activeMopCellPosition.value;
-  if (!position) return null;
-  const cellRef = `${columnLabel(position.col)}${position.row + 1}`;
-  if (activeMopCellCheckbox.value) {
-    return { label: `${activeMopCellCheckbox.value.cell_ref || cellRef} 选择项` };
-  }
-  if (activeMopCellMaintenanceField.value) {
-    return { label: `${activeMopCellMaintenanceField.value.label || cellRef}` };
-  }
-  if (activeMopCellEditable.value) {
-    return { label: `${cellRef} 普通单元格` };
-  }
-  return null;
-});
 const mopCellPopoverMode = computed<MopCellPopoverMode>(() => {
   if (!activeMopCellPosition.value) return "none";
   if (selectedMopCellKeys.value.length > 1) return "selection";

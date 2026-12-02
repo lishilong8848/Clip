@@ -1,0 +1,340 @@
+"""Authenticated Lighthouse endpoints for the private stocktake engine."""
+import asyncio
+import base64
+import hashlib
+import json
+import logging
+import os
+import queue
+import secrets
+import subprocess
+import threading
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
+from fastapi import Request
+from fastapi.responses import JSONResponse, Response
+
+from .cabinet_guest import is_cabinet_guest
+from inventory_stocktake_engine.stocktake_authority import bounded_buildings, stocktake_specialties
+
+PREFIX = "/api/inventory-management/stocktake"
+READ = ("overview", "sheet", "export", "people", "photo", "bulk-status", "sync-status")
+WRITE = {"generate":"create", "start":"update", "draft":"update", "confirm":"confirm",
+         "refresh-line":"update", "complete":"confirm", "bulk-confirm":"confirm",
+         "bulk-undo":"delete", "retry-sync":"update", "photo":"update"}
+HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+logger = logging.getLogger(__name__)
+
+
+class StocktakeUnavailable(RuntimeError):
+    """A setup or transition state safe to display on an authenticated page."""
+
+
+def error(status, message):
+    return JSONResponse({"message": message}, status_code=status, headers=HEADERS)
+
+
+def session_access(controller, runtime, request, mode):
+    session = controller._current_session(request)
+    if not session:
+        return error(401, "请先登录")
+    user = session.get("user") or {}
+    identity = user.get("open_id") or session.get("open_id")
+    if (not identity or session.get("is_guest") or is_cabinet_guest(session)
+            or session.get("role") in ("guest", "temporary")):
+        return error(403, "请使用已获盘点授权的正式账号")
+    auth = runtime.auth_manager
+    from .portal_auth import topic_execution
+    delegated = topic_execution(auth, session)
+    profile = auth.account_profile(identity)
+    grants = set(delegated.modules if delegated is not None else profile.get("modules") or ())
+    if not grants.intersection({"inventory_stocktake", "inventory_stocktake_read"}):
+        return error(403, "当前账号没有盘点权限")
+    buildings = bounded_buildings(auth.session_scopes(session))
+    if not buildings:
+        return error(403, "未配置可盘点的楼栋")
+    if profile.get("enabled") is False:
+        return error(403, "当前账号已停用")
+    specialties = stocktake_specialties(profile)
+    if specialties == []:
+        return error(403, "请核对账号的盘点专业范围")
+    actions = ["read"]
+    if "inventory_stocktake" in grants or "inventory_stocktake_export" in grants:
+        actions.append("export")
+    write_actions = []
+    if (mode in ("fixture", "active") and delegated is None and not session.get("impersonation")
+            and session.get("source") != "admin_impersonation"):
+        write_actions = [action for action in ("create", "update", "confirm", "delete")
+                         if "inventory_stocktake_manage" in grants or "inventory_stocktake_" + action in grants]
+        actions.extend(write_actions)
+    # A rule-based principal makes the same action and building scope effective in
+    # the browser, in the engine and in the saved owner of a queued operation.
+    rule = {"id": "lighthouse-stocktake", "effect": "allow", "module": "stocktake",
+            "actions": actions, "buildings": buildings, "specialties": specialties}
+    principal = {"role": "building_admin", "accountId": identity, "displayName": user.get("name") or "",
+                 "purchaseBuilding": buildings[0], "buildings": buildings,
+                 "effectiveAuthorization": {"mode": "independent",
+                     "baseline": {"nativeRole": None, "pages": [], "rules": [rule]},
+                     "overrides": {"rules": [], "allowPages": [], "denyPages": []}}}
+    if specialties is not None:
+        principal["specialties"] = specialties
+    return {"principal": principal, "allowedBuildings": buildings, "actions": actions,
+            "canManage": bool(write_actions), "mode": mode}
+
+
+class Engine:
+    def __init__(self, ledger, mode, runtime):
+        self.ledger = Path(ledger)
+        self.runtime = runtime
+        self.credential_digest = None
+        self.app_id = None
+        self.mode = mode
+        self.package = Path(__file__).resolve().parents[1] / "inventory_stocktake_engine"
+        self.lock = threading.Lock()
+        self.process = None
+        self.port = None
+        self.secret = None
+        self.effective_mode = None
+        self.closed = False
+
+    def _drain_current(self):
+        if self.process and self.process.poll() is None and not self.process.stdin.closed:
+            self.process.stdin.close()
+
+    def maintain(self):
+        _, _, effective_mode = self.connect()
+        if effective_mode == "active" and os.environ.get("STOCKTAKE_ENGINE_REMINDERS") == "true":
+            from inventory_stocktake_engine.reminder_authority import refresh_reminder_roster
+            # Roster validation and atomic publication run off the request path.
+            # The child rejects a missing, expired or other-app roster.
+            try:
+                refresh_reminder_roster(self.runtime.auth_manager,
+                    os.environ.get("STOCKTAKE_ENGINE_NOTICE_RESPONSIBILITIES"),
+                    self.ledger.parent / "stocktake-reminder-authority.json", self.app_id)
+            except Exception as exc:
+                logger.warning("盘点提醒名单暂不可用 (%s)", type(exc).__name__)
+
+    def connect(self):
+        with self.lock:
+            if self.closed:
+                raise RuntimeError("host closing")
+            credentials = {}
+            credential_digest = None
+            if self.mode == "active":
+                from .portal_auth import config as portal_config
+                from .portal_service import external_real_write_guard
+                if not external_real_write_guard()["real_write_allowed"]:
+                    self._drain_current()
+                    raise StocktakeUnavailable("灯塔的正式写入开关已关闭，盘点写入服务尚未接管")
+                try:
+                    app_id, secret = portal_config.refresh_credentials()
+                except Exception:
+                    self._drain_current()
+                    raise StocktakeUnavailable("无法读取灯塔飞书应用配置，盘点引擎已暂停接单") from None
+                if not app_id or not secret:
+                    self._drain_current()
+                    raise StocktakeUnavailable("灯塔尚未配置有效的飞书应用，盘点引擎已暂停接单")
+                credentials = {"LIGHTHOUSE_QT_FEISHU_APP_ID": app_id, "LIGHTHOUSE_QT_FEISHU_APP_SECRET": secret}
+                credential_digest = hashlib.sha256(json.dumps([app_id, secret]).encode()).digest()
+                if self.credential_digest != credential_digest:
+                    self._drain_current()
+            if self.process is not None and self.process.poll() is None:
+                if self.process.stdin.closed:
+                    raise StocktakeUnavailable("盘点引擎正在完成旧请求并切换配置，请稍后刷新状态")
+                return self.port, self.secret, self.effective_mode
+            if self.mode == "readonly" and not self.ledger.is_file():
+                raise StocktakeUnavailable("这台灯塔处于只读模式，尚未安装盘点历史快照")
+            from inventory_stocktake_engine.unpack_runtime import unpack
+            proof = json.loads((self.package / "runtime-bundle-proof.json").read_text(encoding="utf8"))
+            runtime = unpack(self.package / "engine-runtime-win64.zip", proof["sha256"],
+                             self.ledger.parent / "stocktake-runtime-cache")
+            secret = secrets.token_hex(32)
+            # Only pass settings required by this engine, never the full portal environment.
+            env = {k: v for k, v in os.environ.items() if k.upper() in {
+                "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PATH", "TEMP", "TMP", "LOCALAPPDATA", "USERPROFILE",
+                "PROGRAMFILES", "PROGRAMFILES(X86)",
+                "CHROME_PATH", "EDGE_PATH", "DUTY_SCREENSHOT_BROWSER_PATH", "SCREENSHOT_BROWSER_PATH"}
+                or (self.mode == "active" and not k.upper().endswith(("_APP_ID", "_APP_SECRET", "_ACCESS_TOKEN", "_REFRESH_TOKEN"))
+                    and k.startswith(("STOCKTAKE_ENGINE_", "FEISHU_WAREHOUSE_",
+                    "FEISHU_STOCKTAKE_", "FEISHU_PERSONNEL_", "FEISHU_ACTIVE_EMPLOYEE_", "FEISHU_ORG_",
+                    "FEISHU_ORGANIZATION_", "INVENTORY_INBOUND_PHOTO_")))}
+            env.update(credentials)
+            env.update(STOCKTAKE_ENGINE_MODE=self.mode, STOCKTAKE_ENGINE_PORT="0", STOCKTAKE_ENGINE_KEY=secret,
+                       STOCKTAKE_ENGINE_RUNTIME=str(runtime), STOCKTAKE_ENGINE_STORE=str(self.ledger),
+                       STOCKTAKE_ENGINE_SUPERVISED="1",
+                       STOCKTAKE_ENGINE_NOTICE_PRINCIPALS=str(self.ledger.parent / "stocktake-reminder-authority.json"))
+            process = subprocess.Popen([str(runtime / "node.exe"), str(self.package / "engine.cjs")],
+                cwd=self.ledger.parent, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            ready = queue.Queue(maxsize=1)
+
+            def read_output():
+                announced = False
+                for line in process.stdout:
+                    if announced:
+                        continue
+                    try:
+                        info = json.loads(line)
+                    except (ValueError, UnicodeError):
+                        continue
+                    if isinstance(info, dict) and info.get("ready") is True:
+                        ready.put(info)
+                        announced = True
+                if not announced:
+                    ready.put(None)
+
+            threading.Thread(target=read_output, daemon=True).start()
+            try:
+                result = ready.get(timeout=60)
+                if (not result or result.get("mode") != self.mode or result.get("stocktakeRelease") != proof["releaseId"]
+                        or not 0 < int(result["port"]) <= 65535 or int(result["port"]) == 3001):
+                    raise RuntimeError("stocktake engine not ready")
+                effective = result.get("effectiveMode")
+                if effective != self.mode and not (effective == "readonly" and result.get("readOnlyReason") == "unverified-ledger"):
+                    raise RuntimeError("stocktake engine mode mismatch")
+                self.port, self.secret, self.process = int(result["port"]), secret, process
+                self.effective_mode = effective
+                self.credential_digest = credential_digest
+                self.app_id = credentials.get("LIGHTHOUSE_QT_FEISHU_APP_ID")
+                return self.port, self.secret, self.effective_mode
+            except Exception:
+                process.stdin.close()
+                if process.poll() is None:
+                    process.terminate()
+                process.wait(timeout=10)
+                raise
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            if self.process is None:
+                return
+            self._drain_current()
+            try:
+                self.process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                # The child retains the writer lease while draining queued work.
+                logger.warning("盘点任务尚在排空，等待引擎释放写入锁")
+
+
+def install_inventory_stocktake_portal(app, controller, runtime, *, engine=None, mode=None):
+    mode = mode or os.environ.get("STOCKTAKE_ENGINE_MODE", "readonly")
+    if mode not in {"readonly", "fixture", "active"}:
+        raise ValueError("Unknown stocktake mode")
+    if engine is None:
+        ledger = Path(runtime.state_store.db_path).resolve().parent / "inventory-stocktake-ledger.json"
+        if mode == "fixture":
+            ledger = ledger.parent / "stocktake-fixture" / ledger.name
+        engine = Engine(ledger, mode, runtime)
+    client = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=90)
+
+    def recheck_access(request, effective):
+        from .portal_auth import request_profile_read
+        # The GET middleware may still cache the grant used before the wait.
+        with request_profile_read(runtime.auth_manager):
+            return session_access(controller, runtime, request, effective)
+
+    @app.get(PREFIX + "/session", include_in_schema=False)
+    async def stocktake_session(request: Request):
+        access = await asyncio.to_thread(session_access, controller, runtime, request, mode)
+        if not isinstance(access, Response) and mode != "readonly":
+            try:
+                _, _, effective = await asyncio.to_thread(engine.connect)
+            except StocktakeUnavailable as exc:
+                return error(503, str(exc))
+            except (OSError, RuntimeError, ValueError, queue.Empty, subprocess.SubprocessError) as exc:
+                logger.warning("盘点会话尚未就绪 (%s)", type(exc).__name__)
+                return error(503, "盘点服务暂未就绪，请稍后重新读取")
+            access = await asyncio.to_thread(recheck_access, request, effective)
+            if effective != mode and not isinstance(access, Response):
+                access["readOnlyReason"] = "unverified-ledger"
+        return access if isinstance(access, Response) else JSONResponse(access, headers=HEADERS)
+
+    def endpoint(action, method):
+        async def forward(request: Request):
+            access = await asyncio.to_thread(session_access, controller, runtime, request, mode)
+            if isinstance(access, Response):
+                return access
+            needed = WRITE[action] if method == "POST" else "export" if action == "export" else "read"
+            if needed not in access["actions"]:
+                return error(403, "当前账号或实例没有这项盘点操作权限")
+            body = None
+            headers = {}
+            if method == "POST":
+                try:
+                    source = urlsplit(request.headers.get("origin") or request.headers.get("referer") or "")
+                    expected = urlsplit(controller._request_base_url(request))
+                except ValueError:
+                    return error(403, "提交来源无效")
+                if (source.scheme, source.netloc.lower()) != (expected.scheme, expected.netloc.lower()) or request.headers.get("sec-fetch-site") == "cross-site":
+                    return error(403, "不允许跨来源提交盘点")
+                limit = (11 if action == "photo" else 4) * 1024 * 1024
+                body = bytearray()
+                async for part in request.stream():
+                    if len(body) + len(part) > limit:
+                        return error(413, "盘点请求或图片过大")
+                    body.extend(part)
+                headers["content-type"] = request.headers.get("content-type", "")
+            try:
+                port, secret, effective = await asyncio.to_thread(engine.connect)
+                if method == "POST" and effective == "readonly":
+                    return error(403, "历史盘点账本仅可查看，尚未核验接管")
+                # Uploading a photo or waiting for the engine can outlive a read, export or write grant.
+                access = await asyncio.to_thread(recheck_access, request, effective)
+                if isinstance(access, Response):
+                    return access
+                if needed not in access["actions"]:
+                    return error(403, "当前账号的盘点授权已变化，请重新读取")
+                trusted = json.dumps({"principal": access["principal"]}, ensure_ascii=False).encode()
+                headers["x-stocktake-principal"] = base64.urlsafe_b64encode(trusted).rstrip(b"=").decode()
+                headers["authorization"] = "Bearer " + secret
+                async with client.stream(method, f"http://127.0.0.1:{port}{PREFIX}/{action}",
+                        params=request.query_params.multi_items(), headers=headers,
+                        content=bytes(body) if body is not None else None) as result:
+                    payload = bytearray()
+                    async for part in result.aiter_bytes():
+                        if len(payload) + len(part) > 48 * 1024 * 1024:
+                            return error(502, "盘点数据过大，请缩小查询范围")
+                        payload.extend(part)
+                    return Response(bytes(payload), status_code=result.status_code, headers={
+                        **HEADERS, "content-type": result.headers.get("content-type", "application/json")})
+            except StocktakeUnavailable as exc:
+                return error(503, str(exc))
+            except (OSError, RuntimeError, ValueError, queue.Empty, httpx.HTTPError, subprocess.SubprocessError) as exc:
+                logger.warning("盘点引擎暂不可用 (%s)", type(exc).__name__)
+                return error(503, "盘点数据暂未读到，请稍后重新读取" if method == "GET"
+                             else "盘点请求结果暂未核实，请保留草稿并核对原请求")
+        return forward
+
+    for method, actions in (("GET", READ), ("POST", WRITE)):
+        for action in actions:
+            app.add_api_route(PREFIX + "/" + action, endpoint(action, method), methods=[method],
+                              name=f"stocktake-{method.lower()}-{action}", include_in_schema=False)
+
+    monitor = None
+
+    async def maintain_active_engine():
+        while True:
+            try:
+                await asyncio.to_thread(engine.maintain)
+            except (OSError, RuntimeError, ValueError, queue.Empty, subprocess.SubprocessError) as exc:
+                logger.warning("盘点后台尚未就绪 (%s)", type(exc).__name__)
+            await asyncio.sleep(30)
+
+    async def startup():
+        nonlocal monitor
+        if mode == "active":
+            monitor = asyncio.create_task(maintain_active_engine())
+
+    async def shutdown():
+        if monitor:
+            monitor.cancel()
+            await asyncio.gather(monitor, return_exceptions=True)
+        await client.aclose()
+        await asyncio.to_thread(engine.close)
+
+    app.add_event_handler("startup", startup)
+    app.add_event_handler("shutdown", shutdown)
+    return engine

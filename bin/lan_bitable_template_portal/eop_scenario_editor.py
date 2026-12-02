@@ -198,6 +198,7 @@ class EopEditor:
         self.download_slots = threading.BoundedSemaphore(3)
         self.cache_lock = threading.RLock()
         self.cached = None
+        self.list_summaries = {}
         self.cache_generation = 0
         self.image_dir = Path(store.db_path).parent / 'eop_scenario_images' if store else None
 
@@ -240,6 +241,7 @@ class EopEditor:
             if self.store:
                 self.store.put_document('eop_scenario_cache', 'snapshot', value)
             self.cached = value
+            self.list_summaries.clear()
             self.cache_generation += 1
             return value
 
@@ -258,12 +260,19 @@ class EopEditor:
         if priority_scope not in ('p0','other'):
             raise RiskError('场景范围无效。',400)
         value = self.cache() if snapshot is None else snapshot
-        return {'items': [{'id': rid, 'fields': {name: plain(fields.get(name)) for name in (*MAIN, SCENARIO_CODE)},
+        with self.cache_lock:
+            rows = self.list_summaries.get(priority_scope) if value is self.cached else None
+        if rows is None:
+            rows = [{'id': rid, 'fields': {name: plain(fields.get(name)) for name in (*MAIN, SCENARIO_CODE)},
                            'has_steps': bool(split_steps(plain(fields.get(STEPS)))),
                            'has_template': bool(plain(fields.get('原通告模板')).strip()),
                            'has_images': bool(attachment_rows(fields))}
                           for rid, fields in value['records'].items()
-                          if (plain(fields.get('原优先级')).strip() == 'P0-高') == (priority_scope == 'p0')], 'updated_at': value.get('updated_at')}
+                          if (plain(fields.get('原优先级')).strip() == 'P0-高') == (priority_scope == 'p0')]
+            with self.cache_lock:
+                if value is self.cached:
+                    self.list_summaries[priority_scope] = rows
+        return {'items': [{**row, 'fields': row['fields'].copy()} for row in rows], 'updated_at': value.get('updated_at')}
 
     def cached_detail(self, rid, user, editable, *, snapshot=None):
         snapshot = self.cache() if snapshot is None else snapshot
@@ -283,6 +292,7 @@ class EopEditor:
                 return
             value = {**value, 'records': {**value['records'], rid: fields}, 'schema': schema}
             self.cached = value
+            self.list_summaries.clear()
             if self.store:
                 try:
                     self.store.put_document('eop_scenario_cache', 'snapshot', value)

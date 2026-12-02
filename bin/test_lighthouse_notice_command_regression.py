@@ -97,14 +97,17 @@ class _IsolatedService:
         self._summary_lock = threading.RLock()
         self._jobs_lock = threading.RLock()
         self._jobs = {}
-        # Real command expansion may consult the active store for update/end only.
+        # This sender fixture has no planned records. Planned candidates and
+        # historical bindings are covered with a real store in test_planned_notices.
         self.service._state_store = SimpleNamespace(
+            historical_plan_bindings=lambda work_type: [],
             list_qt_active_items=lambda include_deleted=False: [],
             list_documents=lambda _namespace: [],
             resolve_notice_identity=lambda **_kwargs: None,
             put_documents=lambda _namespace, _documents: None,
         )
         self.service._jobs_lock = self._jobs_lock
+        self.service.list_bindable_source_items = lambda **kwargs: []
         self.service._jobs = self._jobs
         self.service._persist_action_job_locked = lambda _job: None
 

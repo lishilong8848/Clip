@@ -340,12 +340,15 @@ class WeeklyCardsTests(unittest.TestCase):
     def guarded_sender(self, secret='fixture-old-secret'):
         from pathlib import Path
         from lan_bitable_template_portal.feishu_assistant import FeishuMessenger
-        from lan_bitable_template_portal.feishu_assistant_settings import read_config
+        from lan_bitable_template_portal.feishu_assistant_settings import _read_mirror
+        self.enterContext(patch('lan_bitable_template_portal.feishu_assistant_settings.qt_credentials',
+                                return_value=('cli_fixture', secret)))
+        self.enterContext(patch('lan_bitable_template_portal.feishu_assistant_settings.unprotect_key', side_effect=lambda s: s))
         configuration = {'app_id': 'cli_fixture', 'enabled': True, 'secret_cipher': secret}
         config_path = Path(self.temp.name) / 'weekly-agent.json'
         config_path.write_text(json.dumps(configuration), encoding='utf-8')
         messenger = FeishuMessenger(configuration)
-        messenger.config_path, messenger.config_revision = config_path, read_config(config_path)[1]
+        messenger.config_path, messenger.config_revision = config_path, _read_mirror(config_path)[1]
         client = SimpleNamespace(post=AsyncMock(return_value=SimpleNamespace(status_code=200,
             json=lambda: {'code': 0, 'data': {'message_id': 'om_guarded', 'chat_id': 'oc_guarded'}})))
         messenger.client = AsyncMock(return_value=client)

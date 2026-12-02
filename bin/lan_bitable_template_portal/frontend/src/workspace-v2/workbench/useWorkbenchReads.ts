@@ -1,20 +1,56 @@
-import { onActivated, onBeforeUnmount, onDeactivated, ref, shallowRef, watch, type Ref } from 'vue';
+import { nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, shallowRef, watch, type Ref } from 'vue';
 import { JSON_REQUEST_TIMEOUT_MS, requestJson, waitWithSignal, type Dict } from '../client';
 import { layoutKey } from '../dashboard/layout';
+import { cachedRead, invalidateReadKey, readCacheGeneration, saveRead } from '../../api/readCache';
+import { beijingDate } from '../eventPeriod';
 import type { Source, SourceId, SourceResult } from './sources';
 
 type State = { status:'loading'|'ok'|'stale'|'down'|'deny'; result?:SourceResult; pages?:number };
+const reusableSources=new Set<SourceId>(['notices','notice_plans','events','repair_management','water']);
 const statusOf = (error: unknown) => (error as {status?:number})?.status;
+// Only the first network request of a cold, visible task source gets priority.
+const firstTaskReads = new WeakSet<AbortSignal>();
 
 export async function readWorkbenchRequest(path: string, signal: AbortSignal, foreground = false) {
-  const read=()=>requestJson(path,{signal,cache:'no-store',timeoutMs:18000,queueTimeoutMs:JSON_REQUEST_TIMEOUT_MS,background:!foreground});
+  const firstTask=firstTaskReads.delete(signal);
+  const read=(priority:boolean)=>requestJson(path,{signal,cache:'no-store',timeoutMs:18000,queueTimeoutMs:JSON_REQUEST_TIMEOUT_MS,background:!priority});
   try {
-    return await read();
+    return await read(foreground||firstTask);
   } catch (error) {
     if (signal.aborted||![0,408,429,502,503,504].includes(statusOf(error)??-1)) throw error;
     await waitWithSignal(700,signal);
-    return read();
+    return read(foreground);
   }
+}
+
+// The personal task list and period overview both need this identity before they
+// can read their own data. Share only the pending read in this desk instance.
+export function useLearningBootstrap(context: Ref<string>) {
+  type Flight = {controller:AbortController; result:Promise<Dict>; users:number};
+  let active:Flight|undefined;
+  function reset() { active?.controller.abort(); active=undefined; }
+  watch(context,reset,{flush:'sync'});
+  onBeforeUnmount(reset);
+  return (signal:AbortSignal):Promise<Dict>=>{
+    signal.throwIfAborted();
+    if(!active){
+      const controller=new AbortController();
+      const result=readWorkbenchRequest('/api/learning/bootstrap',controller.signal).finally(()=>{
+        if(active?.controller===controller) active=undefined;
+      });
+      active={controller,result,users:0};
+    }
+    const flight=active;
+    flight.users++;
+    return new Promise((resolve,reject)=>{
+      const cancel=()=>{
+        if(--flight.users===0 && flight===active) reset();
+        reject(new DOMException('读取已取消','AbortError'));
+      };
+      signal.addEventListener('abort',cancel,{once:true});
+      flight.result.then(resolve,reject).finally(()=>signal.removeEventListener('abort',cancel));
+    });
+  };
 }
 
 export function useWorkbenchReads(context: Ref<string>, sources: Ref<Source[]>) {
@@ -33,30 +69,41 @@ export function useWorkbenchReads(context: Ref<string>, sources: Ref<Source[]>) 
     states.value = {};
   }
   function update(id: SourceId,state: State) { states.value = {...states.value,[id]:state}; }
-  async function load(id: SourceId, retry=false, more=false) {
+  async function load(id: SourceId, retry=false, more=false, firstScreen=false) {
     const source=sources.value.find(item=>item.id===id);
-    if (!source || !visible || (!retry&&states.value[id]) || active.has(id)) return;
+    if (!source) return;
     wanted.add(id);
+    if (!visible || (!retry&&states.value[id]) || active.has(id)) return;
     dirty.delete(id);
-    const controller=new AbortController(), key=context.value, old=states.value[id], previous=old?.result;
-    const pages=(old?.pages ?? 1) + (more ? 1 : 0);
+    const controller=new AbortController(), key=context.value, old=states.value[id];
+    // Only reuse previously successful list rows, in the same live login, permission scope and business day.
+    const cacheKey=reusableSources.has(id)?JSON.stringify(['desk-rows',key,beijingDate(Date.now()),id,source.url]):'';
+    const stamp=readCacheGeneration(cacheKey);
+    const cached=cacheKey&&!old&&!retry&&!more?cachedRead(cacheKey)?.data:undefined;
+    let previous:SourceResult|undefined=old?.result??cached?.result;
+    if(firstScreen && !previous)firstTaskReads.add(controller.signal);
+    const previousPages=old?.pages??cached?.pages;
+    const pages=(previousPages??1)+(more?1:0);
     active.set(id,controller);
-    update(id,{status:'loading',result:previous,pages:old?.pages});
+    update(id,{status:'loading',result:previous,pages:previousPages});
     const current=()=>!controller.signal.aborted&&active.get(id)===controller&&key===context.value;
     try {
       const result=await source.load(controller.signal,pages,partial=>{
         if (current()&&((partial.rows.length&&!previous?.rows.length)||partial.restricted)) {
-          update(id,{status:'loading',result:partial,pages:old?.pages});
+          if(partial.restricted){previous=undefined;invalidateReadKey(cacheKey);}
+          update(id,{status:'loading',result:partial,pages:previousPages});
         }
       });
       if (current()) {
+        if(result.restricted)invalidateReadKey(cacheKey);
         const keepPrevious = result.delayed && !result.restricted && !result.rows.length && !!previous?.rows.length;
-        update(id,{status:result.delayed?'stale':'ok',result:keepPrevious?previous:result,pages:keepPrevious?old?.pages:pages});
+        update(id,{status:result.delayed?'stale':'ok',result:keepPrevious?previous:result,pages:keepPrevious?previousPages:pages});
+        if(cacheKey&&!result.restricted&&!result.delayed)saveRead(cacheKey,{result,pages},stamp);
       }
     } catch (error) {
       if (!current()) return;
-      if ([401,403].includes(statusOf(error)||0)) update(id,{status:'deny'});
-      else update(id,previous?{status:'stale',result:previous,pages:old?.pages}:{status:'down'});
+      if ([401,403].includes(statusOf(error)||0)) { invalidateReadKey(cacheKey);update(id,{status:'deny'}); }
+      else update(id,previous?{status:'stale',result:previous,pages:previousPages}:{status:'down'});
     } finally {
       if (active.get(id)===controller) {
         active.delete(id);
@@ -77,7 +124,8 @@ export function useWorkbenchReads(context: Ref<string>, sources: Ref<Source[]>) 
     for (const id of wanted) {
       const status=states.value[id]?.status;
       const age=Date.now()-(checkedAt.get(id)||0);
-      if (dirty.has(id)||(status!=='deny'&&age>=(status==='ok'?120000:30000))) void load(id,true);
+      if(!status) void load(id);
+      else if (dirty.has(id)||(status!=='deny'&&age>=(status==='ok'?120000:30000))) void load(id,true);
     }
   }
   watch(context,reset,{flush:'sync'});
@@ -120,6 +168,9 @@ export function useReadOnlyLayout(user: () => Dict, context: Ref<string>) {
     } catch { /* Layout preferences are optional. */ }
     state.value='loading';
     try {
+      // Give the visible tasks, calendar and shifts their first network slots.
+      await nextTick();
+      if (!current()) return;
       const result=await requestJson('/api/workspace-layouts/'+size+'/workspace',{cache:'no-store',signal:controller.signal,timeoutMs:10000,background:true});
       if (!current()) return;
       if (!Number.isSafeInteger(result.revision) || result.revision<0 || (result.revision===0?result.value!==null:!Array.isArray(result.value?.widgets))) {

@@ -1,6 +1,7 @@
 """Event text delivery and optional Bitable metadata are separate durable jobs."""
 import copy
 import hashlib
+import logging
 import re
 import threading
 import time
@@ -25,12 +26,12 @@ def missing(metadata):
     return [label for key,label in FIELD_NAMES.items() if not metadata.get(key)]
 
 
-def feishu_destination(text):
+def feishu_destination(text,info=None):
     from upload_event_module.services.handlers.event_notice import EventNoticeHandler
     from upload_event_module.core.parser import extract_event_info
     # Reuse Qt's routing only. Never map pasted text to editable Bitable fields.
     handler=EventNoticeHandler()
-    info=extract_event_info(text) or {}
+    if info is None:info=extract_event_info(text) or {}
     heading=handler._extract_section(text,'标题') or handler._extract_section(text,'名称') or str(info.get('title') or '') or (text.splitlines() or [''])[0]
     explicit=handler._extract_section(text,'事件等级') or handler._extract_section(text,'等级')
     level=handler._normalize_event_level(explicit or str(info.get('level') or ''),heading)
@@ -44,8 +45,8 @@ class EventNoticeDelivery:
         self.ding=DingTalkNotices(self.store)
 
     @contextmanager
-    def lock(self,key,ttl=120):
-        owner=uuid.uuid4().hex;name='web-event:'+key
+    def lock(self,key,ttl=120,*,target_lock=False):
+        owner=uuid.uuid4().hex;name=('event:target:' if target_lock else 'web-event:')+key
         deadline=time.monotonic()+3
         while True:
             ok,_=self.store.acquire_notice_operation_lock(name,owner=owner,action='event_web',ttl_seconds=ttl)
@@ -57,7 +58,20 @@ class EventNoticeDelivery:
 
     def get(self,event_id):return self.store.get_document(NS,event_id)
 
+    def canonical_id(self,event_id):
+        target=event_id.removeprefix('remote_')
+        owners=[d['key'] for d in self.store.list_documents(NS) if d['key'].startswith('web_')
+                and d['payload'].get('target_record_id')==target]
+        if len(owners)>1:raise PortalError('多条事件绑定了同一目标，请先核对。')
+        return owners[0] if owners else event_id
+
+    def _delete_status(self,row):
+        target=row.get('target_record_id')
+        return self.store.web_event_dependencies((),[target])[2].get(target) if target else None
+
     def _closed_for_delivery(self, row, operation=None):
+        if row.get('delete_requested') or self._delete_status(row):
+            return True
         from .event_priority import NAMESPACE
 
         if (operation and operation['intent']['action']=='end'
@@ -87,7 +101,7 @@ class EventNoticeDelivery:
                 'state':'draft','metadata':{},'metadata_revision':0,'sync_revision':0,'sync_state':'waiting',
                 'operations':[],'sequence':0,'lifecycle_sequence':0,'target_record_id':'','text':''}
 
-    def save_metadata(self,event_id,actor,scopes,patch,base):
+    def _apply_metadata(self,row,scopes,patch,base):
         if not isinstance(patch,dict) or not isinstance(base,dict):raise PortalError('事件资料格式无效。')
         if set(patch)-EDITABLE:raise PortalError('包含不可编辑的事件资料字段。')
         normalized={};invalid={}
@@ -105,34 +119,43 @@ class EventNoticeDelivery:
                     value=self.runtime.service._format_input_datetime(value)
                     if not value or not self.runtime.service._repair_management_datetime_ms(value):invalid[key]='时间无效';continue
             normalized[key]=value
+        metadata=dict(row['metadata']);conflicts={};changed=False;dirty=set(row.get('dirty_keys') or [])
+        for key,value in normalized.items():
+            current=metadata.get(key,'' if key!='transfer_to_overhaul' else False)
+            if current!=base.get(key,'' if key!='transfer_to_overhaul' else False) and current!=value:
+                conflicts[key]='该字段已被其他页面修改，请核对';continue
+            if current!=value:metadata[key]=value;changed=True;dirty.add(key)
+        if changed:
+            row.update(metadata=metadata,dirty_keys=sorted(dirty),metadata_revision=row['metadata_revision']+1,sync_state='pending',sync_next_at=0)
+            if metadata.get('building') in scopes:row['access_scopes']=[metadata['building']]
+        row.update(updated_at=time.time(),metadata_issues={**invalid,**conflicts})
+
+    def save_metadata(self,event_id,actor,scopes,patch,base):
         with self.lock('event:'+event_id):
             row=self.get(event_id) or self.new(event_id,actor,scopes)
             if set(row['access_scopes'])-set(scopes) or row.get('created_by') not in ('',actor) and not row.get('operations') and not row.get('target_record_id'):
                 raise PortalError('无权修改该事件资料。')
-            if row.get('state')=='deleted':raise PortalError('事件已删除，未覆盖资料。')
-            metadata=dict(row['metadata']);conflicts={};changed=False;dirty=set(row.get('dirty_keys') or [])
-            for key,value in normalized.items():
-                current=metadata.get(key,'' if key!='transfer_to_overhaul' else False)
-                if current!=base.get(key,'' if key!='transfer_to_overhaul' else False) and current!=value:
-                    conflicts[key]='该字段已被其他页面修改，请核对';continue
-                if current!=value:metadata[key]=value;changed=True;dirty.add(key)
-            if changed:
-                row.update(metadata=metadata,dirty_keys=sorted(dirty),metadata_revision=row['metadata_revision']+1,sync_state='pending',sync_next_at=0)
-                if metadata.get('building') in scopes:row['access_scopes']=[metadata['building']]
-            row.update(updated_at=time.time(),metadata_issues={**invalid,**conflicts})
+            if row.get('state')=='deleted' or row.get('delete_requested') or self._delete_status(row):
+                raise PortalError('该事件已删除或正在删除，未覆盖资料。')
+            self._apply_metadata(row,scopes,patch,base)
             self.store.put_document(NS,event_id,row)
             return self.public(row)
 
-    def accept(self,event_id,operation_id,actor,scopes,action,text,*,mention_buildings=None):
+    def accept(self,event_id,operation_id,actor,scopes,action,text,*,mention_buildings=None,prepare_metadata=None,listing_check=None):
         if action not in ('start','update','end'):raise PortalError('请选择新增、更新或结束。')
         if not isinstance(text,str) or not text.strip() or len(text.encode('utf-8'))>15000:raise PortalError('请粘贴事件通告原文，单条不超过15000字节。')
         if not re.fullmatch(r'[a-f0-9]{32}',operation_id):raise PortalError('发送操作标识无效。')
         intent={'event_id':event_id,'actor':actor,'action':action,'text':text}
+        def accepted(row,dependencies=None):
+            data=self.public(row,dependencies=dependencies)
+            if listing_check is not None:
+                data['list_visible']=listing_check({**row,'state':data['state']})
+            return data
         with self.lock('event:'+event_id):
             previous=self.store.get_document(OPS,operation_id)
             if previous:
                 if previous['intent']!=intent:raise PortalError('原任务内容不一致，请勿复用操作编号。')
-                return self.public(self.get(event_id))
+                return accepted(self.get(event_id))
             row=self.get(event_id) or self.new(event_id,actor,scopes)
             if set(row['access_scopes'])-set(scopes) or row.get('created_by') not in ('',actor) and not row.get('operations') and not row.get('target_record_id'):
                 raise PortalError('无权发送该事件。')
@@ -146,37 +169,54 @@ class EventNoticeDelivery:
                 if (latest.get('intent',{}).get('action')=='end'
                         and latest.get('state')=='pending'):
                     raise PortalError('结束通告正在发送，请查看或重试原任务。')
+            from upload_event_module.core.parser import extract_event_info
+            info=extract_event_info(text) or {}
+            warnings = prepare_metadata(row,info) if prepare_metadata else {}
+            if action == 'start' and not row['metadata'].get('building') and mention_buildings and set(mention_buildings) <= set(scopes):
+                row['access_scopes'] = list(mention_buildings)
             targets=[]
             selected=self.preference(actor)['robot_ids']
             if not selected:raise PortalError('请至少选择一个默认钉钉机器人后发送。')
-            robots={r['id']:r for r in self.ding.config()['robots']}
+            selection={'buildings':list(scopes),'mention_buildings':mention_buildings or [],'dingtalk_robot_ids':selected}
+            try:
+                frozen={r['id']:r for r in self.ding.snapshot('事件通告',selection)}
+            except DingTalkError:
+                frozen={}
+                robots={r['id']:r for r in self.ding.config()['robots']}
             for identity in selected:
-                try:target=self.ding.snapshot('事件通告',{'buildings':list(scopes),'mention_buildings':mention_buildings or [],'dingtalk_robot_ids':[identity]})[0]
-                except DingTalkError as exc:
-                    target={'id':identity,'name':robots.get(identity,{}).get('name','已失效机器人'),'invalid':str(exc)}
+                if identity in frozen:
+                    target=frozen[identity]
+                else:
+                    try:target=self.ding.snapshot('事件通告',{**selection,'dingtalk_robot_ids':[identity]})[0]
+                    except DingTalkError as exc:
+                        target={'id':identity,'name':robots.get(identity,{}).get('name','已失效机器人'),'invalid':str(exc)}
                 targets.append({'channel':'dingtalk',**target})
-            feishu=feishu_destination(text)
+            feishu=feishu_destination(text,info)
             if feishu is not None:targets.append({'channel':'feishu',**feishu})
             if not targets:raise PortalError('非I3事件不发飞书群，请先在右上角设置默认钉钉机器人。')
             row['sequence']+=1
             op={'operation_id':operation_id,'intent':intent,'access_scopes':list(scopes),'sequence':row['sequence'],'targets':targets,'dingtalk_selection':list(selected),'receipts':{},'state':'pending','created_at':time.time()}
             row['operations'].append(operation_id);row.update(text=text,updated_at=time.time(),sync_next_at=0)
             if action=='start':row['start_requested_at']=op['created_at']
-            self.store.enqueue_outbox_event(CHANNEL,{'operation_id':operation_id,'event_id':event_id,'idempotency_key':operation_id},
-                documents={(NS,event_id):row,(OPS,operation_id):op})
-        dispatch(self.runtime)
-        return self.public(row)
+            queued=self.store.enqueue_outbox_event(CHANNEL,{'operation_id':operation_id,'event_id':event_id,'idempotency_key':operation_id},
+                documents={(NS,event_id):row,(OPS,operation_id):op},require_new_key=True)
+            if not queued:raise PortalError('发送操作编号已用于其他任务，请核对原任务。')
+        deps=None if row.get('target_record_id') else ({operation_id:op},{},{})
+        return {**accepted(row,deps), **warnings}
 
-    def public(self,row):
+    def public(self,row,*,dependencies=None):
         if not row:return {}
         value={key:copy.deepcopy(row.get(key)) for key in ('event_id','created_by','state','created_at','updated_at','text','metadata','metadata_revision','sync_revision','sync_state','sync_error','target_record_id','access_scopes','metadata_issues')}
         if row.get('target_record_id'):
-            from .event_priority import NAMESPACE
-            lifecycle=self.store.get_document(NAMESPACE,row['target_record_id']) or {}
+            dependencies = dependencies if dependencies is not None else self.store.web_event_dependencies(
+                row['operations'][-1:] if row.get('operations') else (),[row['target_record_id']])
+            lifecycle=dependencies[1].get(row['target_record_id']) or {}
             if lifecycle.get('qt_event_id') and lifecycle.get('state')=='ended':
                 value['state']='ended'
+            if dependencies[2].get(row['target_record_id'])=='completed':
+                value['state']='deleted'
         value['missing']=missing(row.get('metadata') or {})
-        op=self.store.get_document(OPS,row['operations'][-1]) if row.get('operations') else None
+        op=(dependencies[0].get(row['operations'][-1]) if dependencies is not None else self.store.get_document(OPS,row['operations'][-1])) if row.get('operations') else None
         value['delivery']={'operation_id':op['operation_id'],'state':op['state'],'action':op['intent']['action'],
             'targets':[{'channel':target['channel'],'name':target.get('name') or '飞书I3群',**(op['receipts'].get(target['channel']+':'+target['id']) or {'state':'pending'})} for target in op['targets']]} if op else None
         return value
@@ -343,26 +383,120 @@ class EventNoticeDelivery:
             op['state']='pending';documents[(OPS,operation_id)]=op
             event=self.store.enqueue_outbox_event(CHANNEL,{'operation_id':operation_id,'event_id':event_id,'idempotency_key':operation_id},documents=documents)
             self.store.mark_outbox_event(event,'pending',count_attempt=False)
-        dispatch(self.runtime)
         return self.public(row)
 
-    def delete(self,event_id,actor):
+    def delete(self,event_id,actor,*,authorized=None,professions=None):
         with self.lock('sync:'+event_id,300),self.lock('event:'+event_id,300):
             row=self.get(event_id)
             if not row:raise PortalError('事件不存在。')
+            if authorized is not None and not authorized(row):raise PortalError('无权删除该事件。')
+            if row['state']=='deleted':return {'deleted':True,'event_id':event_id}
             for identity in row.get('operations',[]):
-                if (self.store.get_document(OPS,identity) or {}).get('state')=='pending':raise PortalError('群消息仍在处理，请等待发送结果后删除。')
-            if row.get('target_record_id'):
+                operation=self.store.get_document(OPS,identity)
+                if operation is None:raise PortalError('发送任务回执缺失，请先核对。')
+                if operation['state']=='pending':
+                    states=[(operation['receipts'].get(t['channel']+':'+t['id']) or {}).get('state')
+                            for t in operation['targets']]
+                    if not states or not all(s in ('sent','failed','uncertain') for s in states):
+                        raise PortalError('群消息仍在处理，请等待发送结果后删除。')
+                    # A crash can leave the aggregate pending after every individual receipt committed.
+                    operation['state']='sent' if all(s=='sent' for s in states) else 'failed'
+                    self.store.put_document(OPS,identity,operation)
+            if row.get('target_record_id') and self._delete_status(row)!='completed':
                 target=row['target_record_id']
-                result=self.runtime.execute_local_delete_active_item({'data_dict':{'work_type':'event','notice_type':'事件通告',
+                if not isinstance(target,str) or not re.fullmatch(r'rec[A-Za-z0-9_-]+',target):
+                    raise PortalError('目标多维记录标识无效，请核对绑定。')
+                binding=self.store.resolve_notice_identity(work_type='event',target_record_id=target) or {}
+                active=binding.get('active_item_id') or target
+                row['delete_requested']=True
+                self.store.put_document(NS,event_id,row)
+                data={**self._qt_payload(row,active,row['text']), 'operation_id':'web-event-delete:'+event_id+':'+target,
+                    '_web_event_delete':{'target':target,'scopes':row['access_scopes'],'professions':professions},
                     'scope':row['access_scopes'][0] if len(row['access_scopes'])==1 else 'ALL',
-                    '_auth_open_id':actor,'record_id':target,'target_record_id':target,'active_item_id':target}})
-                if not result.get('ok'):raise PortalError('后台尚未确认删除成功，事件仍保留。')
-            elif row.get('create_intent'):raise PortalError('多维新增结果仍待核验，暂不删除，避免遗留无法关联的记录。')
+                    '_auth_open_id':actor}
+                result=self.runtime.execute_local_delete_active_item({'data_dict':data})
+                if not (result.get('ok') and result.get('remote_deleted') and result.get('record_id')==target):
+                    if result.get('remote_deleted'):
+                        raise PortalError('多维删除已有回执，本地结果仍待核对，请重试原删除操作。')
+                    if not result.get('remote_deleted') and not result.get('ok'):
+                        row.pop('delete_requested',None)
+                        self.store.put_document(NS,event_id,row)
+                    if result.get('conflict') or '楼栋' in str(result.get('message') or ''):
+                        raise PortalError('目标绑定、楼栋或专业已变化，请刷新事件后核对。')
+                    raise PortalError('后台尚未确认目标事件删除成功，请核对后重试原删除操作。')
+            elif not row.get('target_record_id') and row.get('create_intent'):raise PortalError('多维新增结果仍待核验，暂不删除，避免遗留无法关联的记录。')
             row['state']='deleted';row['updated_at']=time.time()
             from .event_priority import STATE_LOCK
             with STATE_LOCK:self.store.put_documents_atomic({(NS,event_id):row,**self._priority_documents(row)})
-        return {'deleted':True}
+        return {'deleted':True,'event_id':event_id}
+
+    @staticmethod
+    def _qt_payload(row,active,text):
+        from upload_event_module.services.handlers.event_notice import EventNoticeHandler
+        metadata=row.get('metadata') or {}
+        target=row['target_record_id']
+        building=metadata.get('building') or ''
+        handler=EventNoticeHandler()
+        title=handler._extract_section(text,'标题') or handler._extract_section(text,'名称') or metadata.get('summary')
+        return {'active_item_id':active,'record_id':target,'target_record_id':target,
+                'web_event_id':row['event_id'],'work_type':'event','lan_work_type':'event','notice_type':'事件通告',
+                'text':text,'content':metadata.get('summary') or text,'title':title or text.split('\n')[0],
+                'building':building,'building_codes':[building] if building in SCOPES else [],
+                'level':metadata.get('level',''),'specialty':metadata.get('specialty',''),
+                'source':metadata.get('event_source',''),'event_source':metadata.get('event_source',''),
+                'time_str':metadata.get('occurrence_time',''),'origin':'portal','lan_created_from_portal':True}
+
+    @staticmethod
+    def _projection_version(row):
+        return [row.get('target_record_id'),row.get('lifecycle_sequence'),row.get('metadata_revision'),row.get('state')]
+
+    def project_qt(self,candidate):
+        target=candidate.get('target_record_id')
+        if (not target or not candidate.get('lifecycle_sequence') or candidate['state'] not in ('active','ended')
+                or candidate.get('qt_projection')==self._projection_version(candidate)):
+            return
+        with self.lock('event:'+candidate['event_id']),self.lock(target,target_lock=True):
+            row=self.get(candidate['event_id'])
+            version=self._projection_version(row)
+            if row.get('target_record_id')!=target or row.get('qt_projection')==version or row['state'] not in ('active','ended') or row.get('delete_requested'):
+                return
+            seq=row['lifecycle_sequence']
+            op_id=row['operations'][seq-1]
+            receipts,cycles,deletes=self.store.web_event_dependencies([op_id],[target])
+            op=receipts.get(op_id) or {}
+            if op.get('sequence')!=seq or op.get('intent',{}).get('event_id')!=row['event_id']:
+                return
+            if not any(r.get('state')=='sent' for r in op['receipts'].values()):
+                return
+            lifecycle=cycles.get(target) or {}
+            if target in deletes or (lifecycle.get('qt_event_id') and lifecycle.get('updated_at',0)>op['created_at']):
+                row['qt_projection']=version
+                self.store.put_document(NS,row['event_id'],row)
+                return
+            binding=self.store.resolve_notice_identity(work_type='event',target_record_id=target) or {}
+            active=binding.get('active_item_id') or target
+            data=self._qt_payload(row,active,op['intent']['text'])
+            status={'start':'新增','update':'更新','end':'结束'}[op['intent']['action']]
+            data.update(status=status,action=op['intent']['action'],ui_only=True,
+                        _is_placeholder_record=False,_upload_in_progress=False,_has_unuploaded_changes=False)
+            if row['state']=='ended':
+                self.store.upsert_notice_identity(data,origin='portal')
+                self.store.delete_qt_active_item(active_item_id=active,record_id=target)
+                kind,payload='active_delete',data
+            else:
+                self.store.upsert_qt_active_item(data,section='event',origin='portal')
+                kind,payload='active_upsert',{'item':{'section':'event','origin':'portal','payload':data,
+                    'notice_type':'事件通告','active_item_id':active,'record_id':target}}
+            row['qt_projection']=version
+            self.store.enqueue_outbox_event('qt_action',{'kind':kind,'payload':payload,
+                'idempotency_key':f"web-event:{row['event_id']}:{target}:{seq}:{row['metadata_revision']}:{kind}"},
+                documents={(NS,row['event_id']):row})
+
+    def _repair_qt_projection(self,row):
+        try:self.project_qt(row)
+        except Exception:
+            # No marker until the notification commits. Repair on the next local pass without re-upload.
+            logging.getLogger(__name__).warning('网页事件共享列表待重试',exc_info=False)
 
     def metadata_fields(self,row):
         meta=row['metadata'];result={}
@@ -387,21 +521,24 @@ class EventNoticeDelivery:
         return result
 
     def process_metadata(self):
-        if not external_real_write_guard().get('real_write_allowed'):return
+        writable=external_real_write_guard().get('real_write_allowed')
         from upload_event_module.services.service_registry import create_bitable_record_fields,update_bitable_record_fields,query_record_by_id
         attempted=0
         for item in sorted(self.store.list_documents(NS),key=lambda item:item['payload'].get('last_sync_attempt',0)):
             row=item['payload']
+            self._repair_qt_projection(row)
+            if not writable or row.get('delete_requested'):continue
             if row.get('state')=='deleted' or row.get('sync_state') not in ('pending','retry') or row.get('sync_next_at',0)>time.time():continue
             if not row.get('operations') and not row.get('target_record_id'):continue
             if not row.get('target_record_id') and not row.get('first_delivery_at'):continue
-            if attempted>=8:break
+            if attempted>=8:continue
             attempted+=1
             try:
                 with self.lock('sync:'+row['event_id'],300):
                     with self.lock('event:'+row['event_id']):
                         row=self.get(row['event_id'])
-                        if row.get('state')=='deleted' or row.get('sync_state') not in ('pending','retry'):continue
+                        if (row.get('state')=='deleted' or row.get('delete_requested') or self._delete_status(row)
+                                or row.get('sync_state') not in ('pending','retry')):continue
                         row['last_sync_attempt']=time.time();self.store.put_document(NS,row['event_id'],row)
                     snapshot=copy.deepcopy(row);fields=self.metadata_fields(snapshot)
                     target=row.get('target_record_id')
@@ -415,11 +552,13 @@ class EventNoticeDelivery:
                                 self.store.put_document(NS,row['event_id'],current)
                             intent=current['create_intent']
                         ok,target=create_bitable_record_fields('事件通告',intent['fields'],client_token=intent['client_token'],audit_action='事件资料自动新增')
-                        if not ok:raise PortalError('多维表新增尚未完成，消息发送不受影响。')
+                        if not ok or not isinstance(target,str) or not re.fullmatch(r'rec[A-Za-z0-9_-]+',target):
+                            raise PortalError('多维表新增尚未完成，消息发送不受影响。')
                         with self.lock('event:'+row['event_id']):
                             current=self.get(row['event_id']);current['target_record_id']=target
                             from .event_priority import STATE_LOCK
                             with STATE_LOCK:self.store.put_documents_atomic({(NS,row['event_id']):current,**(self._priority_documents(current) if current.get('lifecycle_sequence') else {})})
+                        self._repair_qt_projection(current)
                     ok,remote=query_record_by_id(target,'事件通告')
                     if not ok or not isinstance(remote,dict):raise PortalError('多维表记录暂未读回，资料保留等待同步。')
                     def same(actual,expected):
@@ -451,6 +590,7 @@ class EventNoticeDelivery:
                         automatic=[key for key in current.get('auto_dirty',[]) if key not in snapshot.get('auto_dirty',[]) or self.system_fields(current).get(key)!=self.system_fields(snapshot).get(key)]
                         current.update(sync_revision=snapshot['metadata_revision'],dirty_keys=dirty,auto_dirty=automatic,synced_fields={**(current.get('synced_fields') or {}),**fields,**preserved},sync_error='',sync_state='synced' if current['metadata_revision']==snapshot['metadata_revision'] else 'pending')
                         self.store.put_document(NS,row['event_id'],current)
+                    self._repair_qt_projection(current)
                     self.runtime.service.clear_target_record_cache();self.runtime.clear_payload_cache()
             except Exception as exc:
                 with self.lock('event:'+row['event_id']):

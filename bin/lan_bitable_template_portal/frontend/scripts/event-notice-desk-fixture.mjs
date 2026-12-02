@@ -25,6 +25,8 @@ export async function fixture(assets,frontend,canDelete=false){
   const ended=row('web_'+'c'.repeat(32),'机房压差恢复','暖通','ended');
   ended.metadata.event_source='';ended.missing=['事件来源'];ended.sync_state='waiting';
   const rows=new Map([main,second,ended].map(r=>[r.event_id,r]));
+  const undated={...ended,event_id:'remote_recUndated',created_at:'未知',metadata:{summary:'旧记录时间待补充'}};
+  rows.set(undated.event_id,undated);
   const options={can_delete:canDelete,user_id:canDelete?'offline-admin':'offline-duty',scopes:['A'],levels:['I2','I3','I4'],sources:['巡检发现','监控告警'],specialties:['电气','暖通','弱电'],defaults:{robot_ids:[robot1,robot2],revision:3},
     robots:[{id:robot1,name:'A楼运行群',remark:'当班处置'},{id:robot2,name:'设施协同群',remark:'专业协同'}]};
   const writes=[],accepted=new Map();
@@ -58,7 +60,7 @@ export async function fixture(assets,frontend,canDelete=false){
             if(b.action==='start'&&failCreate){failCreate=false;return fail(503,'模拟受理响应中断，请核验原发送');}
             const item=r||newRow(b.event_id);item.state=b.action==='end'?'ended':'active';item.text=b.text;updateMeta(item,b.metadata_patch);
             item.delivery={action:b.action,operation_id:b.operation_id,state:'sent',targets:[{channel:'feishu',name:'园区 I3 值班群',state:'sent'},...options.defaults.robot_ids.map(id=>({channel:'dingtalk',state:'sent',name:options.robots.find(robot=>robot.id===id).name}))]};
-            rows.set(item.event_id,item);accepted.set(b.operation_id,structuredClone(item));return ok(item);}
+            rows.set(item.event_id,item);const receipt={...structuredClone(item),list_visible:true};accepted.set(b.operation_id,receipt);return ok(receipt);}
           case 'retry':{
             if(!r||b.operation_id!==r.delivery.operation_id)return fail(409,'模拟任务编号不匹配');
             if(!b.confirm_uncertain&&r.delivery.targets.some(t=>['posting','uncertain'].includes(t.state)))return fail(409,'需要先核对群消息');

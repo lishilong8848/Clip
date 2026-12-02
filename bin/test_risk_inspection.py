@@ -372,6 +372,8 @@ class CloudTests(unittest.TestCase):
     act = RiskTests.act
     def remote(self):
         cloud = RiskCloud(self.store,Path(self.temp.name)/'not-configured',lambda p:'on_'+p['id'],lambda:'https://example.test')
+        self.enterContext(patch('bin.lan_bitable_template_portal.feishu_assistant_settings.qt_credentials',
+                               return_value=('cli_fixtureQt', 'fixture-secret')))
         self.addCleanup(cloud.close)
         return cloud
 
@@ -424,13 +426,13 @@ class CloudTests(unittest.TestCase):
         self.assertIsInstance(remote.http, FeishuHttpClient)
         self.assertEqual(remote.http.retries, 0)
         remote.http = FeishuHttpClient(timeout=remote.http.timeout, transport=httpx.MockTransport(handle))
-        remote.config_path.write_text(json.dumps({'app_id': 'cli_aa42dc770a381cb3', 'secret_cipher': 'fixture-cipher'}))
-        with patch('openclaw_service.assistant.lighthouse_ai.unprotect_key', return_value='fixture-secret'), \
+        remote.config_path.write_text(json.dumps({'app_id': 'cli_foreign', 'secret_cipher': 'fixture-cipher'}))
+        with patch('bin.lan_bitable_template_portal.feishu_assistant_settings.qt_credentials', return_value=('cli_fixtureQt', 'fixture-secret')), \
                 patch('bin.lan_bitable_template_portal.portal_service.external_real_write_guard', return_value={'real_write_allowed': True}):
             remote.request('POST', 'bitable/v1/apps/test/tables/test/records/search', params={'page_token': 'page-2'}, json={'field_names': ['员工姓名']})
             result = remote.request('POST', 'drive/v1/medias/upload_all', data={'size': '7'}, files={'file': ('note.txt', io.BytesIO(b'fixture'), 'text/plain')})
         self.assertEqual(len(calls), 3, 'token is reused for both business requests')
-        self.assertEqual(json.loads(calls[0].content)['app_secret'], 'fixture-secret')
+        self.assertEqual(json.loads(calls[0].content), {'app_id': 'cli_fixtureQt', 'app_secret': 'fixture-secret'})
         self.assertEqual(calls[0].extensions['timeout']['read'], 25)
         self.assertEqual(calls[1].extensions['timeout']['read'], 30)
         self.assertEqual(calls[1].url.params['page_token'], 'page-2')
@@ -439,6 +441,20 @@ class CloudTests(unittest.TestCase):
         self.assertIn('multipart/form-data', calls[2].headers['content-type'])
         self.assertIn(b'fixture', calls[2].content)
         self.assertEqual(result['file_token'], 'fixture-file')
+
+    def test_qt_rotation_during_exchange_discards_token_before_business_request(self):
+        remote = self.remote()
+        old, new = ('cli_riskOld', 'old-secret'), ('cli_riskNew', 'new-secret')
+        remote.http.request = Mock(return_value=Mock(json=lambda: {'code': 0, 'tenant_access_token': 'old-token'}))
+        with patch('bin.lan_bitable_template_portal.feishu_assistant_settings.qt_credentials', side_effect=[old, new]):
+            with self.assertRaises(CloudRejected):
+                remote.request('GET', 'fixture/read')
+        remote.http.request.assert_called_once()
+        self.assertEqual(remote.token, '')
+        with patch('bin.lan_bitable_template_portal.feishu_assistant_settings.qt_credentials', return_value=new):
+            remote.http.request.return_value.json = lambda: {'code': 0, 'tenant_access_token': 'new-token'}
+            self.assertEqual(remote.headers(), {'Authorization': 'Bearer new-token'})
+        self.assertEqual(remote.http.request.call_args.kwargs['json'], {'app_id': new[0], 'app_secret': new[1]})
 
     def test_transport_failure_retains_create_checkpoint_without_automatic_retry(self):
         for failure in ('timeout', 'server_error'):
@@ -566,7 +582,7 @@ class CloudTests(unittest.TestCase):
     def test_registry_keeps_fraction_not_percent(self):
         self.publish()
         release, people=self.store.raw(self.body['id'])
-        release['cloud']={'url':'https://vnet.feishu.cn/wiki/test'}
+        release['cloud']={'url':'https://vnet.feishu.cn/wiki/test', 'identities': {'alice': 'ou_retired'}}
         people[0]['items'][0]['status']='approved'
         remote=self.remote()
         remote.ensure_fields=Mock()
@@ -584,6 +600,39 @@ class CloudTests(unittest.TestCase):
         with self.assertRaises(RiskError):
             remote.notify({'id':'job'},release,self.people['alice'])
         self.assertNotIn('message_id',self.store.raw(release['id'])[0]['cloud']['messages']['job'])
+
+    def test_duty_open_id_is_rechecked_by_existing_current_app_guard(self):
+        from bin.lan_bitable_template_portal.permission_review_cards import PermissionCards
+        from bin.lan_bitable_template_portal.feishu_delivery import FeishuDeliveryError
+        app = 'cli_current'
+        old = 'ou_RetiredDuty'
+        runtime = SimpleNamespace(service=Mock(), state_store=Mock())
+        runtime.state_store.get_document.return_value = {'schema': 4, 'app_id': app, 'people': {
+            'recDuty': {'login_ids': [old], 'feishu_open_ids': {app: 'ou_CurrentDuty'}, 'selectable': True}}}
+        cards = PermissionCards(SimpleNamespace(runtime=runtime, config={'app_id': app}))
+        remote = self.remote()
+        remote.recipient = lambda person: cards.union_id(person['open_id'])
+        with self.assertRaises(FeishuDeliveryError):
+            remote.identity({'id': 'account:' + old, 'open_id': old})
+        runtime.service._request_payload.assert_not_called()
+
+    def test_rotation_after_recipient_lookup_cannot_send_with_new_application(self):
+        self.publish()
+        remote = self.remote()
+        release, _ = self.store.raw(self.body['id'])
+        live = ['cli_riskOld', 'old-secret']
+        def resolve(_):
+            live[:] = ['cli_riskNew', 'new-secret']
+            return 'on_OldRecipient'
+        remote.recipient = resolve
+        remote.http.request = Mock()
+        with patch.object(remote, '_credentials', side_effect=lambda: tuple(live)), \
+             patch('bin.lan_bitable_template_portal.portal_service.external_real_write_guard',
+                   return_value={'real_write_allowed': True}):
+            with self.assertRaises(CloudRejected):
+                remote.notify({'id': 'switch-test'}, release, self.people['alice'])
+        remote.http.request.assert_not_called()
+        self.assertNotIn('switch-test', self.store.raw(release['id'])[0]['cloud']['messages'])
 
     def test_paginated_list_never_accepts_incomplete_data(self):
         remote=self.remote()
@@ -614,6 +663,28 @@ class CloudTests(unittest.TestCase):
         self.assertEqual(remote.request.call_count,1)
         self.assertEqual(remote.request.call_args.kwargs['params']['user_id_type'],'union_id')
         self.assertEqual(remote.request.call_args.kwargs['json']['field_names'],['员工姓名','离职/异动情况'])
+
+    def test_qt_switch_drops_old_personnel_directory(self):
+        remote = self.remote()
+        def page(uid):
+            return {'items': [{'record_id': 'recOne', 'fields': {'员工姓名': [{'id': uid}]}}], 'has_more': False}
+        remote.request = Mock(side_effect=[page('on_before'), page('on_after')])
+        person = {'id': 'recOne', 'name': '测试人员'}
+        self.assertEqual(remote.identity(person), 'on_before')
+        with patch.object(remote, '_credentials', return_value=('cli_after', 'fixture-next')):
+            self.assertEqual(remote.identity(person), 'on_after')
+        self.assertEqual(remote.request.call_count, 2)
+
+    def test_rotation_while_reading_directory_publishes_no_partial_cache(self):
+        remote = self.remote()
+        person = {'id': 'recOne', 'name': '测试人员'}
+        remote.request = Mock(return_value={'items': [{'record_id': 'recOne', 'fields': {
+            '员工姓名': [{'id': 'on_Old'}]}}], 'has_more': False})
+        with patch.object(remote, '_credentials', side_effect=[('cli_old', 'old'), ('cli_new', 'new')]):
+            with self.assertRaises(CloudRejected):
+                remote.identity(person)
+        self.assertEqual(remote.identities, {})
+        self.assertEqual(remote.request.call_args.kwargs['expected_credentials'], ('cli_old', 'old'))
 
     def test_duplicate_identity_is_never_used_for_delivery(self):
         remote=self.remote()
@@ -914,9 +985,12 @@ class RouteTests(unittest.TestCase):
             calls.append(job['id'])
             if len(calls) == 3:
                 finished.set()
-        with patch('bin.lan_bitable_template_portal.risk_inspection_routes.RiskCloud.process', side_effect=process):
+        from bin.lan_bitable_template_portal import risk_inspection_routes as routes
+        with patch.object(routes, 'tool_management_enabled', return_value=False), \
+             patch.object(routes.RiskCloud, 'process', side_effect=process):
             with self.client():
                 self.assertTrue(finished.wait(4), 'Ready jobs should not wait five seconds between each operation')
+        self.assertEqual(len(set(calls)), 3)
 
     def test_worker_survives_failure_to_save_the_failure_receipt(self):
         self.publish()

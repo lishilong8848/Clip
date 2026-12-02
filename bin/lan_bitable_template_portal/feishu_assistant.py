@@ -26,6 +26,7 @@ from fastapi.responses import JSONResponse
 from openclaw_service.assistant.lighthouse_ai import AssistantError, safe_text, private_identifier, unprotect_key
 from openclaw_service.assistant.lighthouse_output import public_answer
 from . import feishu_notice_forms as notice_forms
+from .feishu_assistant_settings import channel_credentials
 from .portal_auth import AUTH_COOKIE_NAME, AUTH_SESSION_TTL_SECONDS
 
 
@@ -603,26 +604,27 @@ class FeishuMessenger:
                     limits=httpx.Limits(max_connections=40, max_keepalive_connections=10))
         return self.http
 
-    async def _check_config(self):
+    async def _check_config(self, *, credentials=False):
         if self.closed:
             raise AssistantError('飞书消息连接已更新，请稍后重试。', 503)
-        if self.config_path is not None:
-            from .feishu_assistant_settings import read_config
-            _, revision = await asyncio.to_thread(read_config, self.config_path)
-            if self.closed or revision != self.config_revision:
-                raise AssistantError('飞书配置已更新，正在切换连接。', 503, category='feishu_config_changed')
+        if credentials or self.config_path is not None:
+            pair = await asyncio.to_thread(channel_credentials, self.config, self.config_path, self.config_revision)
+            if self.closed:
+                raise AssistantError('飞书消息连接已更新，请稍后重试。', 503)
+            return pair
 
     async def headers(self):
         async with self.lock:
-            await self._check_config()
+            app, secret = await self._check_config(credentials=True)
             if time.monotonic() >= self.expires:
                 client = await self.client()
                 response = await client.post("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
-                    json={"app_id": self.config["app_id"], "app_secret": unprotect_key(self.config["secret_cipher"])})
+                    json={"app_id": app, "app_secret": secret})
                 data = response.json()
                 if data.get("code") != 0 or not data.get("tenant_access_token"):
                     raise AssistantError("飞书消息应用认证失败，请检查应用凭证。", 503)
-                await self._check_config()
+                if await self._check_config(credentials=True) != (app, secret):
+                    raise AssistantError("Qt 飞书应用已切换，请重试。", 503, category="feishu_config_changed")
                 self.token, self.expires = data["tenant_access_token"], time.monotonic() + max(60, data.get("expire", 7200) - 120)
             return {"Authorization": "Bearer " + self.token}
 
@@ -676,6 +678,7 @@ class FeishuMessenger:
                             params={'user_id_type': 'open_id', 'page_size': 500,
                                     **({'page_token': token} if token else {})},
                             json={'field_names': ['员工姓名', '离职/异动情况']}, timeout=8)
+                        await self._check_config()
                         payload = response.json()
                         page = payload.get('data') or {}
                         if payload.get('code') != 0 or not isinstance(page.get('items'), list) or not isinstance(page.get('has_more'), bool):
@@ -706,7 +709,6 @@ class FeishuMessenger:
                     raise AssistantError('飞书智能体暂未完整读取人员关联，请稍后重试；若持续失败，请管理员检查智能体读取人员表的权限。',
                                          503, category='feishu_sender_directory_unavailable') from exc
                 # Publish only a complete snapshot; concurrent senders share one read.
-                await self._check_config()
                 self.directory_records, self.directory_expires = records, time.monotonic() + 300
             return self.directory_records
 
@@ -718,6 +720,7 @@ class FeishuMessenger:
         client, headers = await self.client(), await self.headers()
         response = await client.get('https://open.feishu.cn/open-apis/contact/v3/users/' + sender,
             headers=headers, params={'user_id_type': 'open_id'})
+        await self._check_config()
         data = response.json()
         found = (data.get('data') or {}).get('user') or {}
         if data.get('code') == 0 and found.get('open_id') == sender and str(found.get('name') or '').strip():
@@ -729,6 +732,7 @@ class FeishuMessenger:
                 response = await client.get('https://open.feishu.cn/open-apis/im/v1/chats/' + message['chat_id'] + '/members',
                     headers=headers, params={'member_id_type': 'open_id', 'page_size': 100,
                                              **({'page_token': token} if token else {})})
+                await self._check_config()
                 payload = response.json()
                 if payload.get('code') != 0:
                     break
@@ -1001,12 +1005,12 @@ class FeishuAssistant:
             return True
         if self.closing or not self.config.get('enabled') or self.messenger is None:
             return False
-        from .feishu_assistant_settings import read_config
+        transport, revision = self.messenger, self._config_revision
         try:
-            _, revision = await asyncio.to_thread(read_config, self.config_path)
-            if revision == self._config_revision:
+            await asyncio.to_thread(channel_credentials, self.config, self.config_path, revision)
+            if revision == self._config_revision and self.messenger is transport and not self.closing:
                 return True
-        except (OSError, ValueError, AssistantError):
+        except AssistantError:
             pass
         self._next_config_check = 0
         self.event.set()
@@ -1025,10 +1029,14 @@ class FeishuAssistant:
             if self.closing:
                 return False
             self._next_config_check = time.monotonic() + 3
+            if not force and self.messenger is not None and await self._configuration_current():
+                return True
             from .feishu_assistant_settings import read_config, validate_app_id
             stopping = False
             try:
                 if not self.config_path.is_file():
+                    if self.messenger is None and self.process is None:
+                        return False
                     raise FileNotFoundError('missing Feishu configuration')
                 config, revision = await asyncio.to_thread(read_config, self.config_path)
                 if revision == self._config_revision:
@@ -1059,6 +1067,8 @@ class FeishuAssistant:
                 changed_app = bool(self.config.get('app_id')) and config.get('app_id') != self.config['app_id']
                 stopping = True
                 await self._stop_transport()
+                if changed_app:
+                    self.sessions.clear()
                 if changed_app and self.inbox is not None:
                     await asyncio.to_thread(self.inbox.stop_pending)
                     self.inbox = None
@@ -1094,7 +1104,7 @@ class FeishuAssistant:
         async with self._worker_lock:
             if self.closing or self.process and self.process.poll() is None:
                 return
-            if self._config_managed and not await self._configuration_current():
+            if not self._config_managed or not await self._configuration_current():
                 return
             worker_config = self.root / "feishu_assistant_active.json"
             await asyncio.to_thread(atomic_json, worker_config, self.config)
@@ -1113,17 +1123,15 @@ class FeishuAssistant:
             if not register_child_process(self.process.pid):
                 await self._stop_process()
                 raise RuntimeError("Unable to bind Feishu worker lifetime")
-            if self._config_managed and not await self._configuration_current():
+            if not await self._configuration_current():
                 await self._stop_process()
 
     async def start(self):
-        if not self.config_path or not self.config_path.is_file(): return
+        if not self.config_path: return
         if self.runner and not self.runner.done(): return
         self._config_managed = True
         try:
             active = await self._refresh_config(force=True)
-            if not active and self._config_revision is None and not self.config:
-                return
             if active and getattr(self, "permission_cards", None):
                 await self.permission_cards.recover()
             if self.closing or self.runner and not self.runner.done():
@@ -1136,21 +1144,30 @@ class FeishuAssistant:
 
     async def receive(self, request):
         token = request.headers.get("authorization", "")
-        if (not self.inbox or not request.client or request.client.host != "127.0.0.1" or request.headers.get("origin")
+        if (not self.inbox or not getattr(self, "secret", "") or not request.client or request.client.host != "127.0.0.1" or request.headers.get("origin")
                 or not token.isascii() or not hmac.compare_digest(token, "Bearer " + self.secret)):
             return JSONResponse({"ok": False}, status_code=403)
-        if not await self._configuration_current():
+        inbox, app_id, transport = self.inbox, self.config['app_id'], self.messenger
+
+        async def current():
+            return (await self._configuration_current() and self.inbox is inbox and self.messenger is transport
+                    and self.config.get('app_id') == app_id and hmac.compare_digest(token, 'Bearer ' + self.secret))
+
+        if not await current():
             return JSONResponse({'ok': False}, status_code=503)
-        inbox, app_id, bridge = self.inbox, self.config['app_id'], self.secret
         body = bytearray()
         async for chunk in request.stream():
             body.extend(chunk)
             if len(body) > 128000: return JSONResponse({"ok": False}, status_code=413)
-        if self.inbox is not inbox or self.secret != bridge or not await self._configuration_current():
+        if not await current():
             return JSONResponse({'ok': False}, status_code=503)
         try:
             data = json.loads(body)
-            if data.get("kind") == "ready":
+            ready = data.get("kind") == "ready"
+            event_app = data.get("app_id") if ready else (data.get("header") or {}).get("app_id")
+            if event_app != app_id:
+                return JSONResponse({"ok": False}, status_code=403)
+            if ready:
                 if not re.fullmatch(r"ou_[A-Za-z0-9]+", str(data.get("bot_id") or "")): raise ValueError()
                 self.bot_id = data["bot_id"]
                 print("[ClipFlow][FeishuAssistant] 消息接收器已准备，正在连接飞书；等待消息事件", flush=True)
@@ -1158,10 +1175,10 @@ class FeishuAssistant:
                 action_value = ((data.get('event') or {}).get('action') or {}).get('value') or {}
                 if isinstance(action_value, dict) and action_value.get('kind') == 'change_screenshot_confirm':
                     from .change_screenshot_cards import callback
-                    return JSONResponse(await callback(self.runtime, data, self.config['app_id']))
+                    return JSONResponse(await callback(self.runtime, data, app_id))
                 if isinstance(action_value, dict) and action_value.get('kind') == 'signature_usage':
                     from .signature_usage_cards import callback
-                    return JSONResponse(await callback(self.runtime, data, self.config['app_id']))
+                    return JSONResponse(await callback(self.runtime, data, app_id))
                 if isinstance(action_value, dict) and action_value.get('kind') == 'maintenance_deadline_complete':
                     from .planned_notice_deadlines import completion_callback
                     return JSONResponse(await completion_callback(self.runtime, data, app_id))
@@ -1181,7 +1198,7 @@ class FeishuAssistant:
                     weekly = getattr(self.runtime, 'learning_weekly_cards', None)
                     if weekly is None:
                         return JSONResponse({'ok': False, 'toast': '学练周报服务暂不可用，请稍后重试。'})
-                    return JSONResponse(await weekly.callback(data, self.config['app_id']))
+                    return JSONResponse(await weekly.callback(data, app_id))
                 if isinstance(action_value, dict) and action_value.get('kind') == 'learning_question_issue':
                     from .learning_issue_cards import callback
                     return JSONResponse(await callback(self.runtime, data, app_id))
@@ -1189,20 +1206,20 @@ class FeishuAssistant:
                     sharing = getattr(self.runtime, 'sharing_exercises', None)
                     if sharing is None:
                         return JSONResponse({'ok': False, 'toast': '分享会学练服务暂不可用，请稍后重试。'})
-                    return JSONResponse(await sharing.callback(data, self.config['app_id']))
+                    return JSONResponse(await sharing.callback(data, app_id))
                 from .feishu_assistant_questions import parse_question_event
                 from .feishu_notice_cards import parse_card_event
                 from .permission_review_cards import parse_event as parse_permission_event
                 from .work_handover_cards import parse_event as parse_handover_event
-                message = (parse_handover_event(data, self.config['app_id'])
-                           or parse_permission_event(data, self.config['app_id'])
-                           or parse_question_event(data, self.config['app_id'])
-                           or parse_card_event(data, self.config['app_id'])
-                           or await asyncio.to_thread(parse_message, data, self.config["app_id"], self.bot_id, inbox=self.inbox))
+                message = (parse_handover_event(data, app_id)
+                           or parse_permission_event(data, app_id)
+                           or parse_question_event(data, app_id)
+                           or parse_card_event(data, app_id)
+                           or await asyncio.to_thread(parse_message, data, app_id, self.bot_id, inbox=inbox))
                 if not message and (data.get('header') or {}).get('event_type') == 'card.action.trigger':
                     return JSONResponse({'ok': False}, status_code=400)
                 if message:
-                    if self.inbox is not inbox or self.secret != bridge or not await self._configuration_current():
+                    if not await current():
                         return JSONResponse({'ok': False}, status_code=503)
                     message.setdefault('app_id', app_id)
                     added = await asyncio.to_thread(inbox.add, message)

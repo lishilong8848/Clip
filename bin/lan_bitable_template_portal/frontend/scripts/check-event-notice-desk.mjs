@@ -7,7 +7,7 @@ import {fixture,eventId,secondId} from './event-notice-desk-fixture.mjs';
 
 const here=path.dirname(fileURLToPath(import.meta.url));
 const frontend=path.resolve(here,'..');
-const assets=path.resolve(process.argv[2],'assets/workspace-v2');
+const assets=process.env.CLIPFLOW_WORKSPACE_BUILD_DIR?path.resolve(process.env.CLIPFLOW_WORKSPACE_BUILD_DIR):path.resolve(process.argv[2],'assets/workspace-v2');
 await fs.access(path.join(assets,'entry.json'));
 const browser=await chromium.launch();
 const output=path.resolve(process.argv[3]);
@@ -15,6 +15,7 @@ await fs.mkdir(output,{recursive:true});
 async function run(canDelete,width){
   const mock=await fixture(assets,frontend,canDelete),ctx=await browser.newContext({viewport:{width,height:width===393?852:1000},reducedMotion:'reduce',serviceWorkers:'block'});
   const page=await ctx.newPage();page.setDefaultTimeout(12000);
+  await page.addInitScript(()=>Object.defineProperty(crypto,'randomUUID',{value:undefined,configurable:true}));
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
   await ctx.route('**/*',r=>new URL(r.request().url()).origin===mock.origin?r.continue():r.abort());
   const list=page.locator('.evt-index-rows'),card=page.locator('.evt-selected .evt-record:visible'),composer=page.locator('.evt-compose');
@@ -33,6 +34,7 @@ async function run(canDelete,width){
     if(!canDelete){
       await page.goto(mock.origin+'/assets/workspace-v2/index.html?scope=A');
       await page.getByRole('heading',{name:'个人工作台',exact:true}).waitFor();
+      await page.locator('.work-queue-drawer:not([open]) > summary').click();
       await page.locator('.wb-task-tile[data-group="events"]').click();
       const queue=page.getByRole('dialog',{name:'模块待办条目'});
       await queue.getByRole('button',{name:'办理 冷冻水回水温度偏高',exact:true}).click();
@@ -67,10 +69,22 @@ async function run(canDelete,width){
       await dialog.getByRole('button',{name:'确认删除'}).click();
       await item(title).waitFor({state:'detached'});assert(!mock.rows.has(eventId));
       assert.deepEqual(posts('delete').map(b=>b.event_id),[eventId,eventId]);
+      await composer.locator('summary').first().click();
+      const report='【事件通告】状态：新增\n【标题】隔离首发后删除\n【进展】正在核对';
+      await composer.getByLabel('本次通告原文').fill(report);
+      await composer.getByRole('button',{name:'发送新增'}).click();
+      await composer.getByRole('button',{name:'核验并重试原发送'}).click();
+      await item('隔离首发后删除').waitFor();
+      const created=posts('send').at(-1).event_id;
+      assert.equal(await item('隔离首发后删除').getAttribute('aria-current'),'true');
+      await card.getByRole('button',{name:'删除',exact:true}).click();
+      await dialog.getByRole('button',{name:'确认删除'}).click();
+      await item('隔离首发后删除').waitFor({state:'detached'});
+      assert.equal(posts('delete').at(-1).event_id,created);assert(!mock.rows.has(created));
       await item('配电监控').click();await card.getByRole('button',{name:'删除',exact:true}).click();
       mock.options.can_delete=false;
       await dialog.waitFor({state:'hidden'});assert.equal(await card.getByRole('button',{name:'删除',exact:true}).count(),0);
-      assert.equal(posts('delete').length,2);
+      assert.equal(posts('delete').length,3);
     }else{
       const settingsButton=page.getByRole('button',{name:/默认钉钉机器人/});
       await settingsButton.click();
@@ -114,7 +128,22 @@ async function run(canDelete,width){
       await composer.getByRole('button',{name:'发送新增'}).click();await composer.getByRole('alert').waitFor();
       await page.reload();await composer.getByRole('button',{name:'核验并重试原发送'}).waitFor();assert.equal(await input.inputValue(),start);assert(await input.isDisabled());
       await snap('03-新建事件-原报文待核验',[input,composer.getByRole('status').filter({hasText:'原发送结果待核验'}),composer.getByRole('button',{name:'核验并重试原发送'})]);
+      await page.locator('.evt-segment').getByRole('button',{name:/历史事件/}).click();
+      // Keep a pre-write full refresh and the next local list read outstanding.
+      // The authorized receipt alone must select the new event, even from history.
+      const held=[];
+      const isList=url=>url.pathname==='/api/workbench-events';
+      const holdList=route=>{held.push(route);};
+      await page.route(isList,holdList);
+      const refreshStarted=page.waitForRequest(req=>new URL(req.url()).searchParams.get('refresh')==='1');
+      await page.locator('.evt-bar').getByRole('button',{name:'刷新',exact:true}).click();
+      await refreshStarted;
       await composer.getByRole('button',{name:'核验并重试原发送'}).click();await composer.getByRole('button',{name:'发送新增'}).waitFor();
+      await item('备用泵反馈延迟，现场复核中').waitFor();
+      assert.equal(await item('备用泵反馈延迟，现场复核中').getAttribute('aria-current'),'true');
+      assert.equal(await card.getByRole('button',{name:'更新',exact:true}).count(),1);
+      await page.unroute(isList,holdList);
+      for(const stalled of held)await stalled.continue().catch(()=>{});
       const starts=posts('send').filter(b=>b.action==='start');assert.equal(starts.length,2);assert.deepEqual(starts[0],starts[1]);assert.equal(starts[0].dingtalk_robot_ids,undefined);
       if(await composer.getAttribute('open')!==null)await composer.locator('summary').first().click();
       assert.equal(posts('delete').length,0);

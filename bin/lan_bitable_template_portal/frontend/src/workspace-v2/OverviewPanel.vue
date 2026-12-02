@@ -19,7 +19,7 @@
 <script setup lang="ts">
 import { activateCard } from './cardActivation';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { NAlert, NButton, NEmpty, NList, NListItem, NNumberAnimation, NProgress, NSkeleton, NTag } from 'naive-ui';
+import { NAlert, NButton, NList, NListItem, NNumberAnimation, NProgress, NSkeleton, NTag } from 'naive-ui';
 import { ArrowRight, RefreshCw } from 'lucide-vue-next';
 import { requestJson, type Dict } from './client';
 import { beijingDate, count, modules, moduleUrl } from './modules';

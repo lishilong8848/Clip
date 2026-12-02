@@ -638,6 +638,7 @@ class QtShellBackendEventTests(unittest.TestCase):
             harness.pending_action_types["rec-shared-event"], "update"
         )
         self.assertEqual(harness.cache_delete_count, 1)
+        self.assertIn("原事件和对应多维记录仍保留", harness.messages[-1])
 
     def test_clipboard_event_upload_context_is_scoped_to_matching_event(self):
         with tempfile.TemporaryDirectory() as tmp:

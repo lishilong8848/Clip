@@ -3,6 +3,7 @@ import tempfile
 import threading
 import time
 import unittest
+from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
@@ -83,6 +84,146 @@ class QtEventDeliveryTests(unittest.TestCase):
         task = next(task for task in self.store.list_outbox_events(channel)
                     if task["payload"]["operation_id"] == operation_id)
         self.store.mark_outbox_event(task["id"], "pending", retry_at=0, count_attempt=False)
+
+    def test_deleted_clipboard_start_gets_one_new_generation_and_record(self):
+        from clipflow_backend.main import FastAPIPortalController as Controller
+        from fastapi.testclient import TestClient
+        from lan_bitable_template_portal import portal_service
+        from lan_bitable_template_portal.qt_event_delivery import EVENTS
+
+        # Exercise the transport failure branch even if the enclosing suite auto-acks mock deletes.
+        # Every group, media, read, create, update and delete call is backed by a local fake.
+        delete_call = self.stack.enter_context(patch.object(server, "delete_bitable_record",
+                                                 return_value=(False, "隔离删除失败")))
+        self.stack.enter_context(patch.object(server, "external_real_write_guard",
+            return_value={**server.external_real_write_guard(), "mock_external":False, "real_write_allowed":False}))
+        self.stack.enter_context(patch("requests.sessions.Session.request", side_effect=AssertionError("unexpected external HTTP")))
+        with patch.object(portal_service,"get_data_file_path",side_effect=lambda name: str(Path(self.directory)/name)), \
+             patch.object(portal_service,"LanPortalStateStore",return_value=self.store):
+            service = portal_service.MaintenancePortalService(app_token="fixture", table_id="fixture")
+        self.stack.enter_context(patch.object(self.runtime, "service", service))
+        app = Controller(host="127.0.0.1", port=18766)._build_app()
+        client = TestClient(app)
+        self.addCleanup(client.close)
+        def qt_command(name, payload):
+            response = client.post("/api/qt/commands",json={"command":name,"payload":payload})
+            self.assertEqual(response.status_code,200,response.text)
+            return response.json()["data"]
+
+        text = ("【事件通告】状态：新增\n【标题】EA118机房A楼I3级事件通报\n"
+                "【来源】BMS发现\n【时间】2026-08-31 10:00\n【概述】A楼空调告警\n【进展】现场核对中")
+        targets, fields = [], {}
+
+        def create(notice_type, payload):
+            target = f"recQtGeneration{len(targets)+1}"
+            targets.append(target)
+            fields[target] = get_notice_handler(notice_type).build_create_fields(payload)
+            payload._clipflow_written_fields = dict(fields[target])
+            return True, target
+
+        def remove(rid, _):
+            del fields[rid]
+            return True, rid
+
+        def project(body, operation):
+            projection = Controller._project_clipboard_entry_to_active(Controller._clipboard_entry_from_content(body))
+            self.assertTrue(projection["ok"], projection)
+            row, = self.store.find_qt_active_items(active_item_id=projection["active_item_id"])
+            return {"action_type":"upload", "operation_id":operation, "data_dict":deepcopy(row["payload"])}
+
+        self.create.side_effect = create
+        self.query.side_effect = lambda rid, nt: ((True, {"record_id":rid, "fields":fields[rid], "record_version":"v1"})
+                                                   if rid in fields else (False, "RecordIdNotFound"))
+        start = project(text, "qt_notice:first")
+        foreign = TestClient(app, client=("192.0.2.5", 5000))
+        self.addCleanup(foreign.close)
+        for name in ("notice_upload", "delete_active_item"):
+            self.assertEqual(foreign.post("/api/qt/commands",json={"command":name,"payload":start}).status_code,403)
+        self.assertIsNone(self.delivery.operation(start["operation_id"]))
+        self.assertTrue(qt_command("notice_upload",start)["event_delivery_pending"])
+        self.delivery.process_messages()
+        self.assertFalse(self.delivery.delete_active_item(start, local_only=True)["ok"])
+        self.delivery.process_archives()
+        self.assertEqual(targets, ["recQtGeneration1"])
+        first_event = self.delivery.operation(start["operation_id"])["event_id"]
+        duplicate = deepcopy(start)
+        duplicate["operation_id"] = "qt_notice:not-deleted"
+        duplicate["data_dict"]["text"] += "（补充）"
+        duplicate["data_dict"]["origin"] = "clipboard_recreated_after_delete"
+        with self.assertRaisesRegex(PortalError, "已经发送开始"):
+            self.delivery.submit(duplicate)
+        active = start["data_dict"]["active_item_id"]
+        row, = self.store.find_qt_active_items(active_item_id=active)
+        delete = {"data_dict":{**row["payload"], "scope":"A", "operation_id":"qt-delete:generation"}}
+        failed = qt_command("delete_active_item",delete)
+        self.assertFalse(failed["ok"],failed)
+        self.assertIn("隔离删除失败",failed["message"])
+        delete_call.assert_called_once_with(targets[0], "事件通告")
+        with self.assertRaisesRegex(PortalError, "已经发送开始"):
+            self.delivery.submit(duplicate)
+        delete_call.side_effect = remove
+        deleted = qt_command("delete_active_item",delete)
+        self.assertTrue(deleted["ok"] and deleted["remote_deleted"], deleted)
+        self.restart()
+        service._state_store = self.store
+        for index, body in enumerate((text.replace("现场核对中","现场调整后复核"), text)):
+            request = project(body, f"qt_notice:new-{index}")
+            self.assertEqual(request["data_dict"]["active_item_id"], active)
+            self.assertFalse(request["data_dict"].get("target_record_id"))
+            if index == 0:
+                # Migrate an existing delete receipt without the new generation marker.
+                old = self.store.get_document(EVENTS, first_event)
+                self.assertEqual(old.pop("deleted_target"), targets[0])
+                self.store.put_document(EVENTS, first_event, old)
+            self.assertTrue(qt_command("notice_upload",request)["event_delivery_pending"])
+            if index == 0:
+                self.send.return_value = {"robot_sent":False,"last_robot_error":"隔离超时"}
+                self.delivery.process_messages()
+                self.assertEqual(len(targets),1)
+                self.restart()
+                service._state_store = self.store
+                self.assertTrue(qt_command("notice_upload",request)["event_delivery_pending"])
+                self.make_due(request["operation_id"],"next_message_at")
+                self.send.return_value = {"robot_sent":True}
+            self.delivery.process_messages()
+            self.delivery.process_archives()
+            result = self.delivery.submit(request)
+            self.assertEqual(result["real_record_id"], f"recQtGeneration{index+2}", result)
+            self.assertEqual(self.delivery.submit(start)["real_record_id"], targets[0])
+            self.assertNotEqual(self.delivery.operation(request["operation_id"])["event_id"], first_event)
+            with self.assertRaisesRegex(PortalError, "已经发送开始"):
+                self.delivery.submit({**request,"operation_id":"qt_notice:duplicate-"+str(index)})
+            if index == 0:
+                self.assertFalse(qt_command("delete_active_item",delete)["ok"])
+                self.assertIn(targets[-1],fields)
+                row, = self.store.find_qt_active_items(active_item_id=active)
+                delete = {"data_dict":{**row["payload"], "scope":"A", "operation_id":"qt-delete:second"}}
+                self.assertTrue(self.delivery.delete_active_item(delete, local_only=False)["ok"])
+        self.assertEqual(self.send.call_count, 4)
+        message_ids = [call.kwargs["message_uuid"] for call in self.send.call_args_list]
+        self.assertEqual(message_ids[1],message_ids[2])
+        self.assertEqual(len(set(message_ids)),3)
+        self.assertEqual(len(fields), 1)
+        self.assertEqual(self.create.call_count, 3)
+
+    def test_removing_local_display_or_ending_does_not_authorize_a_new_start(self):
+        start = self.request("upload", target="localid-history-only")
+        self.delivery.submit(start)
+        self.delivery.process_messages()
+        self.delivery.process_archives()
+        active = start["data_dict"]["active_item_id"]
+        self.assertTrue(self.store.delete_qt_active_item(active_item_id=active))
+        new = deepcopy(start)
+        new["operation_id"] = "qt_notice:recopy-history"
+        new["data_dict"].update(origin="clipboard_recreated_after_delete",text=start["data_dict"]["text"]+"（补充）")
+        self.store.upsert_qt_active_item(new["data_dict"],section="event",origin="clipboard",allow_revive=True)
+        self.restart()
+        for state in ("start","end"):
+            event_priority.record_result(self.store,start["data_dict"],state,self.target)
+            with self.assertRaisesRegex(PortalError,"已经发送开始"):
+                self.delivery.submit(new)
+        self.assertEqual(self.send.call_count,1)
+        self.assertEqual(self.create.call_count,1)
 
     def test_start_uses_explicit_i3_from_text_and_waits_for_confirmed_group_delivery(self):
         from upload_event_module.services import feishu_service, robot_webhook

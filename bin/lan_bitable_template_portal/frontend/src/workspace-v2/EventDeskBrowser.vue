@@ -3,13 +3,19 @@ import { computed, nextTick, ref, watch } from 'vue';
 import type { Dict } from './client';
 
 const props = defineProps<{
-  ongoing:Dict[]; history:Dict[]; loading:boolean; failed:boolean;
+  ongoing:Dict[]; history:Dict[]; acceptedId?:string; loading:boolean; failed:boolean;
   titleOf:(row:Dict)=>string; dateOf:(row:Dict)=>string;
 }>();
 const mode = ref<'ongoing'|'history'>('ongoing');
 const selection = ref<Record<string,string>>({});
 const rows = computed(()=>mode.value==='ongoing'?props.ongoing:props.history);
 const active = computed(()=>rows.value.find(row=>row.event_id===selection.value[mode.value]) || rows.value[0]);
+let lastAccepted='';
+watch([()=>props.acceptedId,()=>props.ongoing],([id,items])=>{
+  if(id&&id!==lastAccepted&&items.some(row=>row.event_id===id)){
+    lastAccepted=id;selection.value.ongoing=id;mode.value='ongoing';
+  }
+});
 watch(()=>props.ongoing,()=>{
   const id=selection.value.ongoing;
   if(mode.value==='ongoing' && id && !props.ongoing.some(row=>row.event_id===id) && props.history.some(row=>row.event_id===id)){

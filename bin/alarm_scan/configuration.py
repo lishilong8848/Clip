@@ -1,6 +1,5 @@
 """Machine-local scan settings; app credentials remain owned by Qt settings."""
 import json
-import os
 import re
 import uuid
 from pathlib import Path
@@ -39,17 +38,26 @@ def install(value, destination=None):
 
 
 def read(path):
-    from openclaw_service.assistant.lighthouse_ai import unprotect_key
     value = json.loads(Path(path).read_text(encoding='utf-8-sig'))
-    if 'protected' in value:
+    protected = isinstance(value, dict) and 'protected' in value
+    if protected:
+        from openclaw_service.assistant.lighthouse_ai import unprotect_key
         value = json.loads(unprotect_key(value['protected']))
-    if value.get('enabled') is not True:
+    if not isinstance(value, dict) or value.get('enabled') is not True:
         raise ValueError('扫码模块未启用。')
-    return validate(value)
+    if protected:
+        return validate(value)
+    # Older printed QR codes can use keys shorter than today's installation minimum.
+    chat = value.get('FEISHU_CHAT_ID')
+    key = value.get('SCAN_RELAY_SIGNING_KEY')
+    if not isinstance(chat, str) or not chat.startswith('oc_') or chat != chat.strip():
+        raise ValueError('事件测试群标识无效。')
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError('二维码签名密钥无效。')
+    return {'enabled': True, 'FEISHU_CHAT_ID': chat, 'SCAN_RELAY_SIGNING_KEY': key}
 
 
 def qt_credentials():
     from upload_event_module.config import config
-    config.refresh_credentials()
-    return str(config.app_id or '').strip(), str(config.app_secret or '').strip()
+    return config.refresh_credentials()
 

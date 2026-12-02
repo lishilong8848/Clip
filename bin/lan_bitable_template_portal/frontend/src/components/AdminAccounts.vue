@@ -397,7 +397,8 @@ const accessScopeOptions = computed(() => {
 });
 
 function modulesForLevel(level?: string): string[] {
-  return accessModuleOptions.value.filter(option => grantableModule(option.value, level)).map(option => option.value);
+  return accessModuleOptions.value.filter(option => grantableModule(option.value, level)
+    && (option.value !== 'dingtalk_sync' || level === 'L0' || level === 'L1')).map(option => option.value);
 }
 function scopesForLevel(level?: string): string[] {
   const d = draft.value;

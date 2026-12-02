@@ -241,17 +241,15 @@ class WorkpartnerAuthTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.http.aclose)
         self.config = {'enabled': True, 'app_id': APP, 'secret_cipher': 'fixture-cipher'}
         self.qt_credentials = (APP, 'fixture-secret')
-        setting = patch.object(qt_auth, 'token_manager',
-                               SimpleNamespace(_credentials=Mock(side_effect=lambda: self.qt_credentials)))
-        setting.start()
-        self.addCleanup(setting.stop)
+        self.current_qt = self.enterContext(patch('lan_bitable_template_portal.feishu_assistant_settings.qt_credentials',
+            side_effect=lambda: self.qt_credentials))
         self.messenger = FeishuMessenger(self.config)
         self.messenger.http = self.http
         self.messenger.token, self.messenger.expires = 'expired', time.monotonic() + 600
         self.channel = SimpleNamespace(config=self.config, messenger=self.messenger)
         self.service = Workpartner(SimpleNamespace(state_store=self.store), self.channel)
         for target, value in (
-            ('lan_bitable_template_portal.feishu_assistant.unprotect_key', lambda _: 'fixture-secret'),
+            ('lan_bitable_template_portal.feishu_assistant_settings.unprotect_key', lambda _: 'fixture-secret'),
             ('lan_bitable_template_portal.portal_service.external_real_write_guard', lambda: {'real_write_allowed': True}),
         ):
             setting = patch(target, value)
@@ -431,7 +429,7 @@ class WorkpartnerAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.auth_requests), 1)
 
     async def test_qt_read_failure_is_sanitized_and_does_not_send_requests(self):
-        qt_auth.token_manager._credentials.side_effect = RuntimeError('fixture-private-qt-detail')
+        self.current_qt.side_effect = RuntimeError('fixture-private-qt-detail')
         with self.assertRaises(AssistantError) as caught:
             await self.read()
         self.assertIn('Qt 设置中的飞书鉴权', str(caught.exception))
@@ -439,7 +437,7 @@ class WorkpartnerAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.requests or self.auth_requests)
 
     async def test_unreadable_messenger_secret_fails_before_any_cloud_request(self):
-        with patch('lan_bitable_template_portal.feishu_assistant.unprotect_key',
+        with patch('lan_bitable_template_portal.feishu_assistant_settings.unprotect_key',
                    side_effect=ValueError('fixture-private-cipher-detail')):
             with self.assertRaises(AssistantError) as caught:
                 await self.read()

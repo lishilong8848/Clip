@@ -9,7 +9,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import Barrier, Event
 from types import SimpleNamespace
@@ -159,6 +159,79 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(RiskError):
             self.service.workspace_open(engineering, {'kind': 'self', 'asset_ids': ['recTool1'], 'operation_id': 'other-profession'})
         self.assertEqual(len(self.service.workspace_get(self.filler, draft['id'])['items']), 2)
+
+    def test_first_open_inventory_reads_do_not_grow_per_self_or_external_tool(self):
+        engineer = self.filler | {'role': 'building', 'level': 'L2', 'category': 'engineer', 'specialties': ['电气']}
+        examples = self.cloud.assets
+        connect = self.service.connect
+        reads = []
+
+        @contextmanager
+        def traced(*args):
+            with connect(*args) as db:
+                db.set_trace_callback(lambda sql: reads.append(sql.split()[0].upper()))
+                yield db
+
+        counts = []
+        for size in (20, 200):
+            # Current inventory without a profession is visible to this engineer.
+            self.cloud.assets = [dict(examples[i % 4], id=f'recFixture{i}') for i in range(size)]
+            self.service.refresh()
+            reads.clear()
+            with patch.object(self.service, 'connect', traced):
+                board = self.service.workspace_list(engineer)
+            self.assertEqual(len(board['assets']), size)
+            self.assertEqual({a['kind'] for a in board['assets']}, {'self', 'external'})
+            self.assertTrue(all(a['selectable'] and a['plan']['mode'] == 'direct' for a in board['assets']))
+            counts.append(sum(op in {'SELECT', 'WITH'} for op in reads))
+        self.assertEqual(counts[0], counts[1], counts)
+        self.assertLess(counts[1], 12)
+
+    def test_inventory_plans_match_write_checks_and_read_new_dispositions(self):
+        draft = self.open()
+        with self.service.connect(True) as db:
+            # Keep one in-flight order and turn the other into a pre-migration pending item.
+            db.execute("UPDATE tool_workspace_items SET order_id='' WHERE asset_id='recTool1'")
+            db.execute("UPDATE tool_workspace_sessions SET status='pending' WHERE id=?", (draft['id'],))
+            self.service.insert_work_order(db, 'scrap', '2025-01', self.cloud.assets[2], 'external', '2025-01-01')
+            db.execute("UPDATE tool_work_orders SET outcome='scrap' WHERE id='scrap'")
+
+        def plans():
+            rows = self.service.workspace_list(self.filler)['assets']
+            with self.service.connect() as db:
+                for row in rows:
+                    self.assertEqual(row['plan'], self.service._workspace_asset_state(db, self.filler, row, row['kind']))
+                    self.assertEqual(row['selectable'], self.service.tool_available(db, row))
+            return {row['id']: row['plan']['mode'] for row in rows}
+
+        self.assertEqual(plans(), {'recTool0': 'resume', 'recTool1': 'blocked',
+                                   'recTool2': 'blocked', 'recTool3': 'direct'})
+        with self.service.connect(True) as db:
+            db.execute("UPDATE tool_work_orders SET ledger_deleted_at='removed' WHERE id='scrap'")
+        self.assertEqual(plans()['recTool2'], 'direct')
+        with self.service.connect(True) as db:
+            db.execute("UPDATE tool_work_orders SET outcome='scrapped',scrap_qty=1 WHERE id='scrap'")
+        self.assertEqual(plans()['recTool2'], 'blocked')
+
+    def test_followup_board_matches_full_contract_without_loading_unrelated_orders(self):
+        from bin.lan_bitable_template_portal.tool_management import clock
+
+        month = clock().strftime('%Y-%m')
+        with self.service.connect(True) as db:
+            for i in range(20):
+                asset = dict(self.cloud.assets[i % 4], id=f'recFixture{i}',
+                             profession='电气' if i % 2 else '暖通')
+                self.service.insert_work_order(db, f'order{i}', month, asset, 'self', month + '-01')
+            db.execute("UPDATE tool_work_orders SET outcome='repair' WHERE id IN ('order0','order1')")
+        for user in (self.filler, self.filler | {'role': 'building', 'level': 'L2',
+                                                'category': 'engineer', 'specialties': ['电气']}):
+            full = self.service.list(user, month)
+            with patch.object(self.service, 'work_info', wraps=self.service.work_info) as info:
+                compact = self.service.list(user, month, followups_only=True)
+            self.assertEqual({k: full[k] for k in compact}, compact)
+            self.assertEqual(info.call_count, len(full['followups']))
+            self.assertTrue(full['followups'])
+            self.assertNotIn('orders', compact)
 
     def test_history_filters_before_pagination_and_respects_scope_access(self):
         self.open()
@@ -1653,6 +1726,12 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(client.get(base).status_code, 401)
             headers = {'actor': 'admin'}
             self.assertEqual(client.get(base, headers=headers).status_code, 200)
+            compact_url = '/api/tool-self-check?view=followups'
+            self.assertEqual(client.get(compact_url).status_code, 401)
+            compact = client.get(compact_url, headers=headers).json()['data']
+            self.assertIn('followups', compact)
+            self.assertNotIn('orders', compact)
+            self.assertIn('orders', client.get('/api/tool-self-check', headers=headers).json()['data'])
             self.assertEqual(client.post('/api/tool-self-check/orders/batch-create', headers=headers, json={}).status_code, 410)
             self.assertEqual(client.post('/api/tool-self-check/orders/clear-month', headers=headers, json={}).status_code, 410)
             self.assertEqual(client.post(base + '/refresh', headers={**headers, 'origin': 'https://wrong.invalid'}).status_code, 403)
@@ -1687,6 +1766,7 @@ class WorkspaceTests(unittest.TestCase):
             body['inspection']['report_no'] = 'OTHER'
             self.assertEqual(client.post(route + '/submit', headers=headers, json=body).status_code, 409)
             self.filler['modules'] = ['risk_inspection']
+            self.assertEqual(client.get(compact_url, headers=headers).status_code, 403)
             self.assertEqual(client.get(base, headers=headers).status_code, 403)
             self.assertEqual(client.get(route + '/report-file', headers=headers).status_code, 403)
             self.assertEqual(client.post(route + '/submit', headers=headers, json=body).status_code, 403)

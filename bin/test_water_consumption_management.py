@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+from contextlib import closing
 import tempfile
 import sys
 import threading
@@ -166,6 +167,24 @@ class WaterConsumptionStateStoreTests(unittest.TestCase):
         self.assertEqual(result["total"], 3)
         self.assertEqual([row["record_id"] for row in result["records"]], ["latest-west", "night", "weekly"])
         self.assertEqual(self.store.query_water_consumption_records(**query)["total"], 5)
+
+    def test_v41_upgrade_indexes_existing_water_history(self):
+        rows = [_record('old','A','2026-11-17',meter_value=12),
+                _record('due','A','2026-11-18',meter_value=None)]
+        self.store.replace_water_consumption_snapshot(app_token='test',table_id='table',fields=[],options={},records=rows)
+        query = dict(scope='A',end_date='2026-11-18',latest_only=True,incomplete=True)
+        expected = self.store.query_water_consumption_records(**query)
+        self.assertEqual(expected['records'][0]['previous_meter_value'],12)
+        with closing(self.store._connect()) as conn:
+            for index in ('idx_water_scope_day','idx_water_series_day'):
+                conn.execute('DROP INDEX '+index)
+            conn.execute("UPDATE meta SET value='41' WHERE key IN ('schema_version','schema_migration_version')")
+            conn.execute('DELETE FROM schema_migrations WHERE version=42')
+            conn.commit()
+        upgraded = LanPortalStateStore(self.store.db_path)
+        self.assertEqual(upgraded.query_water_consumption_records(**query),expected)
+        health = upgraded.schema_health()
+        self.assertTrue(health['ok'], health)
 
     def test_operation_checkpoint_is_replayed(self) -> None:
         started = self.store.begin_water_consumption_operation(

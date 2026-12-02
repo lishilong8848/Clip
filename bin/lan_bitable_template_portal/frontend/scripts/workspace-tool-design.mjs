@@ -133,7 +133,10 @@ async function checkPairing() {
       if (asset) {res.writeHead(200,{'Content-Type':asset.type==='chunk'?'text/javascript':'text/css'});return res.end(asset.type==='chunk'?asset.code:asset.source);}
       if (pathname==='/favicon.ico') {res.writeHead(204);return res.end();}
       if (req.method==='GET') {
-        if (pathname===api) return ok({month:'2026-11',followups:[],templates:[],can_manage_templates:true,inventory_error:''});
+        if (pathname===api) {
+          assert.equal(searchParams.get('view'),'followups','工具首开应只请求处置看板');
+          return ok({month:'2026-11',followups:[],templates:[],can_manage_templates:true,inventory_error:''});
+        }
         if (pathname===workspace) return ok({assets,templates,sessions:session?[{id:'signed',kind:'self',status:'archived',item_count:1}]:[]});
         if (pathname===workspace+'/history') {
           if (searchParams.get('q')==='旧档 Z-09') {

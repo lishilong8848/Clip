@@ -1,0 +1,7 @@
+@import 'tailwindcss' source(none);
+@import './theme.css';
+@import './pages/InventoryManagement/inventory-stocktake.css';
+@source './pages';
+@source './components';
+@source './Header.tsx';
+@source './mount.tsx';

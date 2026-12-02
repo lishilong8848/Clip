@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 import hashlib
 import hmac
 import json
+import secrets
 import time
 from collections import deque
 from pathlib import Path
@@ -13,16 +14,16 @@ import httpx
 from fastapi import Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
-from .receiver import Settings, create_app as create_receiver
+from . import configuration
+from .receiver import Settings, create_app as create_receiver, qt_ready
 
-DATA_DIR = Path(__file__).resolve().parents[1] / 'data' / 'alarm_scan'
 PUBLIC_PAGE = 'https://lishilong8848.github.io/NanTongJiFangDianChi/copy.html'
 LEGACY_PAGE = 'https://lsldiyige-sys.github.io/ntsjhl/copy.html'
 MAX_REQUEST_BYTES = 96 * 1024
 
 
 def install_alarm_scan_routes(app, config_path=None, transport=None):
-    config_path = Path(config_path) if config_path is not None else DATA_DIR / 'config.json'
+    config_path = Path(config_path) if config_path is not None else configuration.data_dir() / 'config.json'
     state = {'ready': False}
     attempts = deque()
     app.state.alarm_scan = state
@@ -31,21 +32,13 @@ def install_alarm_scan_routes(app, config_path=None, transport=None):
     @asynccontextmanager
     async def receiver_lifespan():
         try:
-            config = json.loads(config_path.read_text(encoding='utf-8-sig'))
-            if not isinstance(config, dict) or config.get('enabled') is not True:
-                config = {}
-            required = ('FEISHU_APP_ID', 'FEISHU_APP_SECRET', 'FEISHU_CHAT_ID',
-                        'ALARM_RECEIVER_TOKEN', 'SCAN_RELAY_SIGNING_KEY')
-            if not all(isinstance(config.get(key), str) and config[key].strip() for key in required):
-                config = None
-        except (OSError, ValueError):
-            config = None
-        if config is None:
+            config = configuration.read(config_path)
+        except Exception:
+            # Missing, disabled or undecryptable scan settings only disable this module.
             yield
             return
         settings = Settings(
-            app_id=config['FEISHU_APP_ID'], app_secret=config['FEISHU_APP_SECRET'],
-            chat_id=config['FEISHU_CHAT_ID'], token=config['ALARM_RECEIVER_TOKEN'],
+            chat_id=config['FEISHU_CHAT_ID'], token=secrets.token_urlsafe(32),
             db_path=str(config_path.parent / 'delivered.sqlite3'), dedup_mode='scan',
         )
         receiver = create_receiver(settings=settings, transport=transport)
@@ -55,7 +48,7 @@ def install_alarm_scan_routes(app, config_path=None, transport=None):
                 return
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=receiver),
                                          base_url='http://internal.receiver', trust_env=False) as client:
-                state.update(ready=True, signing_key=config['SCAN_RELAY_SIGNING_KEY'],
+                state.update(ready=True, receiver=receiver, signing_key=config['SCAN_RELAY_SIGNING_KEY'],
                              token=settings.token, client=client, semaphore=asyncio.Semaphore(8))
                 try:
                     yield
@@ -83,9 +76,10 @@ def install_alarm_scan_routes(app, config_path=None, transport=None):
 
     @app.get('/api/alarm-scan/health')
     async def health():
-        return reply({'ok': state['ready'], 'service': 'alarm_scan',
-                      'feishu_configured': state['ready'], 'dingtalk_managed': False},
-                     200 if state['ready'] else 503)
+        ready = state['ready'] and qt_ready(state['receiver'])
+        return reply({'ok': ready, 'service': 'alarm_scan',
+                      'feishu_configured': ready, 'dingtalk_managed': False},
+                     200 if ready else 503)
 
     @app.post('/api/alarm-scan/events')
     async def receive(request: Request):
@@ -137,6 +131,8 @@ def install_alarm_scan_routes(app, config_path=None, transport=None):
                     return reply({'status': 'accepted', 'feishu': result, 'dingtalk_managed': False})
                 if result.get('code') == 'delivery_uncertain':
                     return reply({'status': 'uncertain', 'error': '上次发送结果待核对，未重复发送。', 'dingtalk_managed': False}, 409)
+                if result.get('code') == 'not_configured':
+                    return reply({'status': 'failed', 'error': 'Qt 主飞书应用凭据不可用或已变更，请重试。', 'dingtalk_managed': False}, 503)
             except (httpx.HTTPError, ValueError):
                 pass
         return reply({'status': 'failed', 'error': '飞书发送未确认，请核对原消息后重试。', 'dingtalk_managed': False}, 503)

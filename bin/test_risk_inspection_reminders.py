@@ -32,6 +32,7 @@ class ReminderTests(unittest.TestCase):
         self.store = risk.RiskInspections(self.store.db_path, lambda pid: copy.deepcopy(self.people[pid]))
         self.remote = cloud.RiskCloud(self.store, Path(self.temp.name) / 'never-read-config',
             lambda target: 'on_' + target['id'], lambda: 'https://fixture.invalid')
+        self.remote._credentials = Mock(return_value=('cli_fixtureQt', 'fixture-secret'))
         self.addCleanup(self.remote.close)
         self.remote.headers = Mock(return_value={'Authorization': 'Bearer synthetic'})
         self.remote.http.request = Mock(side_effect=self.transport)
@@ -317,7 +318,7 @@ class ReminderTests(unittest.TestCase):
         self.submit_all('bob')
         self.now += 7200
         self.tick()
-        def headers():
+        def headers(expected_credentials):
             self.act('alice', 'submit', 0)
             return {'Authorization': 'Bearer synthetic'}
         self.remote.headers.side_effect = headers
@@ -442,7 +443,7 @@ class ReminderTests(unittest.TestCase):
         self.submit_all('bob')
         self.now += 7200
         self.tick()
-        def headers():
+        def headers(expected_credentials):
             self.people['alice']['inactive'] = True
             return {'Authorization': 'Bearer synthetic'}
         self.remote.headers.side_effect = headers
@@ -709,7 +710,7 @@ class ReviewReminderTests(unittest.TestCase):
 
     def test_approval_while_loading_auth_is_rechecked_before_network_send(self):
         self.publish(); self.act('alice', 'submit'); self.now += 86400; self.tick()
-        def authenticate():
+        def authenticate(expected_credentials):
             self.act('alice', 'approve', who='reviewer')
             return {'Authorization': 'Bearer synthetic'}
         self.remote.headers.side_effect = authenticate

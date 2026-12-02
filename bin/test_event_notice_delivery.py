@@ -44,6 +44,95 @@ class EventDeliveryTests(unittest.TestCase):
         self.assertEqual(len(blockers(self.store)),1)
         self.assertEqual(self.manager.public(self.manager.get(self.event))['delivery']['state'],'sent')
 
+    def test_bound_web_event_recovers_qt_projection_without_replaying_delivery(self):
+        raw='【标题】D楼I2测试\n【概述】原文保留'
+        self.accept(text=raw)
+        self.process()
+        row=self.manager.get(self.event)
+        row.update(target_record_id='recBound',sync_state='synced')
+        self.store.put_document(NS,self.event,row)
+        manager=EventNoticeDelivery(self.runtime)
+        with patch('upload_event_module.services.service_registry.create_bitable_record_fields') as create:
+            manager.process_metadata()
+            manager.process_metadata()
+        items=self.store.list_visible_qt_active_items()
+        self.assertEqual([(i['section'],i['payload']['target_record_id'],i['payload']['text']) for i in items],
+                         [('event','recBound',raw)])
+        self.assertEqual(len(self.store.list_outbox_events('qt_action')),1)
+        create.assert_not_called()
+        self.assertEqual(len(self.calls),2)
+
+    def test_delete_recovers_after_remote_success_without_redeleting_or_reviving(self):
+        from lan_bitable_template_portal import server
+        from lan_bitable_template_portal.server import PortalRuntime
+        self.accept();self.process()
+        row=self.manager.get(self.event)
+        row.update(target_record_id='recBound',sync_state='synced',metadata={'summary':'测试','building':'D'})
+        self.store.put_document(NS,self.event,row)
+        self.manager.project_qt(row)
+        self.store.upsert_qt_active_item({'active_item_id':'other','target_record_id':'recOther','text':'同楼另一条',
+            'notice_type':'事件通告','work_type':'event'},section='event')
+        operation=self.store.get_document(OPS,'1'*32)
+        operation['state']='pending'
+        self.store.put_document(OPS,'1'*32,operation)
+        service=self.runtime.service
+        service._state_store=self.store
+        self.runtime.execute_local_delete_active_item=PortalRuntime.execute_local_delete_active_item
+        original=self.store.put_documents_atomic
+        def lose_local_reply(documents):
+            if documents.get((NS,self.event),{}).get('state')=='deleted':
+                raise OSError('fixture local write interrupted')
+            return original(documents)
+        with patch.object(PortalRuntime,'state_store',self.store),patch.object(PortalRuntime,'service',service), \
+                patch.object(server,'external_real_write_guard',return_value={'real_write_allowed':True,'mock_external':False}), \
+                patch.object(server,'query_record_by_id',return_value=(True,{'fields':{'机楼':'D楼','告警描述':'测试'},'record_version':'1'})), \
+                patch.object(server,'delete_bitable_record',return_value=(True,'ok')) as delete_remote, \
+                patch.object(service,'discard_deleted_ongoing_state',return_value={}):
+            with patch.object(self.store,'put_documents_atomic',side_effect=lose_local_reply):
+                with self.assertRaisesRegex(OSError,'fixture'):self.manager.delete(self.event,'user')
+            restarted=EventNoticeDelivery(self.runtime)
+            self.assertEqual(restarted.public(restarted.get(self.event))['state'],'deleted')
+            self.assertTrue(restarted.delete(self.event,'user')['deleted'])
+            self.assertTrue(restarted.delete(self.event,'user')['deleted'])
+            self.assertEqual(delete_remote.call_count,1)
+            self.assertEqual(delete_remote.call_args.args[0],'recBound')
+        self.assertEqual([r['record_id'] for r in self.store.list_visible_qt_active_items()],['recOther'])
+        self.assertEqual(len(self.calls),2)
+
+    def test_projection_notification_retry_and_web_end_use_same_qt_identity(self):
+        self.accept();self.process()
+        row=self.manager.get(self.event)
+        row.update(target_record_id='recBound',sync_state='synced')
+        self.store.put_document(NS,self.event,row)
+        self.store.upsert_qt_active_item({'active_item_id':'qt-existing','target_record_id':'recBound',
+            'work_type':'event','notice_type':'事件通告','text':'已有记录'},section='event')
+        with patch.object(self.store,'enqueue_outbox_event',side_effect=OSError('interrupted')):
+            with self.assertRaises(OSError):self.manager.project_qt(row)
+        restarted=EventNoticeDelivery(self.runtime)
+        restarted.process_metadata()
+        self.assertEqual([i['active_item_id'] for i in self.store.list_visible_qt_active_items()],['qt-existing'])
+        self.assertEqual([e['payload']['kind'] for e in self.store.list_outbox_events('qt_action')],['active_upsert'])
+        self.accept('end')
+        for robot in self.robots:self.store.put_document('dingtalk_notices','rate:'+robot['id'],{'next_at':0})
+        self.process()
+        restarted.project_qt(restarted.get(self.event))
+        self.assertEqual(self.store.list_visible_qt_active_items(),[])
+        self.assertEqual({e['payload']['kind'] for e in self.store.list_outbox_events('qt_action')},{'active_upsert','active_delete'})
+        self.assertEqual(len(self.calls),4)
+
+    def test_web_delete_verifies_exact_live_target_buildings_and_profession(self):
+        from lan_bitable_template_portal.server import PortalRuntime
+        from upload_event_module.config import EVENT_NOTICE_FIELDS
+        guard={'target':'recBound','scopes':['D','E'],'professions':('电气',)}
+        payload={'target_record_id':'recBound','work_type':'event','notice_type':'事件通告',
+                 'scope':'ALL','_web_event_delete':guard}
+        fields={EVENT_NOTICE_FIELDS['building']:'D楼',EVENT_NOTICE_FIELDS['specialty']:'电气'}
+        self.assertTrue(PortalRuntime._validate_notice_delete_target(payload,fields)[0])
+        for key,value in (('building','H楼'),('specialty','暖通')):
+            self.assertFalse(PortalRuntime._validate_notice_delete_target(payload,
+                {**fields,EVENT_NOTICE_FIELDS[key]:value})[0])
+        self.assertFalse(PortalRuntime._validate_notice_delete_target({**payload,'target_record_id':'recOther'},fields)[0])
+
     def test_default_change_does_not_retarget_an_accepted_task(self):
         self.accept();self.manager.save_preference('user',[self.robots[1]['id']],1);self.process()
         self.assertEqual(len(self.calls),2)
@@ -93,6 +182,24 @@ class EventDeliveryTests(unittest.TestCase):
         with patch('upload_event_module.services.robot_webhook._find_chat_id_by_name',return_value=('oc_test','')),patch('upload_event_module.services.robot_webhook._deliver_many',side_effect=feishu) as call:
             self.process();self.assertEqual(call.call_count,1)
         self.assertEqual(self.manager.get(self.event)['metadata'],{})
+
+    def test_parallel_same_operation_on_different_events_cannot_overwrite_first_receipt(self):
+        from concurrent.futures import ThreadPoolExecutor
+        other='web_'+'b'*32
+        barrier=threading.Barrier(2,timeout=5)
+        enqueue=self.store.enqueue_outbox_event
+        def race(*args,**kwargs):
+            barrier.wait()
+            return enqueue(*args,**kwargs)
+        def submit(identity):
+            try:return self.manager.accept(identity,'1'*32,'user',['D'],'start','【标题】D楼I2事件')['event_id']
+            except PortalError:return None
+        with patch.object(self.store,'enqueue_outbox_event',side_effect=race),ThreadPoolExecutor(2) as pool:
+            accepted=[value for value in pool.map(submit,[self.event,other]) if value]
+        self.assertEqual(len(accepted),1)
+        self.assertEqual(self.store.get_document(OPS,'1'*32)['intent']['event_id'],accepted[0])
+        self.assertEqual([doc['key'] for doc in self.store.list_documents(NS)],accepted)
+        self.process();self.assertEqual(len(self.calls),2)
 
     def test_duplicate_accept_and_restart_do_not_repeat_delivery(self):
         self.accept();self.accept();self.process();self.assertEqual(len(self.calls),2)

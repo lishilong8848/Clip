@@ -148,7 +148,7 @@ const server=createServer(async(req,res)=>{
     if(ep.startsWith('/api/repair-management/records/')){
       const row=repairs.find(item=>scoped(item)&&item.id===ep.split('/').pop());
       assert(row,'repair opens the correct floor and record');
-      return ok({record:repairRow(row)});
+      return ok({record:repairRow(row),fields:[field('维修名称'),field('维修结束时间（2026）-L',5)]});
     }
     if(ep==='/api/repair-management/followups'){
       const row=repairs.find(item=>scoped(item)&&item.id===q.get('summary_record_id'));
@@ -178,7 +178,8 @@ try{
   const page=await context.newPage();
   page.setDefaultTimeout(9000);
   const errors=[];page.on('pageerror',error=>errors.push(error.message));
-  await page.clock.setFixedTime(new Date('2026-11-18T03:00:00Z'));
+  // Keep the fixture date while allowing Vue to order listeners and bubbling touch clicks.
+  await page.clock.install({time:new Date('2026-11-18T03:00:00Z')});
   await page.goto(origin+'/assets/workspace-v2/index.html?scope=A');
   const status=page.getByRole('region',{name:'工作状态',exact:true});
   const queue=page.getByRole('region',{name:'待办办理',exact:true});
@@ -252,8 +253,8 @@ try{
     await progress.fill('100');
     await progress.press('Tab');
     await tap(editor.getByRole('button',{name:'选择台账设备',exact:true}));
-    const picker=page.locator('.record-picker-dialog:visible');
-    await picker.getByRole('checkbox').first().check();
+    const picker=page.getByRole('dialog',{name:'选择台账设备',exact:true});
+    await picker.getByRole('checkbox',{name:'选择'+row.scope+'-101',exact:true}).check();
     await tap(picker.getByRole('button',{name:'确认',exact:true}));
     const save=editor.getByRole('button',{name:'保存本次跟进',exact:true});
     if(failFirst){

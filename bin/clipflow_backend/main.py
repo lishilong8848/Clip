@@ -10,6 +10,7 @@ import asyncio
 import base64
 import copy
 import datetime as dt
+import gzip
 import hashlib
 import io
 import json
@@ -770,6 +771,8 @@ class FastAPIPortalController:
                     return JSONResponse({'ok':False, 'error':'不允许跨来源提交或审批权限。'}, status_code=403)
             return await call_next(request)
 
+        from lan_bitable_template_portal.inventory_stocktake_portal import install_inventory_stocktake_portal
+        install_inventory_stocktake_portal(app, self, PortalRuntime)
         from lan_bitable_template_portal.cabinet_power_routes import install_cabinet_power_routes
         install_cabinet_power_routes(app, self, PortalRuntime)
         from lan_bitable_template_portal.learning_routes import install_learning_routes
@@ -794,6 +797,8 @@ class FastAPIPortalController:
         self._zhihang_data = install_zhihang_data(app, self, PortalRuntime, zhihang_login)
         from lan_bitable_template_portal.link_directory_routes import install_link_directory_routes
         install_link_directory_routes(app, self, PortalRuntime)
+        from lan_bitable_template_portal.dingtalk_sync_routes import install_dingtalk_sync
+        install_dingtalk_sync(app, self, PortalRuntime)
         from lan_bitable_template_portal.release_journal_routes import install_release_journal_routes
         install_release_journal_routes(app, self, PortalRuntime)
         from lan_bitable_template_portal.document_library_portal import install_document_library_portal
@@ -826,6 +831,19 @@ class FastAPIPortalController:
 
         @app.middleware("http")
         async def pressure_guard(request: Request, call_next):
+            from lan_bitable_template_portal.account_impersonation import COOKIE
+            from lan_bitable_template_portal.portal_auth import request_profile_read
+            path = request.url.path
+            ordinary_read = (request.method == "GET" and path.startswith("/api/")
+                             and (not path.startswith("/api/auth/") or path == "/api/auth/status")
+                             and not path.startswith("/api/assistant/") and not path.endswith("/stream")
+                             and not request.cookies.get(COOKIE)
+                             and not getattr(request.state, "lighthouse_topic_execution", None)
+                             and not getattr(request.state, "admin_impersonation_session", None))
+            with request_profile_read(PortalRuntime.auth_manager if ordinary_read else None):
+                return await guard_request(request, call_next)
+
+        async def guard_request(request: Request, call_next):
             from lan_bitable_template_portal.portal_auth import TopicExecution, topic_execution
             delegated = getattr(request.state, 'lighthouse_topic_execution', None)
             if delegated is not None:
@@ -950,6 +968,8 @@ class FastAPIPortalController:
         @app.get("/life-guide")
         @app.get("/link-directory")
         @app.get("/knowledge-base")
+        @app.get("/stocktake")
+        @app.get("/stocktake/")
         @app.get("/document-library")
         @app.get("/work-handover")
         async def life_guide_page(request: Request):
@@ -2050,14 +2070,14 @@ class FastAPIPortalController:
 
         @app.get("/api/auth/status")
         async def auth_status(request: Request):
-            session = self._current_session(request)
+            session = await asyncio.to_thread(self._current_session, request)
             next_path = str(
                 request.query_params.get("next") or self._request_target(request)
             )
             # This is cheap session metadata; caching can revive a revoked identity.
             payload = {
                 "ok": True,
-                "data": PortalRuntime.auth_manager.public_status(
+                "data": await asyncio.to_thread(PortalRuntime.auth_manager.public_status,
                     session,
                     next_path=next_path,
                     redirect_uri=f"{self._request_base_url(request)}/api/auth/feishu/callback",
@@ -2068,7 +2088,7 @@ class FastAPIPortalController:
             # Advertise that boundary before the UI starts its parallel reads.
             payload['data']['backend_diagnostics_available'] = (
                 not request.scope.get('state', {}).get('clipflow_public_ingress', False)
-                and PortalRuntime.auth_manager.is_admin(session)
+                and await asyncio.to_thread(PortalRuntime.auth_manager.is_admin, session)
             )
             if session:
                 from lan_bitable_template_portal.risk_inspection_routes import risk_task_access, tool_management_access, tool_management_enabled
@@ -3936,11 +3956,15 @@ class FastAPIPortalController:
                     request.query_params.get("month")
                     or dt.datetime.now().strftime("%Y-%m")
                 ).strip()
-                definitions = await asyncio.to_thread(
-                    self._drills.list_definitions,
-                    month,
-                    include_archived=False,
-                )
+                refresh_people = str(request.query_params.get("refresh_people") or "").lower() in {"1", "true", "yes"}
+                read_definitions = asyncio.to_thread(self._drills.list_definitions, month, include_archived=False)
+                if scope:
+                    definitions, people = await asyncio.gather(
+                        read_definitions, asyncio.to_thread(self._drill_people, scope, refresh=refresh_people))
+                else:
+                    definitions, people = await read_definitions, []
+                professions = session_engineer_professions(PortalRuntime.auth_manager, session)
+                definitions = [row for row in definitions if professional_record_visible(professions, row)]
                 pending_counts = await asyncio.to_thread(
                     self._drills.pending_counts,
                     definitions,
@@ -3953,16 +3977,9 @@ class FastAPIPortalController:
                         if str(item.get("status") or "") == "published"
                         and scope in drill_assigned_scopes(item)
                     ]
-                people = (
-                    await asyncio.to_thread(
-                        self._drill_people,
-                        scope,
-                        refresh=str(request.query_params.get("refresh_people") or "").lower()
-                        in {"1", "true", "yes"},
-                    )
-                    if scope
-                    else []
-                )
+                include_execution = bool(scope and request.query_params.get("include_execution") == "1")
+                if include_execution:
+                    definitions = await asyncio.to_thread(self._drill_list_items, definitions, scope)
                 return self._drill_json_ok(
                     request,
                     session,
@@ -3980,6 +3997,7 @@ class FastAPIPortalController:
                         "default_scope": scope,
                         "is_admin": is_admin,
                         "month": month,
+                        "includes_execution": include_execution,
                         "people": people,
                         "drills": definitions,
                     },
@@ -4022,22 +4040,7 @@ class FastAPIPortalController:
                     ]
                 professions = session_engineer_professions(PortalRuntime.auth_manager, session)
                 definitions = [item for item in definitions if professional_record_visible(professions, item)]
-                items: list[dict[str, Any]] = []
-                for definition in definitions:
-                    item = dict(definition)
-                    if scope:
-                        try:
-                            item["execution"] = await asyncio.to_thread(
-                                self._drills.get_execution,
-                                str(definition.get("drill_id") or ""),
-                                scope,
-                                create=False,
-                            )
-                        except Exception as exc:
-                            if int(getattr(exc, "status_code", 0) or 0) != 404:
-                                raise
-                            item["execution"] = None
-                    items.append(item)
+                items = await asyncio.to_thread(self._drill_list_items, definitions, scope)
                 return self._drill_json_ok(
                     request, session, {"items": items, "scope": scope}
                 )
@@ -7056,6 +7059,17 @@ class FastAPIPortalController:
                     or _current_month_label()
                 ).strip()
                 ongoing = await asyncio.to_thread(self._get_ongoing, scope)
+                if request.query_params.get("binding_match") == "1":
+                    from lan_bitable_template_portal.notice_plan_binding import binding_match
+                    params = request.query_params
+                    buildings = [code for code in params.get('building_codes', '').split(',') if code]
+                    if any(not PortalRuntime.auth_manager.scope_allowed(session, code) for code in buildings):
+                        return JSONResponse({"ok": False, "error": "通告楼栋超出当前授权范围。"}, status_code=403)
+                    data = await asyncio.to_thread(binding_match, PortalRuntime.service, {
+                        'scope': scope, 'work_type': work_type, 'building_codes': buildings,
+                        **{key: params.get(key, '') for key in ('title', 'specialty', 'maintenance_cycle', 'notice_type')},
+                    }, ongoing_items=ongoing, **profession_query(PortalRuntime.auth_manager, session))
+                    return self._json_ok(request, session, data)
                 if request.query_params.get("planned_match") == "1":
                     from lan_bitable_template_portal.planned_notices import candidate_page
                     data = await asyncio.to_thread(candidate_page, PortalRuntime.service,
@@ -9268,19 +9282,16 @@ class FastAPIPortalController:
                         or bool(delete_payload.get("_is_placeholder_record"))
                     )
                     command_payload = {"data_dict": delete_payload}
-                    if local_only_candidate:
-                        data = await asyncio.to_thread(
-                            PortalRuntime.execute_local_remove_active_item,
-                            command_payload,
-                        )
-                        if bool((data or {}).get("ok")):
-                            data["local_only_removed"] = True
-                            data["message"] = "未上传通告已从本地显示中移除。"
-                    else:
-                        data = await asyncio.to_thread(
-                            PortalRuntime.execute_local_delete_active_item,
-                            command_payload,
-                        )
+                    delete_action = (PortalRuntime.execute_local_remove_active_item if local_only_candidate
+                                     else PortalRuntime.execute_local_delete_active_item)
+                    if delete_payload.get("notice_type") == "事件通告" or delete_payload.get("work_type") == "event":
+                        from functools import partial
+                        from lan_bitable_template_portal.qt_event_delivery import QtEventDelivery
+                        delete_action = partial(QtEventDelivery(PortalRuntime).delete_active_item, local_only=local_only_candidate)
+                    data = await asyncio.to_thread(delete_action, command_payload)
+                    if local_only_candidate and (data or {}).get("ok"):
+                        data["local_only_removed"] = True
+                        data["message"] = "未上传通告已从本地显示中移除。"
                     delete_ok = bool((data or {}).get("ok"))
                     remote_deleted = bool((data or {}).get("remote_deleted"))
                     cleanup_retry_warning = ""
@@ -9291,7 +9302,7 @@ class FastAPIPortalController:
                             (data or {}).get("message") or "本地清理首次失败。"
                         )
                         data = await asyncio.to_thread(
-                            PortalRuntime.execute_local_delete_active_item,
+                            delete_action,
                             command_payload,
                         )
                         delete_ok = bool((data or {}).get("ok"))
@@ -10734,6 +10745,7 @@ class FastAPIPortalController:
             return JSONResponse({"ok": False, "error": "Not Found"}, status_code=404, headers={"Cache-Control": "no-store"})
         stat = resolved.stat()
         cache_key = str(resolved)
+        immutable = bool(re.fullmatch(r"(?:app-v2|part-v2|res-v2|a|c|i)-[\w-]{8}\.(?:js|css)", resolved.name))
         now = time.monotonic()
         with self._static_cache_lock:
             cached = self._static_cache.get(cache_key)
@@ -10762,6 +10774,8 @@ class FastAPIPortalController:
                     "last_access": now,
                 }
                 if len(content) <= int(getattr(self, "_static_cache_max_entry_bytes", 0) or 0):
+                    if immutable and len(content) >= 1024:
+                        entry["gzip_lock"] = threading.Lock()
                     self._static_cache[cache_key] = entry
                     self._prune_static_cache_locked()
         headers = {
@@ -10770,12 +10784,29 @@ class FastAPIPortalController:
             "Cache-Control": "no-store" if html or resolved.suffix.lower() == ".html" or resolved.name == "entry.json"
                              else "no-cache" if resolved.name in {"page-navigation.css", "usage-pages.js", "connection-guard.js"}
                              else "public, max-age=31536000, immutable"
-                             if re.fullmatch(r"(?:app-v2|part-v2|res-v2|a|c|i)-[\w-]{8}\.(?:js|css)", resolved.name)
+                             if immutable
                              else "public, max-age=86400",
         }
+        content = entry["content"]
+        gzip_lock = entry.get("gzip_lock")
+        if gzip_lock is not None:
+            headers["Vary"] = "Accept-Encoding"
+            # Cache the common browser representation. Other encodings retain
+            # the middleware's usual negotiation and response path.
+            if "gzip" in {part.strip().lower() for part in request.headers.get("accept-encoding", "").split(",")}:
+                headers["ETag"] = headers["ETag"][:-1] + '-gzip"'
+                headers["Content-Encoding"] = "gzip"
         if str(request.headers.get("if-none-match") or "").strip() == headers["ETag"]:
             return Response(status_code=304, headers=headers)
-        return Response(content=entry.get("content") or b"", status_code=200, headers=headers)
+        if "Content-Encoding" in headers:
+            with gzip_lock:
+                if "gzip" not in entry:
+                    compressed = gzip.compress(content, compresslevel=5, mtime=0)
+                    with self._static_cache_lock:
+                        entry["gzip"] = compressed
+                        self._prune_static_cache_locked()
+                content = entry["gzip"]
+        return Response(content=content, status_code=200, headers=headers)
 
     def _prune_static_cache_locked(self) -> None:
         max_entries = max(1, int(getattr(self, "_static_cache_max_entries", 64) or 64))
@@ -10785,7 +10816,7 @@ class FastAPIPortalController:
         )
         def total_bytes() -> int:
             return sum(
-                int((entry or {}).get("size") or len((entry or {}).get("content") or b""))
+                entry["size"] + len(entry.get("gzip", b""))
                 for entry in self._static_cache.values()
             )
 
@@ -10801,7 +10832,7 @@ class FastAPIPortalController:
     def _static_cache_stats(self) -> dict:
         with self._static_cache_lock:
             bytes_used = sum(
-                int((entry or {}).get("size") or len((entry or {}).get("content") or b""))
+                entry["size"] + len(entry.get("gzip", b""))
                 for entry in self._static_cache.values()
             )
             return {
@@ -11434,6 +11465,20 @@ class FastAPIPortalController:
         if scope and scope not in drill_assigned_scopes(definition):
             raise DrillForbiddenError("该演练未分配给当前楼栋，无需填写。")
         return definition
+
+    def _drill_list_items(self, definitions, scope):
+        items = []
+        for definition in definitions:
+            item = dict(definition)
+            if scope:
+                try:
+                    item["execution"] = self._drills.get_execution(str(item.get("drill_id") or ""), scope, create=False)
+                except Exception as exc:
+                    if int(getattr(exc, "status_code", 0) or 0) != 404:
+                        raise
+                    item["execution"] = None
+            items.append(item)
+        return items
 
     def _drill_people(self, scope: str, *, refresh: bool = False) -> list[dict[str, Any]]:
         # 楼栋只限制演练记录权限；两类签名人员均可搜索，不截断目录。

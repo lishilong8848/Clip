@@ -1,0 +1,79 @@
+'use strict';
+
+// Exercise the same packaged workers as the portal, with only the external transports replaced.
+const assert = require('node:assert/strict');
+const { mkdtempSync, rmSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { source } = require('../fixture.cjs');
+const runtime = require('./test-runtime.cjs');
+const load = name => require(join(runtime, 'dist/server/modules/inventory-management', name));
+const { InventoryStocktakeService } = load('inventory-stocktake.service');
+const { InventoryStocktakeStore } = load('inventory-stocktake.store');
+const { InventoryStocktakeResultsSync } = load('inventory-stocktake-results.sync');
+const { InventoryStocktakeReminderService } = load('inventory-stocktake-reminder.service');
+const { queueStocktakeResult } = load('inventory-stocktake-results.model');
+
+async function testDelivery(folder) {
+  const ledger = join(folder, 'fixture.json');
+  const store = new InventoryStocktakeStore(ledger);
+  const sheets = new InventoryStocktakeService(store, source, {});
+  const building = 'A楼';
+  const month = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 7);
+  sheets.generateMissing(month, building, await source.snapshot(building));
+  const deliveries = [];
+  const reminder = () => new InventoryStocktakeReminderService(new InventoryStocktakeStore(ledger),
+    { resolveApprovers: async () => [{ openId: 'ou_testmanager' }, { openId: 'ou_revoked' }] },
+    { feishuPrincipal: id => id === 'ou_testmanager' ? { role: 'inventory_admin', purchaseBuilding: building } : null },
+    { sendInteractiveCard: async (recipient, card, uuid) => {
+      deliveries.push({ recipient, card, uuid });
+      return 'om_fixture';
+    } },
+    { enabled: () => true, appId: () => 'cli_fixture', publicBaseUrl: () => 'https://inventory.example.test',
+      now: () => Date.parse(month + '-02T08:00:00+08:00') });
+  await reminder().runPending(month);
+  await reminder().runPending(month);
+  assert.equal(deliveries.length, 1);
+  assert.equal(deliveries[0].recipient, 'ou_testmanager');
+  assert.match(JSON.stringify(deliveries[0].card), /\/stocktake\?scope=focus/);
+  assert.equal(store.read().reminderBatches[0].deliveries[0].messageId, 'om_fixture');
+
+  const table = new Map();
+  const writes = [];
+  let creations = 0;
+  const remote = {
+    ensureSchema: async () => {},
+    index: async () => new Map(table),
+    create: async ids => {
+      creations++;
+      for (const id of ids) table.set(id, 'fixture-' + id);
+      throw new Error('simulated timeout after remote commit');
+    },
+    update: async records => writes.push(...records),
+  };
+  const sync = () => new InventoryStocktakeResultsSync(new InventoryStocktakeStore(ledger), remote);
+  await sync().drain();
+  assert.equal(store.read().resultCreation.uncertain, true);
+  store.update(state => {
+    const [sheet] = state.sheets;
+    for (const line of [...sheet.lines, ...sheet.review.lines]) queueStocktakeResult(line);
+    return true;
+  });
+  await sync().drain();
+  const [sheet] = store.read().sheets;
+  assert.ok(sheet.lines.length && sheet.review.lines.length);
+  assert.equal(sync().summary(month, building, 'sample').success, sheet.lines.length);
+  assert.equal(sync().summary(month, building, 'review').success, sheet.review.lines.length);
+  assert.equal(store.read().resultCreation, null);
+  assert.equal(creations, 1);
+  const count = sheet.lines.length + sheet.review.lines.length;
+  assert.equal(new Set(writes.map(row => row.record_id)).size, count);
+  assert.deepEqual(new Set(writes.map(row => row.fields['盘点类型'])), new Set(['重点抽盘', '库存核盘']));
+  await sync().drain(); // restart after acknowledgement
+  assert.equal(writes.length, count);
+}
+
+const folder = mkdtempSync(join(tmpdir(), 'lighthouse-delivery-'));
+testDelivery(folder).then(() => console.log('PASS both result scopes, uncertain creation, restart and reminder deduplication'))
+  .catch(error => { console.error(error); process.exitCode = 1; })
+  .finally(() => rmSync(folder, { recursive: true, force: true }));

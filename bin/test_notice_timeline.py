@@ -107,13 +107,28 @@ class TimelineTests(unittest.TestCase):
         table = target['table_id']
         self.runtime.records.setdefault(table, {})[record_id] = {'record_id': record_id, 'fields': fields}
         self.runtime.schemas[table] = schema
-        self.store.replace_repair_snapshot(target['snapshot_key'], records=[
+        self.store.replace_repair_snapshot(target['snapshot_key'], app_token=target['base_token'], table_id=table,
+            fields=schema, records=[
             {'record_id': rid, 'raw_fields': row['fields']} for rid, row in self.runtime.records[table].items()])
 
     def request(self, kind, record, field_id, value, operation):
         details = self.page.detail(self.session, work_type=kind, record_id=record)
         return {'work_type': kind, 'scope': 'A', 'record_id': record, 'operation_id': operation,
                 'expected_revision': details['revision'], 'changes': {'target': {field_id: value}}, 'reason': '隔离核验'}
+
+    def test_list_supplies_timeline_values_without_opening_remote_records(self):
+        with patch.object(self.page, '_remote', side_effect=AssertionError('list must use its local snapshot')):
+            row, = self.page.list(self.session, scope='A', work_type='repair_project')['items']
+        self.assertEqual(row['record_id'], 'recProject')
+        self.assertIn({'name': REPAIR_END, 'display': '2026-12-01 11:00'}, row['time_fields'])
+        self.assertFalse(any(field['name'] in {'专业', '维修单编号'} for field in row['time_fields']))
+        self.assertEqual(row['receipts'], [])
+
+    def test_detail_reads_related_project_once(self):
+        with patch.object(Remote, 'get', autospec=True, side_effect=Remote.get) as get:
+            detail = self.page.detail(self.session, work_type='event', record_id='recEvent', scope='A')
+        self.assertEqual([call.args[1] for call in get.call_args_list], ['recEvent', 'recProject'])
+        self.assertTrue(any(group['key'] == 'repair_project' for group in detail['groups']))
 
     def test_event_and_project_sync_in_both_directions(self):
         project = self.request('repair_project', 'recProject', 'project-end', '2026-12-01T12:00', 'timeline-project-change')

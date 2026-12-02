@@ -5,6 +5,7 @@ from collections import defaultdict
 
 from openclaw_service.assistant.lighthouse_ai import AssistantError
 from upload_event_module.config import EVENT_NOTICE_FIELDS
+from upload_event_module.services.handlers.base import notice_field_text
 
 from . import portal_service as portal
 from .module_access import allowed_modules, engineer_professions, profession_codes, profession_visible, record_profession
@@ -179,8 +180,14 @@ class NoticeTimeline(NoticeHistory):
             key = self.service._notice_target_snapshot_source_key(work)
         else:
             key = self._target(work)['snapshot_key']
-        data = self.store.get_repair_snapshot(key)
-        return data.get('records') or [], bool(data.get('exists')), data.get('status')
+        snapshot = self.store.get_repair_snapshot(key)
+        try:
+            target = self._target(work)
+        except AssistantError:
+            return {**snapshot, 'fields': []}
+        if (snapshot.get('app_token'), snapshot.get('table_id')) != (target['base_token'], target['table_id']):
+            return {**snapshot, 'fields': []}
+        return snapshot
 
     def _event_receipts(self, record_ids):
         from .event_notice_delivery import NS, OPS
@@ -233,24 +240,26 @@ class NoticeTimeline(NoticeHistory):
             try:
                 snapshots[kind] = self._snapshots(kind)
             except Exception:
-                snapshots[kind] = [], False, 'failed'
+                snapshots[kind] = {}
         parent_scopes = {}
         if 'repair_followup' in kinds:
-            parents, parent_exists, _ = snapshots['repair_project']
-            if not parent_exists and 'repair_project' not in kinds:
+            parent_snapshot = snapshots['repair_project']
+            if not parent_snapshot.get('exists') and 'repair_project' not in kinds:
                 warnings.append('维修跟进的关联项目数据待更新')
-            for record in parents:
+            for record in parent_snapshot.get('records', []):
                 fields = record.get('raw_fields') or record.get('display_fields') or {}
                 parent_scopes[record['record_id']] = self._codes(fields, 'repair_project'), self._profession(fields)
         for work in kinds:
-            records, exists, status = snapshots[work]
-            if not exists or status != 'active':
+            snapshot = snapshots[work]
+            if snapshot.get('status') != 'active':
                 warnings.append(LABELS[work] + '数据待更新')
-            for record in records:
+            for record in snapshot.get('records', []):
                 fields = record.get('raw_fields') or record.get('display_fields') or {}
                 codes, profession = self._codes(fields, work), self._profession(fields)
                 if work == 'repair_followup' and not codes:
                     codes, inherited = parent_scopes.get(self._parent_id(fields), (set(), ''))
+                    if not profession_visible(role, inherited):
+                        continue
                     profession = profession or inherited
                 if not codes or codes - allowed or not codes & permitted or not profession_visible(role, profession):
                     continue
@@ -271,16 +280,19 @@ class NoticeTimeline(NoticeHistory):
                 date = (row['start_time'] or row['end_time'])[:10]
                 if (start or end) and (not date or start and date < start or end and date > end):
                     continue
-                rows.append(row)
-        rows.sort(key=lambda row: (row['start_time'] or row['end_time'], row['record_id']), reverse=True)
-        items = rows[(page-1)*page_size:page*page_size]
+                rows.append((row, fields))
+        rows.sort(key=lambda pair: (pair[0]['start_time'] or pair[0]['end_time'], pair[0]['record_id']), reverse=True)
+        selected = rows[(page-1)*page_size:page*page_size]
+        items = [row for row, _ in selected]
         ids = {row['record_id'] for row in items if row['work_type'] == 'event'}
         receipts = self._event_receipts(ids) if ids else {}
-        for row in items:
+        for row, fields in selected:
             work = row['work_type']
             sent = (receipts.get(row['record_id'], []) if work == 'event' else
                     self._notice_receipts(row['record_id']) if work in WORK_TYPE_LABELS else [])
             row['sent_at'] = min((item['at'] for item in sent if item['label'].endswith('开始')), default='')
+            row['receipts'] = sent
+            row['time_fields'] = self._preview_times(fields, snapshots[work].get('fields') or [])
         _, all_types, _ = self._user(session)
         return {'items': items, 'total': len(rows), 'page': page, 'page_size': page_size, 'warnings': warnings,
                 'types': [{'label': '全部类型', 'value': 'all'}, *({'label': LABELS[k], 'value': k} for k in all_types)],
@@ -288,6 +300,37 @@ class NoticeTimeline(NoticeHistory):
                                   *([{'label': '园区', 'value': 'CAMPUS'}] if allowed & set('ABCDE') else []),
                                   *({'label': self.auth.scope_label(s), 'value': s} for s in SCOPES if s in allowed)],
                 'profession_options': [{'label': s, 'value': s} for s in sorted(options)]}
+
+    @staticmethod
+    def _preview_times(values, schema):
+        # Use the same authorized snapshot as the list. The live detail supplies
+        # linked groups, current attachments, and the revision for editing.
+        times = []
+        for field in schema:
+            name = field.get('field_name')
+            if not name:
+                continue
+            kind = field.get('field_type', field.get('type', 0))
+            if kind == 17 or not time_field({'type': kind, 'field_name': name}):
+                continue
+            value = values.get(name)
+            if kind in {5, 1001, 1002} and type(value) in (int, float):
+                try:
+                    display = datetime_text(value)
+                except (ValueError, OSError, OverflowError):
+                    display = notice_field_text(value)
+            else:
+                display = notice_field_text(value)
+            times.append({'name': name, 'display': display})
+        return times
+
+    def detail(self, session, *, work_type, record_id, scope='ALL'):
+        groups, normalized, revision, warnings, codes = self._snapshot(
+            session, work_type, record_id, reuse_related=True,
+        )
+        if scope and scope != 'ALL' and not codes.intersection(set('ABCDE') if scope == 'CAMPUS' else {scope}):
+            raise AssistantError('该记录已不在所选楼栋，请重新读取列表。', 403)
+        return self._public(session, work_type, groups, normalized, revision, warnings)
 
     def _repair_owners(self, event_id):
         _, schema = self.service._load_table_fields(app_token=portal.REPAIR_SOURCE_APP_TOKEN,
@@ -301,9 +344,9 @@ class NoticeTimeline(NoticeHistory):
             field_names=[EVENT_LINK], limit=2, filter_payload={'conjunction': 'and', 'conditions': [
                 {'field_name': EVENT_LINK, 'operator': 'is', 'value': [event_id]}]})
 
-    def _add_related(self, session, work, resolver, kind, record_id, mappings=(), constraints=(), target_constraints=()):
+    def _add_related(self, session, work, resolver, kind, record_id, mappings=(), constraints=(), target_constraints=(), *, loaded=None):
         target = self._target(kind)
-        schema, raw = self._read(kind, record_id)
+        schema, raw = loaded if loaded is not None else self._read(kind, record_id)
         self._authorize_group(session, work, target, raw['fields'])
         descriptor = resolver.add(kind, LABELS[kind], target['base_token'], target['table_id'], raw, schema,
                                   dict(mappings), constraints, target_constraints=target_constraints,
@@ -405,7 +448,7 @@ class NoticeTimeline(NoticeHistory):
                 if not self.service._repair_management_datetime_ms(project['fields'].get(end)):
                     raise AssistantError('维修项目尚未记录实际结束时间。', 409)
                 self._add_related(session, work, resolver, 'repair_project', project_id, {EVENT_END: end},
-                                  [dict(field=link, value=project['fields'][link])])
+                                  [dict(field=link, value=project['fields'][link])], loaded=(schema, project))
             except (AssistantError, ValueError):
                 resolver.descriptors.append(self._block(work, raw, EVENT_END, '请先核对唯一已结束的关联维修项目。'))
         return resolver.descriptors, resolver.warnings
@@ -486,17 +529,14 @@ class NoticeTimeline(NoticeHistory):
         return [{'label': label, 'at': datetime_text(int(stamp*1000), seconds=True)} for label, stamp in times.items()]
 
     def _public(self, session, work, groups, normalized, revision, warnings):
-        data = super()._public(session, work, groups, normalized, revision, warnings)
+        visible_groups = [{**group, 'schema': [field for field in group['schema'] if time_field(field) or field['type'] == 17]}
+                          for group in groups]
+        data = super()._public(session, work, visible_groups, normalized, revision, warnings)
         try:
             self._write_access(session)
         except AssistantError:
             data.update(editable=False, pending_operation=None)
-        for group, source in zip(data['groups'], groups):
-            selected = {}
-            for field in source['schema']:
-                if time_field(field) or field['type'] == 17:
-                    selected[field['field_id']] = field
-            group['fields'] = [field for field in group['fields'] if field['id'] in selected]
+        for group in data['groups']:
             for field in group['fields']:
                 field['editable'] = data['editable'] and field['editable']
                 name = field['name']

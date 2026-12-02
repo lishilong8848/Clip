@@ -2087,6 +2087,7 @@ def _manual_source_binding_panel(
             <strong>{_e(heading)}</strong>
             <span id="lite-manual-binding-status">{_e(status)}</span>
           </div>
+          <div data-plan-match role="status" hidden></div>
           <div class="manual-source-binding-actions">
             <button class="btn ghost" type="button" data-manual-binding-mode="bind" aria-pressed="false">{_e(bind_label)}</button>
             {unbound_button}
@@ -6277,6 +6278,7 @@ def render_workbench_lite(
     function manualBindingIssue(form) {{
       if (!form || previewValue(form, 'manual_binding_required') !== '1' || String(form.dataset.action || '') !== 'start') return '';
       const choice = previewValue(form, 'manual_binding_choice');
+      if (form.dataset.requiredPlan && (choice !== 'bind' || !previewValue(form,'source_record_id'))) return '此通告须先确认绑定本期计划';
       if (!choice) return '请选择绑定计划通告或不绑定';
       if (choice === 'bind' && !previewValue(form, 'source_record_id')) return '请选择要绑定的计划通告';
       if (!['bind', 'unbound'].includes(choice)) return '计划通告绑定方式无效';
@@ -6428,6 +6430,7 @@ def render_workbench_lite(
         setActionReason('通告正在处理，请等待结果', 'blocked');
         return;
       }}
+      schedulePlanMatch(targetForm);
       const title = previewValue(targetForm, 'title');
       const action = targetForm.dataset.action || 'start';
       const workType = targetForm.querySelector('[name="work_type"]')?.value || targetForm.dataset.workType || 'maintenance';
@@ -6509,6 +6512,62 @@ def render_workbench_lite(
     let liteManualSourceRequestSequence = 0;
     function manualSourceModal() {{
       return document.getElementById('lite-manual-source-candidates');
+    }}
+    function schedulePlanMatch(form) {{
+      const panel = form.querySelector('[data-plan-match]');
+      if (!panel || form.dataset.action !== 'start' || previewValue(form,'target_record_id')) return;
+      const params = new URLSearchParams({{binding_match:'1'}});
+      for (const field of ['title','scope','work_type','notice_type','specialty','maintenance_cycle']) {{
+        params.set(field,previewValue(form,field) || '');
+      }}
+      params.set('building_codes', selectedBuildingCodes(form).join(','));
+      const key = params.toString();
+      if (panel.dataset.query === key) return;
+      const previous = panel.dataset.query;
+      panel.dataset.query = key;
+      window.clearTimeout(panel.matchTimer);
+      panel.matchRequest?.abort();
+      panel.replaceChildren();
+      panel.hidden = true;
+      delete form.dataset.requiredPlan;
+      const independent = form.querySelector('[data-manual-binding-mode="unbound"]');
+      if (independent) independent.disabled = false;
+      if (previous && previewValue(form,'source_record_id')) setManualBindingChoice(form,'',null);
+      if (!params.get('title').trim()) return;
+      const request = panel.matchRequest = new AbortController();
+      panel.matchTimer = window.setTimeout(async () => {{
+        try {{
+          const response = await fetch('/api/workbench/source-options?'+params,{{credentials:'same-origin',cache:'no-store',signal:request.signal}});
+          const body = await response.json();
+          if (request.signal.aborted || !form.isConnected) return;
+          if (!response.ok || !body.ok) throw new Error(body.error || '计划核对失败');
+          const match = body.data;
+          if (match.required) {{
+            form.dataset.requiredPlan = '1';
+            if (independent) independent.disabled = true;
+            if (previewValue(form,'manual_binding_choice')==='unbound') setManualBindingChoice(form,'',null);
+          }}
+          panel.hidden = !match.reason;
+          panel.textContent = match.reason ? match.reason+' ' : '';
+          for (const row of match.items || []) {{
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'btn ghost';
+            button.textContent = '确认绑定 '+[row.title,row.building,row.maintenance_cycle].filter(Boolean).join(' · ');
+            button.onclick = () => bindManualSourceCandidate(row,button);
+            panel.append(button);
+          }}
+          updateActionAvailability(form);
+        }} catch (error) {{
+          if (request.signal.aborted || !form.isConnected) return;
+          panel.hidden = false;
+          panel.textContent = (error.message || '计划核对失败')+' ';
+          const retry = document.createElement('button');
+          retry.type = 'button'; retry.className = 'btn ghost'; retry.textContent = '重新核对';
+          retry.onclick = () => {{ delete panel.dataset.query; schedulePlanMatch(form); }};
+          panel.append(retry);
+        }}
+      }},300);
     }}
     function syncManualSourceBindingControls(form, boundTitle = '') {{
       const activeForm = form || document.getElementById('lite-notice-form');

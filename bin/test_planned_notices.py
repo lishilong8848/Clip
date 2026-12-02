@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lan_bitable_template_portal import planned_notice_recommendations as recs
 from lan_bitable_template_portal import planned_notices as planned
+from lan_bitable_template_portal.notice_plan_binding import binding_match, validate_manual_start
 from lan_bitable_template_portal.portal_service import MaintenancePortalService, PortalError
 from lan_bitable_template_portal.state_store import LanPortalStateStore
 
@@ -116,6 +117,47 @@ class PlannedNativeTests(unittest.TestCase):
 
     def prefill(self, **kwargs):
         return planned.prefill(self.service, **{"scope": "A", "month": self.month, "work_type": "maintenance", "source_record_id": "source-1", **kwargs})
+
+    def manual_start(self, **overrides):
+        return {'action':'start', 'manual':True, 'scope':'A', 'building_codes':['A'],
+                'work_type':'maintenance', 'notice_type':'维保通告', 'maintenance_cycle':'月度',
+                'title':'EA118机房A楼冷水机组月度维护通告', 'manual_binding_choice':'unbound', **overrides}
+
+    def test_manual_plan_suggestion_requires_click_and_rechecks_availability(self):
+        payload = self.manual_start()
+        match = binding_match(self.service, payload)
+        self.assertEqual(match['recommended']['source_record_id'], 'source-1')
+        with self.assertRaisesRegex(PortalError, '须确认绑定'):
+            validate_manual_start(self.service, payload)
+        chosen = dict(payload, manual_binding_choice='bind', source_record_id='source-1')
+        validate_manual_start(self.service, chosen)
+        self.records[0]['display_fields']['维护实施状态'] = '已完成'
+        with self.assertRaisesRegex(PortalError, '须确认绑定'):
+            validate_manual_start(self.service, chosen)
+
+    def test_manual_same_name_duplicates_and_unrelated_notices(self):
+        self.records.append(dict(self.records[0], record_id='source-2'))
+        match = binding_match(self.service, self.manual_start())
+        self.assertTrue(match['required'])
+        self.assertIsNone(match['recommended'])
+        self.assertEqual(len(match['items']), 2)
+        validate_manual_start(self.service, self.manual_start(source_record_id='source-2',manual_binding_choice='bind'))
+        self.assertFalse(binding_match(self.service, self.manual_start(building_codes=['B']))['required'])
+        self.assertFalse(binding_match(self.service, self.manual_start(title='另一台设备临时巡查'))['required'])
+
+    def test_historical_alias_only_uses_confirmed_bound_notice(self):
+        old = dict(self.manual_start(), title='冷机例保', source_record_id='recMonthly',
+                   target_record_id='recPrevious', status='结束')
+        self.service._state_store.upsert_notice_identity(old)
+        payload = self.manual_start(title='冷机例保通告')
+        match = binding_match(self.service, payload)
+        self.assertFalse(match['required'])
+        self.assertIsNone(match['recommended'])
+        validate_manual_start(self.service, payload)
+        validate_manual_start(self.service, dict(payload, manual_binding_choice='bind', source_record_id='source-1'))
+        self.assertFalse(binding_match(self.service, dict(payload, building_codes=['E']))['required'])
+        for action in ('update','end'):
+            validate_manual_start(self.service, dict(payload, action=action))
 
     def remember(self, content="历史内容", order=0):
         self.service._remember_draft_fields(building="A楼", maintenance_total="冷水机组月度维护", maintenance_cycle="每月",

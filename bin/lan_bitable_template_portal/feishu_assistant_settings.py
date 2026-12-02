@@ -17,32 +17,90 @@ from openclaw_service.assistant.lighthouse_ai import AssistantError, protect_key
 from openclaw_service.protocol import atomic_json
 
 
-def read_config(path):
-    if path is None:
-        raise AssistantError("当前运行环境无法保存飞书智能体配置。", 503)
-    from upload_event_module.utils import DATA_DIR
+def qt_credentials():
     from upload_event_module.config import config as qt_config
-    from upload_event_module.services.feishu_app_migration import sync_agent_config
-    canonical = Path(path).resolve() == (Path(DATA_DIR) / 'feishu_assistant.json').resolve()
-    if canonical:
+    try:
+        app, secret = qt_config.refresh_credentials()
+        validate_app_id(app)
+        if not isinstance(secret, str) or not secret.strip():
+            raise ValueError()
+        return app, secret
+    except Exception:
+        raise AssistantError('Qt 飞书鉴权暂时无法读取，未使用旧应用。', 503) from None
+
+
+def _matches_credentials(config, pair):
+    try:
+        return config.get('app_id') == pair[0] and hmac.compare_digest(
+            unprotect_key(config.get('secret_cipher') or '').encode(), pair[1].encode())
+    except Exception:
+        return False
+
+
+def channel_credentials(config, path=None, revision=None):
+    # Transport checks must never repair a mirror or take a SQLite writer lock.
+    if path is not None:
         try:
-            qt_config.refresh_credentials()
-            sync_agent_config(qt_config.app_id, qt_config.app_secret)
-        except Exception:
-            raise AssistantError('Qt 飞书鉴权同步尚未完成，未使用旧应用。', 503) from None
+            mirror, current = _read_mirror(path)
+        except (OSError, ValueError, AssistantError):
+            raise AssistantError('飞书消息配置暂时无法读取。', 503, category='feishu_config_changed') from None
+        if current != revision or any(mirror.get(key) != config.get(key)
+                                      for key in ('enabled', 'app_id', 'secret_cipher', 'bridge_cipher')):
+            raise AssistantError('飞书鉴权配置已变化，等待通道切换。', 503, category='feishu_config_changed')
+    pair = qt_credentials()
+    if config.get('enabled') is not True or not _matches_credentials(config, pair):
+        raise AssistantError('飞书鉴权配置已变化，等待 Qt 配置同步；未使用旧应用。', 503,
+                             category='feishu_config_changed')
+    return pair
+
+
+def _read_mirror(path):
     raw = path.read_bytes() if path.exists() else b"{}"
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise AssistantError("飞书智能体配置文件格式不正确。", 503)
-    if canonical and data.get('app_id'):
-        try:
-            secret_matches = hmac.compare_digest(unprotect_key(data.get('secret_cipher') or '').encode(),
-                                                  qt_config.app_secret.encode())
-        except Exception:
-            secret_matches = False
-        if data['app_id'] != qt_config.app_id or not secret_matches:
-            raise AssistantError('飞书鉴权已变化，等待 Qt 配置同步；未使用旧应用。', 503)
     return data, hashlib.sha256(raw).hexdigest()
+
+
+def read_config(path):
+    if path is None:
+        raise AssistantError("当前运行环境无法保存飞书智能体配置。", 503)
+    from upload_event_module.utils import DATA_DIR
+    from upload_event_module.services.feishu_app_migration import qt_settings_transaction, read_credentials, sync_agent_config
+    pair = qt_credentials()
+    if Path(path).resolve() == (Path(DATA_DIR) / 'feishu_assistant.json').resolve():
+        try:
+            sync_agent_config(*pair)
+        except Exception:
+            raise AssistantError('Qt 飞书鉴权同步尚未完成，未使用旧应用。', 503) from None
+        config, revision = _read_mirror(path)
+        if not _matches_credentials(config, pair):
+            raise AssistantError('飞书鉴权配置已变化，等待 Qt 配置同步；未使用旧应用。', 503)
+        return config, revision
+
+    # A separate portal root owns its channel switch and private bridge only.
+    with qt_settings_transaction(DATA_DIR) as connection:
+        current = read_credentials(connection)
+        if pair != (current['feishu_app_id'], current['feishu_app_secret']):
+            raise AssistantError('Qt 飞书鉴权正在切换，请重试。', 503)
+        config, revision = _read_mirror(path)
+        try:
+            bridge_valid = bool(unprotect_key(config.get('bridge_cipher') or ''))
+        except Exception:
+            bridge_valid = False
+        changed_app = config.get('app_id') != pair[0]
+        same_credentials = _matches_credentials(config, pair)
+        if not same_credentials or not bridge_valid or type(config.get('enabled')) is not bool:
+            if changed_app and config.get('app_id'):
+                config['isolated_inbox'] = True
+            if changed_app or not bridge_valid:
+                config['bridge_cipher'] = protect_key(secrets.token_urlsafe(32))
+            if not same_credentials:
+                config.update(app_id=pair[0], secret_cipher=protect_key(pair[1]))
+            config['enabled'] = config.get('enabled') is True
+            atomic_json(path, config)
+            return _read_mirror(path)
+        return config, revision
 
 
 def validate_app_id(app_id):
@@ -62,63 +120,22 @@ def save_config(path, payload, active):
     if not isinstance(payload, dict) or set(payload) - {"app_id", "app_secret", "enabled", "revision"}:
         raise AssistantError("配置内容无效。")
     from upload_event_module.utils import DATA_DIR
-    if Path(path).resolve() == (Path(DATA_DIR) / 'feishu_assistant.json').resolve():
-        from upload_event_module.services.feishu_app_migration import qt_settings_transaction, read_credentials
-        if type(payload.get('enabled')) is not bool:
-            raise AssistantError('启用状态必须为开关。')
-        with qt_settings_transaction(DATA_DIR) as connection:
-            credentials = read_credentials(connection)
-            raw = path.read_bytes()
-            config = json.loads(raw)
-            if hashlib.sha256(raw).hexdigest() != payload.get('revision'):
-                raise AssistantError('配置已变化，请重新读取后保存。', 409)
-            secret = payload.get('app_secret', '')
-            if (payload.get('app_id') != credentials['feishu_app_id'] or not isinstance(secret, str)
-                    or secret and not hmac.compare_digest(secret.encode(), credentials['feishu_app_secret'].encode())):
-                raise AssistantError('飞书鉴权统一取自 Qt 设置，请重新读取。', 409)
-            try:
-                matching = config.get('app_id') == credentials['feishu_app_id'] and hmac.compare_digest(
-                    unprotect_key(config.get('secret_cipher') or '').encode(), credentials['feishu_app_secret'].encode())
-            except Exception:
-                matching = False
-            if not matching:
-                raise AssistantError('Qt 飞书鉴权正在同步，请重新读取后保存。', 409)
-            atomic_json(path, {**config, 'enabled': payload['enabled']})
-        return public_config(path, active)
-    config, revision = read_config(path)
-    if payload.get("revision") != revision:
-        raise AssistantError("配置已被其他管理员修改，请重新读取后保存。", 409)
-    app_id, secret = payload.get("app_id"), payload.get("app_secret", "")
-    if not isinstance(app_id, str) or not re.fullmatch(r"cli_[A-Za-z0-9]{1,120}", app_id.strip()):
-        raise AssistantError("请填写以 cli_ 开头的飞书应用 App ID。")
-    if not isinstance(secret, str) or len(secret) > 500 or any(ord(char) < 32 for char in secret):
-        raise AssistantError("App Secret 格式不正确。")
-    if type(payload.get("enabled")) is not bool:
-        raise AssistantError("启用状态必须为开关。")
-    app_id, secret = app_id.strip(), secret.strip()
-    if payload['enabled']:
-        validate_app_id(app_id)
-    changed_app = app_id != config.get("app_id")
-    if not secret and (changed_app or not config.get("secret_cipher")):
-        raise AssistantError("首次配置或更换 App ID 时必须填写对应的 App Secret。")
-    if not secret:
-        try:
-            unprotect_key(config["secret_cipher"])
-        except Exception:
-            raise AssistantError("原密钥无法在本机读取，请重新填写 App Secret。") from None
-    saved = {**config, "app_id": app_id, "enabled": payload["enabled"]}
-    if secret:
-        saved["secret_cipher"] = protect_key(secret)
-    try:
-        bridge_valid = bool(unprotect_key(saved.get("bridge_cipher") or ""))
-    except Exception:
-        bridge_valid = False
-    if not bridge_valid or changed_app:
-        saved["bridge_cipher"] = protect_key(secrets.token_urlsafe(32))
-    if changed_app:
-        # Old-app retries must never be delivered with the new app's credentials.
-        saved["isolated_inbox"] = True
-    atomic_json(path, saved)
+    from upload_event_module.services.feishu_app_migration import qt_settings_transaction, read_credentials
+    if type(payload.get('enabled')) is not bool:
+        raise AssistantError('启用状态必须为开关。')
+    pair = qt_credentials()
+    secret = payload.get('app_secret', '')
+    if (payload.get('app_id') != pair[0] or not isinstance(secret, str)
+            or secret and not hmac.compare_digest(secret.encode(), pair[1].encode())):
+        raise AssistantError('飞书鉴权统一取自 Qt 设置，请重新读取。')
+    with qt_settings_transaction(DATA_DIR) as connection:
+        current = read_credentials(connection)
+        config, revision = _read_mirror(path)
+        if revision != payload.get('revision') or pair != (current['feishu_app_id'], current['feishu_app_secret']):
+            raise AssistantError('配置已变化，请重新读取后保存。', 409)
+        if not _matches_credentials(config, pair):
+            raise AssistantError('Qt 飞书鉴权正在同步，请重新读取后保存。', 409)
+        atomic_json(path, {**config, 'enabled': payload['enabled']})
     return public_config(path, active)
 
 
@@ -151,12 +168,6 @@ def install_feishu_assistant_settings(app, controller, runtime, channel):
                         payload = json.loads(body)
                     except (ValueError, UnicodeError, RecursionError):
                         raise AssistantError("配置格式无效。") from None
-                    from upload_event_module.config import config as qt_config
-                    await asyncio.to_thread(qt_config.load)
-                    if (not isinstance(payload, dict) or payload.get('app_id') != qt_config.app_id
-                            or payload.get('app_secret') and (not isinstance(payload['app_secret'], str)
-                                or not hmac.compare_digest(payload['app_secret'].encode(), qt_config.app_secret.encode()))):
-                        raise AssistantError('飞书应用统一取自 Qt 设置中的飞书鉴权，请在那里修改 App ID 和密钥。')
                     data = await asyncio.to_thread(save_config, channel.config_path, payload, channel.config)
             return JSONResponse({"ok": True, "data": data}, headers={"Cache-Control": "no-store"})
         except AssistantError as exc:

@@ -160,8 +160,14 @@ export default defineConfig({
       }
       const manifest = JSON.stringify({ entry: entry.fileName, css: [...css] });
       const template = readFileSync(new URL('./src/workspace-v2/entry.html', import.meta.url), 'utf8');
+      const assetBase = '/assets/workspace-v2/';
+      const preload = [
+        `<link rel="modulepreload" href="${assetBase}${entry.fileName}">`,
+        ...[...css].map(name => `<link rel="preload" as="style" href="${assetBase}${name}">`),
+      ].join('');
       this.emitFile({ type: 'asset', fileName: 'entry.json', source: manifest });
-      this.emitFile({ type: 'asset', fileName: 'index.html', source: template.replace('null /* workspace asset manifest */', manifest) });
+      this.emitFile({ type: 'asset', fileName: 'index.html', source: template
+        .replace('<!-- workspace preload -->', preload).replace('null /* workspace asset manifest */', manifest) });
       generated=new Set(Object.keys(bundle));
     },
     writeBundle(options){

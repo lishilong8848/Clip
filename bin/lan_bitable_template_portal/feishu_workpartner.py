@@ -7,7 +7,6 @@ from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 import hashlib
-import hmac
 import html
 import inspect
 import json
@@ -190,19 +189,14 @@ class Workpartner:
         self.write_locks = [asyncio.Lock() for _ in range(32)]
 
     def _capture_identity(self):
-        from upload_event_module.services.feishu_token_manager import token_manager
-        from .feishu_assistant import unprotect_key
+        from .feishu_assistant_settings import channel_credentials
         config = self.channel.config
         try:
-            app, secret = token_manager._credentials()
+            app, secret = channel_credentials(config)
             messenger = self.channel.messenger
             mirror = messenger.config
             keys = ('app_id', 'secret_cipher', 'enabled')
-            if (not app or not secret or not config.get('enabled')
-                    or not re.fullmatch(r'cli_[A-Za-z0-9]+', str(config.get('app_id', '')))
-                    or config['app_id'] != app or not isinstance(mirror, dict)
-                    or tuple(mirror.get(key) for key in keys) != tuple(config.get(key) for key in keys)
-                    or not hmac.compare_digest(unprotect_key(config.get('secret_cipher') or '').encode(), secret.encode())):
+            if not isinstance(mirror, dict) or any(mirror.get(key) != config.get(key) for key in keys):
                 raise ValueError('configuration mismatch')
         except Exception:
             raise AssistantError('飞书智能体尚未就绪，请核对 Qt 设置中的飞书鉴权及长连接启用状态。', 503) from None
@@ -326,12 +320,15 @@ class Workpartner:
                 return data
 
     async def permissions(self):
-        app = self.app_id()
+        snapshot = self._bound_identity() or self._capture_identity()
+        app = snapshot['app']
         async with self.permission_lock:
+            self._check_identity(snapshot)
             old = self.permission_cache
             if old and old['app'] == app and time.monotonic() < old['expires']:
                 return old['scopes']
             data = await self.call('GET', '/application/v6/scopes')
+            self._check_identity(snapshot)
             rows = data.get('scopes')
             if not isinstance(rows, list) or any(not isinstance(row, dict) or not isinstance(row.get('scope_name'), str)
                     or type(row.get('grant_status')) is not int or row['grant_status'] not in (1, 2) for row in rows):
@@ -372,6 +369,7 @@ class Workpartner:
                 and all(term in (person.get('name', '') + ' ' + str(person.get('employee_no', ''))).casefold() for term in terms)]
 
     async def person(self, actor, name):
+        snapshot = self._bound_identity() or self._capture_identity()
         people = await self.people(actor)
         if name in ('我', '本人', '自己', '__self__'):
             found = [row for row in people if actor['id'] in row['login_ids']]
@@ -380,14 +378,11 @@ class Workpartner:
         if len(found) != 1:
             raise AssistantError('人员不存在、超出当前楼栋权限或存在重名，请先查询姓名和工号后重新选择。', 422)
         person = found[0]
-        snapshot = self._bound_identity()
-        if snapshot:
-            self._check_identity(snapshot)
-        messenger = snapshot['messenger'] if snapshot else self.channel.messenger
+        self._check_identity(snapshot)
+        messenger = snapshot['messenger']
         # The HR record is stable across applications; OpenIDs are not interchangeable.
         await messenger.sender_record({'sender_id': person['login_ids'][0]})
-        if snapshot:
-            self._check_identity(snapshot)
+        self._check_identity(snapshot)
         matches = [oid for oid, ids in messenger.directory_records.items() if person['id'] in ids and len(ids) == 1]
         if len(matches) != 1:
             raise AssistantError('该人员尚未唯一关联飞书智能体账号，请管理员核对人员表，未按同名猜测发送。', 403)
@@ -656,6 +651,7 @@ class Workpartner:
         if route['chat_type'] == 'group':
             await self.require('group_message_read')
             await self._members(actor, route['chat_id'])
+        self._check_identity(snapshot)
         data = await self.call('GET', '/im/v1/messages/' + identifier(identity), params={
             'user_id_type': 'open_id', 'card_msg_content_type': 'user_card_content'})
         rows = data.get('items')
@@ -704,8 +700,10 @@ class Workpartner:
         candidates, unresolved = [], 0
         people = {person['id']: person for person in await self.people(actor)}
         for oid in sorted(projection['people']):
-            await self.channel.messenger.sender_record({'sender_id': oid})
-            matches = self.channel.messenger.directory_records.get(oid, set())
+            self._check_identity(snapshot)
+            await snapshot['messenger'].sender_record({'sender_id': oid})
+            self._check_identity(snapshot)
+            matches = snapshot['messenger'].directory_records.get(oid, set())
             if len(matches) == 1 and next(iter(matches)) in people:
                 person = people[next(iter(matches))]
                 candidates.append({key: person.get(key, '') for key in ('id', 'name', 'employee_no', 'building')})

@@ -1,4 +1,4 @@
-"""Risk inspection cloud adapter using the agent credential mirror of Qt settings."""
+"""Risk inspection cloud adapter using the current Qt Feishu application."""
 from copy import deepcopy
 import hashlib
 import io
@@ -92,7 +92,7 @@ class RiskCloud:
         self.token, self.expiry, self.config_hash = '', 0, ''
         self.lock = threading.RLock()
         self.work = threading.local()
-        self.identities, self.identity_expiry = {}, 0
+        self.identities, self.identity_expiry, self.identity_config = {}, 0, ''
 
     def close(self):
         self.http.close()
@@ -102,14 +102,17 @@ class RiskCloud:
             return self.recipient(person)  # Shared duty accounts have no HR row.
         from .portal_service import MaintenancePortalService, PERMISSION_DIRECTORY_APP_TOKEN, PERMISSION_DIRECTORY_TABLE_ID
         with self.lock:
-            if time.time() >= self.identity_expiry:
+            credentials = self._credentials()
+            signature = digest(credentials)
+            if time.time() >= self.identity_expiry or self.identity_config != signature:
                 identities, seen, seen_rows, cursor = {}, set(), set(), ''
                 path = self.table_path(PERMISSION_DIRECTORY_APP_TOKEN, PERMISSION_DIRECTORY_TABLE_ID) + '/records/search'
                 for _ in range(20):
                     params = {'user_id_type': 'union_id', 'page_size': 500}
                     if cursor:
                         params['page_token'] = cursor
-                    data = self.request('POST', path, params=params, json={'field_names': ['员工姓名', '离职/异动情况']})
+                    data = self.request('POST', path, params=params, expected_credentials=credentials,
+                                        json={'field_names': ['员工姓名', '离职/异动情况']})
                     if not isinstance(data.get('items'), list) or type(data.get('has_more')) is not bool:
                         raise RiskError('飞书人员身份目录读取不完整，未发送消息。', 503)
                     for row in data['items']:
@@ -133,6 +136,9 @@ class RiskCloud:
                     raise RiskError('人员目录未读取完成。', 503)
                 from collections import Counter
                 counts = Counter(identities.values())
+                if self._credentials() != credentials:
+                    raise CloudRejected('Qt 飞书鉴权已变化，请重新核对人员。', 503)
+                self.identity_config = signature
                 self.identities = {rid: uid for rid, uid in identities.items() if counts[uid] == 1}
                 self.identity_expiry = time.time() + 300
             value = self.identities.get(person['id'])
@@ -140,33 +146,33 @@ class RiskCloud:
                 raise RiskError('人员表中未找到唯一的在岗飞书身份：' + person['name'] + '。请核对员工姓名人员字段。', 409)
             return value
 
-    def headers(self):
-        from openclaw_service.assistant.lighthouse_ai import AssistantError, unprotect_key
-        from .feishu_assistant_settings import read_config, validate_app_id
+    @staticmethod
+    def _credentials():
+        from openclaw_service.assistant.lighthouse_ai import AssistantError
+        from .feishu_assistant_settings import qt_credentials
         try:
-            config, revision = read_config(self.config_path)
-            validate_app_id(config.get('app_id'))
+            return qt_credentials()
         except AssistantError as exc:
             raise CloudRejected(str(exc), 503) from None
-        if not re.fullmatch(r'cli_[A-Za-z0-9]+', str(config.get('app_id', ''))) or not config.get('secret_cipher'):
-            raise CloudRejected('请在 Qt 设置的飞书鉴权中配置应用；风险排查不使用独立或备用应用。', 503)
-        signature = digest([config['app_id'], config['secret_cipher']])
-        if self.token and self.expiry > time.time() and self.config_hash == signature:
-            return {'Authorization': 'Bearer ' + self.token}
-        reply = self.http.request('POST', API + 'auth/v3/tenant_access_token/internal', json={
-            'app_id': config['app_id'], 'app_secret': unprotect_key(config['secret_cipher'])}, timeout=httpx.Timeout(25, connect=10)).json()
-        try:
-            current_revision = read_config(self.config_path)[1]
-        except AssistantError as exc:
-            raise CloudRejected(str(exc), 503) from None
-        if current_revision != revision:
-            raise CloudRejected('Qt 飞书鉴权已变化，已丢弃旧应用令牌，请重试。', 503)
-        if reply.get('code') or not reply.get('tenant_access_token'):
-            raise CloudRejected('飞书智能体身份验证失败，请检查应用配置。', 503)
-        self.token, self.expiry, self.config_hash = reply['tenant_access_token'], time.time() + reply.get('expire', 7200) - 90, signature
-        return {'Authorization': 'Bearer ' + self.token}
 
-    def request(self, method, path, **kwargs):
+    def headers(self, expected_credentials=None):
+        with self.lock:
+            app, secret = self._credentials()
+            if expected_credentials is not None and (app, secret) != expected_credentials:
+                raise CloudRejected('Qt 飞书鉴权已变化，请重新核对接收人。', 503)
+            signature = digest([app, secret])
+            if self.token and self.expiry > time.time() and self.config_hash == signature:
+                return {'Authorization': 'Bearer ' + self.token}
+            reply = self.http.request('POST', API + 'auth/v3/tenant_access_token/internal', json={
+                'app_id': app, 'app_secret': secret}, timeout=httpx.Timeout(25, connect=10)).json()
+            if self._credentials() != (app, secret):
+                raise CloudRejected('Qt 飞书鉴权已变化，已丢弃旧应用令牌，请重试。', 503)
+            if reply.get('code') or not reply.get('tenant_access_token'):
+                raise CloudRejected('飞书智能体身份验证失败，请检查应用配置。', 503)
+            self.token, self.expiry, self.config_hash = reply['tenant_access_token'], time.time() + reply.get('expire', 7200) - 90, signature
+            return {'Authorization': 'Bearer ' + self.token}
+
+    def request(self, method, path, *, expected_credentials=None, **kwargs):
         if method != 'GET' and not path.endswith('/records/search'):
             from .portal_service import external_real_write_guard
             if not external_real_write_guard()['real_write_allowed']:
@@ -175,7 +181,7 @@ class RiskCloud:
             job = getattr(self.work, 'job', None)
             if job:
                 self.store.renew_job(job)
-            headers = self.headers()
+            headers = self.headers(expected_credentials) if expected_credentials is not None else self.headers()
             if job and job['kind'] == 'reminder' and path == 'im/v1/messages':
                 current = self.store.reminder(job)
                 if current is None:
@@ -199,6 +205,8 @@ class RiskCloud:
                 card = json.loads(kwargs['json']['content'])
                 card['elements'][0]['text']['content'] = review_reminder_note(person, item)
                 kwargs['json'] = {**kwargs['json'], 'content': json.dumps(card, ensure_ascii=False)}
+            if expected_credentials and self._credentials() != expected_credentials:
+                raise CloudRejected('Qt 飞书鉴权已变化，请重新核对接收人。', 503)
             response = self.http.request(method, API + path, headers=headers, **kwargs)
             if job:
                 self.store.renew_job(job)
@@ -344,9 +352,9 @@ class RiskCloud:
     def field_text(value):
         return ''.join(str(v.get('text', '')) for v in value) if isinstance(value, list) else str(value or '')
 
-    def upsert(self, app, table, key, fields):
+    def upsert(self, app, table, key, fields, *, expected_credentials=None):
         path = self.table_path(app, table) + '/records'
-        result = self.request('POST', path + '/search', params={'user_id_type': 'union_id', 'page_size': 20},
+        result = self.request('POST', path + '/search', expected_credentials=expected_credentials, params={'user_id_type': 'union_id', 'page_size': 20},
                               json={'filter': {'conjunction': 'and', 'conditions': [{'field_name': KEY, 'operator': 'is', 'value': [key]}]}})
         if not isinstance(result.get('items'), list) or result.get('has_more') is not False:
             raise RiskError('云端排查标识检索不完整，停止写入。', 503)
@@ -357,9 +365,9 @@ class RiskCloud:
             raise RiskError('云端存在重复排查标识，已停止写入，请管理员核对。', 409)
         params = {'user_id_type': 'union_id'}
         if records:
-            return self.request('PUT', path + '/' + records[0]['record_id'], params=params, json={'fields': {KEY: key, **fields}})['record']['record_id']
+            return self.request('PUT', path + '/' + records[0]['record_id'], expected_credentials=expected_credentials, params=params, json={'fields': {KEY: key, **fields}})['record']['record_id']
         params['client_token'] = _stable_uuid4_client_token(app + ':' + table + ':' + key)
-        return self.request('POST', path, params=params, json={'fields': {KEY: key, **fields}})['record']['record_id']
+        return self.request('POST', path, expected_credentials=expected_credentials, params=params, json={'fields': {KEY: key, **fields}})['record']['record_id']
 
     def create_release(self, release, people):
         release, people = self.store.raw(release['id'])
@@ -423,12 +431,11 @@ class RiskCloud:
         scopes = sorted({p['scope'] for p in expanded}, key=SCOPES.index)
         label = lambda s: '110站' if s == '110' else s + '楼'
         # User fields use union_id, never an open_id from another application.
-        identities = dict(release['cloud'].get('identities', {}))
+        credentials = self._credentials()
+        identities = {}
         for person in [release['owner'], *active]:
             if person['id'] not in identities:
                 identities[person['id']] = self.identity(person)
-        if identities != release['cloud'].get('identities'):
-            self.store.checkpoint(release['id'], identities=identities)
         recipients = [{'id': identities[p['id']]} for p in active]
         with self.store.connect() as db:
             pending = db.execute("SELECT 1 FROM risk_jobs WHERE release_id=? AND kind='sync' AND status!='done' AND id!=? LIMIT 1", (release['id'], finished_job)).fetchone()
@@ -441,7 +448,8 @@ class RiskCloud:
             '灯塔审核人': '、'.join(p['name'] for p in reviewer_list(release)), '灯塔提交人数': submitted, '灯塔通过人数': len(completed),
             '来源模板编号': (release.get('source_template') or {}).get('id', ''),
             '来源模板版本': (release.get('source_template') or {}).get('revision'), '历史模板编号': release['id'],
-            '灯塔任务状态': '结果待同步' if pending else '已撤销' if not items else '已完成' if approved == len(items) else '进行中', '灯塔截止时间': release['deadline']})
+            '灯塔任务状态': '结果待同步' if pending else '已撤销' if not items else '已完成' if approved == len(items) else '进行中', '灯塔截止时间': release['deadline']},
+            expected_credentials=credentials)
 
     def history_table(self):
         with self.lock:
@@ -756,6 +764,7 @@ class RiskCloud:
         receipt_key = job['id']
         if receipts.get(receipt_key, {}).get('message_id'):
             return
+        credentials = self._credentials()
         recipient = self.identity(target)
         if job.get('kind') == 'reminder':
             current = self.store.reminder(job)
@@ -777,7 +786,7 @@ class RiskCloud:
                 'elements': [{'tag': 'div', 'text': {'tag': 'plain_text', 'content': note or '请完成分配给你的排查事项，并在灯塔提交反馈供审核。'}},
                              {'tag': 'action', 'actions': [{'tag': 'button', 'type': 'primary', 'text': {'tag': 'plain_text', 'content': '查看排查' if note else '开始排查'}, 'url': url}]}]}
         try:
-            result = self.request('POST', 'im/v1/messages', params={'receive_id_type': 'union_id'}, json={'receive_id': recipient, 'msg_type': 'interactive', 'content': json.dumps(card, ensure_ascii=False), 'uuid': hashlib.sha256(job['id'].encode()).hexdigest()[:32]})
+            result = self.request('POST', 'im/v1/messages', expected_credentials=credentials, params={'receive_id_type': 'union_id'}, json={'receive_id': recipient, 'msg_type': 'interactive', 'content': json.dumps(card, ensure_ascii=False), 'uuid': hashlib.sha256(job['id'].encode()).hexdigest()[:32]})
         except CloudRejected:
             if not attempted_before:
                 receipts.pop(receipt_key, None)

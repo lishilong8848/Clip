@@ -7,6 +7,7 @@ import { ArrowRight, Bell, CalendarDays, ChevronLeft, ChevronRight, CircleCheck,
 import { todoTimestamp } from '../businessTodos';
 import { waitWithSignal } from '../client';
 import { readWorkbenchRequest } from './useWorkbenchReads';
+import { cachedRead, invalidateReadKey, readCacheGeneration, saveRead } from '../../api/readCache';
 import type { WorkItem } from './sources';
 import RecordViewSwitch from '../../components/RecordViewSwitch.vue';
 import WorkbenchAgendaList from './WorkbenchAgendaList.vue';
@@ -68,11 +69,14 @@ const monthCells = computed(()=>{
   });
 });
 const monthExpanded=ref(false), agendaExpanded=ref(false);
+const autoWeeks=ref(1);
 const agendaView=ref<'cards'|'table'>('table');
 const visibleDates=computed(()=>{
   if(monthExpanded.value)return monthCells.value;
-  const row=Math.floor(monthCells.value.findIndex(cell=>cell.key===selected.value)/7)*7;
-  return monthCells.value.slice(row,row+7);
+  const count=autoWeeks.value*7;
+  const week=Math.floor(monthCells.value.findIndex(cell=>cell.key===selected.value)/7)*7;
+  const first=Math.max(0,Math.min(week,monthCells.value.length-count));
+  return monthCells.value.slice(first,first+count);
 });
 function moveCalendar(delta:number){
   if(monthExpanded.value){moveMonth(delta);return;}
@@ -131,6 +135,7 @@ function retrySeals(){
 }
 let calendarReadAt=0;
 let plannerActive=true;
+let calendarDirty=false, rosterDirty=false;
 let calendarRequest:AbortController|undefined;
 let rosterRequest:AbortController|undefined;
 const calendarDay=computed(()=>calendarDays.value[selected.value]);
@@ -161,17 +166,25 @@ async function readCalendar(month:string,scope:string,signal:AbortSignal,rosterO
   const query=new URLSearchParams({month,scope});
   if(rosterOnly)query.set('view','roster');
   if(retrySeal)query.set('retry','seal');
-  const data=await readWorkbenchRequest('/api/personal-calendar?'+query,signal,retrySeal);
+  const firstRead=rosterOnly ? !visibleRoster.value : !calendarReadAt;
+  const data=await readWorkbenchRequest('/api/personal-calendar?'+query,signal,firstRead||retrySeal);
   if(data.month!==month||!data.days||!Array.isArray(data.unavailable))throw new Error('日程未完整返回');
   return data as CalendarResponse;
 }
 watch([month,calendarScope,()=>props.calendarIdentity,calendarRevision],async([activeMonth,scope,identity,revision],old,onCleanup)=>{
-  if(!old || activeMonth!==old[0] || scope!==old[1] || identity!==old[2]){calendarDays.value={};calendarReadAt=0;}
+  const changed=!old||activeMonth!==old[0]||scope!==old[1]||identity!==old[2];
+  if(changed){calendarDays.value={};calendarReadAt=0;}
   if(!old || scope!==old[1] || identity!==old[2] || activeMonth.slice(0,4)!==old[0]?.slice(0,4)){sealStatus.value=undefined;seals.value=[];}
   calendarNotice.value='';
   calendarFailed.value=false;
   calendarBusy.value=false;
-  if(!plannerActive||props.guest||!scope)return;
+  if(!scope||props.guest)return;
+  if(!plannerActive){calendarDirty=true;return;}
+  const cacheKey=identity?JSON.stringify(['desk-calendar',identity,scope,today.value,activeMonth]):'';
+  const stamp=readCacheGeneration(cacheKey);
+  const prior=changed&&cacheKey?cachedRead(cacheKey)?.data:undefined;
+  if(prior){calendarDays.value=prior.days;sealStatus.value=prior.seal_status;seals.value=prior.seal_windows||[];}
+  calendarDirty=false;
   const controller=calendarRequest=new AbortController();
   calendarBusy.value=true;
   onCleanup(()=>controller.abort());
@@ -195,16 +208,18 @@ watch([month,calendarScope,()=>props.calendarIdentity,calendarRevision],async([a
     seals.value=data.seal_windows||[];
     calendarFailed.value=other.length>0;
     calendarNotice.value=calendarFailed.value?other.join('、')+(hasPrevious?'待更新 · 显示上次核验结果':'尚未读全'):'';
+    if(cacheKey&&!data.unavailable.length&&status!=='failed'&&status!=='stale')
+      saveRead(cacheKey,{days:data.days,seal_status:status,seal_windows:data.seal_windows||[]},stamp);
   } catch (error) {
     if(!controller.signal.aborted){
       const denied=[401,403].includes((error as {status?:number})?.status||0);
-      if(denied){calendarDays.value={};sealStatus.value=undefined;seals.value=[];}
+      if(denied){invalidateReadKey(cacheKey);calendarDays.value={};sealStatus.value=undefined;seals.value=[];}
       else if(sealStatus.value==='ready')sealStatus.value='stale';
       calendarNotice.value=Object.keys(calendarDays.value).length?'日程待更新 · 显示上次核验结果':'日程暂未读全';
       calendarFailed.value=true;
     }
   } finally {
-    if(!controller.signal.aborted){calendarBusy.value=false;calendarReadAt=Date.now();}
+    if(!controller.signal.aborted){calendarBusy.value=false;calendarReadAt=Date.now();refreshDirty();}
   }
 },{immediate:true});
 let rosterReadAt=0;
@@ -212,29 +227,42 @@ const rosterReading=ref(false);
 watch([rosterKey,rosterRevision],async([key],_old,onCleanup)=>{
   const scope=calendarScope.value, date=today.value;
   if(!plannerActive||props.guest||!scope)return;
+  rosterDirty=false;
   const controller=rosterRequest=new AbortController();
+  const cacheKey=props.calendarIdentity?'desk-roster:'+key:'';
+  const stamp=readCacheGeneration(cacheKey);
+  const prior=cacheKey&&!visibleRoster.value?cachedRead(cacheKey)?.data.handover as Handover|undefined:undefined;
+  if(prior?.current?.end&&(todoTimestamp(prior.current.end)??0)>Date.now())
+    roster.value={key,state:'ready',handover:prior};
   rosterReading.value=true;
   onCleanup(()=>{controller.abort();rosterReading.value=false;});
   try {
-    let data=await readCalendar(date.slice(0,7),scope,controller.signal,true);
-    if(data.roster_pending){
+    for(let attempt=0;attempt<2;attempt++){
+      const data=await readCalendar(date.slice(0,7),scope,controller.signal,true);
+      if(controller.signal.aborted)return;
+      const handover=data.handover;
+      if(cacheKey&&!data.roster_pending&&!data.unavailable.length&&handover?.current?.verified&&handover.incoming?.verified)
+        saveRead(cacheKey,{handover},stamp);
+      for(const side of ['current','incoming'] as const){
+        const incoming=handover?.[side], previous=visibleRoster.value?.handover?.[side];
+        if(handover&&incoming&&!incoming.verified&&previous?.verified&&incoming.date===previous.date&&incoming.shift===previous.shift)
+          handover[side]=previous;
+      }
+      if(handover && (handover.current?.verified||handover.incoming?.verified)) roster.value={key,state:'ready',handover};
+      if(!data.roster_pending||attempt===1){
+        if(visibleRoster.value?.state!=='ready')roster.value={key,state:'failed',handover};
+        break;
+      }
       await waitWithSignal(1500,controller.signal);
-      data=await readCalendar(date.slice(0,7),scope,controller.signal,true);
     }
-    if(controller.signal.aborted)return;
-    const handover=data.handover;
-    for(const side of ['current','incoming'] as const){
-      const incoming=handover?.[side], previous=visibleRoster.value?.handover?.[side];
-      if(handover&&incoming&&!incoming.verified&&previous?.verified&&incoming.date===previous.date&&incoming.shift===previous.shift)
-        handover[side]=previous;
-    }
-    if(handover && (handover.current?.verified||handover.incoming?.verified)) roster.value={key,state:'ready',handover};
-    else if(visibleRoster.value?.state!=='ready')roster.value={key,state:'failed',handover};
   } catch(error){
-    if(!controller.signal.aborted&&([401,403].includes((error as {status?:number})?.status||0)||visibleRoster.value?.state!=='ready'))
-      roster.value={key,state:'failed'};
+    if(!controller.signal.aborted){
+      const denied=[401,403].includes((error as {status?:number})?.status||0);
+      if(denied)invalidateReadKey(cacheKey);
+      if(denied||visibleRoster.value?.state!=='ready')roster.value={key,state:'failed'};
+    }
   } finally {
-    if(!controller.signal.aborted){rosterReading.value=false;rosterReadAt=Date.now();}
+    if(!controller.signal.aborted){rosterReading.value=false;rosterReadAt=Date.now();refreshDirty();}
   }
 },{immediate:true});
 watch(()=>props.clock,()=>{
@@ -302,9 +330,25 @@ const noticesByDay = computed(()=>{
   return days;
 });
 
-onMounted(()=>{document.addEventListener('pointerdown',outside);if(!props.guest)void loadCalendarWeather();});
+function refreshDirty(){
+  if(!plannerActive||document.hidden||props.guest||!calendarScope.value)return;
+  if(calendarDirty&&!calendarBusy.value)calendarRevision.value++;
+  if(rosterDirty&&!rosterReading.value)rosterRevision.value++;
+}
+function businessChanged(){
+  calendarDirty=rosterDirty=true;
+  refreshDirty();
+}
+onMounted(()=>{
+  document.addEventListener('pointerdown',outside);
+  document.addEventListener('visibilitychange',refreshDirty);
+  window.addEventListener('clipflow-business-changed',businessChanged);
+  if(!props.guest)void loadCalendarWeather();
+});
 function pausePlanner() {
   plannerActive=false;
+  calendarDirty ||= calendarBusy.value;
+  rosterDirty ||= rosterReading.value;
   calendarRequest?.abort();
   rosterRequest?.abort();
   calendarWeatherRequest?.abort();
@@ -314,15 +358,65 @@ onActivated(()=>{
   if(plannerActive)return;
   plannerActive=true;
   const now=Date.now();
-  if(now-calendarReadAt>=60_000)calendarRevision.value++;
-  if(!visibleRoster.value||now-rosterReadAt>=120_000)rosterRevision.value++;
+  calendarDirty ||= now-calendarReadAt>=60_000;
+  rosterDirty ||= !visibleRoster.value||now-rosterReadAt>=120_000;
+  refreshDirty();
   void loadCalendarWeather();
 });
 onDeactivated(()=>{pausePlanner();noticesOpen.value=false;pendingAgendaTask.value=undefined;agendaExpanded.value=false;});
-onBeforeUnmount(()=>{pausePlanner();document.removeEventListener('pointerdown',outside);});
+onBeforeUnmount(()=>{
+  pausePlanner();
+  document.removeEventListener('pointerdown',outside);
+  document.removeEventListener('visibilitychange',refreshDirty);
+  window.removeEventListener('clipflow-business-changed',businessChanged);
+});
 
 
 const agendaPanel=ref<HTMLElement>();
+const overviewBody=ref<HTMLElement>(),queueBody=ref<HTMLElement>(),rosterViewport=ref<HTMLElement>();
+const rosterLimit=ref<number>();
+const queueGap=ref<number>();
+let layoutObserver:ResizeObserver|undefined, layoutFrame=0;
+onMounted(()=>{
+  const rail=agendaPanel.value,overview=overviewBody.value,queue=queueBody.value,roster=rosterViewport.value;
+  if(!rail||!overview||!queue||!roster)return;
+  const grid=rail.parentElement!,leftPanel=overview.closest<HTMLElement>('.desk-supplement')!;
+  const planner=rail.querySelector<HTMLElement>('.planner-module')!;
+  const guard=rail.querySelector<HTMLElement>('.weather-guard')!,table=roster.firstElementChild!;
+  const measure=()=>{
+    if(getComputedStyle(leftPanel).display!=='flex'){
+      autoWeeks.value=1;rosterLimit.value=undefined;queueGap.value=undefined;return;
+    }
+    const cells=planner.querySelectorAll<HTMLElement>('.day-cell');
+    if(!cells.length)return;
+    const first=cells[0]!.getBoundingClientRect(),last=cells[cells.length-1]!.getBoundingClientRect();
+    const step=first.height+parseFloat(getComputedStyle(cells[0]!.parentElement!).rowGap);
+    if(!step)return;
+    const content=overview.getBoundingClientRect().height+queue.getBoundingClientRect().height;
+    const gap=parseFloat(getComputedStyle(grid).rowGap);
+    const left=content+gap;
+    // Yield a little footer spacing before introducing a scrollbar for a fractional pixel.
+    queueGap.value=Math.max(8,Math.min(gap,Math.floor(leftPanel.getBoundingClientRect().height-content)));
+    // Subtract the rows currently on screen. The one-week baseline is the same
+    // before and after switching weeks and never includes a stretched grid track.
+    const extra=last.top-first.top;
+    const base=planner.getBoundingClientRect().height+guard.getBoundingClientRect().height-extra;
+    const style=getComputedStyle(roster);
+    const natural=table.getBoundingClientRect().height+parseFloat(style.paddingBlockStart)+parseFloat(style.borderBlockStartWidth);
+    const weeks=Math.max(1,Math.min(3,1+Math.floor((left-base-natural+0.5)/step)));
+    autoWeeks.value=weeks;
+    const available=Math.max(128,Math.ceil(left-base-(monthExpanded.value?extra:(weeks-1)*step)));
+    // Keep a nearly fitting roster intact instead of clipping its last name.
+    rosterLimit.value=natural>available+step?available:undefined;
+  };
+  layoutObserver=new ResizeObserver(()=>{
+    cancelAnimationFrame(layoutFrame);
+    layoutFrame=requestAnimationFrame(measure);
+  });
+  for(const el of [grid,overview,queue,planner,guard,table])layoutObserver.observe(el);
+  measure();
+});
+onBeforeUnmount(()=>{layoutObserver?.disconnect();cancelAnimationFrame(layoutFrame);});
 function showAgenda(){
   agendaPanel.value?.scrollIntoView({block:'start'});
   agendaPanel.value?.focus({preventScroll:true});
@@ -394,8 +488,9 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
 
     <slot name="summary" />
     <div :class="{'working-grid':!guest,'overview-first':!guest&&$slots.overview}">
-      <div v-if="$slots.overview" class="desk-supplement">
-        <slot name="overview" :seals="seals" :seal-status="sealStatus" />
+      <div v-if="$slots.overview" class="desk-supplement" :style="{'--queue-gap':queueGap===undefined?undefined:queueGap+'px'}">
+        <div class="overview-scroll"><div ref="overviewBody"><slot name="overview" :seals="seals" :seal-status="sealStatus" /></div></div>
+        <div class="desk-content"><div ref="queueBody"><slot /></div></div>
       </div>
       <aside v-if="!guest" ref="agendaPanel" class="day-planner" tabindex="-1" aria-label="我的日程">
         <div class="planner-module rail-module">
@@ -453,10 +548,13 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
           <div v-for="alert in calendarWeather?.alerts" :key="alert.id || alert.title" class="warning"><b>{{ alert.title }}</b><span v-if="alert.guard_level">{{ alert.guard_level }}</span></div>
           <ul v-if="calendarWeather?.guard_actions?.length"><li v-for="action in calendarWeather.guard_actions" :key="action">{{ action }}</li></ul><p v-if="calendarWeather?.guard_note">{{ calendarWeather.guard_note }}</p>
         </section>
-        <WorkbenchRoster class="rail-module roster-module" :handover="visibleRoster?.handover" :message="rosterMessage"
-          :can-retry="visibleRoster?.state==='failed'&&!rosterReading" :impersonating="impersonating" @retry="rosterRevision++" />
+        <div ref="rosterViewport" class="rail-module roster-module" :class="{'bounded-roster':rosterLimit!==undefined}"
+          :style="{'--roster-limit':rosterLimit===undefined?undefined:rosterLimit+'px'}">
+          <WorkbenchRoster :handover="visibleRoster?.handover" :message="rosterMessage"
+            :can-retry="visibleRoster?.state==='failed'&&!rosterReading" :impersonating="impersonating" @retry="rosterRevision++" />
+        </div>
       </aside>
-      <div class="desk-content"><slot /></div>
+      <div v-if="!$slots.overview" class="desk-content"><slot /></div>
       <div v-if="!guest&&$slots.shortcuts" class="desk-shortcuts">
         <slot v-if="!guest" name="shortcuts" />
       </div>
@@ -541,6 +639,8 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
 .weather-guard ul { padding-left:18px }
 .warning { display:flex; justify-content:space-between; padding:6px 9px; background:var(--desk-blue-wash); border-radius:8px }
 .overview-first.working-grid { grid-template-areas:"supplement" "agenda" "tasks" "shortcuts";gap:16px }
+.overview-first .desk-supplement { display:contents }
+.overview-scroll { grid-area:supplement;min-width:0 }
 .overview-first .day-planner { gap:0 }
 .overview-first .rail-module { padding:12px 0;border:0;border-radius:0;background:transparent;box-shadow:none }
 .overview-first .rail-module+.rail-module { border-top:1px solid var(--desk-line) }
@@ -554,13 +654,20 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
 .overview-first .itinerary { margin-top:9px;padding-top:10px }
 .overview-first .itinerary .text-key,.overview-first .roster-module :deep(.roster-all) { color:var(--desk-blue) }
 .guard-clear { color:#12806b }
+@media (min-width:1367px), (hover:hover), (pointer:fine) {
 @container daily-desk (min-width:980px) {
   .working-grid { grid-template-columns:minmax(0,1fr) minmax(310px,25%);grid-template-areas:"tasks agenda" "supplement agenda" "shortcuts shortcuts";grid-template-rows:auto 1fr auto }
   .desk-supplement,.day-planner { align-self:stretch }
   .desk-supplement :deep(.wb-period) { display:flex;flex-direction:column }
   .day-planner { grid-template-rows:auto auto auto;align-content:start }
-  .overview-first.working-grid { grid-template-columns:minmax(0,7fr) minmax(325px,3fr);grid-template-areas:"supplement agenda" "tasks agenda" "shortcuts shortcuts";gap:14px clamp(14px,1.35cqw,22px);grid-template-rows:auto 1fr auto }
+  .overview-first.working-grid { grid-template-columns:minmax(0,7fr) minmax(325px,3fr);grid-template-areas:"supplement agenda" "shortcuts shortcuts";gap:14px clamp(14px,1.35cqw,22px);grid-template-rows:auto auto }
+  .overview-first .desk-supplement { display:flex;flex-direction:column;contain:size;min-height:0;gap:var(--queue-gap,14px) }
+  .overview-first .overview-scroll { flex:1 1 auto;min-height:0;overflow:auto }
+  .overview-first .desk-content { flex:none;max-height:50%;overflow:auto }
+  .overview-first .roster-module { max-height:var(--roster-limit,none);overflow:auto;scrollbar-gutter:stable }
+  .overview-first .bounded-roster :deep(.roster-head) { position:sticky;top:0;z-index:1;background:var(--desk-paper) }
   .overview-first .day-planner { padding-inline-start:clamp(14px,1.5cqw,24px);border-inline-start:1px solid var(--desk-line);align-self:stretch }
+}
 }
 @container daily-desk (min-width:700px) and (max-width:979px){
   .day-planner { grid-template-columns:repeat(2,minmax(0,1fr)) }

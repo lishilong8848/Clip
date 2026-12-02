@@ -42,8 +42,8 @@
 import {computed,nextTick,onBeforeUnmount,ref,watch} from 'vue';
 import {ApiError,requestJson,type Dict} from '../workspace-v2/client';
 const props=defineProps<{row?:Dict;creation?:boolean;initialText?:string;scope:string;options:Dict}>();
-const emit=defineEmits<{changed:[];accepted:[]}>();
-const uuid=()=>crypto.randomUUID().replace(/-/g,'');
+const emit=defineEmits<{changed:[receipt?:Dict];accepted:[receipt:Dict]}>();
+import {randomHexId as uuid} from '../browserStorage';
 const pointer='event-compose:'+props.options.user_id+':'+props.scope;
 let initial=props.row?.event_id||'';
 try{if(props.creation)initial=sessionStorage.getItem(pointer)||'';}catch{}
@@ -58,7 +58,7 @@ const stateLabel=computed(()=>props.creation?'粘贴即可发送，右侧资料�
 const unfilled=computed(()=>Object.entries(fields).filter(([key])=>!metadata.value[key]).map(([,label])=>label));
 const syncLabel=computed(()=>current.value.sync_error||({synced:'多维资料已同步',pending:'资料已保存，后台同步中',retry:'资料已保存，后台将重试同步',waiting:'资料可稍后补充'} as Record<string,string>)[current.value.sync_state]||'填写后自动保存');
 const datetime=(value:unknown)=>String(value||'').replace(' ','T').slice(0,16);
-let saveTimer=0,parseTimer=0,parseVersion=0,disposed=false;
+let saveTimer=0,parseTimer=0,parseVersion=0,disposed=false,removed=false;
 const manualFields=ref<string[]>([]),autoFields=ref<Dict>({});
 const cacheKey=()=> 'event-draft:'+props.options.user_id+':'+eventId.value;
 function persist(){try{sessionStorage.setItem(cacheKey(),JSON.stringify({metadata:metadata.value,base:base.value,text:text.value,editingAction:editingAction.value,frozen:frozen.value,manualFields:manualFields.value,autoFields:autoFields.value}));if(props.creation)sessionStorage.setItem(pointer,eventId.value);return true;}catch{saveError.value='浏览器无法保存草稿，请保持本页打开。';return false;}}
@@ -76,12 +76,52 @@ function markManual(key:string){if(!manualFields.value.includes(key))manualField
 function setDate(key:string,event:Event){metadata.value[key]=(event.target as HTMLInputElement).value.replace('T',' ');markManual(key);}
 function scheduleParse(){persist();clearTimeout(parseTimer);const version=++parseVersion,identity=eventId.value,raw=text.value;if(!raw.trim())return;parseTimer=window.setTimeout(async()=>{try{const parsed=await requestJson('/api/workbench-events/parse?work_type=event',{method:'POST',body:JSON.stringify({scope:props.scope,text:raw})});if(disposed||version!==parseVersion||identity!==eventId.value||text.value!==raw)return;let changed=false;const keys=new Set([...Object.keys(parsed),...(props.creation?Object.keys(autoFields.value):[])]);for(const key of keys){if(!(key in metadata.value)||manualFields.value.includes(key))continue;const owned=Object.prototype.hasOwnProperty.call(autoFields.value,key)&&metadata.value[key]===autoFields.value[key];if(!metadata.value[key]||owned){const value=parsed[key]||'';if(metadata.value[key]!==value){metadata.value[key]=value;changed=true;}if(value)autoFields.value[key]=value;else delete autoFields.value[key];}}if(changed)queueSave();}catch{/* Raw text remains sendable if local parsing is unavailable. */}},200);}
 
-async function saveMetadata(){clearTimeout(saveTimer);if(saving.value)return;const changes=patch();if(!Object.keys(changes).length)return;const identity=eventId.value;saving.value=true;saveError.value='';try{const result=await requestJson('/api/workbench-events/metadata?work_type=event',{method:'POST',body:JSON.stringify({scope:props.scope,event_id:identity,patch:changes,base:base.value})});if(!disposed&&eventId.value===identity){merge(result);if(current.value.metadata_issues&&Object.keys(current.value.metadata_issues).length)saveError.value='部分资料需核对，填写已保留。';}}catch(e){if(!disposed&&eventId.value===identity)saveError.value=(e as Error).message;}finally{saving.value=false;if(!disposed&&Object.keys(patch()).length&&!saveError.value)saveTimer=window.setTimeout(saveMetadata,650);}}
+async function saveMetadata(){clearTimeout(saveTimer);if(saving.value||removed)return;const changes=patch();if(!Object.keys(changes).length)return;const identity=eventId.value;saving.value=true;saveError.value='';try{const result=await requestJson('/api/workbench-events/metadata?work_type=event',{method:'POST',body:JSON.stringify({scope:props.scope,event_id:identity,patch:changes,base:base.value})});if(!disposed&&!removed&&eventId.value===identity){merge(result);if(current.value.metadata_issues&&Object.keys(current.value.metadata_issues).length)saveError.value='部分资料需核对，填写已保留。';}}catch(e){if(!disposed&&eventId.value===identity)saveError.value=(e as Error).message;}finally{saving.value=false;if(!disposed&&!removed&&Object.keys(patch()).length&&!saveError.value)saveTimer=window.setTimeout(saveMetadata,650);}}
 function edit(action:string){editingAction.value=action;error.value='';persist();void nextTick(()=>textBox.value?.focus());}
-async function send(){if(busy.value||!text.value.trim())return;busy.value=true;error.value='';try{if(!frozen.value){frozen.value={scope:props.scope,event_id:eventId.value,operation_id:uuid(),action:props.creation?'start':editingAction.value,text:text.value,metadata_patch:patch(),metadata_base:base.value,manual_fields:[...manualFields.value],auto_fields:{...autoFields.value}};persist();}const result=await requestJson('/api/workbench-events/send?work_type=event',{method:'POST',body:JSON.stringify(frozen.value)});if(disposed)return;merge(result);frozen.value=null;editingAction.value='';text.value='';persist();emit('changed');if(props.creation){clearTimeout(saveTimer);clearTimeout(parseTimer);parseVersion++;eventId.value='web_'+uuid();current.value={};metadata.value=empty();base.value=empty();manualFields.value=[];autoFields.value={};saveError.value='';persist();emit('accepted');}}catch(e){if(!disposed){if(e instanceof ApiError&&e.status&&e.status<500)frozen.value=null;error.value=(e as Error).message;persist();}}finally{busy.value=false;}}
+async function send(){
+  if(busy.value||!text.value.trim())return;
+  busy.value=true;error.value='';
+  clearTimeout(saveTimer);clearTimeout(parseTimer);parseVersion++;
+  try{
+    if(!frozen.value){
+      frozen.value={scope:props.scope,event_id:eventId.value,operation_id:uuid(),action:props.creation?'start':editingAction.value,
+        text:text.value,metadata_patch:patch(),metadata_base:base.value,manual_fields:[...manualFields.value],auto_fields:{...autoFields.value}};
+      persist();
+    }
+    const result=await requestJson('/api/workbench-events/send?work_type=event',{method:'POST',body:JSON.stringify(frozen.value)});
+    if(disposed)return;
+    if(result.event_id!==eventId.value)throw new Error('发送回执未匹配，请核验原发送。');
+    merge(result);frozen.value=null;editingAction.value='';text.value='';persist();
+    if(props.creation){
+      eventId.value='web_'+uuid();current.value={};metadata.value=empty();base.value=empty();
+      manualFields.value=[];autoFields.value={};saveError.value='';persist();
+      emit('accepted',result);
+    }else emit('changed',result);
+  }catch(e){
+    if(!disposed){
+      if(e instanceof ApiError&&e.status&&e.status<500&&![408,429].includes(e.status))frozen.value=null;
+      error.value=(e as Error).message;persist();
+    }
+  }finally{busy.value=false;}
+}
 async function retry(confirmed:boolean){if(busy.value||!current.value.delivery)return;if(!confirmed&&current.value.delivery.targets?.some((r:Dict)=>['posting','uncertain'].includes(r.state))){retryOpen.value=true;return;}busy.value=true;try{const result=await requestJson('/api/workbench-events/retry?work_type=event',{method:'POST',body:JSON.stringify({scope:props.scope,event_id:eventId.value,operation_id:current.value.delivery.operation_id,confirm_uncertain:confirmed})});merge(result);retryOpen.value=false;emit('changed');}catch(e){error.value=(e as Error).message;}finally{busy.value=false;}}
-async function remove(){if(busy.value)return;busy.value=true;try{await requestJson('/api/workbench-events/delete?work_type=event',{method:'POST',body:JSON.stringify({scope:props.scope,event_id:eventId.value})});sessionStorage.removeItem(cacheKey());emit('changed');}catch(e){error.value=(e as Error).message;}finally{busy.value=false;}}
-onBeforeUnmount(()=>{clearTimeout(saveTimer);clearTimeout(parseTimer);parseVersion++;persist();void saveMetadata();disposed=true;});
+async function remove(){
+  if(busy.value||!props.options.can_delete)return;
+  busy.value=true;error.value='';
+  try{
+    await requestJson('/api/workbench-events/delete?work_type=event',{method:'POST',body:JSON.stringify({scope:props.scope,event_id:eventId.value})});
+    if(disposed)return;
+    removed=true;deleteOpen.value=false;
+    clearTimeout(saveTimer);clearTimeout(parseTimer);parseVersion++;
+    try{sessionStorage.removeItem(cacheKey());}catch{/* The server has already confirmed deletion. */}
+    emit('changed',{event_id:eventId.value,deleted:true});
+  }catch(e){if(!disposed)error.value=(e as Error).message;}finally{busy.value=false;}
+}
+onBeforeUnmount(()=>{
+  clearTimeout(saveTimer);clearTimeout(parseTimer);parseVersion++;
+  if(!removed){persist();void saveMetadata();}
+  disposed=true;
+});
 </script>
 <style scoped>
 .raw-event-card{box-sizing:border-box;overflow:auto;resize:vertical;min-height:360px;max-height:960px}.raw-event-card>header{position:sticky;top:0;background:var(--cf-surface,#fff);z-index:1;padding-bottom:8px}.delete-spinner{display:inline-block;width:13px;height:13px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:delete-spin .8s linear infinite;margin-right:6px}@keyframes delete-spin{to{transform:rotate(360deg)}}

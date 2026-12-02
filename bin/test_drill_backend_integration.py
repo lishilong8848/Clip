@@ -94,7 +94,7 @@ class DrillBackendIntegrationTests(unittest.TestCase):
                 ],
             ) as people_loader:
                 user = client.get(
-                    "/api/drills/bootstrap?scope=E&month=2026-08&refresh_people=1",
+                    "/api/drills/bootstrap?scope=E&month=2026-08&refresh_people=1&include_execution=1",
                     headers={"Cookie": f"{AUTH_COOKIE_NAME}=drill-user"},
                 )
                 people_loader.assert_called_once_with(force=True)
@@ -150,6 +150,9 @@ class DrillBackendIntegrationTests(unittest.TestCase):
                 {"draft-drill", "published-drill", "restricted-drill"},
             )
             self.assertEqual(listing.status_code, 200, listing.text)
+            self.assertTrue(user.json()["data"]["includes_execution"])
+            self.assertEqual(user.json()["data"]["drills"], listing.json()["data"]["items"])
+            self.assertFalse(admin.json()["data"]["includes_execution"])
             self.assertEqual([item["drill_id"] for item in listing.json()["data"]["items"]], ["published-drill"])
             self.assertEqual(denied.status_code, 403, denied.text)
             self.assertIn("尚未发布", denied.json()["error"])

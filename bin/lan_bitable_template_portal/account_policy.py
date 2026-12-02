@@ -60,7 +60,10 @@ def default_modules(level):
     ordered = module_order()
     level = str(level or "").strip()
     allowed = set(ordered)
+    if level != "L0":
+        allowed.difference_update(key for key in ordered if key.startswith("inventory_stocktake"))
     if level not in {"L0", "L1"}:
+        allowed.discard("dingtalk_sync")
         allowed.discard("notice_time_edit")
         allowed -= SYSTEM_MODULES
     if level == "L4":

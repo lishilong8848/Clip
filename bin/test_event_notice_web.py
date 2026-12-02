@@ -96,6 +96,165 @@ class WebEventTests(unittest.TestCase):
         for changes in ({'level':'invalid'},{'action':'update'},{'building_codes':['E']}):
             with self.assertRaises(PortalError):self.service.prepare_workbench_action({**self.request,**changes},job_id='event-test')
 
+    def event_app(self):
+        from fastapi import FastAPI
+        from lan_bitable_template_portal.event_notice_web import install_event_notice_web
+        from lan_bitable_template_portal.event_notice_delivery import EventNoticeDelivery
+        store=self.service._state_store
+        auth=SimpleNamespace(scope_allowed=lambda s,c:c in ('D','E'),
+            account_profile=lambda _:{'can_delete_business':False,'level':'L2','specialties':['电气'],'modules':['event']})
+        async def read_json(request,max_bytes):return await request.json()
+        controller=SimpleNamespace(_current_session=lambda _:{'user':{'open_id':'tester'}},
+            _authorized_scope_or_error=lambda _,c:c if c in ('D','E') else self.fail('unexpected scope'),
+            _request_base_url=lambda _:'http://testserver',_read_json_request=read_json,
+            _get_ongoing=Mock(side_effect=AssertionError('local list must not access remote history')))
+        runtime=SimpleNamespace(state_store=store,service=self.service,auth_manager=auth)
+        app=FastAPI()
+        install_event_notice_web(app,controller,runtime)
+        self.enterContext(patch('lan_bitable_template_portal.module_access.allowed_modules',return_value=['event']))
+        return app,EventNoticeDelivery(runtime),controller
+
+    def test_local_listing_one_scan_and_batched_receipts_with_scope_and_profession(self):
+        from fastapi.testclient import TestClient
+        from lan_bitable_template_portal.event_notice_delivery import NS,OPS
+        from lan_bitable_template_portal.event_priority import NAMESPACE
+        app,manager,controller=self.event_app()
+        store=manager.store
+        rows={};ops={}
+        for i in range(120):
+            event='web_'+f'{i:032x}';op=f'{i:032x}'
+            row=manager.new(event,'tester',['D'] if i<100 else ['D','H'])
+            row.update(operations=[op],state='active',target_record_id='rec'+str(i),
+                       metadata={'specialty':'电气' if i%2==0 else '暖通'})
+            rows[event]=row
+            ops[op]={'operation_id':op,'intent':{'action':'start'},'state':'sent','receipts':{},'targets':[]}
+        rows['remote_rec0']={**rows['web_'+'0'*32],'event_id':'remote_rec0','operations':[]}
+        store.put_documents(NS,rows);store.put_documents(OPS,ops)
+        with TestClient(app) as client,patch.object(store,'list_documents',wraps=store.list_documents) as scan, \
+                patch.object(store,'get_document',wraps=store.get_document) as gets, \
+                patch.object(store,'web_event_dependencies',wraps=store.web_event_dependencies) as batch:
+            response=client.get('/api/workbench-events?local=1&scope=ALL')
+        self.assertEqual(response.status_code,200,response.text)
+        items=response.json()['data']['items']
+        self.assertEqual({x['target_record_id'] for x in items},{'rec'+str(i) for i in range(0,100,2)})
+        self.assertEqual(len(items),50)
+        self.assertTrue(all(x['delivery']['state']=='sent' for x in items))
+        scan.assert_called_once_with(NS);batch.assert_called_once()
+        self.assertFalse(any(c.args[0] in (OPS,NAMESPACE) for c in gets.call_args_list))
+        controller._get_ongoing.assert_not_called()
+
+    def test_send_visible_receipt_precedes_blocked_worker_and_commits_metadata_once(self):
+        import threading,json
+        from concurrent.futures import ThreadPoolExecutor
+        from fastapi.testclient import TestClient
+        from lan_bitable_template_portal.event_notice_delivery import NS,OPS
+        from lan_bitable_template_portal import event_notice_web
+        from upload_event_module.core import parser
+        app,manager,_=self.event_app()
+        scope='D';event='web_'+'a'*32
+        robot=manager.ding.save({'revision':0,'robots':[{'name':'离线','enabled':True,'types':[],'scopes':[],
+            'webhook':'https://oapi.dingtalk.com/robot/send?access_token='+'a'*64,'secret':'SEC'+'s'*64}]})['robots'][0]
+        manager.save_preference('tester',[robot['id']],0)
+        accepted=threading.Event();release=threading.Event();body=[];dispatches=[]
+        async def observe(scope,receive,send):
+            async def observe_send(message):
+                await send(message)
+                if scope.get('path','').endswith('/send') and message['type']=='http.response.body':
+                    body.append(json.loads(message['body']));accepted.set()
+            await app(scope,receive,observe_send)
+        def blocked(_):
+            dispatches.append(1)
+            if not release.wait(5):raise AssertionError('worker blocked response')
+        request={'event_id':event,'scope':scope,'action':'start','operation_id':'1'*32,
+                 'text':'【标题】D楼I2事件\n【概述】模拟\n【专业】电气','metadata_patch':{'summary':'人工摘要'},
+                 'manual_fields':['summary']}
+        headers={'origin':'http://testserver'}
+        with TestClient(observe) as client,patch('lan_bitable_template_portal.event_notice_delivery.dispatch',blocked), \
+                patch.object(event_notice_web,'parse_event_metadata',wraps=event_notice_web.parse_event_metadata) as parse, \
+                patch.object(parser,'extract_event_info',wraps=parser.extract_event_info) as extract, \
+                patch.object(manager.store,'enqueue_outbox_event',wraps=manager.store.enqueue_outbox_event) as enqueue, \
+                patch.object(manager.store,'put_document',wraps=manager.store.put_document) as put:
+            with ThreadPoolExecutor(1) as pool:
+                task=pool.submit(client.post,'/api/workbench-events/send',json=request,headers=headers)
+                try:
+                    self.assertTrue(accepted.wait(4))
+                    self.assertIs(body[0]['data']['list_visible'],True)
+                    row=manager.get(event)
+                    self.assertEqual(row['metadata'],{'summary':'人工摘要','building':'D','level':'I2','specialty':'电气'})
+                    self.assertNotIn('list_visible',row)
+                    self.assertEqual(client.get('/api/workbench-events?scope=D&local=1').json()['data']['items'][0]['event_id'],event)
+                finally:release.set()
+                self.assertEqual(task.result().status_code,200)
+            self.assertEqual(parse.call_count,1)
+            self.assertEqual(extract.call_count,1)
+            enqueue.assert_called_once()
+            self.assertFalse(any(c.args[0] in (NS,OPS) for c in put.call_args_list))
+            self.assertEqual(len(dispatches),1)
+            self.assertTrue(client.post('/api/workbench-events/send',json=request,headers=headers).json()['data']['list_visible'])
+            enqueue.assert_called_once();self.assertEqual(parse.call_count,1)
+            update={**request,'operation_id':'3'*32,'action':'update','text':'【专业】电气\n【进展】继续核对'}
+            self.assertIs(client.post('/api/workbench-events/send',json=update,headers=headers).json()['data']['list_visible'],True)
+            request.update(event_id='web_'+'b'*32,operation_id='2'*32,text='【标题】D楼I2事件\n【专业】暖通')
+            self.assertIs(client.post('/api/workbench-events/send',json=request,headers=headers).json()['data']['list_visible'],False)
+            self.assertEqual(len(client.get('/api/workbench-events?scope=D&local=1').json()['data']['items']),1)
+
+    def test_i3_send_archive_local_list_qt_and_delete_with_real_business_handlers(self):
+        from fastapi.testclient import TestClient
+        from lan_bitable_template_portal import event_notice_delivery as delivery, server
+        from lan_bitable_template_portal.server import PortalRuntime
+        app,manager,_=self.event_app()
+        runtime=manager.runtime
+        runtime.clear_payload_cache=lambda:None
+        runtime.execute_local_delete_active_item=PortalRuntime.execute_local_delete_active_item
+        runtime.auth_manager.account_profile=lambda _:{'level':'L0','can_delete_business':True,'modules':['event']}
+        robot=manager.ding.save({'revision':0,'robots':[{'name':'离线','enabled':True,'types':[],'scopes':[],
+            'webhook':'https://oapi.dingtalk.com/robot/send?access_token='+'a'*64,'secret':'SEC'+'s'*64}]})['robots'][0]
+        manager.save_preference('tester',[robot['id']],0)
+        remote={};target='recShared'
+        def create(kind,fields,**kw):
+            self.assertFalse(remote)
+            remote[target]=dict(fields)
+            return True,target
+        def read(record,kind):
+            return True,{'record_id':record,'fields':dict(remote[record])}
+        def delete(record,kind):
+            del remote[record]
+            return True,'ok'
+        manager.ding.transport=SimpleNamespace(send=Mock(return_value={'state':'sent','reason':''}))
+        self.service.clear_target_record_cache=lambda:None
+        request={'scope':'D','event_id':'web_'+'a'*32,'operation_id':'a'*32,'action':'start',
+                 'text':'【标题】D楼I3故障\n【概述】隔离事件\n【专业】电气'}
+        headers={'origin':'http://testserver'}
+        with TestClient(app) as client,patch.object(delivery,'dispatch'), \
+                patch.object(delivery,'external_real_write_guard',return_value={'real_write_allowed':True}), \
+                patch.object(delivery.config,'group_name_event_i3','隔离I3群'), \
+                patch('upload_event_module.services.robot_webhook._find_chat_id_by_name',return_value=('oc_fixture','')), \
+                patch('upload_event_module.services.robot_webhook._deliver_many',return_value=(True,'ok',[{'ok':True}])) as feishu, \
+                patch('upload_event_module.services.service_registry.create_bitable_record_fields',side_effect=create) as creates, \
+                patch('upload_event_module.services.service_registry.query_record_by_id',side_effect=read), \
+                patch('upload_event_module.services.service_registry.update_bitable_record_fields',side_effect=AssertionError('duplicate patch')), \
+                patch.object(PortalRuntime,'state_store',manager.store),patch.object(PortalRuntime,'service',self.service), \
+                patch.object(self.service,'discard_deleted_ongoing_state',return_value={}), \
+                patch.object(server,'external_real_write_guard',return_value={'real_write_allowed':True,'mock_external':False}), \
+                patch.object(server,'query_record_by_id',side_effect=read),patch.object(server,'delete_bitable_record',side_effect=delete) as deletes:
+            for _ in range(2):
+                sent=client.post('/api/workbench-events/send',headers=headers,json=request)
+                self.assertEqual(sent.status_code,200,sent.text)
+                self.assertTrue(sent.json()['data']['list_visible'])
+                manager.process_messages();manager.process_metadata()
+            creates.assert_called_once();feishu.assert_called_once();manager.ding.transport.send.assert_called_once()
+            url='/api/workbench-events?scope=D&local=1'
+            row,=client.get(url).json()['data']['items']
+            self.assertEqual((row['event_id'],row['state'],row['target_record_id']),(request['event_id'],'active',target))
+            qt,=manager.store.list_visible_qt_active_items()
+            self.assertEqual((qt['record_id'],qt['payload']['web_event_id'],qt['payload']['text']),(target,row['event_id'],request['text']))
+            for _ in range(2):
+                result=client.post('/api/workbench-events/delete',headers=headers,json={'scope':'D','event_id':row['event_id']})
+                self.assertEqual(result.status_code,200,result.text)
+            self.assertEqual(client.get(url).json()['data']['items'],[])
+            self.assertEqual(manager.store.list_visible_qt_active_items(),[])
+            deletes.assert_called_once();self.assertFalse(remote)
+
     def test_public_event_routes_use_authenticated_business_allowlist(self):
         from public_access.ingress import API_ROOTS,ANONYMOUS,DENIED
         self.assertIn('workbench-events',API_ROOTS)
@@ -137,7 +296,7 @@ class WebEventTests(unittest.TestCase):
         controller=SimpleNamespace(_current_session=lambda _: {'user':{'open_id':'fixture-user'}},
             _get_ongoing=lambda _:[],_authorized_scope_or_error=lambda session,scope:scope,
             _request_base_url=lambda _: 'http://testserver',_read_json_request=read_json)
-        delete=Mock(return_value={'ok':True})
+        delete=Mock(return_value={'ok':True,'remote_deleted':True,'record_id':'rec_D'})
         runtime=SimpleNamespace(service=service,state_store=store,auth_manager=auth,execute_local_delete_active_item=delete)
         app=FastAPI()
         with patch('lan_bitable_template_portal.event_notice_delivery.dispatch'):

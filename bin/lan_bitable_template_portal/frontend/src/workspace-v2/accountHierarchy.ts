@@ -341,11 +341,14 @@ export function buildGroupedAccountHierarchy<T extends AccountLike>(
   return group(people, 0, []) as AccountGroupNode<T>[];
 }
 
-// Read-only projection of account_policy.account_allowed; never grants write access.
-export function accountManagementAccess(manager: AccountLike, target: AccountLike): {view: boolean; edit: boolean} {
+function canManageDirectory(manager: AccountLike): boolean {
+  return manager.enabled === true && !manager.blocked_reason && Array.isArray(manager.modules)
+    && manager.modules.includes('accounts') && ['L0', 'L1', 'L2', 'L3'].includes(String(manager.level || ''));
+}
+
+function accessForManager(manager: AccountLike, target: AccountLike): {view: boolean; edit: boolean} {
   const denied = {view: false, edit: false};
   const level = String(manager.level || '');
-  if (manager.enabled !== true || manager.blocked_reason || !Array.isArray(manager.modules) || !manager.modules.includes('accounts') || !['L0', 'L1', 'L2', 'L3'].includes(level)) return denied;
   if (!personKey(manager) || !personKey(target) || personKey(manager) === personKey(target)) return denied;
   const rank = (value?: string) => LEVEL_RANK[String(value || '').trim()] ?? 99;
   const l0Peer = level === 'L0' && target.level === 'L0';
@@ -360,6 +363,11 @@ export function accountManagementAccess(manager: AccountLike, target: AccountLik
   return {view: inside, edit: inside && editable};
 }
 
+// Read-only projection of account_policy.account_allowed; never grants write access.
+export function accountManagementAccess(manager: AccountLike, target: AccountLike): {view: boolean; edit: boolean} {
+  return canManageDirectory(manager) ? accessForManager(manager, target) : {view: false, edit: false};
+}
+
 export function buildAccountManagementTree<T extends AccountLike>(
   accounts: readonly T[],
   directory: readonly T[] = accounts,
@@ -369,9 +377,10 @@ export function buildAccountManagementTree<T extends AccountLike>(
   const byIdentity = new Map(visible.map(account => [personKey(account), account]));
   const managed = new Map<string, T[]>();
   function members(manager: T): T[] {
+    if (!canManageDirectory(manager)) return [];
     const identity = personKey(manager);
     if (!managed.has(identity)) managed.set(identity, visible.filter(target => {
-      const access = accountManagementAccess(manager, target);
+      const access = accessForManager(manager, target);
       return access.view || access.edit;
     }));
     return managed.get(identity)!;

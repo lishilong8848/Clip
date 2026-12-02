@@ -29,8 +29,11 @@ const sections = {
     { key: 'orders', label: '', entries: ['engineer_mop', 'sops', 'eop_scenarios'] },
   ] },
   safety: { label: '应急保障', icon: ShieldCheck, branches: [
-    { key: 'events', label: '事件与演练', entries: ['event', 'drills'] },
+    { key: 'events', label: '事件与演练', entries: ['event', 'drills', 'dingtalk_sync'] },
     { key: 'risk', label: '风险与保障', entries: ['risk_inspection', 'critical_guard'] },
+  ] },
+  inventory: { label: '库存管理', icon: ClipboardList, branches: [
+    { key: 'stocktake', label: '', entries: ['inventory_stocktake'] },
   ] },
   resources: { label: '资产管理', icon: Server, branches: [
     { key: 'resources', label: '', entries: ['cabinet', 'tool_management'] },
@@ -78,7 +81,7 @@ export function sidebarGroups(entries: Entry[], role: SidebarRole): SidebarGroup
       entries: branch.entries.flatMap(id => available.has(id) ? [available.get(id)!] : []),
     })).filter(branch => branch.entries.length);
     if (!visible.length) continue;
-    if (visible.length === 1 && visible[0].entries.length === 1) {
+    if (key !== 'inventory' && visible.length === 1 && visible[0].entries.length === 1) {
       const entry = visible[0].entries[0];
       groups.push({ key, label, icon, direct: key === 'repairs' ? { ...entry, label } : entry });
     } else {

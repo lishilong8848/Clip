@@ -451,15 +451,19 @@ class RiskInspections:
         except RiskError:
             return False
         with self.connect() as db:
-            rows = db.execute("SELECT id,data FROM risk_releases WHERE json_extract(data,'$.status')='active'"
-                              + (' AND id=?' if rid else ''), (rid,) if rid else ())
+            rows = db.execute("""
+                SELECT json_extract(r.data, '$.reviewers') AS reviewers,
+                       json_extract(r.data, '$.reviewer') AS reviewer, p.data AS person
+                FROM risk_releases r LEFT JOIN risk_people p
+                  ON p.release_id=r.id AND p.person_id=?
+                WHERE json_extract(r.data, '$.status')='active'
+            """ + (' AND r.id=?' if rid else ''), (actor['id'], rid) if rid else (actor['id'],))
             for row in rows:
-                release = json.loads(row['data'])
+                release = {k: json.loads(row[k]) for k in ('reviewers', 'reviewer') if row[k]}
                 if any(p['id'] == actor['id'] for p in reviewer_list(release)):
                     return True
-                person = db.execute('SELECT data FROM risk_people WHERE release_id=? AND person_id=?', (row['id'], actor['id'])).fetchone()
-                if person:
-                    person = json.loads(person[0])
+                if row['person']:
+                    person = json.loads(row['person'])
                     if not person['revoked'] and any(i['status'] != 'revoked' for i in person['items']):
                         return True
         return False

@@ -30,7 +30,8 @@ function goBack() {
       </div>
     </header>
     <p v-if="r.error" class="td-notice td-error" role="alert">{{ r.error }}</p><p v-if="r.message" class="td-notice" role="status">{{ r.message }}</p>
-    <ToolDeskOrder v-if="r.order" :r="r"/>
+    <p v-if="r.openingInitialOrder" class="td-muted" role="status">正在读取工单详情…</p>
+    <ToolDeskOrder v-else-if="r.order" :r="r"/>
     <template v-else-if="r.view==='workspace' || r.view==='followups'">
       <section v-if="r.view==='followups'" class="td-panel tool-worklist">
         <div class="td-heading">

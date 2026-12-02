@@ -247,7 +247,7 @@ class NoticeHistory:
     def _validate_linked_changes(self, groups, steps):
         pass
 
-    def _snapshot(self, session, work, record_id):
+    def _snapshot(self, session, work, record_id, *, reuse_related=False):
         self._user(session, work)
         if not re.fullmatch(r'rec[A-Za-z0-9]+', str(record_id)):
             raise AssistantError('通告记录标识无效。')
@@ -281,8 +281,11 @@ class NoticeHistory:
                 existing.setdefault('blocked_mappings', {}).update(descriptor.get('blocked_mappings', {}))
                 continue
             related = {**descriptor, 'work_type': work, 'notice_type': group['notice_type']}
-            with self._remote(related) as remote:
-                schema, item = remote.fields(), remote.get(related['record_id'])
+            if reuse_related and related.get('schema') and related.get('raw_record', {}).get('record_id') == related['record_id']:
+                schema, item = related['schema'], related['raw_record']
+            else:
+                with self._remote(related) as remote:
+                    schema, item = remote.fields(), remote.get(related['record_id'])
             if item is None:
                 raise AssistantError('关联记录已不存在，未准备历史修改。', 409)
             self._authorize_group(session, work, related, item['fields'], inherited=codes)

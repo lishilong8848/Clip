@@ -11,7 +11,9 @@ const typeOptions=[{label:'全部类型',value:'all'},{label:'事件',value:'eve
 const scopeOptions=['ALL','A','B'].map((value)=>({value,label:value==='ALL'?'全部有权楼栋':value+'楼'}));
 const professionOptions=[{label:'暖通',value:'暖通'}];
 const baseRow={work_type:'event',profession:'暖通',status:'已结束',start_time:'2026-12-01 09:00',
-  end_time:'2026-12-01 11:00',sent_at:'2026-12-01 09:01:03',photo_count:1};
+  end_time:'2026-12-01 11:00',sent_at:'2026-12-01 09:01:03',photo_count:1,
+  time_fields:[{name:'检修完成时间',display:'2026-12-01 11:00'}],
+  receipts:[{label:'飞书开始',at:'2026-12-01 09:01:03'}]};
 const rows=[{...baseRow,record_id:'recEventA',title:'A楼空调恢复',building:'A楼'},
   {...baseRow,record_id:'recEventB',title:'B楼空调恢复',building:'B楼'}];
 const user={open_id:'ou_fixture_timeline',name:'台账测试账号',role:'admin',level:'L0',
@@ -76,7 +78,7 @@ const fixture={name:'isolated-notice-timeline',configurePreviewServer(server){
   });
 }};
 const port=Number(process.env.TIMELINE_PREVIEW_PORT||14879);
-const server=await preview({root,configFile:false,plugins:[fixture],build:{outDir:'dist'},
+const server=await preview({root,configFile:false,plugins:[fixture],build:{outDir:process.env.TIMELINE_BUILD_DIR||'dist'},
   preview:{host:'127.0.0.1',port,strictPort:true},logLevel:'error'});
 const url='http://127.0.0.1:'+port+'/assets/workspace-v2/index.html?__page=%2Fnotice-timeline&scope=A';
 console.log(url);
@@ -93,7 +95,15 @@ if(process.argv.includes('--serve')){
     await a.waitFor();
     assert.equal(await desktop.getByRole('button',{name:/B楼空调恢复/}).count(),0);
     if(output)await desktop.screenshot({path:path.join(output,'desktop.png'),animations:'disabled'});
+    const clickStarted=performance.now();
     await a.click();
+    const previewFields=desktop.getByRole('region',{name:'已同步的时间字段'});
+    await previewFields.getByText('检修完成时间',{exact:true}).waitFor();
+    await previewFields.getByText('2026-12-01 11:00',{exact:true}).waitFor();
+    const firstDetailsMs=Math.round(performance.now()-clickStarted);
+    assert(firstDetailsMs<1000,'snapshot detail exceeded 1s: '+firstDetailsMs+'ms');
+    assert.equal(await desktop.locator('input[type=datetime-local]').count(),0,'preview does not allow editing');
+    await desktop.getByText('飞书开始',{exact:true}).waitFor();
     await desktop.getByRole('button',{name:/查看照片与附件/}).click();
     await desktop.getByRole('img',{name:'测试照片.png'}).waitFor();
     await desktop.waitForFunction(()=>[...document.images].some(img=>img.alt==='测试照片.png'&&img.naturalWidth>0));
@@ -115,7 +125,7 @@ if(process.argv.includes('--serve')){
     await desktop.getByRole('button',{name:'重新读取详情'}).waitFor();
     await desktop.getByRole('button',{name:'继续原操作'}).click();
     await desktop.getByText('已同步并回读核对。').waitFor();
-    assert.equal(await desktop.getByText('读取详情中…').isVisible(),true);
+    assert.equal(await desktop.getByText('正在核对最新字段和关联记录…').isVisible(),true);
     assert.equal(submitted,1);
     assert.equal(continued,1);
     await desktop.keyboard.press('Escape');
@@ -126,8 +136,23 @@ if(process.argv.includes('--serve')){
     await desktop.getByRole('button',{name:/B楼空调恢复/}).waitFor();
     assert.equal(await a.count(),0);
     const mobile=await browser.newPage({viewport:{width:390,height:844},isMobile:true,deviceScaleFactor:1,hasTouch:true});
+    let releaseDetail;
+    const waitForPreview = new Promise(resolve=>{releaseDetail=resolve;});
+    await mobile.route(url=>url.pathname===api+'/detail',async route=>{
+      await waitForPreview;
+      await route.continue();
+    });
     await mobile.goto(url);
-    await mobile.getByRole('button',{name:/A楼空调恢复/}).click();
+    const mobileRow=mobile.getByRole('button',{name:/A楼空调恢复/});
+    await mobileRow.waitFor();
+    const mobileClick=performance.now();
+    let mobileDetailsMs;
+    try{
+      await mobileRow.click();
+      await mobile.getByRole('region',{name:'已同步的时间字段'}).getByText('2026-12-01 11:00',{exact:true}).waitFor();
+      mobileDetailsMs=Math.round(performance.now()-mobileClick);
+      assert(mobileDetailsMs<1000,'mobile snapshot detail exceeded 1s: '+mobileDetailsMs+'ms');
+    }finally{releaseDetail();}
     await mobile.getByLabel('检修完成时间',{exact:true}).waitFor();
     assert.equal(await mobile.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     if(output)await mobile.screenshot({path:path.join(output,'mobile-detail.png'),animations:'disabled'});
@@ -136,7 +161,7 @@ if(process.argv.includes('--serve')){
     await mobile.getByRole('button',{name:'查询',exact:true}).click();
     await mobile.getByText('暂无符合条件的记录').waitFor();
     assert.equal(healthCalls,0,'opening or reloading the workspace must not perform a background health check');
-    console.log('Notice timeline desktop and mobile passed');
+    console.log('Notice timeline desktop and mobile passed. Snapshot details displayed in '+firstDetailsMs+'ms on desktop and '+mobileDetailsMs+'ms on mobile while live details were unavailable.');
   }finally{
     await browser.close();
     server.httpServer.close();

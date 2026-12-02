@@ -2724,12 +2724,18 @@ class DrillManagementService:
             raise DrillNotFoundError("演练源文件不存在。")
         return path
 
+    def _execution_status_rows(self):
+        projection = getattr(self.state_store, "list_drill_execution_statuses", None)
+        if callable(projection):
+            return projection()
+        return [doc["payload"] for doc in self.state_store.list_documents(DRILL_EXECUTION_NAMESPACE)
+                if isinstance(doc.get("payload"), dict)]
+
     def list_definitions(self, month: str = "", *, include_archived: bool = False) -> list[dict[str, Any]]:
         normalized_month = str(month or "").strip()
         execution_ids = {
-            str((document.get("payload") or {}).get("drill_id") or "")
-            for document in self.state_store.list_documents(DRILL_EXECUTION_NAMESPACE)
-            if isinstance(document.get("payload"), dict)
+            str(row.get("drill_id") or "")
+            for row in self._execution_status_rows()
         }
         items = []
         for document in self.state_store.list_documents(DRILL_DEFINITION_NAMESPACE):
@@ -2763,11 +2769,7 @@ class DrillManagementService:
                 str(payload.get("drill_id") or ""),
                 str(payload.get("scope") or "").upper(),
             ): payload
-            for document in self.state_store.list_documents(
-                DRILL_EXECUTION_NAMESPACE
-            )
-            if isinstance(document.get("payload"), dict)
-            for payload in [document["payload"]]
+            for payload in self._execution_status_rows()
         }
 
         def needs_attention(execution: dict[str, Any] | None) -> bool:

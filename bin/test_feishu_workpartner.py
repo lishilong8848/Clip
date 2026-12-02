@@ -24,7 +24,6 @@ from lan_bitable_template_portal.lighthouse_bridge import PortalAuthority
 from lan_bitable_template_portal.state_store import LanPortalStateStore
 from openclaw_service.assistant.lighthouse_ai import AssistantError
 from openclaw_service.assistant.lighthouse_api import PortalAPICatalog
-from upload_event_module.services import feishu_token_manager as qt_auth
 
 ALICE = {'id': 'ou_portalAlice', 'name': '测试甲', 'scopes': ['A'], 'modules': ['assistant'], 'is_admin': False}
 BOB = {**ALICE, 'id': 'ou_portalBob', 'name': '测试乙'}
@@ -68,8 +67,8 @@ class WorkpartnerTests(unittest.IsolatedAsyncioTestCase):
         self.qt_credentials = ('cli_testAgent', 'fixture-secret')
         self.bot_secret = 'fixture-secret'
         for setting in (
-            patch.object(qt_auth, 'token_manager', SimpleNamespace(_credentials=lambda: self.qt_credentials)),
-            patch('lan_bitable_template_portal.feishu_assistant.unprotect_key', side_effect=lambda _: self.bot_secret),
+            patch('lan_bitable_template_portal.feishu_assistant_settings.qt_credentials', side_effect=lambda: self.qt_credentials),
+            patch('lan_bitable_template_portal.feishu_assistant_settings.unprotect_key', side_effect=lambda _: self.bot_secret),
         ):
             setting.start()
             self.addCleanup(setting.stop)
@@ -161,6 +160,33 @@ class WorkpartnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('ou_botBob', json.dumps(result))
         request = next(r for r in self.requests if '/im/v1/messages/' in r.url.path)
         self.assertEqual(request.url.params['card_msg_content_type'], 'user_card_content')
+        self.assertFalse(self.writes())
+
+    async def test_read_only_person_lookup_checks_qt_before_and_after_lookup(self):
+        sender = self.channel.messenger.sender_record
+        self.qt_credentials = ('cli_foreign', 'foreign')
+        with self.assertRaises(AssistantError):
+            await self.service.person(ALICE, '我')
+        sender.assert_not_awaited()
+        self.qt_credentials = ('cli_testAgent', self.bot_secret)
+        sender.side_effect = lambda *_: self.rotate_identity('app')
+        with self.assertRaises(AssistantError):
+            await self.service.person(ALICE, '我')
+        self.assertFalse(self.writes())
+
+    async def test_card_mention_lookup_stops_before_using_replacement_messenger(self):
+        actor, route, _ = self.reference_message()
+        original = self.service.people
+        async def rotate_at_card(acting, *args):
+            people = await original(acting, *args)
+            if any('/im/v1/messages/' in r.url.path for r in self.requests):
+                self.rotate_identity('app')
+                self.channel.messenger.sender_record = AsyncMock()
+            return people
+        with patch.object(self.service, 'people', side_effect=rotate_at_card):
+            with self.assertRaises(AssistantError):
+                await self.service.message_context(actor, route)
+        self.channel.messenger.sender_record.assert_not_awaited()
         self.assertFalse(self.writes())
 
     async def test_message_context_is_bound_to_app_chat_sender_and_original_reference(self):

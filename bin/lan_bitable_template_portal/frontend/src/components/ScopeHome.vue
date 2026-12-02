@@ -130,6 +130,11 @@
           </span>
           <b>{{ tool.badge }}</b>
         </button>
+        <button v-if="activeMode === 'special' && hasModule('inventory_stocktake')" type="button"
+          class="tool-card blue" aria-label="选择盘点与预警" @click="emit('inventory-stocktake')">
+          <span class="risk-tool-icon" aria-hidden="true"><ClipboardCheck :size="24" /></span>
+          <span><strong>盘点与预警</strong></span><b>库存管理</b>
+        </button>
         <button v-if="activeMode === 'special' && hasModule('tool_management') && currentUser?.tool_management_enabled === true" type="button"
           class="tool-card blue" aria-label="选择工具管理" @click="emit('tool-management')">
           <span class="risk-tool-icon" aria-hidden="true"><Wrench :size="24" /></span>
@@ -282,6 +287,7 @@ import { legacyHome } from '../usageRoutes';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ClipboardCheck, FolderOpen, Library, ShieldCheck, Wrench } from 'lucide-vue-next';
 import { requestJson } from "../api/client";
+import { canReadStocktake } from "../api/modulePermissions";
 import { preShiftHomeAccount, preShiftHomeVisible, preShiftScopes, preShiftSummary } from '../preShiftUtils';
 import { mopBuildingOptions } from '../mopSelectionUtils';
 import {
@@ -329,6 +335,7 @@ const emit = defineEmits<{
   "tool-management": [];
   "eop-scenarios": [];
   "daily-inspection": [];
+  "inventory-stocktake": [];
   drill: [];
   learning: [];
   knowledge: [];
@@ -394,7 +401,7 @@ const userModules = computed(() => {
   const raw = props.modules;
   return Array.isArray(raw) ? raw : [];
 });
-const hasModule = (moduleId: string): boolean => !moduleId || userModules.value.includes(moduleId)
+const hasModule = (moduleId: string): boolean => moduleId==='inventory_stocktake' ? canReadStocktake(userModules.value) : !moduleId || userModules.value.includes(moduleId)
   && (moduleId!=='engineer_mop'||mopBuildingOptions(props.scopeOptions).length>0);
 function entryModule(entry: string): string {
   switch (entry) {
@@ -436,7 +443,7 @@ const cardModules: Record<string, string[]> = {
   risk: ["critical_guard"],
   capacity: ["water", "cabinet"],
   tools: ["daily", "daily_inspection", "power", "polling", "adjust", "handover", "knowledge", "documents"],
-  special: ["risk_inspection", "tool_management", "work_handover", "learning", "plan_convergence", "drills", "eop_scenarios"],
+  special: ["risk_inspection", "tool_management", "work_handover", "learning", "plan_convergence", "drills", "eop_scenarios", "inventory_stocktake"],
   drill: ["drills"],
 };
 const filteredModuleCards = computed(() =>

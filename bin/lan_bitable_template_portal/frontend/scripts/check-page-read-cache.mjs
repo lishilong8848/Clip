@@ -12,8 +12,9 @@ const dataModule = source => 'data:text/javascript;base64,' + Buffer.from(ts.tra
 }).outputText).toString('base64');
 const cacheURL = dataModule(await fs.readFile(new URL('../src/api/readCache.ts', import.meta.url), 'utf8'));
 const cache = await import(cacheURL);
-const client = await import(dataModule((await fs.readFile(new URL('../src/api/client.ts', import.meta.url), 'utf8'))
-  .replace("from './readCache'", `from '${cacheURL}'`)));
+const clientURL = dataModule((await fs.readFile(new URL('../src/api/client.ts', import.meta.url), 'utf8'))
+  .replace("from './readCache'", `from '${cacheURL}'`));
+const client = await import(clientURL);
 const response = data => new Response(JSON.stringify({ ok: true, data }), { headers: { 'Content-Type': 'application/json' } });
 let calls = 0;
 globalThis.fetch = async () => { calls++; return response({ value: calls, rows: [{ title: 'Original' }] }); };
@@ -71,11 +72,22 @@ now += 4000;
 globalThis.fetch = async () => { calls++; return await new Promise(resolve => { release = resolve; }); };
 let changed = 0;
 window.addEventListener(client.READ_CACHE_UPDATED, () => { changed++; });
-assert.equal((await client.requestJson('/api/scope-overview?scope=E')).value, 7);
+const staleList=()=>client.requestJson('/api/scope-overview?scope=E');
+assert.deepEqual((await Promise.all([staleList(),staleList()])).map(x=>x.value),[7,7]);
 release(response({ value: 8 }));
 await new Promise(resolve => setTimeout(resolve, 0));
 assert.equal(cache.cachedRead(key).data.value, 8);
 assert.equal(changed, 1, 'background refresh announces completion without blocking the visible page');
+now+=4000;
+await staleList();
+release(response({value:8}));
+await new Promise(resolve=>setTimeout(resolve,0));
+assert.equal(changed,1,'unchanged snapshots do not trigger another page update');
+now+=4000;
+await staleList();
+release(response({ready:false}));
+await new Promise(resolve=>setTimeout(resolve,0));
+assert.equal(changed,1,'unusable snapshots do not loop back into a new refresh');
 const aborted = new AbortController(); aborted.abort();
 await assert.rejects(client.requestJson('/api/scope-overview?scope=E', { signal: aborted.signal }), /取消/);
 now += 61_000;
@@ -84,3 +96,90 @@ cache.saveRead(key, { source_snapshot_ready: false }, cache.readCacheGeneration(
 assert.equal(cache.cachedRead(key), null, 'not-ready data must not be cached as an empty source');
 Date.now = oldNow;
 console.log('[PageReadCache] OK');
+
+globalThis.location = window.location;
+const workspaceSource = await fs.readFile(new URL('../src/workspace-v2/client.ts',import.meta.url),'utf8');
+const workspace = await import(dataModule(workspaceSource
+  .replaceAll("from '../api/client'", "from '"+clientURL+"'")
+  .replace("from '../api/readCache'", "from '"+cacheURL+"'")
+  .replace("from './actionMotion'", "from 'data:text/javascript,export const trackButtonRequest=x=>x'")));
+client.setReadCacheIdentity('read-queue-account');
+const list='/api/events/overview?scope=D';
+let fetches=0,releaseNetwork;
+let gate = new Promise(r=>{releaseNetwork=r;});
+globalThis.fetch = async () => { fetches++; await gate; return response({value:'D'}); };
+const controllers = Array.from({length:3},()=>new AbortController());
+const lists=controllers.map(c=>workspace.requestJson(list,{signal:c.signal}));
+controllers[0].abort();
+await assert.rejects(lists[0]);
+assert.equal(fetches,1,'three consumers share one list request even with distinct signals');
+releaseNetwork();
+await Promise.all(lists.slice(1));
+gate=new Promise(r=>{releaseNetwork=r;});
+const slowReads=['a','b','c'].map(name=>workspace.requestJson('/api/test-fixture/'+name));
+try {
+  const fast=workspace.requestJson(list);
+  assert.deepEqual(await Promise.race([fast,new Promise(r=>setTimeout(()=>r('queued'),150))]),{value:'D'},
+    'a warm list remains available while all three network slots are busy');
+  assert.equal(fetches,4);
+} finally { releaseNetwork(); await Promise.all(slowReads); }
+client.setReadCacheIdentity('next-account');
+await workspace.requestJson(list);
+await workspace.requestJson('/api/events/overview?scope=E');
+assert.equal(fetches,6,'cold account and building must each fetch independently');
+console.log('Workspace queue: concurrent reads share a flight; cached rows bypass network contention.');
+await workspace.requestJson('/api/events/overview?scope=E',{fresh:true});
+const afterRefresh=fetches;
+await workspace.requestJson(list);
+assert.equal(fetches,afterRefresh,'refreshing one building preserves the other list');
+await workspace.requestJson('/api/workspace-layouts/desktop/workspace',{method:'PUT',body:'{}'});
+await workspace.requestJson(list);
+assert.equal(fetches,afterRefresh+1,'saving display preferences preserves business lists');
+gate = new Promise(r=>{releaseNetwork=r;});
+const occupied=Array.from({length:3},(_,i)=>workspace.requestJson('/api/test-fixture/pending'+i));
+const oldRead=workspace.requestJson('/api/drills?scope=E');
+const finished=Promise.allSettled([...occupied,oldRead]);
+const beforeSwitch=fetches;
+client.setReadCacheIdentity('last-account');releaseNetwork();
+const outcomes=await finished;
+assert.ok(outcomes.every(x=>x.status==='rejected'));
+assert.equal(fetches,beforeSwitch,'a queued request from the old identity never goes over the wire');
+
+const people='/api/work-handovers/people';
+let directoryRequests=0;
+globalThis.fetch=async()=>response({items:[++directoryRequests]});
+await client.requestPeople(people);
+assert.deepEqual((await client.requestPeople(people+'?refresh=1',{fresh:true})).items,[2]);
+assert.deepEqual((await client.requestPeople(people)).items,[2]);
+assert.equal(directoryRequests,2,'a forced directory refresh seeds the next visit');
+
+await workspace.requestJson(list);
+const updatedAt=Date.now();
+Date.now=()=>updatedAt+5000;
+let networkCalls=0,openGate;
+const blocked=new Promise(resolve=>{openGate=resolve;});
+globalThis.fetch=async()=>{networkCalls++;await blocked;return response({items:['current']});};
+const occupiedSlots=['one','two','three'].map(s=>workspace.requestJson('/api/test-fixture/'+s));
+try {
+  const cached=await Promise.race([workspace.requestJson(list),new Promise(resolve=>setTimeout(()=>resolve(null),200))]);
+  assert.ok(cached,'a five-second-old snapshot stays visible while network slots are occupied');
+  assert.equal(networkCalls,3,'revalidation respects the shared network limit');
+} finally {
+  openGate();await Promise.all(occupiedSlots);
+  await new Promise(resolve=>setTimeout(resolve,0));
+  Date.now=oldNow;
+}
+assert.equal(networkCalls,4,'the cached list still revalidates once');
+assert.deepEqual((await workspace.requestJson(list)).items,['current']);
+
+let attempts=0;
+const quickPath='/api/workbench?scope=D';
+globalThis.fetch=async()=>response(++attempts===1?{ready:false}:{ready:true,count:2});
+assert.equal((await workspace.requestJson(quickPath)).ready,false);
+assert.equal((await workspace.requestJson(quickPath)).ready,true);
+assert.equal((await workspace.requestJson(quickPath)).count,2);
+assert.equal(attempts,2,'retry an incomplete workspace snapshot; reuse the ready result');
+client.setReadCacheIdentity('');
+await workspace.requestJson(quickPath);
+await workspace.requestJson(quickPath);
+assert.equal(attempts,4,'wait for a verified identity before caching workspace data');

@@ -126,7 +126,8 @@ def install_tool_self_check_routes(app, controller, service, read_actor, same_or
                 return workspace_response(await asyncio.to_thread(svc.workspace_submit, actor, identity, body, require_report_check=True))
             if request.method == 'GET':
                 if not path:
-                    result = await asyncio.to_thread(svc.list, actor, request.query_params.get('month', ''))
+                    result = await asyncio.to_thread(svc.list, actor, request.query_params.get('month', ''),
+                                                     followups_only=request.query_params.get('view') == 'followups')
                 elif path == 'inventory':
                     result = await asyncio.to_thread(svc.inventory, actor)
                 elif path == 'inventory/fields':

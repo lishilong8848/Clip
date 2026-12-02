@@ -119,7 +119,7 @@ import { computed, defineAsyncComponent, h, nextTick, onBeforeUnmount, onMounted
 import { NAlert, NAvatar, NButton, NConfigProvider, NDialogProvider, NDropdown, NEmpty, NMenu, NMessageProvider, NModal, NPopover, NResult, NSelect, NSpin, NTag, darkTheme, dateZhCN, zhCN } from 'naive-ui';
 import { Activity, ArrowLeft, Building2, ChevronDown, ChevronRight, ClipboardList, Droplets, Grid2X2, House, KeyRound, LogOut, Menu, MessageCircle, PanelLeft, Settings, ShieldCheck, UserRound, UsersRound, Ellipsis } from 'lucide-vue-next';
 import { AUTH_EXPIRED_EVENT, ApiError, requestJson, setReadCacheIdentity, setImpersonationContext, invalidateReadCache, waitWithSignal, type Dict } from './client';
-import { setModulePermissions } from '../api/modulePermissions';
+import { canReadStocktake, setModulePermissions } from '../api/modulePermissions';
 import { modules, moduleIcons, modulePermission, navigationModules, moduleForRoute, moduleUrl, NOTICE_IDS, SOP_IDS, beijingDate, canManageZhihangData, canReviewHandover, zhihangDataModule, settingsPermissions } from './modules';
 import { canViewInspectionHistory } from '../inspectionAccess';
 import { mopBuildingOptions } from '../mopSelectionUtils';
@@ -151,7 +151,8 @@ const lazy = (load: () => Promise<any>, page = true) => defineAsyncComponent({
 });
 const AccountHome=lazy(()=>import('./AccountHome.vue'));
 const HomePage = lazy(() => import('./HomePage.vue'));
-const WorkbenchHome = lazy(() => import('./workbench/WorkbenchHome.vue'));
+const loadWorkbenchHome = () => import('./workbench/WorkbenchHome.vue');
+const WorkbenchHome = lazy(loadWorkbenchHome);
 const WorkbenchWeather = lazy(() => import('./workbench/WorkbenchWeather.vue'), false);
 const HandoverReviewDialog = lazy(() => import('./workbench/HandoverReviewDialog.vue'), false);
 const WorkOrderWorkspace = lazy(() => import('./WorkOrderWorkspace.vue'));
@@ -173,6 +174,7 @@ const pages: Record<string, any> = {
   links: lazy(() => import('../components/LinkDirectoryPage.vue')),
   knowledge: lazy(() => import('../components/KnowledgeBasePage.vue')),
   documents: lazy(() => import('../components/DocumentLibraryPage.vue')),
+  inventory_stocktake: lazy(() => import('../components/InventoryStocktakePage.vue')),
   daily: lazy(() => import('../components/DailyTaskChecklistPage.vue')),
   daily_inspection: lazy(() => import('../components/DailyInspectionPage.vue')),
   cold_source: lazy(() => import('./ColdSourceDesk.vue')),
@@ -189,6 +191,7 @@ const pages: Record<string, any> = {
   accounts: lazy(() => import('../components/AdminTools.vue')),
   history: lazy(() => import('../components/HistoryMemoryPage.vue')),
   [zhihangDataModule.id]: lazy(() => import('./ZhihangDataPage.vue')),
+  dingtalk_sync: lazy(() => import('./DingtalkSyncPage.vue')),
 };
 const navigationQuery=window.matchMedia('(min-width:761px) and (hover:hover), (min-width:1025px)'),desktopNavigation=ref(navigationQuery.matches);
 const phoneQuery=window.matchMedia('(max-width:760px), (hover:none) and (max-width:1024px) and (max-height:500px)'),phoneViewport=ref(phoneQuery.matches);
@@ -226,6 +229,8 @@ const inspectionHistory = computed(()=>canViewInspectionHistory(user.value));
 const activeModule = computed(() => moduleForRoute(route.value));
 const view = computed(() => route.value.searchParams.get('view') || 'home');
 const workbenchActive = computed(() => route.value.pathname === '/' && view.value === 'home' && !route.value.searchParams.get('mode'));
+// Only warm the page code during sign-in. Workbench data reads start with the authenticated scope.
+onMounted(()=>{if(workbenchActive.value&&!route.value.searchParams.has('login'))void loadWorkbenchHome().catch(()=>{});});
 const homeViews = ['home', 'tasks', 'functions'];
 const mobileActive = computed(() => route.value.pathname === '/' && (route.value.searchParams.get('account') === 'password' || ['my', 'permission'].includes(view.value)) ? 'my' : route.value.pathname === '/' && !route.value.searchParams.get('mode') && (homeViews.includes(view.value)||view.value==='assistant') ? view.value : 'functions');
 const publicLink = computed(() => route.value.pathname.startsWith('/polling-work-order') || route.value.pathname === '/signature' && ['record_id', 'request_id', 'temporary_id'].some(k => route.value.searchParams.has(k)));
@@ -234,6 +239,8 @@ const assignedRiskPage = computed(() => activeModule.value === 'risk_inspection'
 const zhihangDataAllowed = computed(() => canManageZhihangData(user.value));
 const denied = computed(() => {
   if (!loggedIn.value || publicLink.value) return false;
+  // Stocktake card links use scope=focus/review. The stocktake session authorizes building.
+  if (activeModule.value==='inventory_stocktake') return !canReadStocktake(granted.value);
   if (activeModule.value==='handover' && !canReviewHandover(user.value)) return true;
   if (activeModule.value === zhihangDataModule.id) return !zhihangDataAllowed.value;
   if(activeModule.value==='accounts') return !visibleSettings.value.some(item=>item.key===(route.value.searchParams.get('tab')||'permissions'));
@@ -256,7 +263,7 @@ watch(()=>scopeOwner(user.value),()=>{rememberedScopes.value=readScopeMemory(use
 const authDefaultScope=ref('');
 const noticeDefaultScope=computed(()=>scopes.value.some(s=>s.value==='ALL')?'ALL':scopes.value.some(s=>s.value===authDefaultScope.value)?authDefaultScope.value:scopes.value[0]?.value||'');
 function scopeFor(module:string){return moduleScope(module,module==='engineer_mop'?mopBuildingOptions(scopes.value):scopes.value,rememberedScopes.value[scopeFamily(module)]||'',scopeFamily(module)==='notices'?noticeDefaultScope.value:authDefaultScope.value);}
-const currentScope = computed(() => route.value.pathname === '/cabinet-power' && route.value.searchParams.get('view') === 'overview' && !route.value.searchParams.has('scope') ? '' : route.value.searchParams.get('scope') || scopeFor(activeModule.value));
+const currentScope = computed(() => activeModule.value==='inventory_stocktake' ? '' : route.value.pathname === '/cabinet-power' && route.value.searchParams.get('view') === 'overview' && !route.value.searchParams.has('scope') ? '' : route.value.searchParams.get('scope') || scopeFor(activeModule.value));
 const workbenchReturn = computed(() => {
   const scope = route.value.searchParams.get('workbench_return');
   if (scope === null) return '';
@@ -406,7 +413,7 @@ function openWorkspaceModule(target:string,fromHome=false){
  }
  const precise=['record_id','active_item_id','source_record_id','event_id','batch_id','paper_id','job_id','task_id','drill_id','notice_key','token','tool_session','tool_order','tool_view'].some(key=>url.searchParams.has(key));
  const homeScope=fromHome&&scopes.value.some(scope=>scope.value===url.searchParams.get('scope'));
- if(module && module !== zhihangDataModule.id && !precise&&!homeScope)url.searchParams.set('scope',scopeFor(module));
+ if(module && ![zhihangDataModule.id,'dingtalk_sync','inventory_stocktake'].includes(module) && !precise&&!homeScope)url.searchParams.set('scope',scopeFor(module));
  navigate(url);
 }
 
@@ -447,6 +454,8 @@ const componentProps = computed(() => {
   const common = { scope:currentScope.value, scopeOptions:scopes.value, isAdmin:admin, checking:false, loggedIn:loggedIn.value, loginUrl:loginUrl.value };
   switch(componentName.value) {
     case zhihangDataModule.id: return {};
+    case 'dingtalk_sync': return {};
+    case 'inventory_stocktake': return {};
     case 'work_handover': return {handoverId:p.get('id')||''};
     case 'risk_inspection': return {releaseId:p.get('id')||'',view:p.get('view')||''};
     case 'tool_management': return {scope:p.get('scope')||'',toolView:p.get('tool_view')||'',

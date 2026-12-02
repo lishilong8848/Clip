@@ -51,6 +51,10 @@ class EopPriorityTests(unittest.TestCase):
         self.assertFalse(self.editor.cached_detail('recOther','reader',False)['editable'])
         with self.assertRaises(RiskError):self.editor.cached_list('invalid')
     def test_edit_other_and_move_to_p0_preserves_images_and_revision_guard(self):
+        old = self.editor.cached_list()
+        old['items'][0]['fields']['场景名称'] = '本地修改'
+        with patch('lan_bitable_template_portal.eop_scenario_editor.split_steps', side_effect=AssertionError('reparsed')):
+            self.assertNotEqual(self.editor.cached_list()['items'][0]['fields']['场景名称'], '本地修改')
         detail=self.editor.cached_detail('recOther','admin',True)
         body={key:detail[key] for key in ['revision','fields','steps','images']}
         body['fields']['原优先级']='P0-高';body['fields']['原通告模板']='新版资料'

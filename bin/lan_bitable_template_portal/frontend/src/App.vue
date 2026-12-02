@@ -166,6 +166,7 @@
     <EopScenarioPage v-else-if="isEopScenarioPage" @close="navigate('/?entry=special')" />
     <DailyInspectionPage v-else-if="routePath === '/daily-inspection'" :key="auth.user?.open_id" @close="navigate('/?entry=tools')" />
     <KnowledgeBasePage v-else-if="isKnowledgeBasePage" />
+    <InventoryStocktakePage v-else-if="routePath === '/stocktake'" :key="overviewKey(auth.user, auth.scopeOptions) + impersonationIdentity(auth.user)" />
     <DocumentLibraryPage v-else-if="isDocumentLibraryPage" />
 
     <DailyTaskChecklistPage
@@ -257,6 +258,7 @@
       @tool-management="navigate('/risk-inspections?view=tool-self-check')"
       @eop-scenarios="navigate('/eop-scenarios')"
       @daily-inspection="navigate('/daily-inspection')"
+      @inventory-stocktake="navigate('/stocktake')"
       @drill="enterDrillManagement()"
       @learning="navigate('/learning')"
       @knowledge="navigate('/knowledge-base')"
@@ -302,7 +304,7 @@ import { LighthouseAssistant } from './lighthouseEntry';
 import AsyncPageState from "./components/AsyncPageState.vue";
 import NoticeHistory from './components/NoticeHistory.vue';
 import { AUTH_EXPIRED_EVENT, ApiError, requestJson, setReadCacheIdentity, setImpersonationContext, preferredLoginUrl, rememberLoginMethod, waitWithSignal } from "./api/client";
-import { setModulePermissions } from "./api/modulePermissions";
+import { canReadStocktake, setModulePermissions } from "./api/modulePermissions";
 import { settingsPermissions } from "./adminToolsUtils";
 import { canReloadPage, navigate, navigateHard, registerNavigationGuard } from "./navigation";
 import { loadResource } from './pageResources';
@@ -332,6 +334,7 @@ const LifeGuidePage = asyncPage(() => import("./components/LifeGuidePage.vue"));
 const LinkDirectoryPage = asyncPage(() => import("./components/LinkDirectoryPage.vue"));
 const EopScenarioPage = asyncPage(() => import("./components/EopScenarioPage.vue"));
 const KnowledgeBasePage = asyncPage(() => import("./components/KnowledgeBasePage.vue"));
+const InventoryStocktakePage = asyncPage(() => import("./components/InventoryStocktakePage.vue"));
 const DocumentLibraryPage = asyncPage(() => import("./components/DocumentLibraryPage.vue"));
 const HistoryMemoryPage = asyncPage(() => import("./components/HistoryMemoryPage.vue"));
 const RepairManagementPage = asyncPage(() => import("./components/RepairManagementPage.vue"));
@@ -523,9 +526,11 @@ const userModules = computed(() => {
 });
 function hasModule(moduleId: string): boolean {
   if (!moduleId) return true;
+  if (moduleId === "inventory_stocktake") return canReadStocktake(userModules.value);
   return userModules.value.includes(moduleId);
 }
 const MODULE_LABELS: Record<string, string> = {
+  inventory_stocktake: "盘点与预警",
   maintenance: "维护管理", change: "变更管理", repair: "检修通告管理", polling: "设备轮巡",
   adjust: "设备调整", power: "上/下电通告", event: "事件管理", engineer_mop: "维护单管理",
   repair_management: "检修管理", cabinet: "机柜上下电", daily: "每日任务", water: "水耗管理",
@@ -582,6 +587,7 @@ function moduleForCurrentRoute(): string {
   if (path === "/drill-management" || path === "/drill-management/print") return "drills";
   if (path === "/signature-management") return "signatures";
   if (path === "/daily-inspection") return "daily_inspection";
+  if (path === "/stocktake") return "inventory_stocktake";
   if (path === "/signature") return signatureLinkMode.value ? "" : "signatures";
   if (path === "/daily-tasks" || path === "/daily-tasks/morning-meeting/print") return "daily";
   if (path === "/workbench-lite") {
@@ -676,6 +682,7 @@ const headerSubtitle = computed(() => {
   if (isLinkDirectoryPage.value) return "多维表导航";
   if (isEopScenarioPage.value) return "EOP 场景维护";
   if (isKnowledgeBasePage.value) return "公司知识库";
+  if (routePath.value === "/stocktake") return "库存管理 · 盘点与预警";
   if (isDocumentLibraryPage.value) return "南通文件";
   if (isWaterManagementPage.value) return `${scopeLabel(currentScope.value)} · 水耗管理`;
   if (isCabinetPowerPage.value || isCabinetPowerBatchPage.value) return "机柜上下电";

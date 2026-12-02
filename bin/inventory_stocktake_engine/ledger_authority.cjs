@@ -1,0 +1,142 @@
+'use strict';
+
+const fs = require('node:fs');
+const { createHash, randomUUID } = require('node:crypto');
+const { homedir, hostname } = require('node:os');
+const { dirname, join, resolve, relative, isAbsolute, sep } = require('node:path');
+
+const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+const canonical = path => process.platform === 'win32' ? path.toLowerCase() : path;
+const validHash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const fail = () => { throw new Error('Stocktake ledger differs from the local acceptance checkpoint'); };
+function inside(parent, child) {
+  const rel = relative(parent, child);
+  return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep);
+}
+
+function boundJobs(state, kind, jobs) {
+  return jobs.every(job => {
+    if (!['queued','running'].includes(job.status) && !(kind === 'generation' && job.retryAt)) return true;
+    const owner = state.lighthouseAdmissions?.[kind + ':' + job.id];
+    const buildings = kind === 'bulk' ? [job.building] : job.buildings.map(b => b.building);
+    if (!owner || !validHash(owner.grantSha256) || owner.kind !== kind || owner.month !== job.month ||
+        JSON.stringify(owner.buildings) !== JSON.stringify(buildings)) return false;
+    if (kind === 'bulk') return owner.source === 'account' && !!owner.accountId &&
+      owner.accountId === job.principal?.accountId && owner.mutationId === job.id &&
+      owner.authorizationVersion === (job.principal.authorizationVersion ?? null) &&
+      owner.expectedVersion === (job.request?.expectedVersion ?? null);
+    return owner.source === 'scheduler' || (owner.source === 'account' && !!owner.accountId);
+  });
+}
+
+function writeHead(file, head) {
+  const tmp = file + '.' + randomUUID() + '.tmp';
+  const fd = fs.openSync(tmp, 'wx', 0o600);
+  try {
+    try { fs.writeFileSync(fd, JSON.stringify(head)); fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+    fs.renameSync(tmp, file);
+  } finally { fs.rmSync(tmp, { force: true }); }
+}
+
+// The checkpoint is local installation state, not a claim imported with a ledger.
+// Call only after the exclusive writer fence is acquired. Readonly mounts never call this.
+function openLedgerAuthority(options) {
+  const ledger = options.store;
+  const stateRoot = options.mode === 'fixture' ? dirname(ledger)
+    : process.platform === 'win32' ? process.env.LOCALAPPDATA
+    : process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state');
+  if (!stateRoot) return null;
+  const root = resolve(stateRoot, 'ClipFlow', 'stocktake-local-authority');
+  if (options.mode === 'active' && (inside(dirname(ledger), root) || inside(root, ledger))) return null;
+  const locator = hash(canonical(ledger));
+  const file = join(root, locator + '.json');
+  const identity = hash(JSON.stringify([canonical(fs.realpathSync.native(__dirname)), canonical(ledger),
+    hostname(), options.mode, options.mode === 'active' ? process.env.FEISHU_APP_ID : 'fixture']));
+  const exists = fs.existsSync(ledger);
+  let head;
+  function reconcile(current) {
+    if (current !== head.committed && !(head.pending !== null && current === head.pending)) return false;
+    if (head.pending !== null) {
+      const settled = {...head, committed:current, pending:null};
+      writeHead(file, settled);
+      head = settled;
+    }
+    return true;
+  }
+  if (!fs.existsSync(file)) {
+    if (exists) return null; // Never enroll or change existing historical data.
+    fs.mkdirSync(root, {recursive:true, mode:0o700});
+    head = { version:1, identity, committed:null, pending:null };
+    if (canonical(fs.realpathSync.native(root)) !== canonical(root)) return null;
+    writeHead(file, head);
+  } else {
+    try {
+      const info = fs.lstatSync(file);
+      if (!info.isFile() || info.nlink !== 1 || info.size > 1024 ||
+          canonical(fs.realpathSync.native(file)) !== canonical(file)) return null;
+      head = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (head?.version !== 1 || head.identity !== identity ||
+          ![head.committed, head.pending].every(x => x === null || validHash(x))) return null;
+    } catch { return null; }
+    if (exists && fs.statSync(ledger).size > 32 * 1024 * 1024) return null;
+    const bytes = exists ? fs.readFileSync(ledger) : null;
+    const current = bytes ? hash(bytes) : null;
+    if (!reconcile(current)) return null;
+    if (bytes) {
+      const state = JSON.parse(bytes.toString('utf8'));
+      if (!boundJobs(state,'generation',state.generationJobs || []) || !boundJobs(state,'bulk',state.bulkJobs || [])) return null;
+    }
+  }
+
+  let accepting;
+  function bind(service, kind, scopeOf, identityKey) {
+    const request = service.request.bind(service);
+    service.request = (input, principal, actor) => {
+      const system = kind === 'generation' && options.auto && actor === 'stocktake-scheduler' &&
+        !principal.accountId && principal.role === 'admin';
+      if (!system && !principal.accountId) throw new Error('Stocktake acceptance needs a trusted account');
+      const prior = accepting;
+      accepting = { kind, source:system ? 'scheduler' : 'account', accountId:system ? null : principal.accountId,
+        authorizationVersion:principal.authorizationVersion ?? null, grantSha256:hash(identityKey(principal)),
+        buildings:scopeOf(principal), month:input?.month, mutationId:input?.clientMutationId,
+        expectedVersion:input?.expectedVersion ?? null };
+      try { return request(input, principal, actor); }
+      finally { accepting = prior; }
+    };
+  }
+  function guard(store) {
+    const update = store.update.bind(store);
+    store.update = action => {
+      const result = update(state => {
+        // The store has taken the transaction lock and parsed a single snapshot.
+        if (!reconcile(fs.existsSync(ledger) ? hash(JSON.stringify(state)) : null)) fail();
+        const generations = state.generationJobs.length, bulks = state.bulkJobs?.length || 0;
+        const value = action(state);
+        if (value === undefined || typeof value?.then === 'function') throw new Error('Invalid stocktake transaction');
+        for (const [kind, jobs] of [['generation', state.generationJobs.slice(generations)],
+          ['bulk', (state.bulkJobs || []).slice(bulks)]]) {
+          for (const job of jobs) {
+            const buildings = kind === 'bulk' ? [job.building] : job.buildings.map(entry => entry.building);
+            if (accepting?.kind !== kind || accepting.month !== job.month ||
+                !buildings.every(b => accepting.buildings.includes(b)) ||
+                (kind === 'bulk' && (job.id !== accepting.mutationId || job.principal?.accountId !== accepting.accountId))) fail();
+            (state.lighthouseAdmissions ??= {})[kind + ':' + job.id] = {...accepting, buildings};
+          }
+        }
+        const pending = hash(JSON.stringify(state));
+        const staged = {...head, pending};
+        writeHead(file, staged);
+        head = staged;
+        return value;
+      });
+      // A lost acknowledgement or interrupted rename is resolved from actual bytes on restart.
+      const committed = {...head, committed:head.pending, pending:null};
+      writeHead(file, committed);
+      head = committed;
+      return result;
+    };
+  }
+  return { bind, guard };
+}
+module.exports = { openLedgerAuthority };

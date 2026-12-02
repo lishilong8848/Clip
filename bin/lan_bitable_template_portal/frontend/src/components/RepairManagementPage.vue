@@ -2379,15 +2379,20 @@ function clearSyncStatusTimer(): void {
   syncStatusTimer = undefined;
 }
 
+let healthRead: AbortController | undefined;
 async function loadRepairHealth(): Promise<void> {
+  healthRead?.abort();
+  const controller = healthRead = new AbortController();
   try {
     const params = new URLSearchParams({
       scope: props.scope || "ALL",
       integrity: "1",
     });
-    repairHealth.value = await requestJson(
+    const health = await requestJson(
       `/api/repair-management/health?${params.toString()}`,
+      { signal: controller.signal },
     );
+    if (!controller.signal.aborted) repairHealth.value = health;
   } catch {
     // The normal list request owns login/error feedback. Health is auxiliary.
   }
@@ -2802,6 +2807,10 @@ function scheduleRepairStreamRefresh(): void {
     repairSourceRefreshVersion.value += 1;
     invalidateRepairStatus();
     await loadRecords(false, true);
+    if (props.recordOnly && activeRecordId) {
+      if (activeRecordId === editingRecordId.value) void loadProjectSyncStatus(activeRecordId);
+      return;
+    }
     if (activeRecordId && selectedRecord.value) {
       const current = records.value.find(
         (item) => String(item.record_id || "").trim() === activeRecordId,
@@ -3150,6 +3159,10 @@ async function loadRecords(announce = false, silent = false): Promise<void> {
   recordsAbortController?.abort();
   const abortController = new AbortController();
   recordsAbortController = abortController;
+  const inlineId = props.recordOnly ? String(props.focusRecordId || "").trim() : "";
+  const directId = inlineId && !deletedProjectIds.has(inlineId) &&
+    (!pendingRecordFocusId.value || pendingRecordFocusId.value === inlineId) ? inlineId : "";
+  const baselineVersion = selectedRecord.value?.record_version;
   loading.value = true;
   try {
     const query = new URLSearchParams(scopedQuery());
@@ -3157,10 +3170,21 @@ async function loadRecords(announce = false, silent = false): Promise<void> {
     const cacheKey = requestUrl;
     const cached = recordResponseCache.get(cacheKey);
     let payload: LooseDict;
-    if (!announce && cached && cached.expiresAt > Date.now()) {
+    if (directId) {
+      const scope = new URLSearchParams({ scope: props.scope || "ALL" });
+      const detail = await requestJson(
+        `/api/repair-management/records/${encodeURIComponent(directId)}?${scope}`,
+        { signal: abortController.signal, cache: "no-store" },
+      );
+      if (detail.record?.record_id !== directId || !Array.isArray(detail.fields)) {
+        throw new Error("维修单详情或字段未完整返回，请重新读取。");
+      }
+      payload = { records: [detail.record], fields: detail.fields, schema_warnings: detail.schema_warnings, total: 1 };
+    } else if (!announce && cached && cached.expiresAt > Date.now()) {
       payload = cached.payload;
     } else {
       payload = await requestJson(requestUrl, { signal: abortController.signal, fresh: announce });
+      if (requestVersion !== recordsRequestVersion || abortController.signal.aborted) return;
       recordResponseCache.set(cacheKey, {
         expiresAt: Date.now() + RECORD_RESPONSE_CACHE_TTL_MS,
         payload,
@@ -3169,7 +3193,14 @@ async function loadRecords(announce = false, silent = false): Promise<void> {
         recordResponseCache.delete(recordResponseCache.keys().next().value || "");
       }
     }
-    if (requestVersion !== recordsRequestVersion) return;
+    if (requestVersion !== recordsRequestVersion || abortController.signal.aborted) return;
+    if (directId && editingRecordId.value === directId &&
+        (hasAnyUnsavedChanges.value || saving.value || projectConflict.value ||
+         selectedRecord.value?.record_version !== baselineVersion)) {
+      serverUpdatePending.value = true;
+      return;
+    }
+    if (directId) serverUpdatePending.value = false;
     const recordQueryChanged = requestUrl !== lastRenderedRecordQuery;
     lastRenderedRecordQuery = requestUrl;
     fields.value = Array.isArray(payload.fields)
@@ -3198,7 +3229,12 @@ async function loadRecords(announce = false, silent = false): Promise<void> {
           pendingRecordFocusId.value = "";
         } else {
           appliedFocusRecordId.value = focusRecordId;
-          void loadRecordDetailAndOpen(focused, routeFocusTab.value);
+          if (directId === focusRecordId) {
+            selectRecordNow(focused, routeFocusTab.value);
+            void loadProjectSyncStatus(directId);
+          } else {
+            void loadRecordDetailAndOpen(focused, routeFocusTab.value);
+          }
         }
       } else if (pendingFocusRecordId) {
         pendingRecordFocusId.value = "";
@@ -3216,15 +3252,22 @@ async function loadRecords(announce = false, silent = false): Promise<void> {
     if (editingRecordId.value) {
       const current = records.value.find((item) => String(item.record_id || "") === editingRecordId.value);
       if (current) {
-        selectedRecord.value = selectedRecord.value?.summary_only === false
-          ? {
-              ...selectedRecord.value,
-              ...current,
-              display_fields: selectedRecord.value.display_fields,
-              raw_fields: selectedRecord.value.raw_fields,
-              summary_only: false,
-            }
-          : current;
+        if (directId) {
+          if (selectedRecord.value !== current || pendingFocusRecordId) {
+            selectedRecord.value = current;
+            resetDraft();
+          }
+        } else {
+          selectedRecord.value = selectedRecord.value?.summary_only === false
+            ? {
+                ...selectedRecord.value,
+                ...current,
+                display_fields: selectedRecord.value.display_fields,
+                raw_fields: selectedRecord.value.raw_fields,
+                summary_only: false,
+              }
+            : current;
+        }
       }
     } else if (!selectedRecord.value) {
       resetDraft();
@@ -3244,6 +3287,19 @@ async function loadRecords(announce = false, silent = false): Promise<void> {
   } catch (error: unknown) {
     if (abortController.signal.aborted) return;
     if (requestVersion !== recordsRequestVersion) return;
+    if (directId && error instanceof ApiError && [401, 403, 404].includes(error.status || 0)) {
+      projectDrawerOpen.value = false;
+      followupPanelMounted.value = false;
+      selectedRecord.value = null;
+      editingRecordId.value = "";
+      appliedFocusRecordId.value = "";
+      records.value = [];
+      total.value = 0;
+      recordDetailRequestVersion++;
+      recordDetailAbortController?.abort();
+      clearRecordResponseCache();
+      clearRecordDetailCache();
+    }
     if (!silent) {
       showMessage(error instanceof Error ? error.message : "维修项目读取失败。", "failed");
     }
@@ -3445,7 +3501,7 @@ async function saveRecord(): Promise<boolean> {
     sourceExpanded.value = false;
     recordPage.value = 1;
     invalidateRepairStatus();
-    if (!wasEditing) refreshProjectsAfterSave();
+    if (!wasEditing || props.recordOnly) refreshProjectsAfterSave();
     void loadProjectSyncStatus(editingRecordId.value);
     return true;
   } catch (error: unknown) {
@@ -3639,7 +3695,7 @@ watch(
       });
       return;
     }
-    if (!loading.value) void loadRecords(false);
+    if (!loading.value || props.recordOnly) void loadRecords(false);
   },
 );
 
@@ -3649,10 +3705,10 @@ watch(() => props.initialInProgress, (enabled) => {
 
 onActivated(() => {
   repairPageActive = true;
-  startRepairManagementStream();
-  void loadRepairHealth();
   activationCount += 1;
   if (activationCount === 1) return;
+  startRepairManagementStream();
+  void loadRepairHealth();
   const focusRecordId = String(props.focusRecordId || "").trim();
   if (!focusRecordId) return;
   const focused = records.value.find(
@@ -3676,6 +3732,7 @@ onActivated(() => {
 
 onDeactivated(() => {
   repairPageActive = false;
+  healthRead?.abort();
   activePicker.value = "";
   stopRepairManagementStream();
   if (postSaveRefreshTimer) {
@@ -3721,6 +3778,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   repairPageActive = false;
+  healthRead?.abort();
   document.removeEventListener(
     "visibilitychange",
     handleRepairStreamVisibilityChange,

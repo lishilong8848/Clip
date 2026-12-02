@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><script>
+<html lang="zh-CN"><head><meta charset="utf-8"><!-- workspace preload --><script>
   const retryUrl = new URL(window.location.href);
   const retryMarker = retryUrl.searchParams.get('__reload');
   const resourceRetries = Number(retryMarker?.match(/^([12])-\d+$/)?.[1] || 0);
@@ -36,10 +36,12 @@
     }
     const safe = name => typeof name === 'string' && /^[a-zA-Z0-9_-]+\.(js|css)$/.test(name);
     if (!safe(manifest.entry) || !manifest.entry.endsWith('.js') || !Array.isArray(manifest.css) || !manifest.css.every(name => safe(name) && name.endsWith('.css'))) throw new Error('manifest');
-    const script = document.createElement('link');
-    script.rel = 'modulepreload';
-    script.href = base + manifest.entry;
-    document.head.append(script);
+    if (!document.querySelector(`link[rel="modulepreload"][href="${base + manifest.entry}"]`)) {
+      const script = document.createElement('link');
+      script.rel = 'modulepreload';
+      script.href = base + manifest.entry;
+      document.head.append(script);
+    }
     const styles = manifest.css.map(name => new Promise((resolve, reject) => {
       const link = document.createElement('link');
       link.rel = 'stylesheet';

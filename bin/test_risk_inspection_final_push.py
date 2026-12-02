@@ -46,6 +46,7 @@ class FinalPushTests(unittest.TestCase):
         self.rid = self.body['id']
         self.cloud = RiskCloud(self.store, Path(temporary.name) / 'never-read-config',
                                lambda person: 'on_' + person['id'], lambda: 'https://example.test')
+        self.cloud._credentials = Mock(return_value=('cli_fixtureQt', 'fixture-secret'))
         self.addCleanup(self.cloud.close)
         self.cloud.http.request = Mock(side_effect=AssertionError('real transport must never run'))
         self.cloud.request = Mock(side_effect=self.request)

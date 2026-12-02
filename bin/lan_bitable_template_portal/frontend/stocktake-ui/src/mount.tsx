@@ -1,0 +1,129 @@
+import {useCallback,useEffect,useMemo,useRef,useState} from 'react';
+import {createRoot} from 'react-dom/client';
+import {WAREHOUSE_BUILDINGS,type WarehouseBuilding} from '@shared/inventory-management.interface';
+import {PrincipalContext,type StocktakePrincipal} from './access/AccessProvider';
+import {PortalHost} from './components/PortalHost';
+import {stocktakeHttp} from './runtime';
+import {canUseStocktakeAction} from './pages/InventoryManagement/stocktake-action-access';
+import InventoryStocktakePage from './pages/InventoryManagement/InventoryStocktakePage';
+import {StocktakeDraftJournal,stocktakeDraftJournalIdentity} from './pages/InventoryManagement/stocktake-draft-journal';
+import {resolveStocktakeMonth,type StocktakeFilter} from './pages/InventoryManagement/inventory-stocktake.logic';
+import css from 'stocktake:css';
+
+export interface StocktakeHostOptions {
+  readUrl:()=>string;
+  navigate:(url:string,replace?:boolean)=>void;
+  onBack:()=>void;
+}
+interface Session {principal:StocktakePrincipal; allowedBuildings:WarehouseBuilding[]; mode:string; readOnlyReason?:string}
+function sessionData(value:Session):Session {
+  const principal=value?.principal;
+  if (!principal?.accountId || !principal.role || !principal.effectiveAuthorization ||
+      !Array.isArray(value.allowedBuildings) || value.allowedBuildings.some(b=>!WAREHOUSE_BUILDINGS.includes(b)))
+    throw new Error('灯塔未返回有效的盘点账号或楼栋范围');
+  const allowedBuildings=[...new Set(value.allowedBuildings)];
+  if (!canUseStocktakeAction(principal,'read')) throw new Error('当前账号没有库存盘点查看权限');
+  if (!allowedBuildings.length) throw new Error('当前账号没有可盘点的楼栋');
+  const {mode,readOnlyReason}=value;
+  const stocktakeReadOnly=(mode!=='active' && mode!=='fixture') || readOnlyReason==='unverified-ledger';
+  return {principal:{...principal,stocktakeReadOnly},allowedBuildings,mode,readOnlyReason};
+}
+function Workspace({options,session}:{options:StocktakeHostOptions;session:Session}) {
+  const [href,setHref]=useState(options.readUrl);
+  useEffect(()=>{
+    const sync=()=>setHref(options.readUrl());
+    window.addEventListener('popstate',sync);
+    return ()=>window.removeEventListener('popstate',sync);
+  },[options]);
+  const url=useMemo(()=>new URL(href,window.location.origin),[href]);
+  const requestedScope=url.searchParams.get('scope');
+  const scope=requestedScope==='review'?'review':'sample';
+  const requestedMonth=url.searchParams.get('month');
+  const month=resolveStocktakeMonth(requestedMonth);
+  const requestedBuilding=url.searchParams.get('building') as WarehouseBuilding|null;
+  const building=requestedBuilding&&session.allowedBuildings.includes(requestedBuilding)?requestedBuilding:session.allowedBuildings[0];
+  const filter=url.searchParams.get('filter') as StocktakeFilter|null;
+  const [drafts]=useState(()=>new StocktakeDraftJournal(session.principal,session.principal.stocktakeReadOnly?null:undefined));
+  useEffect(()=>{
+    function warn(event:BeforeUnloadEvent) {
+      if([...drafts.values()].some(d=>d.dirty)){event.preventDefault();event.returnValue=''}
+    }
+    window.addEventListener('beforeunload',warn);
+    return ()=>window.removeEventListener('beforeunload',warn);
+  },[drafts]);
+  function navigate(changes:Record<string,string>,replace=false) {
+    const next=new URL(options.readUrl(),window.location.origin);
+    next.searchParams.set('scope',scope==='sample'?'focus':'review');
+    next.searchParams.set('month',month);
+    next.searchParams.set('building',building);
+    next.searchParams.delete('filter');
+    for(const [field,value] of Object.entries(changes))next.searchParams.set(field,value);
+    options.navigate('/stocktake?'+next.searchParams.toString(),replace);
+    setHref(options.readUrl());
+  }
+  const linkError=requestedBuilding!==null&&!session.allowedBuildings.includes(requestedBuilding)
+    ? '当前账号无权查看链接指定的盘点楼栋'
+    : requestedMonth!==null&&requestedMonth!==month ? '链接指定的盘点月份无效'
+    : requestedScope!==null&&!['sample','focus','review'].includes(requestedScope) ? '链接指定的盘点类型无效' : '';
+  if(linkError)return <section className="rounded-lg border bg-white p-4">
+    <p role="alert">{linkError}</p>
+    <button type="button" className="mt-2 text-blue-700" onClick={()=>navigate({},true)}>
+      打开{month} · {building}{scope==='review'?'库存核盘':'重点抽盘'}
+    </button>
+  </section>;
+  return <PrincipalContext.Provider value={session.principal}>
+    <InventoryStocktakePage month={month} scope={scope} initialBuilding={building} initialFilter={filter}
+      allowedBuildings={session.allowedBuildings} drafts={drafts} onBack={options.onBack} readOnlyReason={session.readOnlyReason}
+      onBuildingChange={building=>navigate({building})}
+      onMonthChange={month=>navigate({month})} onScopeChange={type=>navigate({scope:type==='sample'?'focus':'review'})}/>
+  </PrincipalContext.Provider>;
+}
+function App({options}:{options:StocktakeHostOptions}){
+  const [session,setSession]=useState<Session|null>(null);
+  const [error,setError]=useState('');
+  const request=useRef<AbortController|null>(null);
+  const reload=useCallback(async(clear=false)=>{
+    request.current?.abort();const controller=new AbortController();request.current=controller;
+    if(clear)setSession(null);
+    try{
+      // The host may start the local engine before it can report the negotiated mode.
+      const {data}=await stocktakeHttp.get('/api/inventory-management/stocktake/session',{signal:controller.signal,timeout:90_000,headers:{'Cache-Control':'no-cache'}});
+      if(controller.signal.aborted)return;
+      const next=sessionData(data);
+      setSession(next);setError('');
+    }catch(cause){
+      if(controller.signal.aborted)return;
+      setSession(null);
+      const status=(cause as {response?:{status?:number}})?.response?.status;
+      setError(status===401?'请先登录灯塔':status===403?'当前账号没有库存盘点权限':cause instanceof Error&& !status&& !('isAxiosError' in cause)?cause.message:'盘点身份读取失败，请重试');
+    }
+  },[]);
+  useEffect(()=>{
+    void reload(true);
+    const verify=()=>{if(document.visibilityState!=='hidden')void reload()};
+    const denied=(event:Event)=>{
+      request.current?.abort();
+      setSession(null);
+      setError((event as CustomEvent<number>).detail===401?'请先登录灯塔':'当前账号无权读取该盘点范围');
+    };
+    window.addEventListener('focus',verify);window.addEventListener('pageshow',verify);
+    document.addEventListener('visibilitychange',verify);window.addEventListener('lighthouse-stocktake-access',denied);
+    return ()=>{request.current?.abort();window.removeEventListener('focus',verify);window.removeEventListener('pageshow',verify);
+      document.removeEventListener('visibilitychange',verify);window.removeEventListener('lighthouse-stocktake-access',denied)};
+  },[reload]);
+  if(!session)return <div className="rounded-lg border bg-white p-4" role={error?'alert':'status'}>
+    {error||'正在核对盘点权限…'} {error&&<button type="button" className="ml-2 text-blue-700" onClick={()=>void reload(true)}>重新读取</button>}
+  </div>;
+  const identity=stocktakeDraftJournalIdentity(session.principal)+JSON.stringify([session.allowedBuildings,session.principal.stocktakeReadOnly]);
+  return <Workspace key={identity} options={options} session={session}/>;
+}
+export function mountStocktake(host:HTMLElement,options:StocktakeHostOptions):()=>void {
+  const style=document.createElement('style');style.textContent=css;
+  const panel=document.createElement('div');panel.className='lh-stocktake';
+  const portal=document.createElement('div');portal.className='lh-stocktake';
+  host.append(style,panel);document.body.append(portal);
+  const root=createRoot(panel);
+  root.render(<PortalHost.Provider value={portal}><App options={options}/></PortalHost.Provider>);
+  return ()=>{root.unmount();portal.remove();style.remove();panel.remove()};
+}
+

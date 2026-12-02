@@ -4888,7 +4888,7 @@ class ScreenshotConfirmDialog(QDialog):
 
             "+": "4",
 
-            "S": "5",
+            "S": "8",
 
             "s": "5",
 
@@ -4911,8 +4911,6 @@ class ScreenshotConfirmDialog(QDialog):
             "了": "7",
 
             "B": "8",
-
-            "S": "8",
 
             "&": "8",
 

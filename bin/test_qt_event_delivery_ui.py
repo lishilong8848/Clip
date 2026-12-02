@@ -91,6 +91,39 @@ class QtEventDeliveryTests(unittest.TestCase):
         self.assertEqual(ActiveNoticeModel.action_for_record({**record, "_has_unuploaded_changes":True}), "update")
         self.assertTrue(self.deliver(self.final())["ignored"])
 
+    def test_delete_waits_for_archive_without_removing_the_sent_card(self):
+        self.submit(self.pending())
+        for label in ("pending", "sent"):
+            if label == "sent":
+                self.deliver(self.final())
+            self.window._delete_active_item(self.read())
+            self.assertIn("归档", self.window.show_message.call_args.args[0])
+            self.assertEqual(self.window.list_active_event.count(),1)
+            self.client.submit_qt_command.assert_not_called()
+
+    def test_old_ack_and_receipt_do_not_claim_a_recreated_clipboard_card(self):
+        self.write({**self.data,"_upload_operation_id":"","origin":"clipboard_recreated_after_delete"})
+        self.window._mark_event_delivery_pending(self.op,self.local,"旧任务")
+        self.assertFalse(self.read().get("_event_delivery_pending"))
+        self.assertTrue(self.deliver(self.final())["ignored"])
+        self.assertFalse(self.read().get("_event_delivery_sent"))
+
+    def test_delete_callback_preserves_recreated_card_with_reused_active_id(self):
+        from test_qt_shell_backend_events import _ImmediateDeleteHarness
+        w = _ImmediateDeleteHarness(remote_deleted=True)
+        old = {**self.data, "_is_placeholder_record":False, "record_id":"recOld", "target_record_id":"recOld"}
+        self.write(old)
+        w._find_active_item_by_active_item_id = Mock(return_value=(self.window.list_active_event,self.card))
+        w._is_valid_list_item = Mock(return_value=True)
+        w._remove_active_item_widget_only = Mock()
+        w._delete_active_item(old)
+        self.assertTrue(w.backend_started.wait(1))
+        self.write({**self.data, "origin":"clipboard_recreated_after_delete"})
+        w.backend_release.set()
+        self.assertTrue(w.backend_finished.wait(1))
+        w._remove_active_item_widget_only.assert_not_called()
+        self.assertEqual(w.cache_delete_count,0)
+
     def test_receipt_before_ack_and_replayed_http_final_finish_end_once(self):
         self.deliver(self.final(name="结束"), "end")
         self.window._do_move_to_history.assert_called_once()
