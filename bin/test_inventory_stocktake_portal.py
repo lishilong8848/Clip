@@ -15,6 +15,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from lan_bitable_template_portal import inventory_stocktake_portal as module
+from lan_bitable_template_portal import stocktake_history_release as history
 
 prefix = module.PREFIX
 month = datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m')
@@ -35,6 +36,76 @@ class Controller:
         return {'user': {'open_id':name, 'name':'隔离员工'}} if name else None
 
 class InventoryStocktakePortalTest(unittest.TestCase):
+    def test_released_history_installs_at_startup_for_designated_host_only(self):
+        sample = b'{"version":1,"sheets":[]}'
+        checksum = hashlib.sha256(sample).hexdigest()
+        credentials = ("192.168.224.130", "cli_fixture", "fixture-app-secret")
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.multiple(module, HISTORY_BYTES=len(sample), HISTORY_SHA256=checksum), \
+                patch.multiple(history, HISTORY_BYTES=len(sample), HISTORY_SHA256=checksum), \
+                patch.dict(os.environ, {'LOCALAPPDATA': directory, 'STOCKTAKE_HISTORY_SOURCE': ''}):
+            base = Path(directory)
+            data = base/'runtime'
+            payload = base/history.SEED_PATH.name
+            payload.write_bytes(history.seal_history(sample, *credentials))
+            runtime = SimpleNamespace(auth_manager=Auth(), state_store=SimpleNamespace(db_path=data/'db'))
+            for designated in (False, True, True):
+                app = FastAPI()
+                with patch('upload_event_module.utils.DATA_DIR', data), \
+                        patch.object(module, '__file__', str(base/'inventory_stocktake_portal.py')), \
+                        patch.object(module, 'private_handoff', return_value=base/'no-manual-handoff.json'), \
+                        patch('public_access.provisioning.read_deployment', return_value=({'deployment_host': credentials[0]}, None)), \
+                        patch('public_access.provisioning.local_host', return_value=designated), \
+                        patch('upload_event_module.config.config.refresh_credentials',
+                              return_value=credentials[1:]) as access_credentials, \
+                        patch('upload_event_module.services.feishu_app_migration.TARGET_APP_ID', credentials[1]):
+                    engine = module.install_inventory_stocktake_portal(app, Controller(), runtime, mode='readonly')
+                    original_time = engine.ledger.stat().st_mtime_ns if engine.ledger.exists() else None
+                    with TestClient(app) as client:
+                        reply = client.get(prefix+'/session', cookies={'fixture':'reader'}).json()
+                        self.assertEqual(reply.get('historyMissing', False), not designated)
+                        self.assertEqual(engine.ledger.exists(), designated)
+                        if designated:
+                            self.assertEqual(engine.ledger.read_bytes(), sample)
+                        else:
+                            access_credentials.assert_not_called()
+                        if original_time:
+                            self.assertEqual(engine.ledger.stat().st_mtime_ns, original_time)
+
+    def test_readonly_startup_imports_private_panorama_handoff_and_preserves_existing_history(self):
+        sample = b'{"version":1,"sheets":[]}'
+        with tempfile.TemporaryDirectory() as directory, patch.object(module, 'HISTORY_BYTES', len(sample)), \
+                patch.object(module, 'HISTORY_SHA256', hashlib.sha256(sample).hexdigest()):
+            base = Path(directory)
+            source = base / 'panorama-private' / 'inventory-stocktake-ledger.json'
+            source.parent.mkdir()
+            source.write_bytes(sample)
+            runtime = SimpleNamespace(auth_manager=Auth(), state_store=SimpleNamespace(db_path=base/'server'/'db'))
+            with patch.dict(os.environ, {'STOCKTAKE_HISTORY_SOURCE': str(source)}):
+                app = FastAPI()
+                engine = module.install_inventory_stocktake_portal(app, Controller(), runtime, mode='readonly')
+                with TestClient(app) as client:
+                    session = client.get(prefix+'/session', cookies={'fixture':'reader'}).json()
+                    self.assertNotIn('historyMissing', session)
+                    self.assertFalse(session['canManage'])
+                    self.assertEqual(engine.ledger.read_bytes(), sample)
+                mtime = engine.ledger.stat().st_mtime_ns
+                app = FastAPI()
+                module.install_inventory_stocktake_portal(app, Controller(), runtime, mode='readonly')
+                with TestClient(app):
+                    pass
+                self.assertEqual(engine.ledger.stat().st_mtime_ns, mtime)
+                engine.ledger.write_bytes(b'other existing ledger')
+                module.restore_frozen_history(source, engine.ledger)
+                self.assertEqual(engine.ledger.read_bytes(), b'other existing ledger')
+                invalid_target = base/'invalid'/'inventory-stocktake-ledger.json'
+                source.write_bytes(sample.replace(b'1', b'9'))
+                module.restore_frozen_history(source, invalid_target)
+                self.assertFalse(invalid_target.exists())
+                source.write_bytes(sample+b'x')
+                module.restore_frozen_history(source, invalid_target)
+                self.assertFalse(invalid_target.exists())
+
     def test_only_direct_administrator_can_install_the_verified_readonly_snapshot_once(self):
         sample = b'{"version":1,"sheets":[]}'
         with tempfile.TemporaryDirectory() as directory, patch.object(module, 'HISTORY_BYTES', len(sample)), \

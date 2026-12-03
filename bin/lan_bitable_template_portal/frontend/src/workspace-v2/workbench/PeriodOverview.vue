@@ -7,14 +7,14 @@ import { BookOpenCheck, ChevronDown, ChevronRight, ListChecks, Pencil } from 'lu
 import RecordViewSwitch from '../../components/RecordViewSwitch.vue';
 import type { Dict } from '../client';
 import { todoTimestamp } from '../businessTodos';
-import { beijingDate, eventPeriodRange } from '../eventPeriod';
+import { beijingDate } from '../eventPeriod';
 import { readWorkbenchRequest } from './useWorkbenchReads';
 import WorkbenchQuestionReview from './WorkbenchQuestionReview.vue';
 import type { Role, ScopeOption } from './recipes';
 import type { WorkItem } from './sources';
 import type { CalendarItem, SealStatus } from './WorkbenchDailyLayout.vue';
 import { formatSealTimeRange } from '../noticeSeal';
-import { noticeTileLabel, statusTone, taskDeadline, taskIsRunning, taskStart, taskStatus, taskTileKey, taskTilePriority, taskTileStyle } from './taskTiles';
+import { mopOverlapsPeriod, noticeTileLabel, statusTone, taskDeadline, taskIsRunning, taskPeriodRange, taskStart, taskStatus, taskTileKey, taskTilePriority, taskTileStyle, type TaskPeriod } from './taskTiles';
 
 const props=defineProps<{user:Dict;scope:string;scopeLabel:string;scopes:ScopeOption[];role:Role;clock:number;tasks:WorkItem[];
   readBootstrap:(signal:AbortSignal)=>Promise<Dict>;
@@ -22,7 +22,7 @@ const props=defineProps<{user:Dict;scope:string;scopeLabel:string;scopes:ScopeOp
   inspectionState?:'loading'|'ok'|'stale'|'down'|'deny';action:(item:WorkItem)=>string; todayTask:(item:WorkItem)=>boolean}>();
 export type OverviewMetric='today'|'late'|'soon'|'running'|'repairs';
 const emit=defineEmits<{task:[item:WorkItem];retry:[];retryInspection:[];metrics:[counts:Record<OverviewMetric,number>]}>();
-const period=ref<'day'|'week'|'month'>('week');
+const period=defineModel<TaskPeriod>('period',{required:true});
 const view=ref<'cards'|'table'>('table');
 const periods=[{id:'day',label:'今日'},{id:'week',label:'本周'},{id:'month',label:'本月'}] as const;
 export type OverviewFilter = OverviewMetric|'all';
@@ -41,10 +41,7 @@ const canReadTeam=computed(()=>canReadLearning.value&&!props.user.impersonation&
   (['L0','L1'].includes(props.user.level)||canSeeCampus.value||props.role==='supervisor')
   &&/^(?:ALL|CAMPUS|[A-EH])$/.test(props.scope));
 const learningIdentity=computed(()=>JSON.stringify([props.user.open_id,props.user.impersonation?.id,props.user.modules,props.scopes]));
-const range=computed(()=>{
-  const at=Date.parse(today.value+'T12:00:00+08:00');
-  return period.value==='day'?eventPeriodRange('custom','',at,[today.value,today.value]):eventPeriodRange(period.value,'',at);
-});
+const range=computed(()=>taskPeriodRange(period.value,props.clock));
 const labels:Partial<Record<WorkItem['kind'],string>>={
   notices:'通告',events:'事件',event_notices:'事件',repair_management:'维修跟进',engineer_mop:'维保单',critical_guard:'重保',
   risk_inspection:'专项排查',water:'水耗',drills:'演练',inspection:'巡检',cabinet:'上下电',learning:'画像学练',accounts:'权限审批',tool_management:'工具自检',tool_external:'工具送检',pre_shift:'班前检查',
@@ -67,9 +64,10 @@ function needsAttention(item:WorkItem){
   return !!item.urgentEvent||(item.kind!=='pre_shift'&&due!==undefined&&due<=props.clock+2*3600000);
 }
 function matchesPeriod(item:WorkItem){
+  if(item.kind==='engineer_mop')return mopOverlapsPeriod(item,range.value);
+  if(taskIsRunning(item))return true;
   const from=taskStart(item), end=taskDeadline(item);
   if(from!==undefined&&from>=range.value.end)return false;
-  if(taskIsRunning(item))return true;
   if(from!==undefined&&end!==undefined&&end<from)return false;
   if(end!==undefined)return end>=range.value.start&&(from!==undefined||end<range.value.end);
   if(item.kind==='repair_management')return true;
@@ -114,7 +112,7 @@ const sealRows=computed(()=>props.seals.filter(item=>{
 }));
 const matchesFilter=(item:WorkItem,value:OverviewFilter)=>{
   switch(value){
-    case 'today':return props.todayTask(item);
+    case 'today':return period.value!=='day'||props.todayTask(item);
     case 'repairs':return item.kind==='repair_management';
     case 'late':return urgency(item)===0;
     case 'soon':return urgency(item)===1;
@@ -127,7 +125,7 @@ const categoryCards=computed(()=>cards.value.map(card=>({...card,
 })));
 const counts=computed<Record<OverviewMetric,number>>(()=>{
   const result={late:0,soon:0,running:0,today:0,repairs:0};
-  for(const card of categoryCards.value) for(const item of card.rows){
+  for(const card of cards.value) for(const item of card.rows){
     for(const key of ['late','soon','running','today','repairs'] as const)
       if(matchesFilter(item,key))result[key]++;
   }
@@ -175,7 +173,7 @@ const categories=computed(()=>{
     const [icon,hue]=taskTileStyle('seal');
     entries.set('seal',{key:'seal',label:'封网',count:sealRows.value.length,icon,hue});
   }
-  for(const item of cards.value.flatMap(card=>card.rows)){
+  for(const item of cards.value.flatMap(card=>card.rows).filter(item=>matchesFilter(item,filter.value))){
     const key=taskTileKey(item),found=entries.get(key);
     if(found){found.count++;continue;}
     const [icon,hue]=taskTileStyle(key);
@@ -214,8 +212,8 @@ const rowScope=(item:WorkItem)=>item.referencedScopes?.length
 const rowMeta=(item:WorkItem)=>[rowScope(item),item.urgentEvent,taskStatus(item)].filter(Boolean).join(' · ');
 const expanded=ref<Partial<Record<string,boolean>>>({});
 const plannedOpen=ref(false);
-function selectPeriod(id:typeof period.value){period.value=id;filter.value='all';}
-function selectCategory(key:string){category.value=category.value===key?'':key;filter.value='all';}
+function selectPeriod(id:TaskPeriod){period.value=id;category.value='';filter.value=id==='day'?'today':'all';}
+function selectCategory(key:string){category.value=category.value===key?'':key;}
 const outcome=ref<'应完成'|'已完成'|'未完成'>('应完成');
 const planDetailsOpen=ref(false);
 const outcomeLimit=ref(8);
@@ -227,7 +225,7 @@ const outcomeRows=computed(()=>({'应完成':duePlans.value,'已完成':duePlans
 watch([period,outcome,()=>props.scope],()=>{outcomeLimit.value=8;});
 watch([period,filter],()=>{expanded.value={};plannedOpen.value=false;});
 watch([period,filter,category],()=>{pageLimit.value=8;});
-watch(()=>props.scope,()=>{filter.value='today';category.value='';expanded.value={};plannedOpen.value=false;planDetailsOpen.value=false;});
+watch(()=>props.scope,()=>{filter.value=period.value==='day'?'today':'all';category.value='';expanded.value={};plannedOpen.value=false;planDetailsOpen.value=false;});
 watch(categories,values=>{if(category.value&&!values.some(entry=>entry.key===category.value))category.value='';});
 const issuerScopes=computed(()=>new Set(props.scopes.map(item=>item.value)));
 type Count = {done:number;total:number;pending:number;late:number;checking:number;upcoming:number};

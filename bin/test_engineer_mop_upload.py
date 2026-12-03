@@ -887,6 +887,8 @@ class EngineerMopUploadTests(unittest.TestCase):
                         "计划维护月份": service._current_month_label(),
                         "维护周期": "每月",
                         "维护总项": "未绑定未上传",
+                        "计划开始维护时间": dt.datetime.now().strftime("%Y-%m-%d 08:00"),
+                        "计划结束维护时间": dt.datetime.now().strftime("%Y-%m-%d 18:00"),
                     },
                 },
                 {
@@ -959,6 +961,8 @@ class EngineerMopUploadTests(unittest.TestCase):
                 summary = service.engineer_mop_bootstrap(scope='A', ongoing_items=[], todo_only=True)
             self.assertEqual([row['notice_key'] for row in summary['notices']], [pending['notice_key']])
             self.assertFalse(summary['notices'][0]['mop_binding'])
+            self.assertEqual(summary['notices'][0]['plan_start_time'], service._records[2]['display_fields']['计划开始维护时间'])
+            self.assertEqual(summary['notices'][0]['plan_end_time'], service._records[2]['display_fields']['计划结束维护时间'])
             load_candidates.assert_not_called()
             refresh_attachments.assert_not_called()
 

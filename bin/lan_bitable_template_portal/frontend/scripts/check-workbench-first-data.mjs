@@ -150,7 +150,7 @@ try {
       await page.evaluate(()=>window.dispatchEvent(new Event('auth-account-changed')));
       await page.getByText('日程-fixture-two-A-2',{exact:true}).first().waitFor();
       await page.waitForFunction(()=>document.querySelector('[data-metric=repairs] strong')?.textContent==='1'
-        && !document.querySelector('.metric-read-note')?.textContent.includes('统计中'));
+        && document.querySelector('[data-metric=today] strong')?.textContent==='12');
       const period=page.getByRole('region',{name:'工作状态'});
       const totals={today:12,late:1,soon:1,running:11,repairs:1};
       for(const [key,count] of Object.entries(totals)){
@@ -176,10 +176,10 @@ try {
       const category=period.locator('.overview-categories button').filter({hasText:'维修'});
       await category.click();
       await page.locator('[data-metric=today]').click();
-      assert.equal(await page.locator('[data-metric=today] strong').innerText(),'1');
+      assert.equal(await page.locator('[data-metric=today] strong').innerText(),'12');
       assert.equal(await period.locator('.desk-record').count(),1);
       assert.equal(await category.getAttribute('aria-pressed'),'true','metric retains category');
-      assert.equal(await period.getByRole('button',{name:'本周',exact:true}).getAttribute('aria-pressed'),'true');
+      assert.equal(await period.getByRole('button',{name:'今日',exact:true}).getAttribute('aria-pressed'),'true');
       await category.click();
       finished=true;
       const refreshedCalendar=view=>page.waitForResponse(response=>{
@@ -235,7 +235,7 @@ try {
       await failedWater.waitFor({state:'attached'});
       assert(waterFailures.size>0&&[...waterFailures.values()].every(count=>count===2),
         'each requested water partition retries once: '+JSON.stringify([...waterFailures]));
-      assert.match(await page.locator('.metric-read-note').innerText(),/部分数据待更新/);
+      assert.match(await page.locator('[data-metric=today]').getAttribute('title'),/部分数据待更新/);
       await page.getByText('日程-fixture-three-B-3',{exact:true}).first().waitFor();
       await page.getByText('当班-fixture-three-B-3',{exact:true}).first().waitFor();
       waterUnavailable=false;
@@ -244,7 +244,6 @@ try {
       await page.locator('.queue-health summary').click();
       await failedWater.click();
       await failedWater.waitFor({state:'detached'});
-      await page.locator('.metric-read-note').waitFor({state:'detached'});
       await page.waitForFunction(()=>document.querySelector('[data-metric=repairs] strong')?.textContent==='1');
       repairDenied=true;
       await page.evaluate(()=>window.dispatchEvent(new Event('clipflow-business-changed')));

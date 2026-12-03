@@ -9,6 +9,7 @@ const root=fileURLToPath(new URL('..',import.meta.url));
 const dist=path.resolve(process.argv[2]||path.join(root,'dist'));
 const output=path.resolve(process.env.CLIPFLOW_NOTICE_TEST_OUTPUT||path.resolve(root,'../../../output/workbench-processing-review/screens'));
 const pickerOnly=process.argv.includes('--candidate-picker');
+const agendaOnly=process.argv.includes('--agenda-completion');
 await mkdir(output,{recursive:true});
 const scopeOptions=['A','B'].map(value=>({value,label:value+'楼'}));
 const types={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.svg':'image/svg+xml','.png':'image/png'};
@@ -181,11 +182,15 @@ const origin='http://127.0.0.1:'+server.address().port;
 const browser=await chromium.launch();
 try{
   const phone=devices['iPhone 13'];
-  const context=await browser.newContext({...phone,userAgent:phone.userAgent+' Lark/7.60',reducedMotion:'reduce'});
+  const context=await browser.newContext(agendaOnly
+    ?{viewport:{width:1440,height:980},timezoneId:'Asia/Shanghai',reducedMotion:'reduce'}
+    :{...phone,userAgent:phone.userAgent+' Lark/7.60',reducedMotion:'reduce'});
   await context.route('**/*',route=>route.request().url().startsWith(origin+'/')?route.continue():route.abort());
   const page=await context.newPage();
   page.setDefaultTimeout(9000);
   const errors=[];page.on('pageerror',error=>errors.push(error.message));
+  let navigations=0;
+  page.on('framenavigated',frame=>{if(frame===page.mainFrame())navigations++;});
   // Keep the fixture date while allowing Vue to order listeners and bubbling touch clicks.
   await page.clock.install({time:new Date('2026-11-18T03:00:00Z')});
   await page.goto(origin+'/assets/workspace-v2/index.html?scope=A');
@@ -203,14 +208,15 @@ try{
       const rect=el.getBoundingClientRect(), target=document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2);
       return rect.left>=-1&&rect.right<=innerWidth+1&&rect.top>=-1&&rect.bottom<=innerHeight+1&&el.contains(target);
     }),await button.textContent()+' is usable inside the mobile viewport');
-    await button.tap();
+    if(agendaOnly)await button.click();
+    else await button.tap();
   }
   async function close(title){
     await tap(panel(title).getByRole('button',{name:'关闭待办办理',exact:true}));
     await panel(title).waitFor({state:'hidden'});
   }
   async function counts(noticeCount,repairCount){
-    await filter('全部',noticeCount+repairCount).waitFor();
+    await filter('今日待办',noticeCount+repairCount).waitFor();
     await filter('进行中',noticeCount+repairCount).waitFor();
     if(noticeCount)await tile('notices:维保',noticeCount).waitFor();
     else await queue.locator('[data-group="notices:维保"]').waitFor({state:'hidden'});
@@ -292,9 +298,11 @@ try{
       await tap(retry);
     }
     await editor.getByRole('status',{name:'通告办理完成',exact:true}).waitFor();
+    const confirmed=performance.now();
     assert.equal(await page.locator('.n-message-container').getByText('草稿已保存',{exact:true}).count(),0);
     await close(row.title);
     await entry(row.title).waitFor({state:'hidden'});
+    return confirmed;
   }
   async function finishRepair(row,failFirst){
     const started=performance.now();
@@ -331,6 +339,33 @@ try{
 
   await counts(2,2);
   await tap(filter('进行中',4));
+  if(agendaOnly){
+    const day=page.getByRole('button',{name:/^2026-11-18，已载入/});
+    const itinerary=page.getByRole('region',{name:'所选日期日程'});
+    const hover=page.getByRole('region',{name:'2026-11-18 通告预览'});
+    const [finished,remaining]=notices;
+    await itinerary.getByText(finished.title,{exact:true}).waitFor();
+    await day.hover();
+    await hover.getByText(finished.title,{exact:true}).waitFor();
+    await hover.getByText(remaining.title,{exact:true}).waitFor();
+    const before=Number((await day.getAttribute('aria-label')).match(/(\d+) 项日程/)[1]);
+    assert(before>=2);
+    await page.mouse.move(4,4);
+    const pageLoaded=navigations;
+    const confirmed=await finishNotice(finished,true);
+    await itinerary.getByText(finished.title,{exact:true}).waitFor({state:'hidden'});
+    await page.getByRole('button',{name:`2026-11-18，已载入 ${before-1} 项日程`,exact:true}).waitFor();
+    const elapsed=Math.round(performance.now()-confirmed);
+    assert(elapsed<1500,'agenda and count should update after receipt, took '+elapsed+' ms');
+    await day.hover();
+    await hover.getByText(remaining.title,{exact:true}).waitFor();
+    assert.equal(await hover.getByText(finished.title,{exact:true}).count(),0);
+    assert.equal(navigations,pageLoaded);
+    assert.deepEqual(creates,[finished.id]);assert.deepEqual(retries,['job-'+finished.id]);
+    assert.deepEqual(failures,[]);assert.deepEqual(errors,[]);
+    await writeFile(path.join(output,'agenda-completion.json'),JSON.stringify({before,after:before-1,elapsed,manualRefreshes:0},null,2));
+    console.log('PASS: after one successful end, date agenda, hover and count update without reload',JSON.stringify({before,after:before-1,elapsed}));
+  }else{
   await finishNotice(notices[0],true);
   await counts(1,2);
   await finishNotice(notices[1],false);
@@ -368,6 +403,7 @@ try{
   assert.deepEqual(failures,[]);
   assert.deepEqual(errors,[]);
   console.log('PASS: work status notice and repair submissions, original-task retry, both counts, same-title floors, and unobscured touch controls.');
+  }
   }
 }catch(error){
   const pages=browser.contexts().flatMap(context=>context.pages());

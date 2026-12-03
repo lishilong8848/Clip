@@ -7,7 +7,6 @@ import { compileScript, parse } from '@vue/compiler-sfc';
 const screens = {
   ToolSelfCheckPage: ['ToolDeskPage', 'ToolDeskOrder'],
   ToolWorkspace: ['ToolDeskWorkspace', 'ToolDeskSelection', 'ToolDeskSession', 'ToolDeskSheet', 'ToolDeskSheetPreview', 'ToolDeskReview'],
-  ToolManagementSettings: ['ToolDeskSettings'],
   ToolAssetHistory: ['ToolDeskHistory'],
   ToolInspectionReportFields: ['ToolDeskInspection'],
 };

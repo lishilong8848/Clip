@@ -117,11 +117,13 @@ class WorkbenchCalendarTests(unittest.IsolatedAsyncioTestCase):
         independent = Mock(return_value=new)
         combined = Mock(return_value=old)
         service = SimpleNamespace(_state_store=SimpleNamespace(get_source_table_scope_snapshot=independent, get_source_scope_snapshot=combined),
-                                  _record_work_type=lambda _: 'change', _change_progress_value=lambda _: '',
+                                  _record_work_type=lambda _: 'change', _change_progress_value=lambda _: '已结束',
                                   _change_time_range=lambda _: ('2026-11-18 09:00', '2026-11-18 10:00', None),
                                   _change_title=lambda _: '测试变更', _change_record_building_codes=lambda _: ['D'],
                                   _repair_management_plain_text=lambda value: value or '')
-        self.assertEqual([row['source_id'] for row in read_changes(service)], ['rec-change'])
+        rows = read_changes(service)
+        self.assertEqual([(row['source_id'], row['finished']) for row in rows], [('rec-change', True)])
+        self.assertFalse(public_schedule('2026-11', {'D'}, [], [], rows, dt.date(2026,11,18))['2026-11-18']['items'])
         independent.assert_called_once_with('change', 'ALL')
         combined.assert_called_once_with('ALL', prefer_independent=False)
         new['exists'] = True
@@ -300,10 +302,11 @@ class WorkbenchCalendarTests(unittest.IsolatedAsyncioTestCase):
         install_workbench_calendar(app, controller, SimpleNamespace(auth_manager=auth, service=object()))
         both_started = threading.Barrier(2, timeout=2)
         native = {**self.changes[0], 'source_id': 'source-a', 'order_number': 'same'}
+        finished = {**native, 'source_id': 'source-ended', 'order_number': 'ended', 'finished': True}
 
         def changes(_service):
             both_started.wait()
-            return [native]
+            return [native, finished]
 
         def zhihang(_service, _month, scopes, modules, native_numbers, *, professions):
             both_started.wait()
@@ -312,6 +315,7 @@ class WorkbenchCalendarTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(native_numbers)
             self.assertIsNone(professions)
             return {'2026-11-18': [{'title': '智航重复项', '_native_number': 'same'},
+                                    {'title': '智航已结束但未同步', '_native_number': 'ended'},
                                     {'title': '智航独立项', '_native_number': 'other'}]}
 
         patch_root = 'lan_bitable_template_portal.workbench_calendar.'
@@ -342,6 +346,7 @@ class WorkbenchCalendarTests(unittest.IsolatedAsyncioTestCase):
                 'same':{'工单号':'copy','标题':'A楼本地已有','计划开始时间':'2026-11-18 21:00:00'},
                 'new':{'工单号':'unique','标题':'A楼夜间变更','计划开始时间':'2026-11-18 21:00:00'},
                 'unknown':{'标题':'未标楼栋','计划开始时间':'2026-11-18 21:00:00'},
+                'completed':{'标题':'A楼已结束变更','计划开始时间':'2026-11-18 19:00:00','状态':'已结束'},
             },
             'rows:event':{'a':{'事件标题':'没有该模块','专业域编码':'5.1','发生时间':'2026-11-18 12:00:00'}},
         }

@@ -22,6 +22,12 @@ from .pre_shift_checks import windows
 TZ = dt.timezone(dt.timedelta(hours=8))
 BUILDINGS = frozenset((*'ABCDEH', '110'))
 LOG = logging.getLogger(__name__)
+FINISHED_SCHEDULE_STATUSES = frozenset({
+    '完成', '已完成', '结束', '已结束', '正常结束', '延期结束', '延迟结束',
+    '已归档', '已关闭', '已闭环', '已结案', '已解决', '审核通过',
+    '检修完成', '维修完成', '排查完成', '演练完成', '巡检完成',
+    'COMPLETED', 'CLOSED', 'FINISHED', 'ENDED', 'RESOLVED',
+})
 
 
 def building(value):
@@ -115,6 +121,8 @@ def public_schedule(month, scopes, month_data, seals_data, changes_data, today):
     seals = [(item, (timestamp(item['start']), timestamp(item['end']))) for item in sealing_windows(scopes, seals_data)]
     changes = []
     for item in changes_data or ():
+        if item.get('finished'):
+            continue
         authorized = sorted(scopes.intersection(building(value) for value in strings(item.get('buildings'))))
         title = str(item.get('title') or '').strip()
         if title and authorized:
@@ -422,12 +430,14 @@ def read_changes(service):
         if service._record_work_type(record) != 'change':
             continue
         fields = record.get('display_fields') or {}
-        if service._change_progress_value(record) in {'取消','已取消','退回','已退回','作废'}:
+        status = service._change_progress_value(record)
+        if status in {'取消','已取消','退回','已退回','作废'}:
             continue
         start,end,_ = service._change_time_range(record)
         rows.append({'title':service._change_title(record),'buildings':service._change_record_building_codes(record),
                      'specialty':record_profession(record),
                      'source_id':record.get('record_id'),'startDate':start,'endDate':end,
+                     'finished':status.upper() in FINISHED_SCHEDULE_STATUSES,
                      'order_number':service._repair_management_plain_text(fields.get('智航工单编号') or fields.get('工单号')),
                      'plannedDelayStartDate':fields.get('计划延迟开始日期'),'plannedDelayEndDate':fields.get('计划延迟结束日期'),
                      'actualStartDate':fields.get('实际开始时间'),'actualEndDate':fields.get('实际结束时间'),
@@ -488,6 +498,8 @@ def read_zhihang_schedule(service, month, scopes, modules, native_numbers, *, pr
             title = str(fields.get(title_field) or '').strip()
             if title and authorized:
                 status = str(fields.get(status_field) or '').strip()
+                if status.upper() in FINISHED_SCHEDULE_STATUSES:
+                    continue
                 item = {'kind':label,'title':title[:240],'scopes':authorized,
                         'start':stamp.isoformat(),'source':'智航','notes':[status[:60]] if status else []}
                 if native_numbers is None and isinstance(order_number, str) and order_number:
@@ -622,8 +634,9 @@ def install_workbench_calendar(app, controller, runtime):
             missing.append('智航日程')
         elif zhihang:
             native_ids = {item['source_id'] for day in days.values() for item in day['items'] if item.get('source_id')}
-            native_numbers = {row['order_number'] for row in (changes or [])
-                              if row.get('source_id') in native_ids and row.get('order_number')}
+            native_numbers = {row['order_number'] for row in (changes or []) if row.get('order_number') and (
+                row.get('source_id') in native_ids
+                or row.get('finished') and scopes.intersection(building(code) for code in row.get('buildings', ())))}
             for day, items in zhihang.items():
                 visible = [{key: value for key, value in item.items() if key != '_native_number'}
                            for item in items if item.get('_native_number') not in native_numbers]

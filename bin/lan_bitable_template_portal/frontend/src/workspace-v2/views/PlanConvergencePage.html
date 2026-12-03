@@ -159,7 +159,7 @@
         </div>
         <div class="sp-tools sp-audit-actions">
           <button v-if="(row.check_status || row.auto_check_status)!=='skipped'" :disabled="currentAudit.checking || currentAudit.loading" @click="checkNoticeAudit(row.record_id)">核对本条</button>
-          <button @click="showFields(row,currentAudit.label+'通告字段')">详情</button>
+          <button @click="showAuditDetails(row)">详情</button>
         </div>
       </article>
     </div>
@@ -178,6 +178,8 @@
           <label>手动更新 Token<input v-model="settings.token" type="password" autocomplete="off" :disabled="settingsBusy || loginActive"/></label>
           <div class="sp-tools"><button class="sp-primary" :disabled="settingsBusy || loginActive || !settings.token.trim()" @click="saveSettings">保存 Token</button><button :disabled="settingsBusy || loginActive" @click="testSettings">{{ settings.token.trim()?'保存并测试连接':'测试连接' }}</button></div>
         </template>
+        <PlanNoticeAuditDetail v-else-if="dialog.kind==='notice-audit' && dialog.rows[0]" :record="dialog.rows[0]"
+          :kind="auditKind" :time-text="timeText" @locate="locateFromAuditDetails"/>
         <template v-else>
           <div v-for="(row,i) in dialogPageRows" :key="i" class="sp-dialog-row">
             <dl><div v-for="col in dialog.columns" :key="col.key"><dt>{{ col.label }}</dt><dd>{{ valueText(row[col.key]) }}</dd></div></dl>

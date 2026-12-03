@@ -328,7 +328,7 @@ class MainWindowRuntimeMixin:
         self._remove_clipboard_pending_entry(entry.get("entry_id", ""))
 
     def _submit_notice_text_to_backend_projection(
-        self, content: str, *, source: str = "qt", target_record_id: str = ""
+        self, content: str, *, source: str = "qt", target_record_id: str = "", source_record_id: str = ""
     ) -> dict:
         text = str(content or "").strip()
         if not text:
@@ -344,6 +344,7 @@ class MainWindowRuntimeMixin:
                 ts=int(time.time() * 1000),
                 source=source,
                 target_record_id=target_record_id,
+                **({"source_record_id": source_record_id} if source_record_id else {}),
             )
             if not isinstance(result, dict):
                 return {"ok": False, "error": "后端返回格式异常"}
@@ -1246,6 +1247,7 @@ class MainWindowRuntimeMixin:
         self._submit_notice_text_to_backend_projection(
             info.get("content") or text,
             source="lan_template_notice",
+            source_record_id=str(payload.get("source_record_id") or payload.get("record_id") or "").strip(),
         )
         log_info(
             "局域网模板通告已加入主界面: "
@@ -2311,6 +2313,8 @@ class MainWindowRuntimeMixin:
                 continue
             if source_record_id and str(data.get("source_record_id") or "") == source_record_id:
                 return data
+            if source_record_id and data.get("source_record_id"):
+                continue
             if normalized_title:
                 sections = self._lan_notice_sections(text)
                 current_title = re.sub(
@@ -2531,15 +2535,13 @@ class MainWindowRuntimeMixin:
             return
 
         active_item_id = str(payload.get("active_item_id") or "").strip()
+        target_record_id = canonical_target_record_id(payload)
         list_widget, item = self._find_active_item_by_active_item_id(active_item_id)
         if (
             (not item or not self._is_valid_list_item(item))
             and work_type in {"maintenance", "change", "repair", "power", "polling", "adjust"}
-                and str(payload.get("target_record_id") or "").strip()
+            and target_record_id
         ):
-            target_record_id = str(
-                payload.get("target_record_id") or ""
-            ).strip()
             list_widget, item = self._find_active_item_by_record_id(target_record_id)
             if item and self._is_valid_list_item(item):
                 data = item.data(Qt.ItemDataRole.UserRole) or {}
@@ -2550,13 +2552,11 @@ class MainWindowRuntimeMixin:
         if (
             (not item or not self._is_valid_list_item(item))
             and work_type in {"maintenance", "change", "repair", "power", "polling", "adjust"}
-            and str(payload.get("target_record_id") or "").strip()
+            and target_record_id
         ):
-            target_record_id = str(
-                payload.get("target_record_id") or ""
-            ).strip()
             data = {
                 "record_id": target_record_id,
+                "target_record_id": target_record_id,
                 "text": info.get("content") or text,
                 "notice_type": notice_type,
                 "time_str": info.get("time_str") or "",
@@ -2598,27 +2598,20 @@ class MainWindowRuntimeMixin:
             raise RuntimeError(self._record_binding_error_text(data))
         if self._is_routing_conflicted(data):
             raise RuntimeError(self._routing_error_text(data))
-        record_id = str(data.get("record_id") or "").strip()
+        record_id = canonical_target_record_id(data) or str(data.get("record_id") or "").strip()
         if not record_id:
             raise RuntimeError("该条目缺少真实 record_id。")
+        if target_record_id and target_record_id != record_id:
+            raise RuntimeError("请求的多维记录 ID 与主界面当前条目不一致。")
+        source_record_id = str(payload.get("source_record_id") or "").strip()
+        if source_record_id and data.get("source_record_id") not in (None, "", source_record_id):
+            raise RuntimeError("请求的计划记录 ID 与主界面当前条目不一致。")
         if bool(data.get("_upload_in_progress")) or self._has_pending_upload(record_id):
             raise RuntimeError("该条目正在上传，请等待完成后再操作。")
         current_info = extract_event_info(str(data.get("text") or "")) or {}
         current_status = str(current_info.get("status") or "").strip()
         if current_status == "结束":
             raise RuntimeError("该通告已结束，不能继续更新。")
-        requested_title = re.sub(r"\s+", "", str(payload.get("title") or ""))
-        current_title = re.sub(
-            r"\s+",
-            "",
-            str(
-                current_info.get("title")
-                or self._lan_notice_sections(str(data.get("text") or ""))["title"]
-                or ""
-            ),
-        )
-        if requested_title and current_title and requested_title != current_title:
-            raise RuntimeError("请求通告名称与主界面当前条目不一致。")
         current_buildings = self._normalize_buildings_value(data.get("buildings"))
         if not current_buildings:
             current_buildings = self._infer_buildings_from_notice_text(
@@ -2629,6 +2622,8 @@ class MainWindowRuntimeMixin:
         if requested_codes and current_codes and requested_codes != current_codes:
             raise RuntimeError("请求楼栋与主界面当前条目不一致。")
         data["text"] = info.get("content") or text
+        data["record_id"] = record_id
+        data["target_record_id"] = record_id
         data["notice_type"] = notice_type
         data["time_str"] = info.get("time_str") or data.get("time_str") or ""
         data["buildings"] = buildings

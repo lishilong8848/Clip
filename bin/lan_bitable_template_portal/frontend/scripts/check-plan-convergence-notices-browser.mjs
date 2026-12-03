@@ -158,6 +158,23 @@ const tableRow = name => page.locator('.pc-maintenance tbody tr').filter({ has: 
 const switchTo = label => page.getByRole('button', { name: label, exact: true }).click();
 
 try {
+  for (const [tab, label, name, content] of [
+    ['maintenance', '检修', 'B楼空调检修', '故障现象'],
+    ['change', '变更', 'B楼控制柜更换变更', '变更内容'],
+    ['maintenance-notices', '维保', 'B楼BAS-101季度维保', '维保内容'],
+  ]) {
+    await page.setViewportSize({width: tab==='change' ? 1440 : 390, height:900});
+    await page.goto(base + '/assets/workspace-v2/index.html?__page=/plan-convergence&tab=' + tab);
+    await page.locator('.sp-audit-row').filter({has:page.getByRole('heading',{name,exact:true})})
+      .getByRole('button',{name:'详情',exact:true}).click();
+    const details=page.getByRole('dialog',{name:label+'通告详情'});
+    await details.getByRole('heading',{name:content,exact:true}).waitFor();
+    assert.doesNotMatch(await details.innerText(), /check_status|auto_checked_at|blockId|record_id/);
+    assert(await details.evaluate(element=>element.getBoundingClientRect().right<=window.innerWidth+1));
+    await details.screenshot({path:path.join(output,'audit-detail-'+tab+'.png')});
+    await details.getByRole('button',{name:'关闭弹窗',exact:true}).click();
+  }
+  await page.setViewportSize({width:1440,height:1000});
   // ---- retained: maintenance check states ----
   await page.goto(base + '/plan-convergence?frontend=legacy&tab=maintenance');
   await tableRow(title).waitFor();
@@ -168,6 +185,12 @@ try {
   assert.equal(await tableRow('待处理记录').locator('.spin').count(), 1);
   for (const name of ['尚未核对记录', '待处理记录', '核对失败记录', '内容已变化记录']) assert.doesNotMatch(await tableRow(name).locator('.pc-check-result').innerText(), /未找到匹配屏蔽/);
   await page.screenshot({ path: path.join(output, 'maintenance-states.png'), fullPage: true });
+  await tableRow('B楼空调检修').getByRole('button', {name:'详情', exact:true}).click();
+  const auditDialog = page.getByRole('dialog', {name:'检修通告详情'});
+  await auditDialog.getByText('屏蔽核对',{exact:true}).waitFor();
+  assert.match(await auditDialog.innerText(), /B楼空调检修[\s\S]*故障现象[\s\S]*找到 1 条匹配屏蔽/);
+  assert.doesNotMatch(await auditDialog.innerText(), /check_status|auto_checked_at|blockId|record_id/);
+  await auditDialog.getByRole('button',{name:'关闭弹窗',exact:true}).click();
 
   // Set the review side list status filter + search so the jump must clear them to reveal the 屏蔽中 block.
   await switchTo('核对台');

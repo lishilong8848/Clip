@@ -1,6 +1,14 @@
 import { Activity, ArrowLeftRight, BookOpen, ClipboardList, Droplets, FileCheck2, KeyRound, Layers3, ListChecks, Package, PenLine, Route, ScanLine, ShieldCheck, Siren, SlidersHorizontal, Wrench, Zap } from 'lucide-vue-next';
 import type { WorkItem } from './sources';
 import { todoTimestamp } from '../businessTodos';
+import { beijingDate, eventPeriodRange } from '../eventPeriod';
+
+export type TaskPeriod = 'day'|'week'|'month';
+export function taskPeriodRange(period:TaskPeriod,clock:number) {
+  if(period!=='day')return eventPeriodRange(period,'',clock);
+  const today=beijingDate(clock);
+  return eventPeriodRange('custom','',clock,[today,today]);
+}
 
 export const taskTilePriority:Record<string,number>={events:0,critical_guard:1,'notices:变更':2,risk_inspection:3};
 
@@ -19,6 +27,12 @@ export const noticeTileLabel=(item:WorkItem)=>item.detail==='维保'?'维保通�
 export const taskStatus=(item:WorkItem)=>item.kind==='notices'&&item.ongoing?'进行中':item.status;
 export const taskStart=(item:WorkItem)=>todoTimestamp(item.noticeWindow?.start||item.scheduledAt||item.time);
 export const taskDeadline=(item:WorkItem)=>item.dueAt??todoTimestamp(item.noticeWindow?.end);
+export function mopOverlapsPeriod(item:WorkItem,range:{start:number;end:number}):boolean {
+  const start=taskStart(item),end=taskDeadline(item);
+  if(start!==undefined&&end!==undefined)return start<=end&&start<range.end&&end>=range.start;
+  const date=start??end;
+  return date!==undefined&&date>=range.start&&date<range.end;
+}
 export function taskIsRunning(item:WorkItem):boolean {
   return item.kind==='notices'?item.ongoing===true:
     item.kind==='events'||item.ongoing===true||/进行中|处理中|维修中/.test(item.status);

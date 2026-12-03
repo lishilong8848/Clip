@@ -393,27 +393,11 @@ class ToolManagement(ToolManagementLifecycle, ToolTemplateLibrary, ToolWorkspace
                 first = date_value(body.get(kind + '_first', ''))
                 if first:
                     config[kind + '_first'] = first
-        supervisor = text(body.get('supervisor', ''), 120)
-        updates_supervisor = 'supervisor' in body or 'responsible_id' not in body
-        if updates_supervisor:
-            if supervisor:
-                if not self.supervisor(self.person_for(supervisor), scope):
-                    raise RiskError('请选择对该楼栋有权限的在岗专业主管。')
-                config['supervisor'] = supervisor
-            else:
-                config.pop('supervisor', None)
-        if 'responsible_id' in body:
-            responsible_id = text(body['responsible_id'], 120)
-            if responsible_id:
-                if responsible_id.startswith('account:'):
-                    raise RiskError('请从人员目录选择工具负责人。')
-                person = self.person_for(responsible_id)
-                if not person.get('name') or not tool_can_scope(person, scope):
-                    raise RiskError('请选择有该楼栋权限的在岗负责人。')
-                config.update(responsible_id=person['id'], responsible_name=person['name'])
-            else:
-                config.pop('responsible_id', None)
-                config.pop('responsible_name', None)
+        assignments = {key: body[key] for key in ('supervisor', 'responsible_id') if key in body}
+        if 'responsible_id' not in assignments:
+            assignments.setdefault('supervisor', '')
+        people = self._configuration_assignments(assignments)
+        self._apply_configuration_assignments(config, scope, people)
         with self.connect(True) as db:
             row = db.execute('SELECT * FROM tool_inventory WHERE id=? AND active=1', (identity,)).fetchone()
             if not row or row['version'] != body['revision'] or self.effective(row)['scope'] != scope:
@@ -421,12 +405,84 @@ class ToolManagement(ToolManagementLifecycle, ToolTemplateLibrary, ToolWorkspace
             _, cycle_problem = configured_kind(json.loads(row['source']) | config)
             if updates_cycle and cycle_problem.startswith('同时'):
                 raise RiskError(cycle_problem, 409)
-            db.execute('UPDATE tool_inventory SET config=?,version=version+1 WHERE id=?', (dumps(config), identity))
-            if updates_supervisor:
-                db.execute("""UPDATE tool_work_orders SET supervisor=?,revision=revision+1
-                    WHERE asset_id=? AND scope=? AND kind='external' AND submitted_at IS NULL
-                    AND outcome='' AND supervisor<>?""", (supervisor, identity, scope, supervisor))
+            self._save_inventory_configuration(db, identity, scope, config, 'supervisor' in people)
         return {'saved': True}
+
+    def _configuration_assignments(self, assignments):
+        people = {}
+        for key, value in assignments.items():
+            identity = text(value, 120)
+            if key == 'responsible_id' and identity.startswith('account:'):
+                raise RiskError('请从人员目录选择工具负责人。')
+            people[key] = (identity, self.person_for(identity) if identity else None)
+        return people
+
+    def _apply_configuration_assignments(self, config, scope, people):
+        if 'supervisor' in people:
+            identity, person = people['supervisor']
+            if identity:
+                if not self.supervisor(person, scope):
+                    raise RiskError(f'请选择对 {scope} 楼有权限的在岗专业主管。')
+                config['supervisor'] = identity
+            else:
+                config.pop('supervisor', None)
+        if 'responsible_id' in people:
+            identity, person = people['responsible_id']
+            if identity:
+                if not person.get('name') or not tool_can_scope(person, scope):
+                    raise RiskError(f'请选择对 {scope} 楼有权限的在岗负责人。')
+                config.update(responsible_id=person['id'], responsible_name=person['name'])
+            else:
+                config.pop('responsible_id', None)
+                config.pop('responsible_name', None)
+
+    @staticmethod
+    def _save_inventory_configuration(db, identity, scope, config, updates_supervisor):
+        db.execute('UPDATE tool_inventory SET config=?,version=version+1 WHERE id=?', (dumps(config), identity))
+        if updates_supervisor:
+            supervisor = config.get('supervisor', '')
+            db.execute("""UPDATE tool_work_orders SET supervisor=?,revision=revision+1
+                WHERE asset_id=? AND scope=? AND kind='external' AND submitted_at IS NULL
+                AND outcome='' AND supervisor<>?""", (supervisor, identity, scope, supervisor))
+
+    def configure_batch(self, actor, body):
+        self.access(actor)
+        if not self.administrator(actor):
+            raise RiskError('仅管理员可维护工具配置。', 403)
+        items = body.get('items')
+        assignments = {key: body[key] for key in ('supervisor', 'responsible_id') if key in body}
+        if not assignments or any(not isinstance(value, str) for value in assignments.values()):
+            raise RiskError('请指定要批量修改的责任人字段。')
+        if not isinstance(items, list) or not items:
+            raise RiskError('请先选择要配置的工具。')
+        revisions = {}
+        for item in items:
+            if (not isinstance(item, dict) or not isinstance(item.get('id'), str) or not item['id'].strip()
+                    or len(item['id']) > 120 or type(item.get('revision')) is not int or item['revision'] < 0
+                    or item['id'] in revisions):
+                raise RiskError('所选工具或版本无效，请刷新后重试。')
+            revisions[item['id']] = item['revision']
+        people = self._configuration_assignments(assignments)
+        updated = 0
+        with self.connect(True) as db:
+            for identity, revision in revisions.items():
+                row = db.execute('SELECT * FROM tool_inventory WHERE id=? AND active=1', (identity,)).fetchone()
+                if not row:
+                    raise RiskError('所选工具已变更，请刷新后重试。', 409)
+                scope = self.effective(row)['scope']
+                if not can_scope(actor, scope):
+                    raise RiskError('没有权限配置所选工具。', 403)
+                if row['version'] != revision:
+                    raise RiskError('所选工具的配置已更新，请刷新后重试。', 409)
+                if people.get('supervisor', ('', None))[0] and json.loads(row['source']).get('external_cycle') in (None, '', '停用'):
+                    raise RiskError('所选工具中有未启用送检的记录，请重新选择。')
+                original = json.loads(row['config'])
+                config = dict(original)
+                self._apply_configuration_assignments(config, scope, people)
+                if config != original:
+                    self._save_inventory_configuration(db, identity, scope, config, 'supervisor' in people)
+                    updated += 1
+        return {'saved': True, 'updated': updated}
 
     def order_candidates(self, actor):
         self.access(actor)

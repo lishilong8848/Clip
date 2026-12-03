@@ -23,7 +23,7 @@ import { todoTimestamp } from '../businessTodos';
 import { eventLevelTone } from '../../eventManagementUtils';
 import { isMopBuilding } from '../../mopSelectionUtils';
 import { beijingDate, eventPeriodRange } from '../eventPeriod';
-import { noticeTileLabel, statusTone, taskDeadline, taskIsRunning, taskStart, taskStatus, taskTileKey, taskTilePriority, taskTileStyle } from './taskTiles';
+import { mopOverlapsPeriod, noticeTileLabel, statusTone, taskDeadline, taskIsRunning, taskPeriodRange, taskStart, taskStatus, taskTileKey, taskTilePriority, taskTileStyle, type TaskPeriod } from './taskTiles';
 
 const props=withDefaults(defineProps<{user:Dict;scopes:ScopeOption[];scope:string;explicitScope?:boolean;toolbar?:HTMLElement}>(),{explicitScope:true});
 const emit=defineEmits<{open:[url:string]}>();
@@ -80,6 +80,9 @@ const readScopes=computed(()=>composite(dataScope.value)&&concreteScopes.value.l
 const context=computed(()=>JSON.stringify([accessKey.value,dataScope.value]));
 const readBootstrap=useLearningBootstrap(context);
 const overviewFilter=ref<OverviewFilter>('today');
+const overviewPeriod=ref<TaskPeriod>('day');
+const deskRange=computed(()=>taskPeriodRange(overviewPeriod.value,clock.value));
+const mopMonths=computed(()=>deskRange.value.months.filter(month=>month<=beijingDate(clock.value).slice(0,7)));
 const lazy=(loader:()=>Promise<any>)=>defineAsyncComponent({loader,loadingComponent:AsyncPageState,errorComponent:AsyncPageState,delay:80,timeout:30000});
 const PreShiftCheck=lazy(()=>import('../dashboard/PreShiftCheck.vue'));
 const ModuleWidget=lazy(()=>import('../ModuleWidget.vue'));
@@ -137,7 +140,7 @@ const pendingSources=computed(()=>accountLevel.value
   ?deskSources[accountLevel.value==='L4'&&role.value==='duty'?'duty':accountLevel.value]:recipe.value.pending);
 const sourceContext=computed(()=>({user:props.user,scope:dataScope.value,scopes:authorizedScopes.value,
   selectedScopes:readScopes.value,role:role.value,pending:pendingSources.value,accessLevel:accountLevel.value,
-  inspectionOnDuty:dutyOverview.value&&!!shift.value}));
+  inspectionOnDuty:dutyOverview.value&&!!shift.value,mopMonths:mopMonths.value}));
 const planMonths=computed(()=>[...new Set([beijingDate(clock.value).slice(0,7),
   ...eventPeriodRange('week','',clock.value).months,beijingDate(clock.value+86400000).slice(0,7)])]
   .map(month=>Number(month.slice(5))+'月'));
@@ -165,6 +168,7 @@ watch(()=>states.value.pre_shift,state=>{
   else if(state?.status==='deny')readDuty({});
 });
 watch(()=>planMonths.value.join(','),()=>refresh(['notice_plans']));
+watch(()=>mopMonths.value.join(','),()=>refresh(['engineer_mop']));
 const allShortcuts=ref(false);
 const sourceOrder=computed(()=>[...new Set<SourceId>([
   ...(pendingSources.value||[]),...(Array.isArray(preferredTasks.value)?preferredTasks.value:[]),...sources.value.map(source=>source.id),
@@ -202,12 +206,13 @@ const readKeys=ref(new Set<string>());
 const readIdentity=(item:WorkItem)=>JSON.stringify([item.kind,item.scope,item.key,item.status,item.time,item.dueAt,item.noticeWindow?.start,item.noticeWindow?.end]);
 const isRead=(item:WorkItem)=>readKeys.value.has(readIdentity(item));
 const inQueueScope=(row:WorkItem)=>composite(selectedScope.value)||inDeskScope(row,selectedScope.value);
-const queueTasks=computed(()=>allTasks.value.filter(inQueueScope));
+const scopedTasks=computed(()=>allTasks.value.filter(inQueueScope));
+const queueTasks=computed(()=>scopedTasks.value.filter(item=>item.kind!=='engineer_mop'||mopOverlapsPeriod(item,deskRange.value)));
 const periodPlans=computed(()=>(states.value.notice_plans?.result?.rows||[]).filter(item=>
   inQueueScope(item)&&deskTaskVisible(accountLevel.value,props.user,item,ownScope.value)));
 const periodTasks=computed(()=>{
-  const current=new Set(queueTasks.value.flatMap(item=>item.sourceKey?[item.sourceKey]:[]));
-  return [...queueTasks.value,...periodPlans.value.filter(item=>!item.planEvidenceOnly&&(!item.sourceKey||!current.has(item.sourceKey)))];
+  const current=new Set(scopedTasks.value.flatMap(item=>item.sourceKey?[item.sourceKey]:[]));
+  return [...scopedTasks.value,...periodPlans.value.filter(item=>!item.planEvidenceOnly&&(!item.sourceKey||!current.has(item.sourceKey)))];
 });
 const unreadTasks=computed(()=>queueTasks.value.filter(item=>!isRead(item)));
 watch(context,()=>{
@@ -251,6 +256,7 @@ function scheduledToday(row:WorkItem) {
   return onDeskDay(start)||onDeskDay(end)||(start!==undefined&&start<dayStart.value&&end!==undefined&&end>dayStart.value);
 }
 function isTodayTask(row:WorkItem) {
+  if(row.kind==='engineer_mop')return mopOverlapsPeriod(row,{start:dayStart.value,end:dayEnd.value});
   return taskIsRunning(row)||scheduledToday(row);
 }
 function isPreviousRepair(row:WorkItem) {
@@ -524,7 +530,7 @@ function restoreFocus(){
 watch([context,selectedScope],()=>{
   activeCase.value=undefined;caseListOpen.value=false;caseSearch.value='';trigger=null;
   taskView.value='all'; activeGroup.value='';tileTrigger=null; allShortcuts.value=false;
-  overviewFilter.value='today';
+  overviewFilter.value=overviewPeriod.value==='day'?'today':'all';
 },{flush:'sync'});
 
 function readDuty(data:Dict){
@@ -582,10 +588,11 @@ const overviewReadNote=computed(()=>{
     return '部分数据待更新 · 显示已读取项';
   return '';
 });
-const metricItems:{id:OverviewMetric;label:string}[]=[
-  {id:'today',label:'今日待办'},{id:'late',label:'逾期'},{id:'soon',label:'今日截止'},
+const metricItems=computed<{id:OverviewMetric;label:string}[]>(()=>[
+  {id:'today',label:({day:'今日',week:'本周',month:'本月'})[overviewPeriod.value]+'待办'},
+  {id:'late',label:'逾期'},{id:'soon',label:'今日截止'},
   {id:'running',label:'进行中'},{id:'repairs',label:'未完维修'},
-];
+]);
 const viewButtons=computed<{view:TaskView;label:string;count?:number}[]>(()=>[
   {view:'all',label:'全部'},
   {view:'today',label:'今日',count:queueTasks.value.filter(isTodayTask).length},
@@ -681,7 +688,7 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
         :plan-state="states.notice_plans?.status" :plans-restricted="states.notice_plans?.result?.restricted"
         :seal-status="sealStatus" :seals="seals" :partial="!!queueNote && queueNote!=='暂无待办'" :action="actionLabel"
         :inspection-state="orderedSources.some(source=>source.id==='inspection')?states.inspection?.status||'loading':undefined"
-        v-model:filter="overviewFilter" :learning-revision="learningRevision" :today-task="isTodayTask"
+        v-model:filter="overviewFilter" v-model:period="overviewPeriod" :learning-revision="learningRevision" :today-task="isTodayTask"
         @metrics="overviewCounts=$event" @task="openItem" @retry="load('notice_plans',true)"
         @retry-inspection="load('inspection',true)">
         <template #metrics>

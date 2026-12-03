@@ -123,10 +123,20 @@ try {
   installed=true;
   await refresh.click();
   await page.getByText('隔离历史记录 sample',{exact:true}).waitFor();
+
+  // A slow private handoff completes in the background without choosing a file or refreshing.
+  installed=false;flags={historyMissing:true,historyRestoring:true};
+  const beforeAuto=reads.filter(action=>action==='session').length;
+  await page.goto(origin+'/stocktake?scope=review&month=2026-01');
+  await page.getByText('正在接入全景盘点历史…',{exact:true}).waitFor();
+  assert.equal(await file.count(),0);
+  installed=true;
+  await page.getByText('隔离历史记录 review',{exact:true}).waitFor();
+  assert(reads.filter(action=>action==='session').length>=beforeAuto+2);
   assert.equal(uploads.length,2);
   assert.deepEqual(unexpected,[]);
   assert.deepEqual(errors,[]);
-  console.log('Passed standby, grant refresh, raw renamed upload, failed import/retry, single submit, and reader refresh.');
+  console.log('Passed automatic handoff, standby, grant refresh, raw renamed upload, failed import/retry, single submit, and reader refresh.');
 } finally {
   await browser.close();
 }

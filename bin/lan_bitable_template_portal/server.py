@@ -120,6 +120,7 @@ CHANGE_CONFIRMATION_EMPTY_READS_BEFORE_RESET = 2
 START_TARGET_VALIDATION_ERRORS = (
     "原关联目标已结束或未开始，不能作为本次开始通告复用，请重新核对关联。",
     "原关联目标与本次通告名称或楼栋不一致，未修改旧记录，请重新核对关联。",
+    "原关联目标与已保存的记录ID不一致，未修改旧记录，请重新核对关联。",
 )
 WORKBENCH_NOTICE_DRAFT_NAMESPACE = "workbench_notice_draft"
 WORKBENCH_NOTICE_DRAFT_TTL_SECONDS = 30 * 24 * 60 * 60
@@ -11112,13 +11113,20 @@ class PortalRuntime:
                     source_record_id=source_record_id,
                     target_record_id="",
                 )
-                if not target_record_id
+                if source_record_id or active_item_id
                 else None
             )
         except Exception:
             identity = None
-        if isinstance(identity, dict):
-            target_record_id = str(identity.get("target_record_id") or "").strip()
+        bound_target_id = ""
+        if isinstance(identity, dict) and (
+            (source_record_id and canonical_source_record_id(identity) == source_record_id)
+            or (not source_record_id and active_item_id and identity.get("active_item_id") == active_item_id)
+        ):
+            bound_target_id = canonical_target_record_id(identity)
+            if target_record_id and bound_target_id and target_record_id != bound_target_id:
+                raise PortalError(START_TARGET_VALIDATION_ERRORS[2])
+            target_record_id = target_record_id or bound_target_id
         if not target_record_id and (active_item_id or source_record_id):
             try:
                 target_record_id = cls.service._target_record_id_from_work_status(
@@ -11145,6 +11153,8 @@ class PortalRuntime:
                 raise PortalError("原关联目标暂时无法读取，未重复新增通告，请稍后重试。") from exc
             if not ok_query or not isinstance(query_result, dict):
                 raise PortalError(f"原关联目标核验失败，未重复新增通告：{query_result}")
+            if query_result.get("record_id") and query_result["record_id"] != target_record_id:
+                raise PortalError(START_TARGET_VALIDATION_ERRORS[2])
             fields = {name: cls._remote_compare_value(value) for name, value in
                       cls._change_confirmation_fields(query_result).items()}
             lifecycle = cls.service._target_record_lifecycle(
@@ -11158,11 +11168,13 @@ class PortalRuntime:
                 "title": fields.get(field_config.get("title") or field_config.get("name") or "名称"),
                 "building_codes": cls.service._target_record_building_codes(fields, field_config),
             }
-            title_key = cls.service._semantic_notice_title(prepared)
-            if (not title_key or title_key != cls.service._semantic_notice_title(target)
-                    or cls.service._semantic_notice_building_key(prepared)
+            if (cls.service._semantic_notice_building_key(prepared)
                     != cls.service._semantic_notice_building_key(target)):
                 raise PortalError(START_TARGET_VALIDATION_ERRORS[1])
+            if bound_target_id != target_record_id:
+                title_key = cls.service._semantic_notice_title(prepared)
+                if not title_key or title_key != cls.service._semantic_notice_title(target):
+                    raise PortalError(START_TARGET_VALIDATION_ERRORS[1])
             if verified_records is not None:
                 verified_records[target_record_id] = query_result
             return target_record_id
@@ -11345,6 +11357,10 @@ class PortalRuntime:
     ) -> tuple[str, str]:
         prepared = normalize_notice_identity_payload(dict(prepared or {}))
         stale_record_id = str(stale_record_id or "").strip()
+        active_item_id = str(prepared.get("active_item_id") or "").strip()
+        source_record_id = canonical_source_record_id(prepared)
+        if not active_item_id:
+            return "", "原多维记录已不存在，请重新选择并确认目标记录。"
         work_type = str(prepared.get("work_type") or "").strip()
         if not work_type:
             notice_type = str(prepared.get("notice_type") or "").strip()
@@ -11352,85 +11368,18 @@ class PortalRuntime:
         try:
             identity = cls.state_store.resolve_notice_identity(
                 work_type=work_type,
-                active_item_id=str(prepared.get("active_item_id") or "").strip(),
-                source_record_id=str(prepared.get("source_record_id") or "").strip(),
+                active_item_id=active_item_id,
+                source_record_id=source_record_id,
                 target_record_id="",
             )
         except Exception:
             identity = None
-        rebound_record_id = str(
-            (identity or {}).get("target_record_id") or ""
-        ).strip()
-        if rebound_record_id and rebound_record_id != stale_record_id:
+        rebound_record_id = canonical_target_record_id(identity)
+        if (rebound_record_id and rebound_record_id != stale_record_id
+                and identity.get("active_item_id") == active_item_id
+                and (not source_record_id or canonical_source_record_id(identity) == source_record_id)):
             return rebound_record_id, ""
-        title = str(prepared.get("title") or "").strip()
-        if not title:
-            prepared = cls._enrich_prepared_notice_lookup_fields(prepared)
-            title = str(prepared.get("title") or "").strip()
-        if not title:
-            return "", "目标多维记录不存在，且通告缺少标题，无法自动重新关联。"
-        scope = str(prepared.get("scope") or "ALL").strip() or "ALL"
-        try:
-            result = cls.service.lookup_notice_target_candidates(
-                work_type=work_type,
-                scope=scope,
-                title=title,
-                start_time=str(prepared.get("start_time") or ""),
-                end_time=str(prepared.get("end_time") or ""),
-                action=str(prepared.get("action") or "update"),
-                content=str(prepared.get("content") or ""),
-                reason=str(prepared.get("reason") or ""),
-                impact=str(prepared.get("impact") or ""),
-                progress=str(prepared.get("progress") or ""),
-                text=str(prepared.get("text") or ""),
-                limit=20,
-            )
-        except Exception as exc:
-            return "", f"目标多维记录不存在，自动查询候选失败：{exc}"
-        candidates = [
-            item
-            for item in (result.get("candidates") or [])
-            if isinstance(item, dict)
-            and cls._candidate_target_record_id(item)
-            and cls._candidate_target_record_id(item) != stale_record_id
-        ]
-        date_matched = [item for item in candidates if item.get("date_matched")]
-        if len(date_matched) == 1:
-            candidates = date_matched
-        if len(candidates) != 1:
-            scored_candidates = []
-            for item in candidates:
-                copied = dict(item)
-                copied["match_score"] = cls._target_candidate_score(prepared, copied)
-                scored_candidates.append(copied)
-            scored_candidates.sort(key=lambda item: -int(item.get("match_score") or 0))
-            if len(scored_candidates) == 1:
-                candidates = scored_candidates
-            elif scored_candidates:
-                top_score = int(scored_candidates[0].get("match_score") or 0)
-                second_score = int(scored_candidates[1].get("match_score") or 0)
-                if top_score >= 70 and top_score - second_score >= 25:
-                    candidates = [scored_candidates[0]]
-        if len(candidates) != 1:
-            return (
-                "",
-                "目标多维记录不存在，且无法自动唯一匹配；请在前端选择正确的目标记录后再更新。"
-                if candidates
-                else "目标多维记录不存在，且未找到可重新关联的目标记录。",
-            )
-        record_id = cls._candidate_target_record_id(candidates[0])
-        try:
-            cls.state_store.upsert_notice_identity(
-                {
-                    **prepared,
-                    "target_record_id": record_id,
-                    "record_id": record_id,
-                },
-                origin="auto_rebind_target",
-            )
-        except Exception:
-            pass
-        return record_id, ""
+        return "", "原多维记录已不存在，请重新选择并确认目标记录。"
 
     @staticmethod
     def _undo_restore_fields(notice_type: str, fields: dict) -> dict:

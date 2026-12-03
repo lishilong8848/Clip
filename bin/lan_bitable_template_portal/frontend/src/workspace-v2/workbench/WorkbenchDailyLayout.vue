@@ -78,6 +78,7 @@ const autoWeeks=ref(1);
 const compactRail=ref(false), guardExpanded=ref(false);
 const agendaPreviewLimit=ref(2);
 const agendaView=ref<'cards'|'table'>('table');
+const finishedAgendaStatus = /^(完成|已完成|结束|已结束|正常结束|延期结束|延迟结束|已归档|已关闭|已闭环|已结案|已解决|审核通过|检修完成|维修完成|排查完成|演练完成|巡检完成|COMPLETED|CLOSED|FINISHED|ENDED|RESOLVED)$/i;
 const visibleDates=computed(()=>{
   if(monthExpanded.value)return monthCells.value;
   const count=autoWeeks.value*7;
@@ -93,6 +94,7 @@ function moveCalendar(delta:number){
 const byDay = computed(()=>{
   const days = new Map<string,AgendaEntry[]>();
   for (const task of props.tasks) {
+    if(task.kind==='engineer_mop'||task.planEvidenceOnly||task.planOutcome==='已完成'||finishedAgendaStatus.test(task.status?.trim()||''))continue;
     const start = task.kind === 'notices' ? task.noticeWindow?.start || (!task.ongoing ? task.time : '') : task.scheduledAt;
     const startAt = todoTimestamp(start);
     const dueAt = task.dueAt ?? todoTimestamp(task.noticeWindow?.end);
@@ -160,7 +162,8 @@ const activeSeals=computed(()=>sealIntervals.value
 const sealKey=({title,start,end}:SealWindow)=>JSON.stringify([title,start,end]);
 const activeSealKeys=computed(()=>new Set(activeSeals.value.map(sealKey)));
 const visibleCalendarItems=(day:string)=>(calendarDays.value[day]?.items||[])
-  .filter(item=>item.kind!=='封网'||activeSealKeys.value.has(sealKey(item)));
+  .filter(item=>item.kind!=='封网'||activeSealKeys.value.has(sealKey(item)))
+  .filter(item=>item.source!=='智航'||!finishedAgendaStatus.test(item.notes?.[0]?.trim()||''));
 let sealTimer:ReturnType<typeof setTimeout>|undefined;
 function updateSealClock(){
   clearTimeout(sealTimer);
@@ -429,6 +432,7 @@ onMounted(()=>{
   const rail=agendaPanel.value,overview=overviewBody.value,queue=queueBody.value,roster=rosterModule.value;
   if(!rail||!overview||!queue||!roster)return;
   const grid=rail.parentElement!,leftPanel=overview.closest<HTMLElement>('.desk-supplement')!;
+  const shortcuts=grid.querySelector<HTMLElement>('.desk-shortcuts');
   const planner=rail.querySelector<HTMLElement>('.planner-module')!;
   const calendar=planner.querySelector<HTMLElement>('.planner-head')!;
   const guard=rail.querySelector<HTMLElement>('.weather-guard')!;
@@ -443,7 +447,8 @@ onMounted(()=>{
     const step=first.height+parseFloat(getComputedStyle(cells[0]!.parentElement!).rowGap);
     if(!step)return;
     const left=overview.getBoundingClientRect().height+queue.getBoundingClientRect().height
-      +parseFloat(getComputedStyle(leftPanel).rowGap);
+      +(parseFloat(getComputedStyle(leftPanel).rowGap)||0)
+      +(shortcuts?(parseFloat(getComputedStyle(grid).rowGap)||0)+shortcuts.getBoundingClientRect().height:0);
     // Subtract the rows currently on screen. The one-week baseline is the same
     // before and after switching weeks and never includes a stretched grid track.
     const extra=last.top-first.top;
@@ -467,6 +472,7 @@ onMounted(()=>{
     layoutFrame=requestAnimationFrame(measure);
   });
   for(const el of [grid,overview,queue,planner,guard,rosterContent])layoutObserver.observe(el);
+  if(shortcuts)layoutObserver.observe(shortcuts);
   measure();
 });
 onBeforeUnmount(()=>{layoutObserver?.disconnect();cancelAnimationFrame(layoutFrame);});
@@ -734,11 +740,16 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
   .desk-supplement,.day-planner { align-self:stretch }
   .desk-supplement :deep(.wb-period) { display:flex;flex-direction:column }
   .day-planner { grid-template-rows:auto auto auto;align-content:start }
-  .overview-first.working-grid { grid-template-columns:minmax(0,7fr) minmax(325px,3fr);grid-template-areas:"supplement agenda" "shortcuts shortcuts";gap:14px clamp(14px,1.35cqw,24px);grid-template-rows:auto auto }
+  .overview-first.working-grid { grid-template-columns:minmax(0,7fr) minmax(325px,3fr);grid-template-areas:"supplement agenda" "shortcuts agenda";gap:14px clamp(14px,1.35cqw,24px);grid-template-rows:1fr auto }
   .overview-first .desk-supplement { display:flex;flex-direction:column;gap:8px }
   .overview-first .desk-content { margin-block-start:auto }
   .overview-first .day-planner { grid-template-rows:auto auto minmax(min-content,1fr) }
-  .overview-first .roster-module { align-self:stretch }
+  .overview-first .roster-module { align-self:stretch;position:relative }
+  .overview-first .roster-module:has(.roster-head .roster-all) { padding-block-end:42px }
+  .overview-first .roster-module :deep(.roster-head .roster-all) {
+    position:absolute;inset-inline-end:14px;inset-block-end:10px;
+    padding:4px 8px;border-radius:6px;background:var(--desk-blue-wash)
+  }
   .overview-first .desk-shortcuts { border-top:1px solid var(--desk-line);padding-block:10px 4px }
 }
 }

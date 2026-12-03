@@ -17,7 +17,7 @@ export interface StocktakeHostOptions {
   navigate:(url:string,replace?:boolean)=>void;
   onBack:()=>void;
 }
-interface Session {principal:StocktakePrincipal; allowedBuildings:WarehouseBuilding[]; mode:string; readOnlyReason?:string; historyMissing?:boolean; canImportHistory?:boolean}
+interface Session {principal:StocktakePrincipal; allowedBuildings:WarehouseBuilding[]; mode:string; readOnlyReason?:string; historyMissing?:boolean; historyRestoring?:boolean; canImportHistory?:boolean}
 function sessionData(value:Session):Session {
   const principal=value?.principal;
   if (!principal?.accountId || !principal.role || !principal.effectiveAuthorization ||
@@ -29,7 +29,8 @@ function sessionData(value:Session):Session {
   const {mode,readOnlyReason}=value;
   const stocktakeReadOnly=(mode!=='active' && mode!=='fixture') || readOnlyReason==='unverified-ledger';
   return {principal:{...principal,stocktakeReadOnly},allowedBuildings,mode,readOnlyReason,
-    historyMissing:value.historyMissing===true,canImportHistory:mode==='readonly' && value.canImportHistory===true};
+    historyMissing:value.historyMissing===true,historyRestoring:value.historyRestoring===true,
+    canImportHistory:mode==='readonly' && value.canImportHistory===true};
 }
 function HistoryStandby({canImport,reload}:{canImport:boolean;reload:(clear?:boolean)=>Promise<void>}) {
   const [file,setFile]=useState<File|null>(null);
@@ -166,10 +167,16 @@ function App({options}:{options:StocktakeHostOptions}){
     return ()=>{request.current?.abort();window.removeEventListener('focus',verify);window.removeEventListener('pageshow',verify);
       document.removeEventListener('visibilitychange',verify);window.removeEventListener('lighthouse-stocktake-access',denied)};
   },[reload]);
+  useEffect(()=>{
+    if(!session?.historyRestoring)return;
+    const timer=window.setTimeout(()=>void reload(),1200);
+    return ()=>window.clearTimeout(timer);
+  },[session,reload]);
   if(!session)return <div className="rounded-lg border bg-white p-4" role={error?'alert':'status'}>
     {error||'正在核对盘点权限…'} {error&&<button type="button" className="ml-2 text-blue-700" onClick={()=>void reload(true)}>重新读取</button>}
   </div>;
   const identity=stocktakeDraftJournalIdentity(session.principal)+JSON.stringify([session.allowedBuildings,session.principal.stocktakeReadOnly]);
+  if(session.historyRestoring)return <div className="rounded-lg border bg-white p-4" role="status">正在接入全景盘点历史…</div>;
   if(session.historyMissing)return <HistoryStandby key={identity+session.canImportHistory} canImport={session.canImportHistory===true} reload={reload}/>;
   return <Workspace key={identity} options={options} session={session}/>;
 }

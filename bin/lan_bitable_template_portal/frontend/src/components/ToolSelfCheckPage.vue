@@ -16,8 +16,10 @@
     </header>
     <NAlert v-if="error" type="error" :bordered="false" role="alert">{{ error }}</NAlert>
     <NAlert v-if="message" type="success" :bordered="false" role="status">{{ message }}</NAlert>
-    <NModal v-if="responsibilityOpen" v-model:show="responsibilityOpen" preset="card" title="责任人配置" style="width:min(540px,calc(100vw - 24px))">
-      <ToolManagementSettings :scope="scope" @changed="workspace?.reloadInventory()" />
+    <NModal v-if="responsibilityOpen" v-model:show="responsibilityOpen" preset="card" title="责任人配置"
+      :closable="!responsibilitySaving" :mask-closable="!responsibilitySaving" :close-on-esc="!responsibilitySaving"
+      style="width:min(1040px,calc(100vw - 24px));max-height:88dvh;overflow:auto">
+      <ToolManagementSettings :scope="scope" @changed="workspace?.reloadInventory()" @saving="responsibilitySaving = $event" />
     </NModal>
 
     <section v-if="addingTool" class="tool-library" aria-label="添加工具">
@@ -327,6 +329,7 @@ const initialOrderId = /^[a-f0-9]{32}$/.test(props.toolOrder || '') ? props.tool
 const openingInitialOrder = ref(!!initialOrderId);
 const view = ref(props.toolView === 'followups' || initialOrderId ? 'followups' : 'workspace');
 const responsibilityOpen = ref(false);
+const responsibilitySaving = ref(false);
 const historyAsset = ref('');
 const workspace = ref<InstanceType<typeof ToolWorkspace>>();
 const linkedSession = ref(/^[a-f0-9]{32}$/.test(props.toolSession || '') && /^rec[A-Za-z0-9]{1,119}$/.test(props.toolAsset || '')

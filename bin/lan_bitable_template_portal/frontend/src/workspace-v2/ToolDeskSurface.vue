@@ -53,6 +53,7 @@
 .tool-desk summary{cursor:pointer;font-weight:600}
 .tool-desk .td-count{font-variant-numeric:tabular-nums}
 .tool-desk.td-dialog{width:min(640px,calc(100vw - 24px));max-height:88dvh;overflow:auto;display:grid;gap:1rem}
+.tool-desk.td-dialog.td-dialog-wide{width:min(1040px,calc(100vw - 24px))}
 .tool-desk .td-page-title{padding:.25rem 0}.tool-desk .td-page-title h1{font-size:var(--cf-font-page);letter-spacing:-.025em}
 .tool-desk .td-record-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,27rem),1fr));gap:.6rem}
 .tool-desk .td-record-grid>article{min-width:0;padding:.8rem;border:1px solid var(--td-line);border-radius:12px;overflow-wrap:anywhere}

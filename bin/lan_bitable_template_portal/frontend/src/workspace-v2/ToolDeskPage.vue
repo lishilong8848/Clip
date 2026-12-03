@@ -63,8 +63,8 @@ function goBack() {
         @asset-history="r.historyAsset=$event" @records="r.selectView('followups')" @choose="r.selectView('workspace')"/>
     </template>
     <ToolAssetHistory v-if="r.historyAsset" :asset-id="r.historyAsset" @close="r.historyAsset=''" @open-workspace="r.openHistoryWorkspace" @open-order="r.openWorkspaceOrder"/>
-    <ToolDeskDialog v-if="r.responsibilityOpen" title="责任人配置" @close="r.responsibilityOpen=false">
-      <ToolManagementSettings :scope="r.props.scope" @changed="r.workspace?.reloadInventory()"/>
+    <ToolDeskDialog v-if="r.responsibilityOpen" title="责任人配置" wide :locked="r.responsibilitySaving" @close="r.responsibilityOpen=false">
+      <ToolManagementSettings :scope="r.props.scope" @changed="r.workspace?.reloadInventory()" @saving="r.responsibilitySaving = $event"/>
     </ToolDeskDialog>
     <ToolDeskDialog v-if="r.afterDiscard" title="放弃未保存内容？" @close="r.afterDiscard=null"><p>离开后将丢失本次修改。</p><div class="td-actions">
       <button @click="r.afterDiscard=null">继续填写</button><button class="td-primary" @click="r.discard()">放弃修改并继续</button></div></ToolDeskDialog>

@@ -155,6 +155,10 @@ class ResidentArtifactTests(unittest.TestCase):
             'bin/TEST_FIXTURE.MJS', 'bin/mock_lan_notice_pressure.py',
             '.browser-screenshots/preview.jpg', 'qwenwork/canvas/preview.html',
             '交付快照/灯塔汇报/index.html', '灯塔汇报-index.html',
+            '.playwright-cli/page.yml', '.playwright-mcp/capture.png',
+            '.codex-review-diff1.txt', 'artifacts/navigation.json',
+            '.tmp-sharing-v2-out/index.html', 'bin/output/evaluation.json',
+            '灯塔汇报-重构交付/index.html', '_backup_灯塔汇报_20261113/index.html.bak',
         }
         kept = {
             'bin/refactored_main.py', 'bin/learning_completion_browser.mjs',

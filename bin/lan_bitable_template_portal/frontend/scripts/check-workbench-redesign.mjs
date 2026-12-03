@@ -44,6 +44,7 @@ try {
   let pausedReads;
   let repairTrial=false, historyClosed=false;
   let mopDelayed=false, riskDenied=false, mopRetryFailures=0;
+  let mopCrossMonth=false;
   let embeddedTest=false, inlineRead, drillState='pending';
   let waterTrial=false,waterSaved=false;
   const waterWrites=[];
@@ -186,6 +187,8 @@ try {
           notes:sealConflicts.map(note=>note.text),seal_notes:sealConflicts,
         }]:[sealing]),
           {kind:'风险排查',source:'智航',title:'隔离智航风险',start:'2026-11-18T09:30:00+08:00'},
+          {kind:'风险排查',source:'智航',title:'隔离智航已完成排查',start:'2026-11-18T09:30:00+08:00',notes:['已完成']},
+          {kind:'变更',source:'智航',title:'隔离智航已结束变更',start:'2026-11-18T09:30:00+08:00',notes:['已结束']},
           ...Array.from({length:18},(_,i)=>({kind:'变更',title:'隔离晚间事项 '+(i+1),start:'2026-11-18T19:00:00+08:00'}))]:[],
         staff:scope==='A'||scope==='ALL'?[
           {scope:'A',shift:'白班',names:['验收值班员']},
@@ -300,14 +303,29 @@ try {
         mopRetryFailures--;
         return route.fulfill({status:503,json:{ok:false,error:'隔离临时读取失败'}});
       }
-      return ok({notices:[
-        {notice_key:'mop-live',title:'待处理维护单甲',status:'开始'},{notice_key:'mop-done',title:'已上传维护单甲',mop_binding:{id:'bound'},mop_uploaded:true,status:'开始'}]});
+      const plan=(id,title,day,extra={})=>({notice_key:id,title,status:'开始',
+        ...(day?{plan_start_time:day+' 09:00',plan_end_time:day+' 18:00'}:{}),...extra});
+      if(mopCrossMonth&&currentAccount.open_id==='mop-period-fixture'){
+        const previous=url.searchParams.get('month')==='2026-11';
+        return ok({notices:[plan(scope+(previous?'-prior':'-current'),
+          scope+(previous?'楼上月周内维保':'楼本月当日维保'),previous?'2026-11-30':'2026-12-03')]});
+      }
+      const notices=[plan('mop-live','待处理维护单甲','2026-11-18'),plan('mop-done','已上传维护单甲','2026-11-18',{mop_binding:{id:'bound'},mop_uploaded:true})];
+      if(currentAccount.open_id==='mop-period-fixture')notices.push(
+        plan('mop-week','本周维保单','2026-11-20'),plan('mop-month','本月维保单','2026-11-27'),
+        plan('mop-undated','无日期维保单',''),plan('mop-ended','已结束维保单','2026-11-18',{status:'已结束'}));
+      return ok({notices});
     }
     if(url.pathname==='/api/workbench-events')return ok({items:[{event_id:'event-active',state:'active',metadata:{summary:'进行中事件通告甲'}},{event_id:'event-ended',state:'ended'}]});
     if(url.pathname==='/api/learning/issues/workbench-questions')return ok({total:0,items:[]});
     if(url.pathname==='/api/learning/workbench-summary')return ok({scopes:scope==='ALL'?['A','B']:[scope],
       summary:{已完成:4,待答:2,答题中:1,逾期:0,待核对:0,未到时:0}});
     if(url.pathname==='/api/auth/permission-requests/admin')return ok({items:[{request_id:'perm-1',name:'权限待审核人',status:'pending'}]});
+    if(url.pathname==='/api/tool-self-check/workspace/history'&&currentAccount.open_id==='mop-period-fixture')
+      return ok({sessions:[],due_inspections:url.searchParams.get('kind')==='external'?[
+        {id:'due-today',name:'今日送检',scope:'D',due:'2026-11-18'}, {id:'due-week',name:'本周送检',scope:'D',due:'2026-11-20'},
+        {id:'due-month',name:'本月送检',scope:'D',due:'2026-11-27'},
+      ]:[]});
     if(url.pathname==='/api/tool-self-check/workspace/history')return ok({due_inspections:[],sessions:[{id:'tool-session',kind:'self',history_items:[
       {id:'asset-A',asset_name:'工具待审核',scope:'A',order_status:'review_pending'},
       {id:'asset-B',asset_name:'工具已归档',scope:'A',order_status:'submitted',archive_status:'archived'}]}]});
@@ -437,27 +455,28 @@ try {
   }
   async function verifyColumnLayout(width){
     const grid=page.locator('.overview-first.working-grid');
-    await grid.locator('.overview-scroll').getByRole('heading',{name:'工作状态',exact:true}).waitFor();
+    await grid.locator('.desk-overview').getByRole('heading',{name:'工作状态',exact:true}).waitFor();
     await grid.getByRole('complementary',{name:'我的日程'}).getByRole('button',{name:'排班详情'}).waitFor();
     await page.evaluate(()=>document.fonts.ready);
     const geometry=await grid.evaluate(element=>{
       const left=element.querySelector('.desk-supplement');
-      const overview=left.querySelector('.overview-scroll');
+      const overview=left.querySelector('.desk-overview');
       const right=element.querySelector('.day-planner');
       const rect=node=>{const {top,right,bottom,left}=node.getBoundingClientRect();return {top,right,bottom,left};};
       const rail=getComputedStyle(right);
       return {overview:rect(overview),left:rect(left),right:rect(right),
+        shortcuts:rect(element.querySelector('.desk-shortcuts')),roster:rect(right.querySelector('.roster-module')),
+        rosterAction:rect(right.querySelector('.roster-head .roster-all')),
         divider:rail.borderInlineStartWidth,dividerStyle:rail.borderInlineStartStyle,railPadding:rail.paddingInlineStart,
         cardBorders:[...right.querySelectorAll('.rail-module')].map(node=>getComputedStyle(node).borderInlineStartWidth),
         pageOverflow:document.documentElement.scrollWidth-innerWidth};
     });
     assert(geometry.pageOverflow<=0,JSON.stringify(geometry));
-    assert.deepEqual(geometry.cardBorders,['3px','3px','3px']);
+    assert.deepEqual(geometry.cardBorders,['1px','1px','1px']);
     if(width>=980){
-      assert.equal(geometry.divider,'1px');
-      assert.equal(geometry.dividerStyle,'solid');
-      assert(parseFloat(geometry.railPadding)>=14);
-      assert(geometry.right.left>geometry.left.right&&Math.abs(geometry.right.top-geometry.left.top)<=1&&Math.abs(geometry.right.bottom-geometry.left.bottom)<=1,JSON.stringify(geometry));
+      assert(geometry.right.left>geometry.shortcuts.right&&Math.abs(geometry.right.top-geometry.left.top)<=1
+        &&Math.abs(geometry.roster.bottom-geometry.shortcuts.bottom)<=1,JSON.stringify(geometry));
+      assert(geometry.rosterAction.top>=geometry.shortcuts.top&&geometry.rosterAction.bottom<=geometry.roster.bottom,JSON.stringify(geometry));
     }else{
       assert.equal(geometry.divider,'0px');
       assert.equal(geometry.dividerStyle,'none');
@@ -468,7 +487,53 @@ try {
     await page.screenshot({path:path.join(output,'workbench-columns-'+width+'.png'),fullPage:true,animations:'disabled'});
     return geometry;
   }
-  if(drillsOnly){
+  if(process.argv.includes('--mop-period')){
+    await set({...account('mop-period-fixture','manager',['engineer_mop','maintenance','tool_management']),
+      level:'L1',home_scope:'D',tool_management_enabled:true},['D','E']);
+    const region=page.getByRole('region',{name:'工作状态'});
+    const chips=region.getByRole('group',{name:'事项类别'});
+    const mop=chips.locator('[data-category=engineer_mop]');
+    const tools=chips.locator('[data-category=tool_external]');
+    const list=region.locator('.desk-record-list');
+    const metric=region.locator('[data-metric=today]');
+    for(const [index,period] of ['今日','本周','本月'].entries()){
+      const tab=region.getByRole('button',{name:period,exact:true});
+      if(!index)assert.equal(await tab.getAttribute('aria-pressed'),'true');
+      else await tab.click();
+      const count=index+1;
+      await mop.getByText(String(count),{exact:true}).waitFor();
+      await tools.getByText(String(count),{exact:true}).waitFor();
+      await metric.getByText(period+'待办',{exact:true}).waitFor();
+      const total=await chips.locator('button:not([data-category=seal]) b').allTextContents();
+      const expectedTotal=total.reduce((sum,value)=>sum+Number(value),0);
+      assert.equal(expectedTotal,Number(await metric.locator('strong').innerText()));
+      await mop.click();
+      assert.equal(await list.locator('.desk-record').count(),count);
+      assert.equal(expectedTotal,Number(await metric.locator('strong').innerText()),'opening a category preserves the period total');
+      await list.getByText('待处理维护单甲',{exact:true}).waitFor();
+      assert.equal(await list.getByText('本周维保单',{exact:true}).count(),Number(index>=1));
+      assert.equal(await list.getByText('本月维保单',{exact:true}).count(),Number(index>=2));
+      await mop.click();
+      await tools.click();
+      assert.equal(await list.locator('.desk-record').count(),count);
+      await tools.click();
+    }
+    mopCrossMonth=true;
+    await page.clock.setSystemTime(new Date('2026-12-03T03:00:00Z'));
+    await set(currentAccount,['D','E']);
+    await region.getByRole('button',{name:'本周',exact:true}).click();
+    await mop.getByText('2',{exact:true}).waitFor();
+    await mop.click();
+    await list.getByText('D楼上月周内维保',{exact:true}).waitFor();
+    await list.getByText('D楼本月当日维保',{exact:true}).waitFor();
+    await page.getByLabel('工作台楼栋',{exact:true}).selectOption('E');
+    await mop.getByText('2',{exact:true}).waitFor();
+    await mop.click();
+    await list.getByText('E楼上月周内维保',{exact:true}).waitFor();
+    assert.equal(await list.getByText('D楼上月周内维保',{exact:true}).count(),0);
+    assert.deepEqual(unexpected,[]);assert.deepEqual(errors,[]);
+    console.log('今日、本周、本月分类数字与可办理记录一致，维保单和送检按实际日期进入对应区间。');
+  }else if(drillsOnly){
     const drillReads=()=>requests.filter(([,url])=>url==='/api/drills/workbench').map(([, , ,params])=>params.get('scope'));
     for(const [level,category] of [['L3','supervisor'],['L2','engineer'],['L4','operator'],['L4','duty']]){
       await set({...account('drill-'+level+category,category,['drills']),level,home_scope:'D'},['D']);
@@ -539,6 +604,7 @@ try {
     const day=calendar.getByRole('button',{name:/^2026-11-18，已载入/});
     const allAgenda=page.getByRole('dialog',{name:'当天全部日程'});
     await agenda.getByRole('button',{name:/^查看全部/}).click();
+    assert.equal(await allAgenda.getByText(/隔离智航已(结束|完成)/).count(),0);
     const change=allAgenda.locator('li').filter({hasText:'隔离封网关联变更'});
     await change.getByText('变更',{exact:true}).waitFor();
     await change.locator('summary').click();
@@ -620,8 +686,9 @@ try {
     assert.equal(await list.getByText('A楼-本月计划',{exact:true}).count(),0);
     await metric.click();
     await categories.getByRole('button',{name:/维保/}).click();
+    await list.getByText('A楼-本日待办',{exact:true}).waitFor();
     await list.getByText('A楼-本周计划',{exact:true}).waitFor();
-    assert.equal(await metric.getAttribute('aria-pressed'),'false');
+    assert.equal(await metric.getAttribute('aria-pressed'),'true');
     assert.equal(await seals.count(),0);
     await categories.getByRole('button',{name:/维保/}).click();
     await switchPeriod('本月');
@@ -786,6 +853,7 @@ try {
   assert.equal(await statusRow('隔离逾期维保').count(),0);
   await metricFilter('soon');
   assert.equal(await statusRow('隔离明日截止维保').count(),0,'明日截止不能计入今日截止');
+  await period.getByRole('button',{name:'本周',exact:true}).click();
   await period.locator('[data-category="notices:维保"]').click();
   await statusRow('隔离明日截止维保').locator('.record-status[data-tone=planned]').waitFor();
   for(const excluded of ['跨月未发检修','隔离逾期维保','已发检修通告'])

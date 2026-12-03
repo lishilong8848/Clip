@@ -10,6 +10,7 @@ import secrets
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -18,6 +19,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
 from .cabinet_guest import is_cabinet_guest
+from .stocktake_history_release import HISTORY_BYTES, HISTORY_SHA256, SEED_PATH, private_handoff, read_release_seed
 from inventory_stocktake_engine.stocktake_authority import bounded_buildings, stocktake_specialties
 
 PREFIX = "/api/inventory-management/stocktake"
@@ -27,9 +29,6 @@ WRITE = {"generate":"create", "start":"update", "draft":"update", "confirm":"con
          "bulk-undo":"delete", "retry-sync":"update", "photo":"update"}
 HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
 logger = logging.getLogger(__name__)
-# Frozen after Panorama stopped its writer. This snapshot has no photo files.
-HISTORY_BYTES = 28856826
-HISTORY_SHA256 = "c39c505cfa681c8cf712468913038a10ece1268671c46d72b846ff91f11401d6"
 
 
 class StocktakeUnavailable(RuntimeError):
@@ -122,10 +121,47 @@ def readonly_ledger(data_dir):
     existing = data_dir / "inventory-stocktake-ledger.json"
     if existing.is_file() or data_dir != Path(DATA_DIR).resolve():
         return existing
-    # A normal portable update must never distribute or overwrite business history.
+    # The installed ledger lives outside the portable update tree.
     root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share")
     installation = hashlib.sha256(os.fsencode(os.path.normcase(str(data_dir)))).hexdigest()[:24]
     return root / "ClipFlow" / "stocktake-history" / installation / existing.name
+
+
+def frozen_history_source(data_dir):
+    configured = os.environ.get("STOCKTAKE_HISTORY_SOURCE", "").strip()
+    if configured:
+        source = Path(configured)
+        if not source.is_absolute() or source.name != "inventory-stocktake-ledger.json":
+            logger.warning("盘点历史交接路径应为私有目录中的原始账本绝对路径")
+            return None
+        return source
+    from upload_event_module.utils import DATA_DIR
+    if data_dir == Path(DATA_DIR).resolve():
+        return private_handoff()
+    return None
+
+
+def restore_frozen_history(source, target, release_seed=None):
+    if target.exists():
+        return
+    if source is not None:
+        try:
+            with source.open("rb") as snapshot:
+                install_frozen_history(target, snapshot.read(HISTORY_BYTES + 1))
+            logger.info("已自动接入私有交接目录中的全景盘点历史")
+            return
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as exc:
+            logger.warning("盘点历史私有交接暂不可用 (%s)", type(exc).__name__)
+    if release_seed is not None and not target.exists():
+        try:
+            content = read_release_seed(release_seed)
+            if content is not None:
+                install_frozen_history(target, content)
+                logger.info("已自动接入更新包中的全景盘点历史")
+        except (OSError, RuntimeError, ValueError, ImportError) as exc:
+            logger.warning("盘点历史加密交接暂未接入 (%s)", type(exc).__name__)
 
 
 class Engine:
@@ -267,13 +303,44 @@ def install_inventory_stocktake_portal(app, controller, runtime, *, engine=None,
     mode = mode or os.environ.get("STOCKTAKE_ENGINE_MODE", "readonly")
     if mode not in {"readonly", "fixture", "active"}:
         raise ValueError("Unknown stocktake mode")
+    history_source = release_seed = None
     if engine is None:
         data_dir = Path(runtime.state_store.db_path).resolve().parent
         ledger = readonly_ledger(data_dir) if mode == "readonly" else data_dir / "inventory-stocktake-ledger.json"
+        if mode == "readonly":
+            from upload_event_module.utils import DATA_DIR
+
+            history_source = frozen_history_source(data_dir)
+            candidate = Path(__file__).with_name(SEED_PATH.name)
+            if data_dir == Path(DATA_DIR).resolve() and candidate.is_file():
+                release_seed = candidate
         if mode == "fixture":
             ledger = ledger.parent / "stocktake-fixture" / ledger.name
         engine = Engine(ledger, mode, runtime)
     client = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=90)
+    history_task = None
+    last_history_attempt = None
+
+    def schedule_history_restore():
+        nonlocal history_task, last_history_attempt
+        if (history_source is None and release_seed is None) or engine.ledger.exists():
+            return None
+        if history_task is not None and not history_task.done():
+            return history_task
+        now = time.monotonic()
+        if last_history_attempt is not None and now - last_history_attempt < 30:
+            return None
+        last_history_attempt = now
+        history_task = asyncio.create_task(asyncio.to_thread(restore_frozen_history, history_source, engine.ledger, release_seed))
+        return history_task
+
+    async def wait_for_history_restore():
+        task = schedule_history_restore()
+        if task is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=2)
+            except asyncio.TimeoutError:
+                pass
 
     def recheck_access(request, effective, *, history_import=False):
         from .portal_auth import request_profile_read
@@ -286,7 +353,14 @@ def install_inventory_stocktake_portal(app, controller, runtime, *, engine=None,
         missing = mode == "readonly" and not engine.ledger.is_file()
         access = await asyncio.to_thread(session_access, controller, runtime, request, mode, history_import=missing)
         if missing and not isinstance(access, Response):
-            access["historyMissing"] = True
+            await wait_for_history_restore()
+            if engine.ledger.is_file():
+                access.pop("canImportHistory", None)
+            else:
+                access["historyMissing"] = True
+                if history_task is not None and not history_task.done():
+                    access["historyRestoring"] = True
+                    access.pop("canImportHistory", None)
         if not isinstance(access, Response) and mode != "readonly":
             try:
                 _, _, effective = await asyncio.to_thread(engine.connect)
@@ -349,6 +423,8 @@ def install_inventory_stocktake_portal(app, controller, runtime, *, engine=None,
             needed = WRITE[action] if method == "POST" else "export" if action == "export" else "read"
             if needed not in access["actions"]:
                 return error(403, "当前账号或实例没有这项盘点操作权限")
+            if mode == "readonly":
+                await wait_for_history_restore()
             body = None
             headers = {}
             if method == "POST":
@@ -419,11 +495,16 @@ def install_inventory_stocktake_portal(app, controller, runtime, *, engine=None,
         nonlocal monitor
         if mode == "active":
             monitor = asyncio.create_task(maintain_active_engine())
+        else:
+            schedule_history_restore()
 
     async def shutdown():
         if monitor:
             monitor.cancel()
             await asyncio.gather(monitor, return_exceptions=True)
+        if history_task is not None and not history_task.done():
+            history_task.cancel()
+            await asyncio.gather(history_task, return_exceptions=True)
         await client.aclose()
         await asyncio.to_thread(engine.close)
 

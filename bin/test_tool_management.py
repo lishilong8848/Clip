@@ -242,6 +242,48 @@ class ToolManagementTest(TestCase):
         self.assertNotIn('responsible_id', asset())
         self.assertEqual(asset()['supervisor'], 'professional')
 
+    def test_configure_batch_is_atomic_across_tools_and_keeps_other_fields(self):
+        custodian = actor(identity='custodian') | {'name': '工具负责人'}
+        backup = actor(identity='backup') | {'category': 'supervisor'}
+        self.people.update(custodian=custodian, backup=backup)
+        self.cloud.assets[1].update(self_cycle='', external_cycle='一年')
+        self.cloud.assets[3]['scope'] = 'B'
+        self.svc.refresh()
+        assets = lambda: {row['id']: row for row in self.svc.inventory(self.admin)['items']}
+        before = assets()
+        items = [{'id': name, 'revision': before[name]['revision']} for name in ('recTool0', 'recTool1')]
+        cross_building = items[:1] + [{'id': 'recTool3', 'revision': before['recTool3']['revision']}]
+        stale_batch = items[:1] + [items[1] | {'revision': items[1]['revision'] + 1}]
+        limited_admin = self.admin | {'scope_rules': ['A']}
+        for who, selected, code in ((self.admin, stale_batch, 409), (limited_admin, cross_building, 403),
+                                    (self.admin, cross_building, 400), (custodian, items, 403)):
+            with self.assertRaises(RiskError) as raised:
+                self.svc.configure_batch(who, {'items': selected, 'responsible_id': 'custodian'})
+            self.assertEqual(raised.exception.status, code)
+            self.assertEqual(assets(), before)
+        self.assertEqual(self.svc.configure_batch(self.admin, {'items': items, 'responsible_id': 'custodian'})['updated'], 2)
+        assigned = assets()
+        for name in ('recTool0', 'recTool1'):
+            self.assertEqual(assigned[name]['responsible_name'], '工具负责人')
+            self.assertEqual(assigned[name]['source_external_cycle'], before[name]['source_external_cycle'])
+        self.assertEqual(assigned['recTool0']['supervisor'], before['recTool0']['supervisor'])
+        self.assertEqual(assigned['recTool3'], before['recTool3'])
+        current = [{'id': row['id'], 'revision': assigned[row['id']]['revision']} for row in items]
+        self.svc.configure_batch(self.admin, {'items': current, 'supervisor': 'backup', 'responsible_id': ''})
+        self.assertTrue(all(assets()[row['id']]['supervisor'] == 'backup' and 'responsible_id' not in assets()[row['id']]
+                            for row in current))
+        self.assertTrue(any(row['kind'] == 'external' and row['can_claim'] for row in self.svc.list(backup)['orders']))
+        campus_custodian = custodian | {'id': 'campus-custodian', 'scope_rules': ['A', 'B']}
+        self.people[campus_custodian['id']] = campus_custodian
+        latest = assets()
+        across_buildings = [{'id': key, 'revision': latest[key]['revision']} for key in ('recTool0', 'recTool3')]
+        self.assertEqual(self.svc.configure_batch(self.admin, {
+            'items': across_buildings, 'responsible_id': campus_custodian['id'],
+        })['updated'], 2)
+        final = assets()
+        self.assertTrue(all(final[row['id']]['responsible_id'] == campus_custodian['id'] for row in across_buildings))
+        self.assertEqual(final['recTool0']['supervisor'], 'backup')
+
     def submit_self(self, order, outcome):
         claimed = self.svc.action(self.leader, order['id'], 'claim', {'revision': order['revision']})
         records = [{'entry_id': '0' * 32, 'template_id': self.template['id'], 'version': self.template['version'],

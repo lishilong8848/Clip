@@ -110,6 +110,7 @@ const server = createServer(async (request, response) => {
         user: { open_id: 'fixture-tools', name: '本地测试人员', role: 'admin', level: 'L0', category: 'engineer', tool_management_enabled: true, modules: ['tool_management'] },
         allowed_scopes: ['A', 'B'], scope_options: [{ value: 'A', label: 'A楼' }, { value: 'B', label: 'B楼' }], default_scope: 'A' });
       if (pathname === '/api/health') { response.setHeader('Content-Type', 'application/json'); return response.end(JSON.stringify({ ok: true, service: 'clipflow_backend', instance_id: 'tool-workspace-fixture' })); }
+      if (pathname === '/api/usage/events') return ok({accepted:body?.events?.length || 0});
       if (pathname === '/api/tool-self-check') return ok({ month: '2026-11', orders: [], followups: state.followups, templates: [], can_manage_templates: true, can_create_orders: true, can_download_month: true, actor_name: '测试人员', inventory_error: state.inventoryError });
       if (pathname === '/api/tool-self-check/inventory') return ok({ items: state.assets.map(asset => ({
         ...asset, revision: asset.revision || 0, source_self_cycle: asset.self_cycle, source_external_cycle: asset.external_cycle,
@@ -117,12 +118,33 @@ const server = createServer(async (request, response) => {
       if (pathname === '/api/tool-self-check/inventory/people') return ok({items:[
         {id:'custodian-a',name:'A楼工具员',category:'operator',final_scopes:['A']},
         {id:'custodian-b',name:'B楼工具员',category:'operator',final_scopes:['B']},
+        {id:'custodian-ab',name:'跨楼工具员',category:'operator',final_scopes:['A','B']},
       ]});
       if (pathname === '/api/tool-self-check/inventory/e' && request.method === 'POST') {
         const asset = state.assets.find(row => row.id === 'e');
         assert.deepEqual(body, {responsible_id:'custodian-a',revision:asset.revision || 0});
         Object.assign(asset, {responsible_id:body.responsible_id,responsible_name:'A楼工具员',revision:body.revision+1});
         return ok({saved:true});
+      }
+      if (pathname === '/api/tool-self-check/inventory/configure-batch' && request.method === 'POST') {
+        if (state.bulkAcrossPages) {
+          const a=state.assets.find(row=>row.id==='e'), b=state.assets.find(row=>row.id==='bulk-B');
+          assert.deepEqual(body, {items:[{id:a.id,revision:0},{id:b.id,revision:b.revision||0}],responsible_id:'custodian-ab'});
+          if(!b.revision){
+            b.revision=1;
+            return fail('所选工具的配置已更新，请刷新后重试。');
+          }
+          for(const row of [a,b]){
+            Object.assign(row,{responsible_id:body.responsible_id,responsible_name:'跨楼工具员',revision:(row.revision||0)+1});
+          }
+          return ok({saved:true,updated:2});
+        }
+        assert.deepEqual(body, {items:[{id:'r1',revision:0},{id:'r2',revision:0}],responsible_id:'custodian-a'});
+        if (state.failBulk) { state.failBulk = false; return fail('所选工具的配置已更新，请刷新后重试。'); }
+        for (const row of state.assets.filter(asset => ['r1','r2'].includes(asset.id))) {
+          Object.assign(row, {responsible_id:'custodian-a',responsible_name:'A楼工具员',revision:1});
+        }
+        return ok({saved:true,updated:2});
       }
       if (pathname.endsWith('/remove-followup')) {
         const order = state.followups.find(row => pathname.includes(row.id));
@@ -141,7 +163,11 @@ const server = createServer(async (request, response) => {
       }
       if (pathname === api + '/history') {
         if (state.historyDelay) await delay(state.historyDelay);
-        return ok({ sessions: board().sessions, history_cursor: null });
+        const profession = url.searchParams.get('profession');
+        const sessions = board().sessions;
+        return ok({ sessions: profession ? sessions.map(session => ({
+          ...session, history_items: session.history_items.filter(item => (item.profession || '未填写') === profession),
+        })).filter(session => session.history_items.length) : sessions, history_cursor: null });
       }
       if (pathname === api + '/open') {
         assert.equal(request.method, 'POST'); assert(body.operation_id); assert(body.asset_ids.length);
@@ -345,7 +371,7 @@ async function checkConfigurations() {
     await button('责任人配置').click();
     const modal = page.getByRole('dialog', {name:'责任人配置'});
     await modal.getByRole('button', {name:/电能质量分析仪/}).click();
-    await modal.locator('.td-field').filter({hasText:'工具负责人'}).locator('input').click();
+    await modal.getByRole('region',{name:'责任人编辑'}).locator('label').filter({hasText:'工具负责人'}).locator('input').click();
     await page.getByText('A楼工具员', {exact:true}).waitFor();
     assert.equal(await page.getByText('B楼工具员', {exact:true}).count(),0);
     await page.getByText('A楼工具员', {exact:true}).click();
@@ -360,6 +386,28 @@ async function checkConfigurations() {
     await inventory.getByText('负责人 A楼工具员',{exact:true}).waitFor();
     assert.equal(state.calls.filter(call=>call.path==='/api/tool-self-check/inventory/e').length,1);
 
+    await page.setViewportSize({width:1366,height:850});
+    await button('责任人配置').click();
+    assert((await modal.boundingBox()).width >= 950);
+    const editor = modal.getByRole('region',{name:'责任人编辑'});
+    await modal.getByRole('checkbox',{name:'批量选择 送检压力表'}).click();
+    await modal.getByRole('checkbox',{name:'批量选择 送检绝缘表'}).click();
+    await editor.getByText('批量配置 · 2 项',{exact:true}).waitFor();
+    await editor.locator('label').filter({hasText:'工具负责人'}).locator('input').click();
+    await page.locator('.n-base-select-option').filter({hasText:'A楼工具员'}).click();
+    state.failBulk = true;
+    const batchSave = editor.getByRole('button',{name:'保存批量配置'});
+    await batchSave.click();
+    await modal.getByText('所选工具的配置已更新，请刷新后重试。',{exact:true}).waitFor();
+    assert.equal(await modal.getByText('已选 2 项',{exact:true}).count(),1);
+    assert.equal(state.assets.find(row=>row.id==='r1').responsible_id,undefined);
+    await modal.getByRole('button',{name:'刷新配置'}).click();
+    await batchSave.click();
+    await modal.getByText('已更新 2 项工具的责任人配置。',{exact:true}).waitFor();
+    assert.equal(await modal.getByText('已选 0 项',{exact:true}).count(),1);
+    await modal.screenshot({path:path.join(output,'tool-responsibility-1366.png'),animations:'disabled'});
+    await modal.getByRole('button',{name:'关闭弹窗',exact:true}).click();
+
     createSession({kind:'self',asset_ids:['e','h'],operation_id:'history-profession'});
     state.followups = [{id:'followup-h',scope:'B',kind:'self',profession:'暖通',tool_name:'暖通检修工具',outcome:'repair'},
       {id:'followup-e',scope:'A',kind:'self',profession:'电气',tool_name:'电气检修工具',outcome:'repair'}];
@@ -370,6 +418,44 @@ async function checkConfigurations() {
     await page.getByRole('combobox',{name:'筛选记录专业'}).selectOption('暖通');
     await page.getByText('温湿度仪',{exact:true}).waitFor();
     assert.equal(await page.getByText('电能质量分析仪',{exact:true}).count(),0);
+  });
+}
+async function checkBulkAcrossPages() {
+  await check('select across pages and buildings, refresh after a concurrent edit',async()=>{
+    reset();
+    state.bulkAcrossPages=true;
+    state.assets.push(...Array.from({length:16},(_,index)=>({
+      id:'bulk-fill-'+index,name:'跨页测试工具 '+index,scope:'A',model:'PG-'+index,profession:'电气',self_cycle:'月度',
+    })),{id:'bulk-B',name:'B楼第二页工具',scope:'B',model:'PG-B',profession:'暖通',self_cycle:'月度',supervisor:'保留原主管'});
+    await page.setViewportSize({width:1440,height:950});
+    await page.goto(v2);
+    await button('责任人配置').click();
+    const modal=page.getByRole('dialog',{name:'责任人配置'});
+    const editor=modal.getByRole('region',{name:'责任人编辑'});
+    await modal.getByRole('checkbox',{name:'批量选择 电能质量分析仪'}).click();
+    const pages=modal.locator('.n-pagination .n-pagination-item--button');
+    await pages.last().click();
+    await modal.getByRole('checkbox',{name:'批量选择 B楼第二页工具'}).click();
+    await editor.getByText('批量配置 · 2 项',{exact:true}).waitFor();
+    const selector=editor.locator('label').filter({hasText:'工具负责人'}).locator('input');
+    await selector.click();
+    const options=page.locator('.n-base-select-option');
+    await options.filter({hasText:'跨楼工具员'}).waitFor();
+    assert.equal(await options.filter({hasText:/^[AB]楼工具员$/}).count(),0);
+    await options.filter({hasText:'跨楼工具员'}).click();
+    const save=editor.getByRole('button',{name:'保存批量配置'});
+    await save.click();
+    await modal.getByText('所选工具的配置已更新，请刷新后重试。',{exact:true}).waitFor();
+    assert.equal(await modal.getByText('已选 2 项',{exact:true}).count(),1);
+    assert(!state.assets.some(row=>row.responsible_id));
+    await modal.getByRole('button',{name:'刷新配置'}).click();
+    await save.click();
+    await modal.getByText('已更新 2 项工具的责任人配置。',{exact:true}).waitFor();
+    assert.deepEqual(state.assets.filter(row=>row.responsible_id).map(row=>row.id),['e','bulk-B']);
+    assert.equal(state.assets.find(row=>row.id==='bulk-B').supervisor,'保留原主管');
+    assert.deepEqual(state.calls.filter(call=>call.path.endsWith('/configure-batch')).map(call=>call.body.items),
+      [[{id:'e',revision:0},{id:'bulk-B',revision:0}],[{id:'e',revision:0},{id:'bulk-B',revision:1}]]);
+    await modal.getByRole('button',{name:'关闭弹窗',exact:true}).click();
   });
 }
 async function checkExistingWorkspace() {
@@ -877,6 +963,7 @@ try {
     blocked.push(url.origin); return route.abort();
   });
   await checkConfigurations();
+  await checkBulkAcrossPages();
   if (!process.argv.includes('--configuration-only')) await checkExistingWorkspace();
   assert.deepEqual(errors, []); assert.deepEqual(serverErrors, []); assert.deepEqual(blocked, []);
   verified = true;

@@ -13,6 +13,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import package_portable as pack
+from bin.lan_bitable_template_portal import stocktake_history_release as history
 
 ENGINE = Path("bin/inventory_stocktake_engine")
 PORTAL = Path("bin/lan_bitable_template_portal/inventory_stocktake_portal.py")
@@ -40,7 +41,8 @@ class StocktakePackagingTests(unittest.TestCase):
             target = self.project / ENGINE / name
             target.parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(ROOT / ENGINE / name, target)
-        for name in (PORTAL, Path("bin/lan_bitable_template_portal/module_access.py")):
+        for name in (PORTAL, Path("bin/lan_bitable_template_portal/module_access.py"),
+                     Path("bin/lan_bitable_template_portal/stocktake_history_release.py")):
             (self.project / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, self.project / name)
         for name in PRIVATE:
@@ -79,6 +81,30 @@ class StocktakePackagingTests(unittest.TestCase):
         proof.write_text(json.dumps(data), encoding="utf8")
         with self.assertRaisesRegex(RuntimeError, "摘要"):
             pack.build_patch(self.base / "full", None, "mismatch")
+
+    def test_normal_builds_ship_only_the_authenticated_history_envelope(self):
+        private_json = b'{"sheets":["private-fixture-stock-data"]}'
+        credentials = ("192.168.224.130", "cli_fixtures", "fixture-credential")
+        with patch.multiple(history, HISTORY_BYTES=len(private_json),
+                            HISTORY_SHA256=hashlib.sha256(private_json).hexdigest()):
+            seed = history.seal_history(private_json, *credentials)
+            full = self.base / "full"
+            pack.copy_project(full, stocktake_history_seed=seed)
+            pack.build_patch(full, full, "fixture", stocktake_history_seed=seed)
+            update = pack.BUILD_DIR / "fixture_patch_only"
+            for folder in (full, update):
+                envelope = (folder / history.SEED_PATH).read_bytes()
+                self.assertEqual(history.open_history(envelope, *credentials), private_json)
+                self.assertNotIn(private_json, envelope)
+                self.assertNotIn(credentials[2].encode(), envelope)
+                self.assertFalse(any((folder / name).exists() for name in PRIVATE))
+            self.assertNotIn(history.SEED_PATH.as_posix(), (update / "patch_manifest.txt").read_text(encoding="utf8"))
+            self.assertFalse((self.project / history.SEED_PATH).exists())
+            for invalid in (("192.168.224.131", *credentials[1:]), (credentials[0], credentials[1], "other-secret")):
+                with self.assertRaises(ValueError):
+                    history.open_history(seed, *invalid)
+            with self.assertRaises(ValueError):
+                history.open_history(seed[:-1] + bytes([seed[-1] ^ 1]), *credentials)
 
 
 if __name__ == "__main__":

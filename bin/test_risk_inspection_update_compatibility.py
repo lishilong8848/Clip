@@ -327,7 +327,18 @@ class RiskUpdateCompatibilityTests(unittest.TestCase):
         installed, package_name = self.installed_portal()
         management = importlib.import_module(package_name + '.tool_management')
         review = importlib.import_module(package_name + '.tool_review_cards')
-        self.assertTrue(callable(review.callback))
+        action = {
+            'header': {'event_type': 'card.action.trigger', 'app_id': 'cli_fixture'},
+            'event': {'operator': {'open_id': 'ou_fixture'},
+                      'context': {'open_message_id': 'om_fixture', 'open_chat_id': 'oc_fixture'},
+                      'action': {'value': {'kind': 'tool_review', 'recipient': 'ou_fixture',
+                                           'review': 'self', 'session': draft['id'], 'decision': 'approve',
+                                           'items': [{'order': '0' * 32, 'asset': 'recTool1', 'revision': 1}]}}},
+        }
+        request = review.queued_review(action, 'cli_fixture')
+        self.assertEqual((request['kind'], request['sender_id'], request['reply_to_message_id']),
+                         ('tool_review', 'ou_fixture', 'om_fixture'))
+        self.assertEqual(review.queued_review(action, 'cli_fixture')['message_id'], request['message_id'])
         reopened = management.ToolManagement(installed.RiskInspections(workflow.path, lambda _: workflow.admin),
                                              workflow.cloud)
         worker = importlib.import_module(package_name + '.tool_result_notices')

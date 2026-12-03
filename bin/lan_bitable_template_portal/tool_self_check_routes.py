@@ -189,6 +189,8 @@ def install_tool_self_check_routes(app, controller, service, read_actor, same_or
                 return response(await asyncio.to_thread(svc.create_inventory, actor, body))
             if path == 'inventory/refresh':
                 return response(await asyncio.to_thread(svc.refresh_inventory, actor))
+            if path == 'inventory/configure-batch':
+                return response(await asyncio.to_thread(svc.configure_batch, actor, body))
             if path.endswith('/clone') and path.startswith('templates/'):
                 return response(await asyncio.to_thread(svc.clone_library_template, actor, identity, body))
             if path.endswith('/rebind') and path.startswith('templates/'):
@@ -215,7 +217,8 @@ def install_tool_self_check_routes(app, controller, service, read_actor, same_or
     for path, methods in (('', ['GET']), ('/archive/{month}', ['GET']), ('/inventory', ['GET']),
                           ('/inventory/fields', ['GET']), ('/inventory/people', ['GET']),
                           # Must precede the /inventory/{identity} catch-all below.
-                          ('/inventory/refresh', ['POST']), ('/inventory/{identity}', ['POST']), ('/order-candidates', ['GET']),
+                          ('/inventory/refresh', ['POST']), ('/inventory/configure-batch', ['POST']),
+                          ('/inventory/{identity}', ['POST']), ('/order-candidates', ['GET']),
                           ('/orders', ['POST']), ('/orders/batch-create', ['GET', 'POST']), ('/orders/batch-delete', ['POST']),
                           ('/orders/clear-month', ['GET', 'POST']), ('/orders/{identity}', ['GET']),
                           ('/orders/{identity}/download', ['GET']), ('/orders/{identity}/report', ['POST']),

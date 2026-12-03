@@ -9941,6 +9941,8 @@ class FastAPIPortalController:
                     payload.get("qt_upload_in_progress")
                 ),
             }
+            if event_payload["source"] == "lan_template_notice":
+                event_payload["source_record_id"] = canonical_source_record_id(payload)
             event_id = PortalRuntime.state_store.append_event(
                 "clipboard",
                 event_payload,
@@ -9959,8 +9961,12 @@ class FastAPIPortalController:
                         "reason": "不是支持的通告文本。",
                     },
                 }
-            candidate_id = str(entry.get("entry_id") or "").strip()
             entry["target_record_id"] = event_payload["target_record_id"]
+            candidate_id = str(entry.get("entry_id") or "").strip()
+            if event_payload.get("source_record_id"):
+                entry["source_record_id"] = event_payload["source_record_id"]
+                candidate_id = self._clipboard_entry_id(entry)
+                entry["entry_id"] = candidate_id
             entry["qt_active_item_id"] = event_payload["qt_active_item_id"]
             entry["qt_upload_in_progress"] = event_payload[
                 "qt_upload_in_progress"
@@ -12759,6 +12765,9 @@ class FastAPIPortalController:
             f"{entry.get('notice_type', '')}|{entry.get('title', '')}|"
             f"{entry.get('reason', '')}"
         )
+        source_id = canonical_source_record_id(entry)
+        if source_id:
+            key += f"|source:{source_id}"
         return hashlib.md5(key.encode("utf-8", errors="ignore")).hexdigest()
 
     @classmethod
@@ -12795,7 +12804,8 @@ class FastAPIPortalController:
         title = str(entry.get("title") or "").strip()
         reason = str(entry.get("reason") or "").strip()
         target_record_id = str(entry.get("target_record_id") or "").strip()
-        if not notice_type or not (unique_key or title):
+        source_record_id = canonical_source_record_id(entry)
+        if not notice_type or not (unique_key or title or source_record_id):
             return None
         normalized_title = cls._normalize_clipboard_event_title(title)
         event_title_matches = []
@@ -12829,6 +12839,10 @@ class FastAPIPortalController:
             payload = item.get("payload") if isinstance(item, dict) else {}
             payload = payload if isinstance(payload, dict) else {}
             if str(payload.get("notice_type") or item.get("notice_type") or "").strip() != notice_type:
+                continue
+            if source_record_id:
+                if source_record_id == canonical_source_record_id(payload):
+                    return item
                 continue
             if target_record_id and target_record_id in {
                 str(payload.get("target_record_id") or "").strip(),
@@ -13170,6 +13184,7 @@ class FastAPIPortalController:
         notice_type = str(entry.get("notice_type") or "").strip()
         projected_action, projected_status = cls._projected_action_from_status(status)
         entry_target_record_id = str(entry.get("target_record_id") or "").strip()
+        entry_source_record_id = canonical_source_record_id(entry)
         if entry_target_record_id and notice_type:
             incoming_notice_type = cls._normalize_projected_notice_type(
                 notice_type,
@@ -13200,6 +13215,7 @@ class FastAPIPortalController:
         recreate_deleted_notice = False
         if (
             existing is None
+            and not entry_source_record_id
             and (projected_action == "start" or not status)
         ):
             deleted_match = cls._find_qt_active_item_for_clipboard_entry(
@@ -13219,6 +13235,12 @@ class FastAPIPortalController:
         active_item_id = ""
         if existing and isinstance(existing.get("payload"), dict):
             data = dict(existing.get("payload") or {})
+            if entry_source_record_id and canonical_source_record_id(data) not in ("", entry_source_record_id):
+                return {
+                    "ok": True,
+                    "ignored": True,
+                    "reason": "目标通告已绑定其他计划记录，请核对多维记录 ID。",
+                }
             active_item_id = str(data.get("active_item_id") or existing.get("active_item_id") or "").strip()
             existing_record_id = str(existing.get("record_id") or "").strip()
             existing_target_id = str(
@@ -13383,6 +13405,8 @@ class FastAPIPortalController:
                 "lan_work_type": work_type,
             }
         )
+        if entry_source_record_id:
+            data["source_record_id"] = entry_source_record_id
         if notice_type == "事件通告":
             event_source = str(data.get("source") or "").strip()
             if event_source:

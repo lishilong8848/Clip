@@ -7434,7 +7434,7 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
         self.assertEqual(result["name"], "更新")
         self.assertEqual(result["record_id"], "rec-existing-event")
         self.assertEqual(result["real_record_id"], "rec-existing-event")
-        query_record.assert_not_called()
+        query_record.assert_called_once_with("rec-existing-event", "事件通告")
         update_record.assert_called_once()
         self.assertEqual(update_record.call_args.args[0], "rec-existing-event")
         self.assertEqual(update_record.call_args.args[2].file_tokens, ["event-update-token"])
@@ -16250,7 +16250,7 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
         finally:
             PortalRuntime.service = previous_service
 
-    def test_change_update_rebinds_missing_target_record_from_unique_candidate(self):
+    def test_change_update_requires_confirmed_record_id_for_missing_target(self):
         class _RebindService:
             def __init__(self):
                 self.lookup_calls = []
@@ -16307,36 +16307,26 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
                 return_value={"mock_external": False, "real_write_allowed": True, "reason": ""},
             ), patch(
                 "lan_bitable_template_portal.server.query_record_by_id",
-                side_effect=[
-                    (False, "查询记录失败：1254043-RecordidNotFound"),
-                    (True, {"fields": {"名称": "A楼测试变更"}}),
-                ],
+                return_value=(False, "查询记录失败：1254043-RecordidNotFound"),
             ) as query_record, patch(
                 "lan_bitable_template_portal.server.update_bitable_record_by_payload",
                 return_value=(True, "更新成功"),
             ) as update_record:
                 ok, message, record_id = PortalRuntime._execute_backend_prepared_upload(prepared)
 
-            self.assertTrue(ok)
-            self.assertEqual(message, "更新成功")
-            self.assertEqual(record_id, "fresh-change-target")
-            self.assertEqual(query_record.call_args_list[0].args[0], "stale-change-target")
-            self.assertEqual(query_record.call_args_list[1].args[0], "fresh-change-target")
-            update_record.assert_called_once()
-            self.assertEqual(update_record.call_args.args[0], "fresh-change-target")
-            self.assertEqual(fake_service.lookup_calls[0]["work_type"], "change")
-            self.assertEqual(fake_service.lookup_calls[0]["title"], "A楼测试变更")
-            self.assertTrue(fake_state.identity_payloads)
-            identity_payload, origin = fake_state.identity_payloads[0]
-            self.assertEqual(origin, "auto_rebind_target")
-            self.assertEqual(identity_payload["target_record_id"], "fresh-change-target")
+            self.assertFalse(ok)
+            self.assertIn("重新选择并确认目标记录", message)
+            self.assertEqual(record_id, "stale-change-target")
+            query_record.assert_called_once_with("stale-change-target", "变更通告")
+            update_record.assert_not_called()
+            self.assertEqual(fake_service.lookup_calls, [])
+            self.assertEqual(fake_state.identity_payloads, [])
 
             fake_state.resolved_identity = {
                 "active_item_id": "active-change",
                 "source_record_id": "source-change",
                 "target_record_id": "undo-restored-target",
             }
-            fake_service.lookup_calls.clear()
             stale_after_undo = {
                 **prepared,
                 "target_record_id": "deleted-target",

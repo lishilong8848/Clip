@@ -28,6 +28,7 @@ from pathlib import Path
 from functools import lru_cache
 import packaging_preflight
 from bin.frontend_assets import FRONTEND_INDEX, V2_MANIFEST, is_frontend_asset, referenced_assets
+from bin.lan_bitable_template_portal.stocktake_history_release import SEED_PATH, prepare_release_seed
 from bin.upload_event_module.services import release_journal
 
 
@@ -1494,10 +1495,11 @@ def _is_development_only_path(path: Path, root: Path, *, relative_path: Path | N
         return False
     if parts[0] in {
         ".codex-audit", ".pytest_cache", "docs", ".deepcode", ".agents", ".codex", ".claude",
-        ".browser-screenshots", "qwenwork", "交付快照", "灯塔汇报-index.html",
-    } or parts[0].startswith(".patch-"):
+        ".browser-screenshots", ".playwright-cli", ".playwright-mcp", "artifacts",
+        ".tmp-sharing-v2-out", "qwenwork", "交付快照", "灯塔汇报-index.html", "灯塔汇报-重构交付",
+    } or parts[0].startswith((".patch-", ".codex-review-", "_backup_灯塔汇报_")):
         return True
-    if parts[:2] == ("bin", "tests"):
+    if parts[:2] in {("bin", "tests"), ("bin", "output")}:
         return True
     if parts[:2] == ("bin", "inventory_stocktake_engine") and len(parts) > 2:
         return len(parts) != 3 or parts[2] not in STOCKTAKE_ENGINE_FILES
@@ -2837,7 +2839,7 @@ def _publish_patch(patch_zip: Path, manifest_path: Path, manifest: dict) -> None
     log("飞书补丁上传、下载及发布清单回读核验通过；后续仅从飞书多维表检查和下载更新。")
 
 
-def copy_project(dist_dir: Path) -> None:
+def copy_project(dist_dir: Path, *, stocktake_history_seed: bytes | None = None) -> None:
 
     if dist_dir.exists():
 
@@ -2874,6 +2876,8 @@ def copy_project(dist_dir: Path) -> None:
 
             shutil.copy2(item, target)
 
+    if stocktake_history_seed is not None:
+        (dist_dir / SEED_PATH).write_bytes(stocktake_history_seed)
     _include_assistant_skills(PROJECT_ROOT, dist_dir)
     _assert_no_runtime_data_in_output(dist_dir, "完整构建产物")
     _assert_no_development_files_in_output(dist_dir, "完整构建产物")
@@ -3054,6 +3058,7 @@ def build_patch(
     python_version: str = "",
 
     release_journal_bundle: dict | None = None,
+    stocktake_history_seed: bytes | None = None,
 
 ) -> tuple[int, int, int]:
 
@@ -3108,6 +3113,12 @@ def build_patch(
 
 
 
+    if stocktake_history_seed is not None:
+        (patch_dir / SEED_PATH).write_bytes(stocktake_history_seed)
+        if SEED_PATH in baseline_files:
+            changed += 1
+        else:
+            added += 1
     bundled_frontend_assets = _include_frontend_generation(PROJECT_ROOT, patch_dir)
     if bundled_frontend_assets:
         log(f"已补齐当前前端资源: {bundled_frontend_assets} 个。")
@@ -3129,6 +3140,8 @@ def build_patch(
 
         }
 
+        if stocktake_history_seed is not None:
+            current_set.add(SEED_PATH)
         for rel in baseline_files.keys():
 
             # Installed clients retain the previous entry's hashed resources.
@@ -3578,6 +3591,12 @@ def main() -> None:
     _ensure_lighthouse_distribution(build_python or sys.executable)
     _ensure_photo_location_distribution(build_python or sys.executable, publish=not args.skip_upload)
 
+    if str(BIN_DIR) not in sys.path:
+        sys.path.insert(0, str(BIN_DIR))
+    stocktake_history_seed = prepare_release_seed()
+    if stocktake_history_seed is not None:
+        log("已核验全景停写快照，将封装正式灯塔专用的加密盘点历史。")
+
     current_venv_hash = ""
 
     if build_python:
@@ -3610,7 +3629,7 @@ def main() -> None:
 
             shutil.rmtree(dist_dir)
 
-        copy_project(dist_dir)
+        copy_project(dist_dir, stocktake_history_seed=stocktake_history_seed)
 
         if not skip_runtime_deps:
 
@@ -3860,6 +3879,7 @@ def main() -> None:
         baseline_dir,
 
         dist_name,
+        stocktake_history_seed=stocktake_history_seed,
 
         exclude_venv=not include_venv,
 

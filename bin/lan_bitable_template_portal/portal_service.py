@@ -40,7 +40,7 @@ from upload_event_module.config import (
     get_field_config,
 )
 from upload_event_module.building_normalizer import extract_building_codes
-from upload_event_module.core.notice_titles import canonical_notice_title, split_notice_title
+from upload_event_module.core.notice_titles import canonical_notice_text, canonical_notice_title, split_notice_title
 from upload_event_module.services.service_registry import (
     ensure_feishu_token,
     feishu_auth_error,
@@ -37787,6 +37787,12 @@ class MaintenancePortalService(RepairOperationsMixin):
             item,
             status=self._maintenance_status_value(record) or DEFAULT_MAINTENANCE_STATUS,
         )
+        notice["plan_start_time"] = self._format_source_datetime(
+            fields.get("计划开始维护时间") or fields.get("计划开始时间") or fields.get("计划延迟开始日期")
+        )
+        notice["plan_end_time"] = self._format_source_datetime(
+            fields.get("计划结束维护时间") or fields.get("计划结束时间") or fields.get("计划延迟结束日期")
+        )
         notice.update(
             {
                 "mop_uploaded": bool(signed_attachments),
@@ -38379,7 +38385,10 @@ class MaintenancePortalService(RepairOperationsMixin):
                 if self._engineer_notice_is_ended_status(notice.get("status")) or (binding and notice.get("mop_uploaded")):
                     continue
                 rows.append({
-                    **{key: notice.get(key) for key in ("notice_key", "title", "building", "specialty", "status", "mop_uploaded", "mop_attachment_count")},
+                    **{key: notice.get(key) for key in (
+                        "notice_key", "title", "building", "specialty", "status", "mop_uploaded", "mop_attachment_count",
+                        "start_time", "end_time", "plan_start_time", "plan_end_time",
+                    )},
                     "mop_binding": bool(binding),
                 })
             return {"scope": scope, "month": selected_month, "notices": rows,
@@ -48197,11 +48206,10 @@ class MaintenancePortalService(RepairOperationsMixin):
         record = self._find_record_by_id(record_id)
         fields = record.get("display_fields") or {}
         building = str(fields.get("楼栋") or "").strip()
-        expected_name = self._maintenance_title(record)
         actual_name = self._manual_payload_title_text({"text": text})
-        if expected_name and not self._source_candidate_title_matches(actual_name, expected_name, WORK_TYPE_MAINTENANCE):
-            return None, record_id, building, expected_name, "通告名称与多维记录不一致"
-        return record, record_id, building, expected_name, ""
+        if not actual_name:
+            return None, record_id, building, "", "缺少通告名称。"
+        return record, record_id, building, canonical_notice_title(actual_name), ""
 
     def send_generated_templates(
         self,
@@ -48228,16 +48236,17 @@ class MaintenancePortalService(RepairOperationsMixin):
                 "recipients": [],
             }
             try:
-                record, record_id, building, expected_name, error = (
+                _record, record_id, building, title, error = (
                     self._validate_generated_item(item or {})
                 )
                 base_result["record_id"] = record_id
                 base_result["building"] = building
-                base_result["title"] = expected_name or base_result["title"]
+                base_result["title"] = title or base_result["title"]
                 if error:
                     base_result["error"] = error
                     results.append(base_result)
                     continue
+                base_result["text"] = canonical_notice_text(base_result["text"], NOTICE_TYPE_MAINTENANCE)
 
                 building_code, recipients, recipient_error = self._recipients_for_building(
                     building
@@ -48278,6 +48287,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                     {
                         "source": "lan_template_portal",
                         "record_id": record_id,
+                        "source_record_id": record_id,
                         "title": base_result["title"],
                         "building": building,
                         "target_building": base_result["target_building"],

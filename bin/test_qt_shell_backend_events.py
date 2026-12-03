@@ -7,7 +7,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 BIN_DIR = Path(__file__).resolve().parent
@@ -2150,6 +2150,62 @@ class QtShellBackendEventTests(unittest.TestCase):
 
         self.assertEqual(ensured["event_identity_key"], strict_identity)
         self.assertTrue(ensured.get("match_key"))
+
+    def test_generated_notice_binding_keeps_clipboard_title_recognition(self):
+        controller = FastAPIPortalController
+        same_title = "【维保通告】状态：开始\n【名称】EA118_C01机房B楼巡检维护"
+        edited = same_title.replace("开始", "更新").replace("巡检维护", "保养方案已改名")
+        old_entry = controller._clipboard_entry_from_content(same_title)
+        new_entry = controller._clipboard_entry_from_content(edited)
+        wrong = {"record_id": "rec-same-title", "payload": {
+            "notice_type": "维保通告", "target_record_id": "rec-same-title", "source_record_id": "rec-other-plan",
+            "text": edited,
+        }}
+        wanted = {"record_id": "rec-original", "payload": {
+            "notice_type": "维保通告", "target_record_id": "rec-original", "source_record_id": "rec-plan",
+            "text": same_title,
+        }}
+        with patch.object(PortalRuntime, "state_store") as store:
+            store.list_qt_active_items.return_value = [wrong, wanted]
+            self.assertIs(controller._find_qt_active_item_for_clipboard_entry(new_entry), wrong)
+            self.assertEqual(controller._clipboard_entry_id({**new_entry, "target_record_id": "rec-original"}),
+                             new_entry["entry_id"])
+            self.assertIs(controller._find_qt_active_item_for_clipboard_entry(
+                {**new_entry, "source_record_id": "rec-plan"}), wanted)
+            self.assertIsNone(controller._find_qt_active_item_for_clipboard_entry(
+                {**new_entry, "source_record_id": "rec-unknown-plan"}))
+            self.assertNotEqual(controller._clipboard_entry_id({**old_entry, "source_record_id": "rec-plan"}),
+                                controller._clipboard_entry_id({**old_entry, "source_record_id": "rec-other-plan"}))
+
+    def test_qt_followup_accepts_renamed_title_for_same_target(self):
+        runtime = MainWindowRuntimeMixin()
+        runtime._find_active_item_by_active_item_id = Mock(return_value=("list", _OperationItem({
+            "notice_type": "维保通告", "record_id": "rec-original", "target_record_id": "rec-original",
+            "source_record_id": "rec-plan", "buildings": ["B楼"],
+            "text": "【维保通告】状态：开始\n【名称】EA118机房B楼原名称",
+        })))
+        runtime._is_valid_list_item = Mock(return_value=True)
+        runtime._is_placeholder_record = Mock(return_value=False)
+        runtime._is_record_binding_conflicted = Mock(return_value=False)
+        runtime._is_routing_conflicted = Mock(return_value=False)
+        runtime._has_pending_upload = Mock(return_value=False)
+        runtime._normalize_buildings_value = Mock(side_effect=list)
+        runtime._commit_active_record = Mock(side_effect=lambda data, **kw: data)
+        runtime.request_active_cache_save = Mock()
+        runtime._register_lan_portal_upload_job = Mock()
+        runtime.do_feishu_upload = Mock()
+        request = {"action": "update", "active_item_id": "active-fixture", "target_record_id": "rec-original",
+                   "source_record_id": "rec-plan", "building_codes": ["B"], "title": "EA118_C01机房B楼新名称",
+                   "text": "【维保通告】状态：更新\n【名称】EA118_C01机房B楼新名称"}
+        runtime._execute_lan_maintenance_action(request)
+        runtime.do_feishu_upload.assert_called_once()
+        self.assertEqual(runtime.do_feishu_upload.call_args.args[0]["record_id"], "rec-original")
+        runtime.do_feishu_upload.reset_mock()
+        for change in ({"target_record_id": "rec-other"}, {"source_record_id": "rec-other-plan"},
+                       {"building_codes": ["C"]}):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                runtime._execute_lan_maintenance_action({**request, **change})
+        runtime.do_feishu_upload.assert_not_called()
 
     def test_event_clipboard_update_and_end_inherit_dialog_fields_and_target(self):
         current_month = dt.datetime.now().strftime("%Y-%m")

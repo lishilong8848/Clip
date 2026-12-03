@@ -263,6 +263,51 @@ class NoticeIdentityBoundaryTests(unittest.TestCase):
                 self.assertEqual(PortalRuntime._existing_target_for_prepared_start(prepared, notice_type), "rec-live")
                 query.assert_called_once()
 
+    def test_start_uses_saved_target_even_when_titles_no_longer_match(self):
+        prepared = {"action": "start", "work_type": "maintenance",
+                    "source_record_id": "rec-plan", "active_item_id": "active-notice",
+                    "target_record_id": "rec-live", "title": "EA118_C01机房C楼重新命名", "building_codes": ["C"]}
+        store = mock.Mock()
+        store.resolve_notice_identity.return_value = {
+            "source_record_id": "rec-plan", "active_item_id": "active-notice", "target_record_id": "rec-live",
+        }
+        fields = {"名称": "EA118机房C楼原维护名称", "楼栋": ["C楼"], "维保状态": "开始"}
+        with mock.patch.object(PortalRuntime, "service", self.service), mock.patch.object(
+                PortalRuntime, "state_store", store), mock.patch(
+                "lan_bitable_template_portal.server.external_real_write_guard",
+                return_value={"mock_external": False}), mock.patch(
+                "lan_bitable_template_portal.server.query_record_by_id",
+                return_value=(True, {"record_id": "rec-live", "fields": fields})) as query:
+            for request in (prepared, {**prepared, "target_record_id": ""}):
+                self.assertEqual(PortalRuntime._existing_target_for_prepared_start(request, "维保通告"), "rec-live")
+            self.assertEqual(query.call_args_list, [mock.call("rec-live", "维保通告")] * 2)
+            query.reset_mock()
+            with self.assertRaisesRegex(PortalError, "记录ID不一致"):
+                PortalRuntime._existing_target_for_prepared_start({**prepared, "target_record_id": "rec-other"}, "维保通告")
+            query.assert_not_called()
+            fields["楼栋"] = ["D楼"]
+            with self.assertRaisesRegex(PortalError, "楼栋不一致"):
+                PortalRuntime._existing_target_for_prepared_start(prepared, "维保通告")
+
+    def test_generated_maintenance_passes_plan_id_with_edited_title(self):
+        service = self.service
+        service.ensure_snapshot_loaded = mock.Mock()
+        service._records = [{"record_id": "rec-plan", "display_fields": {"楼栋": "C楼", "维护总项": "旧标题"}}]
+        service._recipients_for_building = mock.Mock(return_value=("C", ["fixture-recipient"], ""))
+        callback = mock.Mock()
+        item = {"record_id": "rec-plan", "text": "【维保通告】状态：开始\n【名称】C楼新标题"}
+        with mock.patch("lan_bitable_template_portal.portal_service.external_real_write_guard",
+                        return_value={"mock_external": True}):
+            service.assert_generated_items_allowed([item], scope="C")
+            result, = service.send_generated_templates([item], notice_callback=callback)
+        self.assertTrue(result["ok"], result)
+        callback.assert_called_once()
+        self.assertEqual(callback.call_args.args[0]["source_record_id"], "rec-plan")
+        self.assertEqual(callback.call_args.args[0]["title"], "EA118_C01机房C楼新标题")
+        self.assertIn("【名称】EA118_C01机房C楼新标题", callback.call_args.args[0]["text"])
+        with self.assertRaisesRegex(PortalError, "无权"):
+            service.assert_generated_items_allowed([item], scope="D")
+
     def test_source_binding_reads_only_live_target_without_stale_snapshot_fallback(self):
         service = self.service
         service._state_store = mock.Mock()
