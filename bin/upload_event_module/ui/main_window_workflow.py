@@ -29,6 +29,7 @@ from ..logger import log_info, log_error, log_warning
 from ..config import SPECIALTY_FIRE
 from ..services.handlers import NoticePayload, get_notice_handler
 from ..core.parser import extract_event_info
+from ..core.notice_titles import canonical_notice_text
 from .styles import get_stylesheet
 from .page_usage import navigate_notice, watch_window
 
@@ -3055,8 +3056,9 @@ class MainWindowWorkflowMixin:
             or data_dict.get("maintenance_cycle")
             or ""
         ).strip()
+        title_text = canonical_notice_text(data_dict.get("text", ""), notice_type)
         route_payload = NoticePayload(
-            text=data_dict.get("text", ""),
+            text=title_text,
             level=resolved_level or data_dict.get("level"),
             buildings=_buildings,
             specialty=specialty,
@@ -3074,6 +3076,7 @@ class MainWindowWorkflowMixin:
         if robot_group_choice is None:
             self._restore_screenshot_dialog_after_group_choice_cancel()
             return
+        data_dict["text"] = title_text
         self._set_delete_interaction_enabled(True)
         # 截图确认与 I2 群确认都完成后再恢复剪贴板监听，避免弹窗期间状态提前放开。
         self._resume_clipboard_timer()

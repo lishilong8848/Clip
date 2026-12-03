@@ -65,6 +65,14 @@ def _repair_item(record_id='recRepair'):
     }
 
 
+def _maintenance_notice(record_id='recMaintain', title='EA118_C01机房B楼BAS-101季度维保'):
+    return {
+        'target_record_id': record_id, 'work_type': 'maintenance', 'notice_type': '维保通告',
+        'status': '开始', 'title': title, 'building_codes': ['B'],
+        'start_time': '2026-12-03 09:30', 'end_time': '2026-12-03 16:30',
+    }
+
+
 def _blocks(pairs):
     return {'items': [{'blockId': bid, 'status': 1, 'blockName': name} for bid, name in pairs]}
 
@@ -98,6 +106,125 @@ class ChangeCheckPersistenceTests(unittest.TestCase):
         client = TestClient(app)
         self.addCleanup(client.close)
         return client
+
+    def test_maintenance_notice_matches_exact_device_without_location(self):
+        item = _maintenance_notice('same-id')
+        placeholder = dict(_maintenance_notice(), _is_placeholder_record=True, target_record_id='', active_item_id='plan-only')
+        ended = dict(_maintenance_notice('finished'), status='结束', action='end', actual_end_time='2026-12-03 11:00')
+        items = [item, _repair_item('same-id'), _change_item('same-id'), placeholder, ended]
+        client = self._route_client(items)
+        path = '/api/plan-convergence/maintenance-notices'
+        with patch.object(PlanConvergenceService, 'blocks', side_effect=AssertionError('list must be local')):
+            response = client.get(path + '/records')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([(row['record_id'], row['location']) for row in response.json()['data']], [('same-id', '')])
+
+        blocks = _blocks([('hit', 'B楼维保屏蔽'), ('other', 'A楼维保屏蔽'), ('late', 'B楼晚班屏蔽'),
+                          ('prefix', 'B楼相似编号'), ('title-only', 'B楼BAS-101维保屏蔽')])
+        for block in blocks['items']:
+            block.update(startTime='2026-12-03 11:00', endTime='2026-12-03 15:00')
+        blocks['items'][2].update(startTime='2026-12-03 16:30', endTime='2026-12-03 17:00')
+        configured = {'prefix': 'BAS-1010', 'title-only': 'BAS-102'}
+        with (
+            patch.object(PlanConvergenceService, 'blocks', return_value=blocks),
+            patch.object(PlanConvergenceService, 'block', side_effect=lambda identifier, **_: {
+                'alarmBlockDetailResultList': [{'instances': [{'instanceName': configured.get(identifier, 'BAS-101')}]}],
+            }),
+        ):
+            checked = client.post(path + '/check', json={'record_id': 'same-id'})
+        self.assertEqual(checked.status_code, 200)
+        result = checked.json()['data']
+        self.assertEqual(result['stats']['matched_records'], 1)
+        self.assertEqual([hit['blockId'] for hit in result['records'][0]['hits']], ['hit'])
+        self.assertIsNone(self.store.get_document('plan_convergence_checks', 'repair:same-id'))
+        self.assertIsNone(self.store.get_document('plan_convergence_checks', 'change:same-id'))
+        self.assertEqual(self.store.get_document('plan_convergence_checks', 'maintenance:same-id')['check_status'], 'ready')
+        service = self._service([dict(item, end_time='2026-12-03 12:30')])
+        self.addCleanup(service.close)
+        self.assertEqual(service.maintenance_notice_records(), service.maintenance_notice_records(allowed_scopes=['B']))
+        self.assertEqual(service.maintenance_notice_records()[0]['check_status'], 'stale')
+        self.assertEqual(service.maintenance_notice_records(allowed_scopes=['A']), [])
+
+    def test_maintenance_notice_keeps_ambiguous_and_missing_evidence_for_review(self):
+        items = [
+            _maintenance_notice('unknown-device', 'EA118_C01机房B楼室内空调保养'),
+            _maintenance_notice('ambiguous'),
+            _maintenance_notice('shorthand', 'EA118_C01机房B楼BAS-101/103季度维保'),
+            dict(_maintenance_notice('unknown-window'), end_time='2026-12-03'),
+        ]
+        service = self._service(items)
+        self.addCleanup(service.close)
+        blocks = _blocks([('one', 'B楼白班'), ('two', 'B楼维保'), ('other', 'A楼白班')])
+        for block in blocks['items']:
+            block.update(startTime='2026-12-03 12:00', endTime='2026-12-03 13:00')
+        with (
+            patch.object(service, 'blocks', return_value=blocks),
+            patch.object(service, 'block', return_value={'alarmBlockDetailResultList': [{'instances': 'BAS-101'}]}),
+        ):
+            rows = service.maintenance_notice_check()['records']
+        self.assertTrue(all(row['check_status'] == 'needs_review' and not row['hits'] for row in rows))
+        self.assertEqual([hit['blockId'] for hit in rows[0]['review_candidates']], ['one', 'two'])
+        self.assertEqual([hit['blockId'] for hit in rows[1]['review_candidates']], ['one', 'two'])
+        self.assertIn('简写', rows[2]['check_error'])
+        self.assertFalse(rows[3].get('review_candidates'))
+        self.assertEqual(service.maintenance_notice_records('unknown-device')[0]['check_status'], 'needs_review')
+        with patch.object(service, 'blocks', side_effect=AssertionError('invalid time needs no network')):
+            retry = service.maintenance_notice_check('unknown-window')
+        self.assertEqual(retry['records'][0]['check_status'], 'needs_review')
+
+    def test_maintenance_notice_recommends_unique_operation_without_passing_device_review(self):
+        title = 'EA118_C01机房B楼供冷控制系统（温度监测）传感校准维护'
+        items = [
+            _maintenance_notice('recommended', title),
+            dict(_maintenance_notice('uncovered', title), device='BAS-101'),
+            _maintenance_notice('generic', 'EA118_C01机房B楼设备系统日常维护'),
+        ]
+        client = self._route_client(items)
+        path = '/api/plan-convergence/maintenance-notices'
+        operation = '传感校准维护'
+        blocks = _blocks([
+            ('ordinary', 'B楼例行基站监控'), ('preferred', 'B楼'+operation+'告警屏蔽'),
+            ('partial', 'B楼'+operation), ('other', 'B楼'+operation),
+            ('unconfirmed', 'B楼'+operation), ('unknown', 'B楼'+operation),
+            ('generic', 'B楼设备系统日常维护'), ('closed', 'B楼'+operation),
+        ])
+        for block in blocks['items']:
+            block.update(startTime='2026-12-03 00:00', endTime='2026-12-04 00:00')
+        blocks['items'][2]['startTime'] = '2026-12-03 10:00'
+        blocks['items'][-1]['status'] = 0
+
+        def screen_detail(identifier, **_):
+            scope = {'other': '南通数据中心A', 'unknown': '未填写'}.get(identifier, '南通数据中心B')
+            reason = {'ordinary': '例行基站监控', 'unconfirmed': '其他作业', 'generic': '设备系统日常维护'}
+            return {'blockReason': reason.get(identifier, operation),
+                    'alarmBlockDetailResultList': [{'spaceModel': scope, 'instances': '全部', 'relateConfig': '全部规则'}]}
+
+        def check_all():
+            response = client.post(path + '/check', json={})
+            self.assertEqual(response.status_code, 200)
+            return {row['record_id']: row for row in response.json()['data']['records']}
+
+        with (
+            patch.object(PlanConvergenceService, 'blocks', return_value=blocks),
+            patch.object(PlanConvergenceService, 'block', side_effect=screen_detail),
+        ):
+            checked = check_all()
+            recommended = checked['recommended']
+            self.assertEqual(recommended['check_status'], 'needs_review')
+            self.assertFalse(recommended['hits'])
+            self.assertEqual(recommended['review_candidates'][0]['blockId'], 'preferred')
+            self.assertEqual([row['blockId'] for row in recommended['review_candidates'] if row.get('recommended')], ['preferred'])
+            self.assertNotIn('other', {row['blockId'] for row in recommended['review_candidates']})
+            for key in ('uncovered', 'generic'):
+                self.assertFalse(any(row.get('recommended') for row in checked[key]['review_candidates']))
+            with patch.object(PlanConvergenceService, 'blocks', side_effect=AssertionError('list must stay local')):
+                reopened = client.get(path + '/records').json()['data'][0]
+                self.assertEqual(reopened['review_candidates'], recommended['review_candidates'])
+
+            blocks['items'].append(dict(blocks['items'][1], blockId='second'))
+            ambiguous = check_all()['recommended']
+            self.assertEqual(ambiguous['check_status'], 'needs_review')
+            self.assertFalse(any(row.get('recommended') for row in ambiguous['review_candidates']))
 
     def test_change_route_list_and_manual_check_persist_after_reopen(self):
         items = [_change_item()]

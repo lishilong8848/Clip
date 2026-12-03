@@ -87,11 +87,13 @@
       <NModal :show="!!confirmAction" preset="dialog" :title="confirmLabels[confirmAction]||'请确认'" :mask-closable="false" positive-text="确认" negative-text="取消" :positive-button-props="{loading:busy,disabled:busy||confirmAction==='return'&&!returnReason.trim()}" :negative-button-props="{disabled:busy}" @positive-click="confirmed" @negative-click="confirmAction=''" @update:show="value=>{if(!value&&!busy)confirmAction=''}">
         <p>{{confirmAction==='delete_draft'?'确认删除这份未发送的草稿及尚未保存的填写？不会发送消息，也不会删除关联业务或已提交的交接。':confirmAction==='send'?'将当前交接清单发送给所选接收人，只有对方本人确认后才生效。':confirmAction==='accept'?'确认已核对交接内容，接收后可逐项跟进办理。':confirmAction==='withdraw'?'撤回后对方不能再通过旧卡片确认，可修改后重新发送。':'请填写需要交接人补充的内容。'}}</p><NInput v-if="confirmAction==='return'" v-model:value="returnReason" type="textarea" :maxlength="1000" placeholder="需要补充的内容" />
       </NModal>
+      <Teleport to="body"><ConfirmDialog v-bind="confirmation" @resolve="resolveConfirmation" /></Teleport>
     </section>
   </NConfigProvider>
 </template>
 
 <script setup lang="ts">
+import { warnBeforeUnload } from '../pageResources';
 import { useUsagePage } from '../usageNavigation';
 
 import {computed,onBeforeUnmount,onMounted,ref,watch} from 'vue';
@@ -100,8 +102,11 @@ import {ArrowLeft,ArrowRight,ExternalLink,ListPlus,Paperclip,Pencil,Plus,Refresh
 import {requestJson,requestPeople,requestBinaryJson,type Dict} from '../api/client';
 import {navigate,registerNavigationGuard} from '../navigation';
 import {randomHexId} from '../browserStorage';
+import {usePageConfirmation} from '../usePageConfirmation';
+import ConfirmDialog from './ConfirmDialog.vue';
 
 const props=defineProps<{scope?:string;scopeOptions?:Array<{value:string;label:string}>;handoverId?:string}>();
+const { confirmation, requestConfirmation, resolveConfirmation } = usePageConfirmation();
 const legacy=!document.documentElement.classList.contains('workspace-v2');
 const base='/api/work-handovers';
 const views=[{value:'received',label:'我的接续工作'},{value:'pending',label:'待我接收'},{value:'sent',label:'我发出的交接'}];
@@ -145,14 +150,36 @@ let disposed=false,readId=0,listReadId=0,createId='',readAbort:AbortController|u
 async function loadList(){const serial=++listReadId;loading.value=true;try{const data=await requestJson(base+'?'+new URLSearchParams({view:view.value,page:String(page.value)}),{cache:'no-store'});if(!disposed&&serial===listReadId){list.value=data.items;total.value=data.total;}}catch(e:any){if(!disposed&&serial===listReadId)error.value=e.message;}finally{if(serial===listReadId)loading.value=false;}}
 async function directory(force=false){peopleLoading.value=true;peopleError.value='';try{const data=await requestPeople(base+'/people'+(force?'?refresh=1':''),{fresh:force});if(disposed)return;people.value=data.items;modules.value=data.modules;scopes.value=data.scopes;peopleWarnings.value=data.warnings||[];defaultModules.value=data.default_modules||[];defaultScope.value=[data.self?.home_scope,props.scope,...scopes.value].find(s=>scopes.value.includes(s))||'';sourceScope.value=defaultScope.value;sourceModule.value=defaultModules.value[0]||modules.value[0]?.value||'';}catch(e:any){if(!disposed)peopleError.value=e.message;throw e;}finally{peopleLoading.value=false;}}
 async function reloadPeople(){try{await directory(true);}catch{/* The recipient field retains the retryable error. */}}
-function leaveAllowed(){return !busy.value&&(!dirty.value||window.confirm('有未保存的交接内容，确认放弃本次修改？'));}
+async function leaveAllowed() {
+  if (disposed || busy.value) return false;
+  if (!dirty.value) return true;
+  const current = detail.value;
+  const draft = snapshot();
+  const approved = await requestConfirmation({
+    title: '放弃未保存的交接内容？', message: '继续后将丢失本次未保存的修改。', tone: 'warning', confirmLabel: '放弃修改', cancelLabel: '继续填写'
+  });
+  return approved && !disposed && !busy.value && detail.value === current && snapshot() === draft;
+}
 function cancelDetailRead(){readId++;readAbort?.abort();readAbort=undefined;detailLoading.value=false;defaultAbort?.abort();defaultsLoading.value=false;defaultsLoaded.value=false;defaultWarnings.value=[];defaultError.value='';}
-async function select(identity:string){if(!leaveAllowed())return;cancelDetailRead();const serial=readId;readAbort=new AbortController();detail.value=null;detailLoading.value=true;error.value='';success.value='';try{const data=await requestJson(base+'/'+identity,{signal:readAbort.signal,cache:'no-store'});if(disposed||serial!==readId)return;apply(data);itemFilter.value='todo';itemPage.value=1;if(data.status==='accepted')void refreshSources();}catch(e:any){if(serial===readId&&e.name!=='AbortError')error.value=e.message;}finally{if(serial===readId)detailLoading.value=false;}}
-function leaveDetail(){if(leaveAllowed()){cancelDetailRead();detail.value=null;}}
-async function changeView(value:string){if(!leaveAllowed())return;cancelDetailRead();view.value=value;page.value=1;detail.value=null;await loadList();}
+async function select(identity:string) {
+  if (await leaveAllowed()) await readDetail(identity);
+}
+async function readDetail(identity:string){cancelDetailRead();const serial=readId;readAbort=new AbortController();detail.value=null;detailLoading.value=true;error.value='';success.value='';try{const data=await requestJson(base+'/'+identity,{signal:readAbort.signal,cache:'no-store'});if(disposed||serial!==readId)return;apply(data);itemFilter.value='todo';itemPage.value=1;if(data.status==='accepted')void refreshSources();}catch(e:any){if(serial===readId&&e.name!=='AbortError')error.value=e.message;}finally{if(serial===readId)detailLoading.value=false;}}
+async function leaveDetail(){if(await leaveAllowed()){cancelDetailRead();detail.value=null;}}
+async function changeView(value:string){if(!await leaveAllowed())return;cancelDetailRead();view.value=value;page.value=1;detail.value=null;await loadList();}
 async function changePage(value:number){if(busy.value)return;page.value=value;await loadList();}
-async function reload(){if(!leaveAllowed())return;try{await directory();await loadList();if(detail.value)await select(detail.value.id);}catch(e:any){error.value=e.message;}}
-async function newDraft(){if(!leaveAllowed())return;cancelDetailRead();busy.value=true;error.value='';success.value='';createId ||= id();let created=false;try{const data=await requestJson(base,{method:'POST',body:JSON.stringify({id:createId})});if(disposed)return;createId='';apply(data);created=true;view.value='sent';page.value=1;itemFilter.value='todo';await loadList();}catch(e:any){error.value=e.message;}finally{busy.value=false;}if(created)await loadDefaults();}
+async function reload(){
+  if (!await leaveAllowed()) return;
+  const current = detail.value;
+  const draft = snapshot();
+  try {
+    await directory();
+    if (disposed) return;
+    await loadList();
+    if (current && !disposed && !busy.value && detail.value === current && snapshot() === draft) await readDetail(current.id);
+  } catch(e:any) { if (!disposed) error.value=e.message; }
+}
+async function newDraft(){if(!await leaveAllowed()||busy.value)return;cancelDetailRead();busy.value=true;error.value='';success.value='';createId ||= id();let created=false;try{const data=await requestJson(base,{method:'POST',body:JSON.stringify({id:createId})});if(disposed)return;createId='';apply(data);created=true;view.value='sent';page.value=1;itemFilter.value='todo';await loadList();}catch(e:any){error.value=e.message;}finally{busy.value=false;}if(created)await loadDefaults();}
 async function loadDefaults(){
   if(!editable.value||!defaultModules.value.length||!defaultScope.value||busy.value)return;
   defaultAbort?.abort();
@@ -171,7 +198,16 @@ async function act(action:string,itemId=''){if(!detail.value||busy.value||defaul
 async function confirmed(){await act(confirmAction.value);return false;}
 function editItem(item?:Dict){editingItem.value=item?{...item}:{id:id(),title:'',notes:'',scope:sourceScope.value,kind:'todo',source_id:''};}
 function saveItem(){if(!editingItem.value)return;const item={...editingItem.value};const index=form.value.items.findIndex((i:Dict)=>i.id===item.id);if(index<0)form.value.items.push(item);else form.value.items[index]=item;itemFilter.value=['history','reference'].includes(item.kind)?'history':'todo';editingItem.value=null;}
-function removeItem(item:Dict){if(item.removed){void act('restore',item.id);return;}if(!window.confirm('仅从交接清单移除此事项，原业务记录不会删除。确认移除？'))return;if(editable.value)form.value.items=form.value.items.filter((i:Dict)=>i.id!==item.id);else void act('remove',item.id);}
+async function removeItem(item:Dict){
+  if(item.removed){await act('restore',item.id);return;}
+  const current = detail.value;
+  if (!current || busy.value || defaultsLoading.value) return;
+  const approved = await requestConfirmation({
+    title: '移除交接事项？', message: '该事项会从交接清单移除，原业务记录会保留。', details: [item.title], tone: 'danger', confirmLabel: '确认移除'
+  });
+  if (!approved || disposed || busy.value || defaultsLoading.value || detail.value !== current) return;
+  if(editable.value)form.value.items=form.value.items.filter((i:Dict)=>i.id!==item.id);else await act('remove',item.id);
+}
 function openBusiness(url:string){navigate(url);}
 async function loadSources(){sourceAbort?.abort();const controller=new AbortController();sourceAbort=controller;sourceLoading.value=true;sourceError.value='';sourceRows.value=[];sourceSelected.value=[];sourceWarnings.value=[];try{const data=await requestJson(base+'/sources?'+new URLSearchParams({module:sourceModule.value,scope:sourceScope.value,period:sourcePeriod.value}),{signal:controller.signal,timeoutMs:90000,cache:'no-store'});if(!disposed&&!controller.signal.aborted){sourceRows.value=data.items;sourceWarnings.value=data.warnings;sourcePage.value=1;}}catch(e:any){if(!controller.signal.aborted)sourceError.value=e.message;}finally{if(sourceAbort===controller)sourceLoading.value=false;}}
 function toggleSource(identity:string,checked:boolean){sourceSelected.value=checked?[...sourceSelected.value,identity]:sourceSelected.value.filter(v=>v!==identity);}
@@ -186,8 +222,13 @@ async function removeFile(identity:string){if(!editable.value||busy.value||defau
 watch([itemFilter,()=>detail.value?.id],()=>itemPage.value=1);
 watch([sourceSearch,mineOnly],()=>sourcePage.value=1);
 watch([sourceModule,sourceScope,sourcePeriod],()=>{sourceAbort?.abort();sourceLoading.value=false;sourceRows.value=[];sourceSelected.value=[];sourceWarnings.value=[];});
-function unload(e:BeforeUnloadEvent){if(dirty.value||busy.value){e.preventDefault();e.returnValue='';}}
-const unregister=registerNavigationGuard(()=>leaveAllowed());
+function unload(e:BeforeUnloadEvent){if(dirty.value||busy.value){warnBeforeUnload(e);}}
+const unregister=registerNavigationGuard((_target,proceed)=>{
+  if (disposed || busy.value) return false;
+  if (!dirty.value) return true;
+  void leaveAllowed().then(allowed=>{if(allowed)proceed();});
+  return false;
+});
 onMounted(async()=>{window.addEventListener('beforeunload',unload);try{await directory();}catch{/* Existing handovers remain readable when the directory refresh fails. */}if(disposed)return;await loadList();const identity=props.handoverId||new URLSearchParams(window.location.search).get('id');if(identity&&!disposed)await select(identity);});
 onBeforeUnmount(()=>{disposed=true;cancelDetailRead();sourceAbort?.abort();unregister();window.removeEventListener('beforeunload',unload);});
 

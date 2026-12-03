@@ -26,6 +26,7 @@ try {
     const page = await context.newPage();
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
+    page.on('dialog', dialog => { errors.push(dialog.message()); void dialog.dismiss(); });
     await page.goto(new URL('/assets/workspace-v2/index.html?__page=/life-guide',origin).href);
     const frame = page.frameLocator('iframe[title="参考人生指南"]');
     const count = frame.locator('#rail-tcount');
@@ -38,6 +39,8 @@ try {
     assert(bottomGap>=-1 && bottomGap<=40,'reader should fill the usable height, gap='+bottomGap);
     const expectCount = value => count.filter({hasText:new RegExp('^'+value+'$')}).waitFor();
     await expectCount(0);
+    await frame.locator('#rail-export').click();
+    await frame.getByText('暂无待办，添加条目后可导出。', {exact:true}).waitFor();
     await entries.first().getByRole('button',{name:'加入待办'}).click();
     await expectCount(1);
     await page.reload();

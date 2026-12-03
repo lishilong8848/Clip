@@ -10,8 +10,10 @@ import workspaceInspectionDesign from './scripts/workspace-inspection-design.mjs
 import {adaptProcedureDesign} from './scripts/workspace-procedure-design.mjs';
 import vue from '@vitejs/plugin-vue';
 import { fileURLToPath, URL } from 'node:url';
-import { existsSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
+import { brotliCompressSync, constants, gzipSync } from 'node:zlib';
+import { buildSync } from 'esbuild';
 // @ts-ignore build helper is plain ESM, separately covered by the route contract test.
 import { adaptBrowserReferences } from './scripts/workspace-build-adapter.mjs';
 // @ts-ignore isolated SFC adaptation is validated by the workspace event tests.
@@ -59,6 +61,16 @@ const root = fileURLToPath(new URL('.', import.meta.url)).replace(/\\/g, '/');
 const outputDir=process.env.CLIPFLOW_WORKSPACE_BUILD_DIR?resolve(root,process.env.CLIPFLOW_WORKSPACE_BUILD_DIR):resolve(root,'dist/assets/workspace-v2');
 if(process.env.CLIPFLOW_WORKSPACE_BUILD_DIR&&!outputDir.startsWith(resolve(root,'../../../output')+'/')&&!outputDir.startsWith(resolve(root,'../../../output')+'\\'))throw new Error('Workspace preview output must stay in project output');
 let generated=new Set<string>();
+let entryAssets=new Set<string>();
+const pageStyles: Record<string, string[]> = {
+  'CabinetPowerPage.vue': ['cabinetDesk'],
+  'CabinetPowerBatchPage.vue': ['cabinetBatch','cabinetDesk'],
+  'DailyTaskChecklistPage.vue': ['operationsDesk'],
+  'EventManagementPage.vue': ['events','operationsDesk'],
+  'WorkHandoverPage.vue': ['handover'],
+  'DrillManagementPage.vue': ['drillRiskDesk'],
+  'RiskInspectionPage.vue': ['drillRiskDesk'],
+};
 export default defineConfig({
   root, publicDir:false, base: '/assets/workspace-v2/',
   css:{postcss:{plugins:[workspaceNightTheme()]}},
@@ -120,6 +132,11 @@ export default defineConfig({
       result=portalFloatingControls(result);
       result=adaptProcedureDesign(result,path,(file:string)=>this.addWatchFile(file));
       result=adaptSingleSelects(result,path);
+      const styles = path.startsWith(root+'src/components/') ? pageStyles[path.split('/').pop()!] : undefined;
+      if (styles) {
+        const styleImports = styles.map(name => `import '../workspace-v2/${name}.css';`).join('\n');
+        result = result.replace('<script setup lang="ts">', '<script setup lang="ts">\n'+styleImports+'\n');
+      }
       // An independent V2 template consumes the same controller contract as its
       // legacy counterpart. Only this build resolves these presentations.
       const viewPath=join(root,'src/workspace-v2/views',path.split('/').pop()!.replace(/\.vue$/,'.html'));
@@ -158,27 +175,58 @@ export default defineConfig({
         for (const style of asset.viteMetadata?.importedCss ?? []) css.add(style);
         pending.push(...asset.imports);
       }
-      const manifest = JSON.stringify({ entry: entry.fileName, css: [...css] });
+      const imports = [...visited].filter(name => name !== entry.fileName);
+      const noticeEntry = Object.values(bundle).find(item =>
+        item.type === 'chunk' && item.moduleIds.some(id => id.replace(/\\/g, '/').endsWith('/workspace-v2/NoticeWorkspace.vue')));
+      const noticeImports = new Set<string>();
+      const noticeCss = new Set<string>();
+      const noticePending = noticeEntry ? [noticeEntry.fileName] : [];
+      for (const name of noticePending) {
+        if (visited.has(name) || noticeImports.has(name)) continue;
+        const asset = bundle[name];
+        if (asset?.type !== 'chunk') continue;
+        noticeImports.add(name);
+        for (const style of asset.viteMetadata?.importedCss ?? []) if (!css.has(style)) noticeCss.add(style);
+        noticePending.push(...asset.imports);
+      }
+      const manifest = JSON.stringify({ entry: entry.fileName, imports, css: [...css], noticeImports: [...noticeImports], noticeCss: [...noticeCss] });
+      entryAssets=new Set([...visited,...css,...noticeImports,...noticeCss]);
       const template = readFileSync(new URL('./src/workspace-v2/entry.html', import.meta.url), 'utf8');
+      const noticeStartup=buildSync({
+        entryPoints:[join(root,'src/workspace-v2/noticeListStartup.ts')],bundle:true,minify:true,write:false,
+        format:'iife',target:'es2020',globalName:'WorkspaceNoticeStartup',
+      }).outputFiles[0]!.text;
       const assetBase = '/assets/workspace-v2/';
       const preload = [
-        `<link rel="modulepreload" href="${assetBase}${entry.fileName}">`,
+        ...[entry.fileName, ...imports].map(name => `<link rel="modulepreload" href="${assetBase}${name}">`),
         ...[...css].map(name => `<link rel="preload" as="style" href="${assetBase}${name}">`),
       ].join('');
       this.emitFile({ type: 'asset', fileName: 'entry.json', source: manifest });
       this.emitFile({ type: 'asset', fileName: 'index.html', source: template
-        .replace('<!-- workspace preload -->', preload).replace('null /* workspace asset manifest */', manifest) });
+        .replace('<!-- workspace preload -->', preload).replace('null /* workspace asset manifest */', manifest)
+        .replace('/* workspace notice startup */', () => noticeStartup) });
       generated=new Set(Object.keys(bundle));
     },
     writeBundle(options){
       const expected=outputDir;
       if(resolve(options.dir||'')!==expected)throw new Error('Unexpected workspace output directory');
-      for(const name of readdirSync(expected))if(/^(?:app|part|res)-[\w-]+\.(?:js|css)$/.test(name)&&!generated.has(name))unlinkSync(join(expected,name));
+      // Other Vite plugins can still adjust chunks after generateBundle.
+      for (const name of [...generated]) {
+        if (!/^(?:app-v2|part-v2|res-v2)-[\w-]+\.(?:js|css)$/.test(name)) continue;
+        const raw = readFileSync(join(expected,name));
+        if (raw.length < 1024) continue;
+        const packed = brotliCompressSync(raw, {params:{[constants.BROTLI_PARAM_QUALITY]:entryAssets.has(name)?11:8}});
+        if (packed.length + 128 < gzipSync(raw, {level:5}).length) {
+          writeFileSync(join(expected,name+'.br'),packed);
+          generated.add(name+'.br');
+        }
+      }
+      for(const name of readdirSync(expected))if(/^(?:app|part|res)-[\w-]+\.(?:js|css)(?:\.br)?$/.test(name)&&!generated.has(name))unlinkSync(join(expected,name));
     },
   }],
   build: { outDir: outputDir, emptyOutDir: true, cssCodeSplit: true,
     // Fresh names prevent older installers from pruning this generation on their first upgrade.
-    rollupOptions: { input: root + 'src/workspace-v2/main.ts', output: {
+    rollupOptions: { input: root + 'src/workspace-v2/main.ts', preserveEntrySignatures: 'exports-only', output: {
       entryFileNames: 'app-v2-[hash].js', chunkFileNames: 'part-v2-[hash].js', assetFileNames: 'res-v2-[hash][extname]',
       // Merge small shared chunks without putting every business page in the shell.
       experimentalMinChunkSize: 16_000,

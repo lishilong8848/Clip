@@ -20,12 +20,42 @@ const accounts = {
   configurator: {role:'admin', level:'L0', category:'manager', modules:['handover_settings'], scopes},
 };
 const original = 'http://192.0.2.12:18765/handover/review/';
+const frameMessages = {
+  a: 'A楼隔离记录 <img src=invalid onerror=alert(1)>',
+  b: '当前班次尚未生成审核表。',
+  h: 'H楼温度 23.5',
+  '110': '110站阿开电流 0',
+};
 const fixtureReads = [];
 let failH = true;
 let delayA = false;
 const app = await preview({configFile:false, base:'/assets/workspace-v2/', logLevel:'error',
   build:{outDir:path.resolve(build)}, preview:{host:'127.0.0.1', port:0, proxy:{}},
   plugins:[{name:'handover-isolation', configurePreviewServer(server) {
+    server.middlewares.use('/handover/review', (req, res) => {
+      const identity = req.headers.cookie?.match(/(?:^|; *)profile=(\w+)/)?.[1] || 'admin';
+      const account = accounts[identity];
+      const code = new URL(req.url, 'http://fixture.invalid').pathname.slice(1);
+      const scope = code.toUpperCase();
+      fixtureReads.push({identity, endpoint:scope, method:req.method});
+      if (!account.modules.includes('handover') || !account.scopes.some(item => item.value === scope)) {
+        return res.writeHead(403).end('权限不足');
+      }
+      const send = message => {
+        const text = message.replaceAll('&', '&amp;').replaceAll('<', '&lt;');
+        res.writeHead(200, {'Content-Type':'text/html; charset=utf-8', 'Cache-Control':'private, no-store'});
+        res.end('<!DOCTYPE html><main>' + text + '</main>');
+      };
+      if (code === 'h' && failH) {
+        failH = false;
+        return send('审核页暂时无法读取，请稍后重新加载。');
+      }
+      if (code === 'a' && delayA) {
+        delayA = false;
+        return setTimeout(() => send('A楼迟到结果'), 800);
+      }
+      return send(frameMessages[code] || '隔离记录');
+    });
     server.middlewares.use('/api', (req, res) => {
       const identity = req.headers.cookie?.match(/(?:^|; *)profile=(\w+)/)?.[1] || 'admin';
       const account = accounts[identity];
@@ -50,25 +80,7 @@ const app = await preview({configFile:false, base:'/assets/workspace-v2/', logLe
           value, value === 'E' ? '' : original + value.toLowerCase(),
         ]))});
       }
-      const scope = url.pathname.match(/^\/handover\/review\/([A-EH]|110)$/)?.[1];
-      if (!scope) return send({items:[], records:[]});
-      fixtureReads.push({identity, endpoint:scope, method:req.method});
-      if (!account.modules.includes('handover') || !account.scopes.some(item => item.value === scope)) return send({}, 403);
-      const batch = {date:'2026-12-02', shift:'night'};
-      if (scope === 'B') return send({scope, status:'pending', batch});
-      if (scope === 'H' && failH) {
-        failH = false;
-        return send({scope, status:'unavailable'});
-      }
-      const row = {A:'A楼隔离记录 <img src=invalid onerror=alert(1)>', H:'H楼温度 23.5', 110:'110站阿开电流 0'}[scope];
-      const data = {scope, status:'ready', batch, title:scopes.find(item => item.value === scope).label+'交接班记录',
-        tables:[{title:scope === '110' ? '110 kV 运行数据' : '值班记录', columns:['项目','读数'],
-          rows:[[row || '隔离记录','0']]}]};
-      if (scope === 'A' && delayA) {
-        delayA = false;
-        return setTimeout(() => send({...data, title:'A楼迟到结果'}), 800);
-      }
-      return send(data);
+      return send({items:[], records:[]});
     });
   }}]});
 const local = 'http://127.0.0.1:' + app.httpServer.address().port;
@@ -77,7 +89,7 @@ const entry = secure + '/assets/workspace-v2/index.html';
 const browser = await chromium.launch();
 const errors = [], upstreamAttempts = [];
 try {
-  const context = await browser.newContext({viewport:{width:1440, height:900}, serviceWorkers:'block'});
+  const context = await browser.newContext({viewport:{width:1440, height:900}});
   await context.route('**/*', async route => {
     const target = new URL(route.request().url());
     if (target.origin !== secure) {
@@ -88,6 +100,7 @@ try {
     await route.fulfill({response}).catch(() => {}); // A switched-away request may already be aborted.
   });
   const page = await context.newPage();
+  const frame = page.frameLocator('iframe.review-frame');
   page.setDefaultTimeout(10000);
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(entry+'?view=functions');
@@ -96,29 +109,30 @@ try {
   await nav.getByRole('button', {name:'运行值守', exact:true}).click();
   const started = performance.now();
   await operations.getByRole('button', {name:'交接班链接', exact:true}).click();
-  await page.getByText('A楼隔离记录 <img src=invalid onerror=alert(1)>', {exact:true}).waitFor();
+  await frame.getByText(frameMessages.a, {exact:true}).waitFor();
   const firstReadyMs = Math.round(performance.now() - started);
-  assert.equal(await page.locator('.review-document img, iframe').count(), 0);
-  assert.equal(await page.getByRole('link', {name:'打开原页'}).getAttribute('href'), original+'a');
+  assert.equal(await frame.locator('img').count(), 0);
+  assert.equal(await page.locator('iframe.review-frame').getAttribute('sandbox'), 'allow-scripts');
+  assert.equal(await page.getByRole('link', {name:'在内网办理'}).getAttribute('href'), original+'a');
   assert.equal(await page.getByRole('button', {name:'确认审核'}).count(), 0);
   assert.equal(new URL(page.url()).searchParams.get('view'), 'handover');
   delayA = true;
-  const rereading = page.waitForRequest(r => new URL(r.url()).pathname === '/api/handover/review/A');
+  const rereading = page.waitForRequest(r => new URL(r.url()).pathname === '/handover/review/a');
   await page.getByRole('button', {name:'重新读取审核表'}).click();
   await rereading;
   await page.getByRole('button', {name:'B楼', exact:true}).click();
-  await page.getByText(/上游审核表尚未生成/).waitFor();
+  await frame.getByText(frameMessages.b).waitFor();
   await page.waitForTimeout(850);
-  assert.equal(await page.getByText(/隔离记录|A楼迟到结果/).count(), 0);
+  assert.equal(await frame.getByText(/隔离记录|A楼迟到结果/).count(), 0);
   assert.equal(new URL(page.url()).searchParams.get('scope'), 'B');
 
   await page.getByRole('button', {name:'H楼', exact:true}).click();
-  await page.getByText(/暂时无法读取H楼审核正文/).waitFor();
+  await frame.getByText(/审核页暂时无法读取/).waitFor();
   await page.getByRole('button', {name:'重新读取审核表'}).click();
-  await page.getByText('H楼温度 23.5', {exact:true}).waitFor();
+  await frame.getByText(frameMessages.h, {exact:true}).waitFor();
   await page.getByRole('button', {name:'110站', exact:true}).click();
-  await page.getByText('110站阿开电流 0', {exact:true}).waitFor();
-  assert.equal(await page.locator('iframe').count(), 0);
+  await frame.getByText(frameMessages['110'], {exact:true}).waitFor();
+  assert.equal(await page.locator('iframe.review-frame').count(), 1);
   await page.screenshot({path:path.join(output,'https-native-station.png')});
   await page.getByRole('button', {name:'E楼', exact:true}).click();
   await page.getByText('E楼暂未配置审核链接', {exact:true}).waitFor();
@@ -126,7 +140,7 @@ try {
   const configUrl = entry+'?__page=/admin/settings&tab=handover';
   await context.addCookies([{url:secure, name:'profile', value:'reviewer'}]);
   await page.goto(entry+'?view=handover&scope=A');
-  await page.getByText(/A楼隔离记录/).waitFor();
+  await frame.getByText(/A楼隔离记录/).waitFor();
   assert.equal(await page.getByRole('button', {name:'B楼', exact:true}).count(), 0);
   await page.goto(configUrl);
   await page.getByText('没有该功能权限', {exact:true}).waitFor();

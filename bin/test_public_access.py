@@ -315,6 +315,35 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(maximum, SETTINGS.max_requests)
         self.assertEqual((self.proxy.active, self.proxy.read_waiters), (0, 0))
 
+    async def test_cold_assets_cannot_block_workspace_entry_or_login(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        active_assets = 0
+
+        async def serve(request):
+            nonlocal active_assets
+            self.assertNotIn('transfer-encoding', request.headers)
+            if request.url.path.endswith('.js'):
+                active_assets += 1
+                if active_assets == 24:
+                    entered.set()
+                await release.wait()
+            return httpx.Response(200, stream=httpx.ByteStream(b'fixture'))
+
+        await self.proxy.client.aclose()
+        self.proxy.client = httpx.AsyncClient(transport=httpx.MockTransport(serve))
+        assets = [asyncio.create_task(self.client.get(f'/assets/part-{i}.js')) for i in range(24)]
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            responses = await asyncio.wait_for(asyncio.gather(*(
+                self.client.get(path) for path in ('/api/auth/status', '/assets/workspace-v2/index.html',
+                                                  '/assets/workspace-v2/entry.json')
+            )), 1)
+            self.assertEqual([item.status_code for item in responses], [200, 200, 200])
+            self.assertEqual(self.proxy.entry_waiters, 0)
+        finally:
+            release.set()
+            await asyncio.gather(*assets)
+
     async def test_waiting_reads_cancel_and_saturated_writes_never_reach_upstream(self):
         await self.occupy_business_slots()
         self.proxy.max_read_waiters = 1

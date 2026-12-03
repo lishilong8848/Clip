@@ -169,6 +169,7 @@
 </template>
 
 <script setup lang="ts">
+import { warnBeforeUnload } from '../pageResources';
 import { useUsagePage } from '../usageNavigation';
 
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
@@ -393,7 +394,7 @@ function attemptLeave(action: () => void): boolean {
   action(); return true;
 }
 function confirmDiscard() { const action = leaveAction; leaveAction = undefined; discardOpen.value = false; action?.(); }
-function beforeUnload(event: BeforeUnloadEvent) { if (busy.value || hasUnsaved()) { event.preventDefault(); event.returnValue = ''; } }
+function beforeUnload(event: BeforeUnloadEvent) { if (busy.value || hasUnsaved()) { warnBeforeUnload(event); } }
 function clearSelection() { selectedIds.value = []; allSelected.value = false; if (workspaceV2) selectingRecords.value = false; }
 function isSelected(record: LibraryRecord) { return record.capabilities.reindex === true && (allSelected.value || selectedIds.value.includes(record.record_id)); }
 function selectPage() { allSelected.value = false; selectedIds.value = [...new Set([...selectedIds.value, ...selectableRecords.value.map(record => record.record_id)])]; }

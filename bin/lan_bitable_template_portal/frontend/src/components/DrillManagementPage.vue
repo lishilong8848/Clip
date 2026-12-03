@@ -550,6 +550,7 @@
 </template>
 
 <script setup lang="ts">
+import { warnBeforeUnload } from '../pageResources';
 import { useUsagePage } from '../usageNavigation';
 
 import {
@@ -2039,8 +2040,7 @@ function rowHeightStyle(model: Dict, rowIndex: number): Dict {
 
 function handleBeforeUnload(event: BeforeUnloadEvent): void {
   if (!hasUnsavedChanges.value) return;
-  event.preventDefault();
-  event.returnValue = "";
+  warnBeforeUnload(event);
 }
 
 function handleHistoryNavigation(): void {

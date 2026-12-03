@@ -6,6 +6,7 @@ import { NModal, NPopover } from 'naive-ui';
 import { ArrowRight, Bell, CalendarDays, ChevronLeft, ChevronRight, CircleCheck, ShieldCheck, X } from 'lucide-vue-next';
 import { todoTimestamp } from '../businessTodos';
 import { waitWithSignal } from '../client';
+import { formatSealTimeRange } from '../noticeSeal';
 import { readWorkbenchRequest } from './useWorkbenchReads';
 import { cachedRead, invalidateReadKey, readCacheGeneration, readIdentityVersion, saveRead } from '../../api/readCache';
 import { affectsScope, BUSINESS_COMMITTED, type BusinessChange } from '../../api/businessChanges';
@@ -17,7 +18,9 @@ import { statusTone, taskStatus } from './taskTiles';
 import './workbench.css';
 
 type AgendaEntry = {key:string; item:WorkItem; type:'plan'|'change'|'due'; label:string; time:string; stamp:number};
-export type CalendarItem={kind:string;title:string;scopes?:string[];notes?:string[];start?:string;end?:string;source_id?:string;source?:string};
+type SealWindow={title:string;start?:string;end?:string};
+type SealNote=SealWindow&{text:string;conflict:boolean};
+export type CalendarItem=SealWindow&{kind:string;scopes?:string[];notes?:string[];seal_notes?:SealNote[];source_id?:string;source?:string};
 export type SealStatus='ready'|'stale'|'failed';
 type CalendarDay={items:CalendarItem[];staff:{scope:string;shift:string;names:string[]}[]};
 type CalendarResponse={month:string;days:Record<string,CalendarDay>;unavailable:string[];roster_dates?:string[];
@@ -47,7 +50,8 @@ function outside(event:PointerEvent) {
 const zone = 'Asia/Shanghai';
 const dayKey = (stamp:number) => new Date(stamp+8*3600000).toISOString().slice(0,10);
 const dayTime = (stamp:number) => new Intl.DateTimeFormat('zh-CN',{timeZone:zone,hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(stamp);
-const today = computed(()=>dayKey(props.clock));
+const sealClock=ref(props.clock);
+const today = computed(()=>dayKey(sealClock.value));
 
 const selected = ref(today.value), month = ref(today.value.slice(0,7));
 const monthDate = computed(()=>new Date(month.value+'-01T00:00:00Z'));
@@ -71,6 +75,8 @@ const monthCells = computed(()=>{
 });
 const monthExpanded=ref(false), agendaExpanded=ref(false);
 const autoWeeks=ref(1);
+const compactRail=ref(false), guardExpanded=ref(false);
+const agendaPreviewLimit=ref(2);
 const agendaView=ref<'cards'|'table'>('table');
 const visibleDates=computed(()=>{
   if(monthExpanded.value)return monthCells.value;
@@ -139,10 +145,34 @@ let plannerActive=true;
 let calendarDirty=false, rosterDirty=false;
 let calendarRequest:AbortController|undefined;
 let rosterRequest:AbortController|undefined;
-const calendarDay=computed(()=>calendarDays.value[selected.value]);
 const calendarScope=computed(()=>props.calendarScope||'');
 const sealStatus=ref<SealStatus>();
 const seals=ref<CalendarItem[]>([]);
+const sealIntervals=computed(()=>seals.value.flatMap(item=>{
+  const scope=calendarScope.value;
+  if(item.kind!=='封网'||!scope||item.scopes?.length&&!['ALL','CAMPUS'].includes(scope)&&!item.scopes.includes(scope))return [];
+  const start=todoTimestamp(item.start),end=todoTimestamp(item.end);
+  return start!==undefined&&end!==undefined&&start<end?[{item,start,end}]:[];
+}));
+const activeSeals=computed(()=>sealIntervals.value
+  .filter(({start,end})=>start<=sealClock.value&&sealClock.value<end)
+  .map(({item})=>item));
+const sealKey=({title,start,end}:SealWindow)=>JSON.stringify([title,start,end]);
+const activeSealKeys=computed(()=>new Set(activeSeals.value.map(sealKey)));
+const visibleCalendarItems=(day:string)=>(calendarDays.value[day]?.items||[])
+  .filter(item=>item.kind!=='封网'||activeSealKeys.value.has(sealKey(item)));
+let sealTimer:ReturnType<typeof setTimeout>|undefined;
+function updateSealClock(){
+  clearTimeout(sealTimer);
+  const now=sealClock.value=Date.now();
+  if(!plannerActive||document.hidden)return;
+  let boundary=Infinity;
+  for(const {start,end} of sealIntervals.value){
+    if(end>now)boundary=Math.min(boundary,start>now?start:end);
+  }
+  if(Number.isFinite(boundary))sealTimer=setTimeout(updateSealClock,Math.min(boundary-now,2147483647));
+}
+watch(sealIntervals,updateSealClock);
 const pendingAgendaTask=ref<WorkItem>();
 watch([selected,calendarScope,()=>props.calendarIdentity],()=>{
   pendingAgendaTask.value=undefined;
@@ -157,7 +187,7 @@ const rosterMessage=computed(()=>{
   if(!visibleRoster.value)return '正在读取排班…';
   return visibleRoster.value.state==='failed'?(visibleRoster.value.handover?'排班待核验':'暂未读到排班'):'暂无排班';
 });
-const dayCount=(day:string)=>separateTasks(day).length+(calendarDays.value[day]?.items.length||0);
+const dayCount=(day:string)=>separateTasks(day).length+visibleCalendarItems(day).length;
 function scheduleTime(value?:string){
   if(value && /^\d{4}[-/]\d{1,2}[-/]\d{1,2}$/.test(value.trim()))return '全天';
   const stamp=todoTimestamp(value);
@@ -267,6 +297,7 @@ watch([rosterKey,rosterRevision],async([key],_old,onCleanup)=>{
   }
 },{immediate:true});
 watch(()=>props.clock,()=>{
+  updateSealClock();
   if(!plannerActive||props.guest||document.hidden)return;
   if(calendarScope.value&&!calendarBusy.value&&
     (calendarFailed.value||sealStatus.value==='stale'||sealStatus.value==='failed')&&Date.now()-calendarReadAt>=30000)
@@ -308,6 +339,7 @@ async function loadCalendarWeather(force=false){
   }
 }
 watch(()=>props.calendarIdentity,()=>{
+  guardExpanded.value=false;
   calendarWeatherRequest?.abort();
   calendarWeather.value=undefined;
   calendarWeatherAt=0;
@@ -336,6 +368,10 @@ function refreshDirty(){
   if(calendarDirty&&!calendarBusy.value)calendarRevision.value++;
   if(rosterDirty&&!rosterReading.value)rosterRevision.value++;
 }
+function plannerVisibilityChanged(){
+  updateSealClock();
+  refreshDirty();
+}
 function businessChanged(){
   calendarDirty=rosterDirty=true;
   refreshDirty();
@@ -351,13 +387,14 @@ function calendarCommitted(event:Event){
 }
 onMounted(()=>{
   document.addEventListener('pointerdown',outside);
-  document.addEventListener('visibilitychange',refreshDirty);
+  document.addEventListener('visibilitychange',plannerVisibilityChanged);
   window.addEventListener('clipflow-business-changed',businessChanged);
   window.addEventListener(BUSINESS_COMMITTED,calendarCommitted);
   if(!props.guest)void loadCalendarWeather();
 });
 function pausePlanner() {
   plannerActive=false;
+  clearTimeout(sealTimer);
   calendarDirty ||= calendarBusy.value;
   rosterDirty ||= rosterReading.value;
   calendarRequest?.abort();
@@ -368,66 +405,68 @@ function pausePlanner() {
 onActivated(()=>{
   if(plannerActive)return;
   plannerActive=true;
+  updateSealClock();
   const now=Date.now();
   calendarDirty ||= now-calendarReadAt>=60_000;
   rosterDirty ||= !visibleRoster.value||now-rosterReadAt>=120_000;
   refreshDirty();
   void loadCalendarWeather();
 });
-onDeactivated(()=>{pausePlanner();noticesOpen.value=false;pendingAgendaTask.value=undefined;agendaExpanded.value=false;});
+onDeactivated(()=>{pausePlanner();noticesOpen.value=false;pendingAgendaTask.value=undefined;agendaExpanded.value=false;guardExpanded.value=false;});
 onBeforeUnmount(()=>{
   pausePlanner();
   document.removeEventListener('pointerdown',outside);
-  document.removeEventListener('visibilitychange',refreshDirty);
+  document.removeEventListener('visibilitychange',plannerVisibilityChanged);
   window.removeEventListener('clipflow-business-changed',businessChanged);
   window.removeEventListener(BUSINESS_COMMITTED,calendarCommitted);
 });
 
 
 const agendaPanel=ref<HTMLElement>();
-const overviewBody=ref<HTMLElement>(),queueBody=ref<HTMLElement>(),rosterViewport=ref<HTMLElement>();
-const rosterLimit=ref<number>();
-const queueGap=ref<number>();
+const overviewBody=ref<HTMLElement>(),queueBody=ref<HTMLElement>(),rosterModule=ref<HTMLElement>();
 let layoutObserver:ResizeObserver|undefined, layoutFrame=0;
 onMounted(()=>{
-  const rail=agendaPanel.value,overview=overviewBody.value,queue=queueBody.value,roster=rosterViewport.value;
+  const rail=agendaPanel.value,overview=overviewBody.value,queue=queueBody.value,roster=rosterModule.value;
   if(!rail||!overview||!queue||!roster)return;
   const grid=rail.parentElement!,leftPanel=overview.closest<HTMLElement>('.desk-supplement')!;
   const planner=rail.querySelector<HTMLElement>('.planner-module')!;
-  const guard=rail.querySelector<HTMLElement>('.weather-guard')!,table=roster.firstElementChild!;
+  const calendar=planner.querySelector<HTMLElement>('.planner-head')!;
+  const guard=rail.querySelector<HTMLElement>('.weather-guard')!;
+  const rosterContent=roster.firstElementChild!;
   const measure=()=>{
     if(getComputedStyle(leftPanel).display!=='flex'){
-      autoWeeks.value=1;rosterLimit.value=undefined;queueGap.value=undefined;return;
+      autoWeeks.value=1;compactRail.value=false;agendaPreviewLimit.value=2;return;
     }
     const cells=planner.querySelectorAll<HTMLElement>('.day-cell');
     if(!cells.length)return;
     const first=cells[0]!.getBoundingClientRect(),last=cells[cells.length-1]!.getBoundingClientRect();
     const step=first.height+parseFloat(getComputedStyle(cells[0]!.parentElement!).rowGap);
     if(!step)return;
-    const content=overview.getBoundingClientRect().height+queue.getBoundingClientRect().height;
-    const gap=parseFloat(getComputedStyle(grid).rowGap);
-    const left=content+gap;
-    // Yield a little footer spacing before introducing a scrollbar for a fractional pixel.
-    queueGap.value=Math.max(8,Math.min(gap,Math.floor(leftPanel.getBoundingClientRect().height-content)));
+    const left=overview.getBoundingClientRect().height+queue.getBoundingClientRect().height
+      +parseFloat(getComputedStyle(leftPanel).rowGap);
     // Subtract the rows currently on screen. The one-week baseline is the same
     // before and after switching weeks and never includes a stretched grid track.
     const extra=last.top-first.top;
     const railGap=parseFloat(getComputedStyle(rail).rowGap)||0;
-    const base=planner.getBoundingClientRect().height+guard.getBoundingClientRect().height+2*railGap-extra;
-    const style=getComputedStyle(roster);
-    const natural=table.getBoundingClientRect().height+parseFloat(style.paddingBlockStart)+parseFloat(style.paddingBlockEnd)
-      +parseFloat(style.borderBlockStartWidth)+parseFloat(style.borderBlockEndWidth);
-    const weeks=Math.max(1,Math.min(3,1+Math.floor((left-base-natural+0.5)/step)));
-    autoWeeks.value=weeks;
-    const available=Math.max(128,Math.ceil(left-base-(monthExpanded.value?extra:(weeks-1)*step)));
-    // Keep a nearly fitting roster intact instead of clipping its last name.
-    rosterLimit.value=natural>available+step?available:undefined;
+    const rosterStyle=getComputedStyle(roster);
+    const natural=rosterContent.getBoundingClientRect().height+parseFloat(rosterStyle.paddingTop)
+      +parseFloat(rosterStyle.paddingBottom)+parseFloat(rosterStyle.borderTopWidth)+parseFloat(rosterStyle.borderBottomWidth);
+    const plannerHeight=planner.getBoundingClientRect().height,guardHeight=guard.getBoundingClientRect().height;
+    // Reserve space for the whole roster using a one-week baseline unaffected by preview expansion.
+    compactRail.value=left-natural < calendar.getBoundingClientRect().height-extra+4*step+2*railGap;
+    const agendaRows=[...planner.querySelectorAll<HTMLElement>('.timeline[data-compact=true] > li')];
+    const additionalAgendaHeight=agendaRows.slice(2).reduce((sum,row)=>sum+row.getBoundingClientRect().height,0);
+    const base=plannerHeight-additionalAgendaHeight+guardHeight+2*railGap-extra+natural;
+    const budget=left-base;
+    autoWeeks.value=compactRail.value?1:Math.max(1,Math.min(3,1+Math.floor((budget+0.5)/step)));
+    const calendarExtra=monthExpanded.value?extra:(autoWeeks.value-1)*step;
+    agendaPreviewLimit.value=compactRail.value?1:Math.max(2,Math.min(6,2+Math.floor((budget-calendarExtra+0.5)/36)));
   };
   layoutObserver=new ResizeObserver(()=>{
     cancelAnimationFrame(layoutFrame);
     layoutFrame=requestAnimationFrame(measure);
   });
-  for(const el of [grid,overview,queue,planner,guard,table])layoutObserver.observe(el);
+  for(const el of [grid,overview,queue,planner,guard,rosterContent])layoutObserver.observe(el);
   measure();
 });
 onBeforeUnmount(()=>{layoutObserver?.disconnect();cancelAnimationFrame(layoutFrame);});
@@ -448,12 +487,22 @@ function openNotification(item:WorkItem){
   emit('task',item);
 }
 const itinerary=computed(()=>{
-  const records=(calendarDay.value?.items||[]).map((record,index)=>{
+  const records=visibleCalendarItems(selected.value).map((record,index)=>{
     const task=record.source_id?props.tasks.find(row=>row.sourceKey==='change:'+record.source_id):undefined;
     const related=task && mergedAgenda.value.get(selected.value)?.find(entry=>entry.item.key===task.key);
     const due=related?.type==='due'?related.time:related?.due;
-    return {key:'schedule:'+index,stamp:todoTimestamp(record.start),time:scheduleTime(record.start),label:record.kind,title:record.title,
-      meta:[record.source,...(record.scopes||[]),...(record.notes||[]),due?'截止 '+due:''].filter(Boolean).join(' · '),task};
+    const stamp=todoTimestamp(record.start), end=todoTimestamp(record.end);
+    const range=record.kind==='封网'&&stamp!==undefined&&end!==undefined&&end>stamp?formatSealTimeRange(stamp,end):undefined;
+    let label=record.kind;
+    let notes=record.notes||[];
+    if(record.seal_notes?.length){
+      const sealTexts=new Set(record.seal_notes.map(note=>note.text));
+      const activeNotes=record.seal_notes.filter(note=>activeSealKeys.value.has(sealKey(note)));
+      notes=[...new Set([...activeNotes.map(note=>note.text),...notes.filter(note=>!sealTexts.has(note))])];
+      label=activeNotes.some(note=>note.conflict)?'冲突':notes.length?'提醒':'变更';
+    }
+    return {key:'schedule:'+index,stamp,time:scheduleTime(record.start),range,label,title:record.title,
+      meta:[record.source,...(record.scopes||[]),...notes,due?'截止 '+due:''].filter(Boolean).join(' · '),task};
   });
   const entries=separateTasks(selected.value).map(entry=>({key:entry.key,stamp:entry.stamp,time:entry.time,label:entry.label,title:entry.item.title,
     meta:[entry.item.scope,entry.due?'截止 '+entry.due:''].filter(Boolean).join(' · '),task:entry.item}));
@@ -500,13 +549,12 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
       </div>
     </Teleport>
 
-    <slot name="summary" />
     <div :class="{'working-grid':!guest,'overview-first':!guest&&$slots.overview}">
-      <div v-if="$slots.overview" class="desk-supplement" :style="{'--queue-gap':queueGap===undefined?undefined:queueGap+'px'}">
-        <div class="overview-scroll"><div ref="overviewBody"><slot name="overview" :seals="seals" :seal-status="sealStatus" /></div></div>
+      <div v-if="$slots.overview" class="desk-supplement">
+        <div ref="overviewBody" class="desk-overview"><slot name="overview" :seals="activeSeals" :seal-status="sealStatus" /></div>
         <div class="desk-content"><div ref="queueBody"><slot /></div></div>
       </div>
-      <aside v-if="!guest" ref="agendaPanel" class="day-planner" tabindex="-1" aria-label="我的日程">
+      <aside v-if="!guest" ref="agendaPanel" class="day-planner" :class="{'compact-rail':compactRail}" tabindex="-1" aria-label="我的日程">
         <div class="planner-module rail-module">
         <header class="planner-head">
           <div class="month-tools"><h3>{{ monthExpanded?'月日历':'周日历' }}</h3><button class="month-mode" :aria-expanded="monthExpanded" :aria-label="monthExpanded?'收起月历':'展开月历'" @click="monthExpanded=!monthExpanded">{{ month.slice(0,4) }}年{{ Number(month.slice(5)) }}月 <span>{{ monthExpanded?'▴':'▾' }}</span></button><div>
@@ -515,7 +563,7 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
           <div class="month-grid">
             <span v-for="weekday in ['一','二','三','四','五','六','日']" :key="weekday" class="weekday">{{ weekday }}</span>
             <NPopover v-for="cell in visibleDates" :key="cell.key" :disabled="!noticesByDay.get(cell.key)?.length" trigger="hover" placement="top"
-              :keep-alive-on-hover="false" style="pointer-events:none" :duration="100">
+              keep-alive-on-hover :duration="240">
               <template #trigger><button class="day-cell" :class="{adjacent:!cell.inMonth,current:cell.key===today}" :aria-pressed="cell.key===selected"
                 :aria-current="cell.key===today?'date':undefined" :aria-label="cell.key+'，已载入 '+dayCount(cell.key)+' 项日程'" @click="selectDay(cell.key)">
                 {{ cell.number }}<i v-if="dayCount(cell.key)" aria-hidden="true" />
@@ -528,9 +576,9 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
         </header>
         <section class="itinerary" aria-label="所选日期日程">
           <div class="line-head"><h3>{{ Number(selected.slice(5,7)) }}月{{ Number(selected.slice(-2)) }}日 日程</h3>
-            <button v-if="itinerary.length>2" class="text-key" aria-haspopup="dialog" @click="agendaExpanded=true">查看全部 {{ itinerary.length }} 项 <ChevronRight :size="14" aria-hidden="true"/></button>
+            <button v-if="compactRail?itinerary.length:itinerary.length>agendaPreviewLimit" class="text-key" aria-haspopup="dialog" @click="agendaExpanded=true">查看全部 {{ itinerary.length }} 项 <ChevronRight :size="14" aria-hidden="true"/></button>
           </div>
-          <WorkbenchAgendaList v-if="itinerary.length" :entries="itinerary.slice(0,2)" view="table" compact @task="emit('task',$event)" />
+          <WorkbenchAgendaList v-if="itinerary.length" :entries="itinerary.slice(0,agendaPreviewLimit)" view="table" compact @task="emit('task',$event)" />
           <p v-else-if="!calendarNotice" class="muted">{{ calendarBusy?'读取中…':calendarFailed?'日程读取失败':!calendarScope?'暂无授权日程':queueNote?'暂无已读取日程':'当日无安排' }}</p>
           <NModal v-model:show="agendaExpanded" preset="card" class="wb-agenda-dialog" style="width:min(92vw,560px)" :title="selected+' 日程'"
             aria-label="当天全部日程" transform-origin="center" @after-leave="afterAgendaClose">
@@ -538,15 +586,20 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
             <div class="agenda-scroll"><WorkbenchAgendaList :entries="itinerary" :view="agendaView" @task="openAgendaTask" /></div>
           </NModal>
           <div v-if="calendarNotice" class="retry-note" role="status">{{ calendarNotice }} <button class="text-key" @click="calendarRevision++">重试日程</button></div>
-          <div v-if="sealStatus==='stale'||sealStatus==='failed'" class="retry-note" role="status">
-            {{ sealStatus==='stale'?'封网待更新 · 显示最近核验结果':'封网读取失败' }}
+          <div v-if="activeSeals.length&&sealStatus==='stale'" class="retry-note" role="status">
+            封网待更新 · 显示最近核验结果
             <button class="text-key" :disabled="calendarBusy" @click="retrySeals">{{ calendarBusy?'核验中…':'重试封网' }}</button>
           </div>
-          <p v-else-if="sealStatus==='ready'&&!calendarDay?.items.some(item=>item.kind==='封网')" class="retry-note muted">当日无封网</p>
         </section>
         </div>
         <section class="weather-guard rail-module" aria-label="天气预警与戒备" data-v2-inline-feedback>
-          <div class="line-head"><h3><ShieldCheck :size="16" aria-hidden="true" /> 今日预警与戒备</h3><button v-if="guardFailed||calendarWeather&&(!calendarWeather.warning_ready||calendarWeather.warning_stale)" class="text-key" :disabled="calendarWeatherBusy" @click="loadCalendarWeather(true)">{{ calendarWeatherBusy?'核验中…':'重试' }}</button></div>
+          <div class="line-head"><h3><ShieldCheck :size="16" aria-hidden="true" /> 今日预警与戒备</h3>
+            <div class="guard-tools">
+              <button v-if="guardFailed||calendarWeather&&(!calendarWeather.warning_ready||calendarWeather.warning_stale)" class="text-key" :disabled="calendarWeatherBusy" @click="loadCalendarWeather(true)">{{ calendarWeatherBusy?'核验中…':'重试' }}</button>
+              <button v-if="compactRail&&(calendarWeather?.alerts?.length||calendarWeather?.guard_actions?.length||calendarWeather?.guard_note)"
+                type="button" class="text-key" :aria-expanded="guardExpanded" @click="guardExpanded=!guardExpanded">{{ guardExpanded?'收起详情':'查看详情' }}</button>
+            </div>
+          </div>
           <div class="guard-summary" role="status">
             <CircleCheck v-if="calendarWeather?.warning_ready&&!calendarWeather.warning_stale&&!calendarWeather.alerts?.length&&!calendarWeather.guard_level&&!guardFailed" class="guard-clear" :size="17" aria-hidden="true"/>
             <span v-if="!calendarWeather && calendarWeatherBusy">读取中…</span>
@@ -555,16 +608,18 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
               <span v-if="!calendarWeather?.warning_ready || calendarWeather.warning_stale && !calendarWeather.alerts.length">预警待更新</span>
               <span v-else-if="!calendarWeather.alerts?.length">无天气预警</span>
               <span v-else-if="calendarWeather.warning_stale">上次读取的预警</span>
+              <span v-else-if="compactRail&&!guardExpanded">{{ calendarWeather.alerts.length }} 条天气预警</span>
               <b v-if="calendarWeather?.guard_level">戒备等级 {{ calendarWeather.guard_level }}</b>
               <span v-else-if="!guardFailed">{{ (calendarWeather?.guard_ready ?? calendarWeather?.warning_ready)?'当前无戒备':'戒备待更新' }}</span>
               <span v-if="guardFailed">{{ calendarWeather?.guard_level?'戒备显示上次识别':'戒备暂未读到' }}</span>
             </template>
           </div>
-          <div v-for="alert in calendarWeather?.alerts" :key="alert.id || alert.title" class="warning"><b>{{ alert.title }}</b><span v-if="alert.guard_level">{{ alert.guard_level }}</span></div>
-          <ul v-if="calendarWeather?.guard_actions?.length"><li v-for="action in calendarWeather.guard_actions" :key="action">{{ action }}</li></ul><p v-if="calendarWeather?.guard_note">{{ calendarWeather.guard_note }}</p>
+          <template v-if="!compactRail||guardExpanded">
+            <div v-for="alert in calendarWeather?.alerts" :key="alert.id || alert.title" class="warning"><b>{{ alert.title }}</b><span v-if="alert.guard_level">{{ alert.guard_level }}</span></div>
+            <ul v-if="calendarWeather?.guard_actions?.length"><li v-for="action in calendarWeather.guard_actions" :key="action">{{ action }}</li></ul><p v-if="calendarWeather?.guard_note">{{ calendarWeather.guard_note }}</p>
+          </template>
         </section>
-        <div ref="rosterViewport" class="rail-module roster-module" :class="{'bounded-roster':rosterLimit!==undefined}"
-          :style="{'--roster-limit':rosterLimit===undefined?undefined:rosterLimit+'px'}">
+        <div ref="rosterModule" class="rail-module roster-module">
           <WorkbenchRoster :handover="visibleRoster?.handover" :message="rosterMessage"
             :can-retry="visibleRoster?.state==='failed'&&!rosterReading" :impersonating="impersonating" @retry="rosterRevision++" />
         </div>
@@ -644,7 +699,7 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
 .day-cell.current { border-color:var(--desk-green) }
 .day-cell[aria-pressed="true"] { background:var(--desk-primary);border-color:transparent;color:#fff;font-weight:700 }
 .day-cell i { display:block; position:absolute; bottom:2px; left:calc(50% - 2px); border-radius:50%; background:currentColor; width:4px; height:4px }
-.day-preview { max-width:min(280px,80vw); max-height:230px; overflow:auto; font-size:13px }
+.day-preview { max-width:min(280px,80vw); max-height:230px; overflow:auto; overscroll-behavior:contain; font-size:13px }
 .day-preview p { display:grid; margin:6px 0; gap:2px }
 .itinerary .muted { margin-top:9px }
 :global(.wb-agenda-dialog) { --desk-blue:var(--v2-palette-accent-text,var(--v2-blue)); --desk-green:var(--desk-blue); --desk-muted:var(--v2-muted); --desk-line:var(--v2-border) }
@@ -655,18 +710,22 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
 .warning { display:flex; justify-content:space-between; padding:6px 9px; background:var(--desk-blue-wash); border-radius:8px }
 .overview-first.working-grid { grid-template-areas:"supplement" "agenda" "tasks" "shortcuts";gap:16px }
 .overview-first .desk-supplement { display:contents }
-.overview-scroll { grid-area:supplement;min-width:0 }
-.overview-first .day-planner { gap:8px }
-.overview-first .rail-module { padding:9px 10px;border:1px solid var(--desk-line);border-inline-start:3px solid var(--rail-accent,var(--desk-blue));border-radius:7px;background:var(--desk-paper);box-shadow:none }
-.overview-first .planner-module { --rail-accent:var(--desk-primary) }
-.overview-first .weather-guard { --rail-accent:#927432 }
-.overview-first .roster-module { --rail-accent:#268478 }
+.desk-overview { grid-area:supplement;min-width:0 }
+.overview-first .day-planner { gap:10px }
+.overview-first .rail-module { padding:clamp(10px,1cqw,16px);border:1px solid var(--desk-line);border-radius:10px;background:var(--desk-paper);box-shadow:none }
+.overview-first .weather-guard { display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px }
+.overview-first .weather-guard>* { margin:0 }
+.overview-first .weather-guard .guard-summary { margin-inline-start:auto }
+.overview-first .weather-guard :is(.warning,ul,p) { flex-basis:100% }
 .overview-first .month-tools { display:grid;grid-template-columns:auto minmax(0,1fr) auto;column-gap:6px }
 .overview-first .month-mode { justify-self:center }
 .overview-first .month-tools>div { margin-inline-start:0 }
 .overview-first .month-tools h3,.overview-first .itinerary h3,.overview-first .weather-guard h3 { font-size:16px;font-weight:720 }
 .overview-first .month-grid { margin-top:9px;padding-top:6px;border-top:1px solid var(--desk-line) }
 .overview-first .itinerary { margin-top:9px;padding-top:10px }
+.overview-first .compact-rail :is(.planner-module,.weather-guard) { padding-block:6px }
+.overview-first .compact-rail .itinerary { margin-top:5px;padding-top:5px }
+.guard-tools { display:flex; flex-wrap:wrap; gap:3px 8px }
 .overview-first .itinerary .text-key,.overview-first .roster-module :deep(.roster-all) { color:var(--desk-blue) }
 .guard-clear { color:#12806b }
 @media (min-width:1367px), (hover:hover), (pointer:fine) {
@@ -675,19 +734,13 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
   .desk-supplement,.day-planner { align-self:stretch }
   .desk-supplement :deep(.wb-period) { display:flex;flex-direction:column }
   .day-planner { grid-template-rows:auto auto auto;align-content:start }
-  .overview-first.working-grid { grid-template-columns:minmax(0,7fr) minmax(325px,3fr);grid-template-areas:"supplement agenda" "shortcuts shortcuts";gap:14px clamp(14px,1.35cqw,22px);grid-template-rows:auto auto }
-  .overview-first .desk-supplement { display:flex;flex-direction:column;contain:size;min-height:0;gap:var(--queue-gap,14px) }
-  .overview-first .overview-scroll { flex:1 1 auto;min-height:0;overflow:auto }
-  .overview-first .desk-content { flex:none;max-height:50%;overflow:auto }
-  .overview-first .roster-module { max-height:var(--roster-limit,none);overflow:auto;scrollbar-gutter:stable }
-  .overview-first .bounded-roster :deep(.roster-head) { position:sticky;top:0;z-index:1;background:var(--desk-paper) }
-  .overview-first .day-planner { padding-inline-start:clamp(14px,1.5cqw,24px);border-inline-start:1px solid var(--desk-line);align-self:stretch }
+  .overview-first.working-grid { grid-template-columns:minmax(0,7fr) minmax(325px,3fr);grid-template-areas:"supplement agenda" "shortcuts shortcuts";gap:14px clamp(14px,1.35cqw,24px);grid-template-rows:auto auto }
+  .overview-first .desk-supplement { display:flex;flex-direction:column;gap:8px }
+  .overview-first .desk-content { margin-block-start:auto }
+  .overview-first .day-planner { grid-template-rows:auto auto minmax(min-content,1fr) }
+  .overview-first .roster-module { align-self:stretch }
+  .overview-first .desk-shortcuts { border-top:1px solid var(--desk-line);padding-block:10px 4px }
 }
-}
-@container daily-desk (min-width:700px) and (max-width:979px){
-  .day-planner { grid-template-columns:repeat(2,minmax(0,1fr)) }
-  .planner-module { grid-row:span 2 }
-  .overview-first .day-planner { column-gap:16px }
 }
 @media(max-width:700px) {
   .daily-desk { gap:9px }

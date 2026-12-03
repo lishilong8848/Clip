@@ -9,7 +9,7 @@
         <div v-if="kind!=='event'" class="desk-commands">
           <NButton data-v2-navigation aria-label="查看历史通告" @click="historyOpen=true"><History :size="16" />历史通告</NButton>
           <NDropdown :options="moreOptions" trigger="click" @select="more"><NButton data-v2-navigation aria-label="更多办理"><Ellipsis :size="16" />更多办理</NButton></NDropdown>
-          <NDropdown :options="refreshOptions" trigger="click" @select="refreshSource"><NButton :loading="loading||syncing" data-v2-navigation aria-label="刷新通告"><RefreshCw :size="16" />刷新</NButton></NDropdown>
+          <NDropdown :options="refreshOptions" trigger="click" @select="refreshSource"><NButton :loading="loading" data-v2-navigation aria-label="刷新通告"><RefreshCw :size="16" />刷新</NButton></NDropdown>
           <NDropdown :options="newOptions" trigger="click" @select="newNotice"><NButton type="primary" class="desk-primary" data-v2-navigation aria-label="新建通告"><Plus :size="17" />新建通告</NButton></NDropdown>
         </div>
       </header>
@@ -31,7 +31,7 @@
       </div>
       <NAlert v-if="error" role="alert" type="error" :bordered="false">{{ error }} <NButton text @click="load(true)">重新读取</NButton></NAlert>
       <p v-else-if="data.partial_buildings && loading" class="notice-progress" role="status">已显示部分楼栋 · 其余读取中…</p>
-      <NAlert v-if="syncing" type="info" :bordered="false"><NSpin size="small" /> 正在同步源表，当前仍可查看已加载的通告。</NAlert>
+      <NAlert v-if="syncStatus" type="info" :bordered="false" role="status">{{ syncStatus }}</NAlert>
       <EventNoticeBoard v-if="kind==='event'" :scope="scope" :active="active" />
       <template v-else>
         <div class="desk-switch" role="group" aria-label="当前列表">
@@ -90,7 +90,8 @@
       <NSpin v-if="detailLoading" class="v2-notice-loading" description="正在读取通告填写内容" />
       <NAlert v-if="detailError" type="error" role="alert" :bordered="false">{{ detailError }}<NButton v-if="issueTarget&&!job&&!ambiguous" text data-v2-navigation @click="focusIssue">{{ issueTarget.label }}</NButton></NAlert>
       <NAlert v-if="draftWarning" type="warning" :bordered="false">{{ draftWarning }}</NAlert>
-      <template v-if="form&&!detailLoading">
+      <NAlert v-if="sealWarning" type="warning" role="status" :bordered="false">{{ sealWarning }}</NAlert>
+      <template v-if="form&&editorUi&&!detailLoading">
         <NAlert v-if="bindingFinished" type="success" role="status" :bordered="false">已绑定原通告，原通告已结束。</NAlert>
         <NAlert v-else-if="verifyBeforeStart" type="warning" :bordered="false">计划已在进行中，请核对并关联已发通告。</NAlert>
         <NAlert v-else-if="!form.actions.length" type="warning" :bordered="false">此通告当前只可查看。</NAlert>
@@ -133,18 +134,18 @@
         <div v-if="!job&&!ambiguous" v-show="!confirming" class="editor-sheet">
           <aside class="editor-routing">
             <header class="editor-section-title"><Link2 :size="18" /><h2>关联与接收</h2></header>
-            <div data-notice-section="relations"><NoticeRelations ref="relations" :key="formKey" :form="form" :action="action" :locked="locked" :verify-plan="verifyBeforeStart" :finished="bindingFinished" @busy="busy=$event" @bound="associationBound" /></div>
-        <NoticePlanBinding v-if="form.detailMode==='ongoing'||form.values.manual_binding_required||form.sourceOptions.length||bindingQuery" :form="form" :expanded="sourceExpanded" v-model:choice="sourceChoice" :options="sourceOptions" :loading="sourceLoading" :search-error="sourceReadError" :locked="locked" :match="bindingMatch" :match-error="bindingError" @retry="bindingRetry++" @toggle="toggleSource" @mode="chooseSourceMode" @search="searchSources" @confirm="bindSource" @recommend="confirmSuggestedSource" />
-          <NoticeDingTalkPicker v-if="!verifyBeforeStart&&!bindingFinished" v-model="form.values.dingtalk_robot_ids" :work-type="form.values.work_type" :notice-type="form.values.notice_type" :target-record-id="form.values.target_record_id" :buildings="form.values.building_codes" :disabled="locked" @selected-names="selectedDingNames=$event" />
-            <div v-if="form.values.target_record_id" role="region" aria-label="通告推荐标签"><NoticeAlertTags :record-id="form.values.target_record_id" :work-type="form.values.work_type" /></div>
+            <div data-notice-section="relations"><editorUi.NoticeRelations ref="relations" :key="formKey" :form="form" :action="action" :locked="locked" :verify-plan="verifyBeforeStart" :finished="bindingFinished" @busy="busy=$event" @bound="associationBound" /></div>
+        <editorUi.NoticePlanBinding v-if="form.detailMode==='ongoing'||form.values.manual_binding_required||form.sourceOptions.length||bindingQuery" :form="form" :expanded="sourceExpanded" v-model:choice="sourceChoice" :options="sourceOptions" :loading="sourceLoading" :search-error="sourceReadError" :locked="locked" :match="bindingMatch" :match-error="bindingError" @retry="bindingRetry++" @toggle="toggleSource" @mode="chooseSourceMode" @search="searchSources" @confirm="bindSource" @recommend="confirmSuggestedSource" />
+          <editorUi.NoticeDingTalkPicker v-if="!verifyBeforeStart&&!bindingFinished" v-model="form.values.dingtalk_robot_ids" :work-type="form.values.work_type" :notice-type="form.values.notice_type" :target-record-id="form.values.target_record_id" :buildings="form.values.building_codes" :disabled="locked" @selected-names="selectedDingNames=$event" />
+            <div v-if="form.values.target_record_id" role="region" aria-label="通告推荐标签"><editorUi.NoticeAlertTags :record-id="form.values.target_record_id" :work-type="form.values.work_type" /></div>
           </aside>
-        <NForm label-placement="top" class="v2-notice-pane-form" :disabled="locked" @submit.prevent="preview" @paste="pastePhotos">
+        <editorUi.NForm label-placement="top" class="v2-notice-pane-form" :disabled="locked" @submit.prevent="preview" @paste="pastePhotos">
             <header class="editor-section-title"><ClipboardList :size="18" /><h2>{{ bindingFinished?'当前填写':'办理内容' }}</h2>
               <small v-if="!verifyBeforeStart&&!bindingFinished" role="status">{{ cycleWarnings.length?'维保周期不一致':missingFields.length?'待补充 '+missingFields.length+' 项':'必填字段已齐全' }}</small>
             </header>
-            <NoticeFields :fields="editingFields" :values="form.values" :cycle-rules="form.cycleRules" :locked="locked" :attempted="attempted" compact><NFormItem v-if="action==='start'" label="所属楼栋" required data-notice-section="buildings" :show-feedback="false"><NCheckboxGroup v-model:value="form.values.building_codes" :disabled="locked"><NCheckbox v-for="s in buildingOptions" :key="s.value" :value="s.value">{{ s.label }}</NCheckbox></NCheckboxGroup></NFormItem></NoticeFields>
+            <editorUi.NoticeFields :fields="editingFields" :values="form.values" :cycle-rules="form.cycleRules" :locked="locked" :attempted="attempted" compact><editorUi.NFormItem v-if="action==='start'" label="所属楼栋" required data-notice-section="buildings" :show-feedback="false"><editorUi.NCheckboxGroup v-model:value="form.values.building_codes" :disabled="locked"><editorUi.NCheckbox v-for="s in buildingOptions" :key="s.value" :value="s.value">{{ s.label }}</editorUi.NCheckbox></editorUi.NCheckboxGroup></editorUi.NFormItem></editorUi.NoticeFields>
           <template v-if="action==='start'&&!verifyBeforeStart&&!bindingFinished">
-            <section v-if="form.values.source_record_id&&!form.values.target_record_id" class="v2-notice-field-section" data-notice-section="memory"><NoticeMemorySuggestions :key="formKey" :form="form" :month="applied.month" :action="action" :locked="locked" @applied="persist" /></section>
+            <section v-if="form.values.source_record_id&&!form.values.target_record_id" class="v2-notice-field-section" data-notice-section="memory"><editorUi.NoticeMemorySuggestions :key="formKey" :form="form" :month="applied.month" :action="action" :locked="locked" @applied="persist" /></section>
             <section v-if="form.sop" class="v2-notice-field-section" data-notice-section="sop"><h2>本次工单</h2><LighthouseNoticeSop id="v2-notice-sop" :field="sopField" v-model="sop" :disabled="locked" @load-options="loadSops($event.q)" /></section>
           </template>
           <section v-if="form.groupId" class="v2-notice-field-section" data-notice-section="workorder">
@@ -163,10 +164,10 @@
             </div>
           </section>
           <div v-if="form.photoRequired||form.values.work_type==='change'" class="v2-notice-photo-columns">
-          <section v-if="form.photoRequired" class="v2-notice-field-section" data-notice-section="photos"><h2>现场照片<span>{{ Number(form.values.site_photo_count||0) }} 张已上传</span></h2><NoticePhotoUpload ref="siteUpload" :form="form" v-model="photos" :locked="locked" @busy="uploadBusy" @update:model-value="persistAfterUpload"><figure v-for="photo in form.photos" :key="photo.local_image_id||photo.file_token"><NImage v-if="safePhoto(photo)" :src="safePhoto(photo)" :alt="photo.file_name||'已上传现场照片'" width="108" /><span>{{ photo.file_name || '已有现场照片' }}</span><small>已保存到通告</small></figure></NoticePhotoUpload></section>
-          <section v-if="form.values.work_type==='change'" class="v2-notice-field-section" data-notice-section="ali"><h2>阿里确认截图</h2><NoticePhotoUpload ref="aliUpload" :form="form" v-model="aliPhotos" :locked="locked" ali @busy="uploadBusy" @update:model-value="persistAfterUpload"><figure v-for="photo in form.aliPhotos" :key="photo.local_image_id||photo.file_token"><NImage v-if="safePhoto(photo)" :src="safePhoto(photo)" width="108" :alt="photo.file_name||'已上传确认截图'" /><span>{{ photo.file_name || '已上传' }}</span><small>已保存到通告</small><NButton quaternary circle :disabled="locked" aria-label="删除已上传确认截图" @click="removeAliPhoto(photo)"><Trash2 :size="15" /></NButton></figure></NoticePhotoUpload><NButton v-if="form.values.target_record_id&&aliPhotos.length" :disabled="locked" :loading="busy" @click="uploadAliNow">仅上传确认截图</NButton></section>
+          <section v-if="form.photoRequired" class="v2-notice-field-section" data-notice-section="photos"><h2>现场照片<span>{{ Number(form.values.site_photo_count||0) }} 张已上传</span></h2><editorUi.NoticePhotoUpload ref="siteUpload" :form="form" v-model="photos" :locked="locked" @busy="uploadBusy" @update:model-value="persistAfterUpload"><figure v-for="photo in form.photos" :key="photo.local_image_id||photo.file_token"><editorUi.NImage v-if="safePhoto(photo)" :src="safePhoto(photo)" :alt="photo.file_name||'已上传现场照片'" width="108" /><span>{{ photo.file_name || '已有现场照片' }}</span><small>已保存到通告</small></figure></editorUi.NoticePhotoUpload></section>
+          <section v-if="form.values.work_type==='change'" class="v2-notice-field-section" data-notice-section="ali"><h2>阿里确认截图</h2><editorUi.NoticePhotoUpload ref="aliUpload" :form="form" v-model="aliPhotos" :locked="locked" ali @busy="uploadBusy" @update:model-value="persistAfterUpload"><figure v-for="photo in form.aliPhotos" :key="photo.local_image_id||photo.file_token"><editorUi.NImage v-if="safePhoto(photo)" :src="safePhoto(photo)" width="108" :alt="photo.file_name||'已上传确认截图'" /><span>{{ photo.file_name || '已上传' }}</span><small>已保存到通告</small><NButton quaternary circle :disabled="locked" aria-label="删除已上传确认截图" @click="removeAliPhoto(photo)"><Trash2 :size="15" /></NButton></figure></editorUi.NoticePhotoUpload><NButton v-if="form.values.target_record_id&&aliPhotos.length" :disabled="locked" :loading="busy" @click="uploadAliNow">仅上传确认截图</NButton></section>
           </div>
-        </NForm>
+        </editorUi.NForm>
         </div>
       </template>
       <template v-if="!job&&!ambiguous" #footer>
@@ -176,8 +177,8 @@
           <NButton v-if="confirming" data-v2-navigation :disabled="busy" @click="confirming=false">返回修改</NButton>
           <NButton v-else-if="!recordOnly" class="v2-notice-close" secondary data-v2-navigation :disabled="busy||uploading||saving" @click="closeEditor"><X :size="18" />关闭</NButton>
 
-          <div v-if="form&&!job&&!ambiguous&&!bindingFinished" class="v2-notice-submit-group" data-notice-section="action">
-            <NRadioGroup v-if="!confirming&&!verifyBeforeStart" v-model:value="action" :disabled="locked" size="small" role="radiogroup" aria-label="本次操作" @update:value="changeAction"><NRadioButton v-for="value in form.actions" :key="value" :value="value">{{ actionLabel(value) }}</NRadioButton></NRadioGroup>
+          <div v-if="form&&editorUi&&!job&&!ambiguous&&!bindingFinished" class="v2-notice-submit-group" data-notice-section="action">
+            <editorUi.NRadioGroup v-if="!confirming&&!verifyBeforeStart" v-model:value="action" :disabled="locked" size="small" role="radiogroup" aria-label="本次操作" @update:value="changeAction"><editorUi.NRadioButton v-for="value in form.actions" :key="value" :value="value">{{ actionLabel(value) }}</editorUi.NRadioButton></editorUi.NRadioGroup>
             <NButton v-if="confirming" type="primary" :disabled="planPreview==='checking'||!form.values.dingtalk_robot_ids?.length" :loading="busy" data-v2-submit @click="send">确认发送{{ actionLabel(action) }}</NButton>
             <NButton v-else-if="verifyBeforeStart||needsOriginalNotice(form,action)" type="primary" :disabled="locked" @click="locateOriginal"><Search :size="16" />查找原通告</NButton>
             <NButton v-else type="primary" :disabled="locked||!form.actions.length||!form.values.dingtalk_robot_ids?.length" :loading="busy" @click="preview"><Send :size="16" />预览并确认{{ actionLabel(action) }}</NButton>
@@ -197,9 +198,18 @@
           @click="replaceSop">确认更换并通知</NButton>
       </div></template>
     </NModal>
+    <NModal :show="!!startIntent&&!planPickerOpen" preset="card" class="v2-notice-confirm desk-dialog" title="选择通告办理方式"
+      @update:show="value=>{if(!value)resetStartIntent()}">
+      <div class="v2-dialog-actions">
+        <NButton @click="openIndependent">作为独立通告</NButton>
+        <NButton type="primary" @click="openPlanPicker">选择计划通告</NButton>
+      </div>
+    </NModal>
+    <NoticeCandidatePicker :show="planPickerOpen" kind="计划通告" :value="null" :options="planCandidates" :loading="planLoading"
+      :error="planError" @update:show="setPlanPicker" @choose="openSelectedPlan" @retry="loadStartPlans" />
     <NModal :show="pasteOpen" preset="card" class="v2-notice-confirm desk-dialog" title="粘贴通告原文" :mask-closable="false" :closable="!parsing" :close-on-esc="!parsing" @update:show="value=>pasteOpen=value"><NAlert v-if="pasteError" role="alert" type="error" :bordered="false">{{ pasteError }}</NAlert><NInput v-model:value="pasteText" type="textarea" :autosize="{minRows:8,maxRows:16}" maxlength="30000" :input-props="{'aria-label':'通告原文'}" :disabled="parsing" placeholder="粘贴完整通告，解析后核对字段再发送" @paste="pasteNoticeText" /><template #footer><div class="v2-dialog-actions"><NButton :disabled="parsing" @click="pasteOpen=false">取消</NButton><NButton type="primary" :loading="parsing" :disabled="!pasteText.trim()" @click="parsePasted">解析并填写</NButton></div></template></NModal>
     <NoticeChangeConfirmations v-if="changeOpen" :scope="scope" :focus-id="params.get('change_confirmation')||''" @close="changeOpen=false" @changed="load(true)" />
-    <NoticeHistory workspace ref="historyDialog" :scope="scope" :work-type="kind" :show="historyOpen" @close="historyOpen=false" @changed="load(true)" />
+    <NoticeHistory v-if="historyVisited" workspace ref="historyDialog" :scope="scope" :work-type="kind" :show="historyOpen" @close="historyOpen=false" @changed="load(true)" />
     <NoticeTaskRecords v-if="recordsOpen" :user-id="user.open_id" :scope="scope" :modules="user.modules||[]" @close="recordsOpen=false" @changed="load(true)" />
     <NModal v-model:show="undoOpen" preset="card" class="v2-notice-confirm desk-dialog" title="近三天可回退" :bordered="false" :closable="!busy" :mask-closable="!busy" :close-on-esc="!busy"><NSpin :show="undoLoading"><NAlert v-if="undoError" role="alert" type="error" :bordered="false">{{ undoError }}</NAlert><NAlert v-if="undoJob" role="status" :type="undoJob.phase==='failed'?'error':undoJob.phase==='success'?'success':'info'" :bordered="false"><NSpin v-if="undoPending" size="small" />{{ undoJob.error || (undoJob.phase==='success'?'回退已完成':'回退任务已受理，正在处理') }}<NButton v-if="undoPending" text @click="pollUndo">查询进度</NButton></NAlert><ul v-if="undos.length" class="undo-list"><li v-for="item in undos" :key="item.undo_id"><History :size="18" /><div><strong>{{ item.title }}</strong><small>{{ item.undo_label }} · 操作时间（北京时间）{{ undoOperationTime(item) }}</small></div><NButton :disabled="busy||undoPending" @click="undo(item)">回退上一步</NButton></li></ul><NEmpty v-if="!undoLoading&&!undos.length" description="暂无可回退记录" /></NSpin></NModal>
   </section>
@@ -211,9 +221,9 @@ import { noticePage } from '../usageRoutes';
 // v2-compact-adapted: this page supplies its own command area and PageCanvas toolbar host.
 import NoticeDeskRecord from './NoticeDeskRecord.vue';
 import NoticeDeskReceipt from './NoticeDeskReceipt.vue';
-import { computed,h,nextTick,onBeforeUnmount,onMounted,ref,useId,watch } from 'vue';
+import { computed,h,nextTick,onBeforeUnmount,onMounted,ref,useId,watch, shallowRef } from 'vue';
 import PageCanvas from './PageCanvas.vue';
-import { NAlert,NButton,NCard,NCheckbox,NCheckboxGroup,NDropdown,NEmpty,NForm,NFormItem,NImage,NInput,NModal,NPagination,NRadioButton,NRadioGroup,NSelect,NSkeleton,NSpin,useDialog,useMessage } from 'naive-ui';
+import { NAlert,NButton,NCard,NDropdown,NEmpty,NInput,NModal,NPagination,NSelect,NSkeleton,NSpin,useDialog,useMessage } from 'naive-ui';
 import { CalendarDays,ChevronDown,ClipboardList,Inbox,Link2,Radio,RadioTower,Ellipsis,History,Plus,RefreshCw,Search,Send,SlidersHorizontal,Trash2,X } from 'lucide-vue-next';
 import { defaultProfessionView,isProfessionEngineer,professionChoices,professionCodes,professionMatches } from './professionBrowse';
 import {noticeListSpecialty} from './noticeListMeta';
@@ -222,31 +232,32 @@ import { modules,NOTICE_IDS,beijingDate } from './modules';
 import { navigate,registerNavigationGuard } from './navigation';
 import { workspaceUrl } from './version';
 import { trackButtonRequest } from './actionMotion';
-import { parseNoticeForm,noticeCommand,noticePreview,validateNotice,needsOriginalNotice,endProgress,normalizePastedNotice,noticeDraftContext,restoreNoticeEdits,noticeCacheKey,type NoticeForm } from './noticeForm';
+import { parseNoticeForm,noticeCommand,noticePreview,validateNotice,needsOriginalNotice,endProgress,normalizePastedNotice,noticeDraftContext,restoreNoticeEdits,noticeCacheKey,editableNoticeTitle,type NoticeForm } from './noticeForm';
 import { noticeCycleWarnings } from '../noticeCycleWarnings';
-import NoticePlanBinding from './NoticePlanBinding.vue';
-import NoticeFields from './NoticeFields.vue';
-import NoticeMemorySuggestions from './NoticeMemorySuggestions.vue';
+import NoticeCandidatePicker from './NoticeCandidatePicker.vue';
+import {confirmNoticeSeals} from './noticeSeal';
 import { noticeListStatus } from './noticeListMeta';
-import NoticePhotoUpload from './NoticePhotoUpload.vue';
+import { NOTICE_LIST_TIMEOUT_MS, noticeCurrentMonth, noticeListFilters, noticeListPages, noticeListPath, noticeListQuery, noticePageNumber } from './noticeListQuery';
+import type NoticePhotoUpload from './NoticePhotoUpload.vue';
 import { noticeBuildings,noticeIssueTarget,type NoticeIssue } from './noticeExperience';
-import NoticeRelations from './NoticeRelations.vue';
-import NoticeChangeConfirmations from './NoticeChangeConfirmations.vue';
-import NoticeTaskRecords from './NoticeTaskRecords.vue';
-import NoticeHistory from '../components/NoticeHistory.vue';
-import EventNoticeBoard from '../components/EventNoticeBoard.vue';
-import NoticeDingTalkPicker from '../components/NoticeDingTalkPicker.vue';
+import type NoticeRelations from './NoticeRelations.vue';
+import { asyncResourceComponent } from '../asyncResourceComponent';
+import { loadResource, warnBeforeUnload } from '../pageResources';
 import {rememberNoticeTask} from './noticeTasks';
 import { affectsScope, BUSINESS_COMMITTED, holdNoticePolling, noticeReceipt, type BusinessChange } from '../api/businessChanges';
 import { readIdentityVersion } from '../api/readCache';
-import LighthouseNoticeSop from '../components/LighthouseNoticeSop.vue';
-import NoticeAlertTags from '../components/NoticeAlertTags.vue';
 import { createRepairOperationId } from '../repairManagementUtils';
 import { isMopBuilding, mopBuildingOptions, noticeIsEnded } from '../mopSelectionUtils';
 import {readNoticeBuildings} from './noticeBuildingPages';
 import WidgetScopePicker from './dashboard/WidgetScopePicker.vue';
+const NoticeChangeConfirmations=asyncResourceComponent(()=>import('./NoticeChangeConfirmations.vue'));
+const NoticeTaskRecords=asyncResourceComponent(()=>import('./NoticeTaskRecords.vue'));
+const NoticeHistory=asyncResourceComponent(()=>import('../components/NoticeHistory.vue'));
+const EventNoticeBoard=asyncResourceComponent(()=>import('../components/EventNoticeBoard.vue'));
+const LighthouseNoticeSop=asyncResourceComponent(()=>import('../components/LighthouseNoticeSop.vue'));
+const editorUi=shallowRef<typeof import('./noticeEditorUi')>();
 const props=defineProps<{url:string;scope:string;scopes:{value:string;label:string}[];selectedScopes?:string[];user:Dict;active:boolean;recordOnly?:boolean}>();
-const emit=defineEmits<{recordClose:[]}>();
+const emit=defineEmits<{recordClose:[];listSettled:[]}>();
 const dialog=useDialog(),message=useMessage();
 const params=computed(()=>new URL(props.url,location.origin).searchParams);
 const types=computed(()=>{
@@ -257,7 +268,8 @@ const types=computed(()=>{
     ...(allowedNotices.length ? [{id:'all',label:'全部'}, ...allowedNotices] : []),
   ];
 });
-const kind=ref(params.value.get('work_type')||'all'),list=ref('planned'),month=ref(params.value.get('month')||Number(beijingDate().slice(5,7))+'月'),search=ref(params.value.get('search')||''),specialty=ref(params.value.get('profession_view')??params.value.get('specialty')??(defaultProfessionView(props.user)||'all'));
+const initialFilters=noticeListFilters(params.value,props.user);
+const kind=ref(initialFilters.workType),list=ref('planned'),month=ref(initialFilters.month),search=ref(initialFilters.search),specialty=ref(initialFilters.specialty);
 const typeNavigation=ref<HTMLElement|null>(null);
 function revealActiveType(){
   const nav=typeNavigation.value,button=nav?.querySelector<HTMLElement>('[aria-pressed="true"]');
@@ -284,15 +296,87 @@ const sopTypes=computed(()=>types.value.filter(t=>['maintenance','polling','adju
 const newOptions=computed(()=>[...types.value.filter(t=>t.id!=='all'&&(kind.value==='all'||t.id===kind.value)).map(t=>({key:t.id,label:'手动填写'+t.label})),{type:'divider',key:'divider'},{key:'paste',label:'粘贴原文解析'}]);
 const mopScope=computed(()=>isMopBuilding(props.scope)?props.scope:['ALL','CAMPUS'].includes(props.scope)?mopBuildingOptions(props.scopes)[0]?.value||'':'');
 const moreOptions=computed(()=>[{key:'records',label:'本机办理记录'},{key:'undo',label:'近三天回退'},...((props.user.modules||[]).includes('sops')?[{key:'sop',label:'SOP与工单模板'}]:[]),...((props.user.role==='admin'||props.user.is_admin===true)&&types.value.some(t=>t.id==='change')?[{key:'change',label:'变更确认'}]:[]),...(mopScope.value&&(props.user.modules||[]).includes('engineer_mop')?[{key:'mop',label:'维保单办理'}]:[]),...((props.user.modules||[]).includes('notice_history')?[{key:'memory',label:'历史记忆管理'}]:[])]);
-const refreshOptions=computed(()=>[{key:'page',label:'刷新本页'},...types.value.filter(t=>['maintenance','change','repair'].includes(t.id)).map(t=>({key:t.id,label:'同步'+t.label+'源表'}))]);
-const changeOpen=ref(false),pasteOpen=ref(false),pasteText=ref(''),pasteError=ref(''),parsing=ref(false),syncing=ref(false);
-const recordsOpen=ref(false),historyOpen=ref(false);
-const historyDialog=ref<InstanceType<typeof NoticeHistory>|null>(null);
+const refreshOptions=computed(()=>[{key:'page',label:'刷新本页'},...types.value.filter(t=>['maintenance','change','repair'].includes(t.id)).map(t=>({key:t.id,label:t.id==='maintenance'?'同步本月维保计划':'同步'+t.label+'源表',disabled:syncing.value}))]);
+const changeOpen=ref(false),pasteOpen=ref(false),pasteText=ref(''),pasteError=ref(''),parsing=ref(false),syncing=ref(false),syncStatus=ref('');
+let pasteAbort:AbortController|undefined;
+const recordsOpen=ref(false),historyOpen=ref(false),historyVisited=ref(false);
+watch(historyOpen,open=>{if(open)historyVisited.value=true;},{flush:'sync'});
+const historyDialog=ref<{guardNavigation:(proceed:()=>void)=>boolean}|null>(null);
 function openRecords(){recordsOpen.value=true;}
 let syncAbort:AbortController|undefined;
 function more(key:string){if(key==='paste')newNotice('paste');else if(key==='undo')void openUndo();else if(key==='sop')navigate('/?'+new URLSearchParams({view:'sops',scope:props.scope,work_type:kind.value}));else if(key==='change')changeOpen.value=true;else if(key==='records')void openRecords();else navigate((key==='mop'?'/engineer/mop':'/admin/history-memory')+'?scope='+encodeURIComponent(key==='mop'?mopScope.value:props.scope));}
-function newNotice(key:string){if(key==='event'){setKind('event');return;}if(key==='paste'){pasteError.value='';pasteOpen.value=true;}else void openRecord(null,false,'start','',key);}
-async function refreshSource(key:string){if(key==='page'){void load(true);return;}if(syncing.value||!refreshOptions.value.some(t=>t.key===key))return;syncing.value=true;error.value='';syncAbort=new AbortController();try{await refreshRemoteSourceAndWait(key as 'maintenance'|'change'|'repair','/api/'+key+'-refresh?scope='+encodeURIComponent(props.scope),{scope:props.scope,signal:syncAbort.signal});await load(true);}catch(e){if(!syncAbort.signal.aborted)error.value=(e as Error).message;}finally{syncing.value=false;}}
+type StartIntent={work:string;html:string;parsed?:NoticeForm};
+type StartChoice={independent?:boolean;plan?:Dict;month:string};
+const startIntent=ref<StartIntent|null>(null),planPickerOpen=ref(false),planCandidates=ref<(Dict&{value:string})[]>([]),planLoading=ref(false),planError=ref('');
+let planAbort:AbortController|undefined;
+const currentMonth=noticeCurrentMonth;
+function resetStartIntent(){planAbort?.abort();planPickerOpen.value=false;startIntent.value=null;}
+function setPlanPicker(value:boolean){planPickerOpen.value=value;if(!value)planAbort?.abort();}
+function newNotice(key:string){
+  if(key==='event'){setKind('event');return;}
+  if(key==='paste'){pasteError.value='';pasteOpen.value=true;return;}
+  startIntent.value={work:key,html:''};
+}
+function openIndependent(){
+  const intent=startIntent.value;
+  resetStartIntent();
+  if(intent)void openRecord(null,false,'start',intent.html,intent.work,false,{independent:true,month:currentMonth()});
+}
+function openPlanPicker(){planPickerOpen.value=true;void loadStartPlans();}
+async function loadStartPlans(){
+  const intent=startIntent.value;if(!intent)return;
+  planAbort?.abort();const controller=new AbortController();planAbort=controller;
+  planCandidates.value=[];planLoading.value=true;planError.value='';
+  const v=intent.parsed?.values;
+  const params=new URLSearchParams({scope:v?.scope||props.scope,work_type:intent.work,month:currentMonth()});
+  if(v){
+    params.set('manual_plan_options','1');
+    for(const name of ['notice_type','specialty','maintenance_cycle'])params.set(name,String(v[name]||''));
+    params.set('title',String(v.title||v.name||''));
+    params.set('building_codes',(v.building_codes||[]).join(','));
+  }else{params.set('planned_match','1');params.set('page_size','500');}
+  try{
+    const rows:Dict[]=[];let version='';
+    for(let page=1;;page++){
+      if(!v)params.set('page',String(page));
+      const data=await requestJson('/api/workbench/source-options?'+params,{signal:controller.signal,cache:'no-store'});
+      if(page>1&&version!==data.version)throw new Error('计划列表已更新，请重新读取。');
+      version=data.version;
+      rows.push(...(data.items||[]));
+      if(v||!data.has_more)break;
+    }
+    if(controller.signal.aborted)return;
+    planCandidates.value=rows.filter(row=>row.source_record_id&&!row.requires_verification&&
+      (!selectedBuildings.value||noticeBuildings(row).some(code=>selectedBuildings.value?.includes(code))))
+      .map(row=>({...row,value:row.source_record_id,cycle:row.maintenance_cycle,status:row.progress}));
+  }catch(e){if(!controller.signal.aborted)planError.value=(e as Error).message;}
+  finally{if(planAbort===controller)planLoading.value=false;}
+}
+function openSelectedPlan(id:string){
+  const intent=startIntent.value,plan=planCandidates.value.find(row=>row.value===id);
+  resetStartIntent();
+  if(!intent||!plan)return;
+  const row=intent.html?null:{...plan,record_id:id,work_type:intent.work,_request_scope:props.scope};
+  void openRecord(row,false,'start',intent.html,intent.work,false,{plan,month:currentMonth()});
+}
+async function refreshSource(key:string){
+  if(key==='page'){void load(true);return;}
+  if(syncing.value||!refreshOptions.value.some(t=>t.key===key))return;
+  const scope=props.scope,controller=new AbortController();syncAbort=controller;
+  const title=key==='maintenance'?'本月维保计划':(types.value.find(t=>t.id===key)?.label||'通告')+'源表';
+  syncing.value=true;syncStatus.value='正在请求同步'+title+'…';error.value='';
+  try{
+    const result=await refreshRemoteSourceAndWait(key as 'maintenance'|'change'|'repair','/api/'+key+'-refresh?scope='+encodeURIComponent(scope),{
+      scope,signal:controller.signal,maxWaitMs:45000,
+      onProgress:()=>{if(!controller.signal.aborted)syncStatus.value=title+'在后台同步，可继续办理';},
+    });
+    if(controller.signal.aborted)return;
+    if(!result.mock_external)message.success(key==='maintenance'&&Number.isInteger(result.maintenance_month_count)
+      ?`已同步${result.maintenance_refresh_month||'本月'}维保计划 · ${result.maintenance_month_count} 条`:`${title}已同步`);
+    void load(true);
+  }catch(e){if(!controller.signal.aborted)error.value=(e as Error).message;}
+  finally{if(syncAbort===controller){syncing.value=false;syncStatus.value='';syncAbort=undefined;}}
+}
 function pasteNoticeText(event:ClipboardEvent){
   const text=event.clipboardData?.getData('text/plain'),input=event.target;
   if(!text||!(input instanceof HTMLTextAreaElement)||parsing.value)return;
@@ -302,9 +386,26 @@ function pasteNoticeText(event:ClipboardEvent){
   const cursor=Math.min(normalizePastedNotice(before+text).length,pasteText.value.length);
   void nextTick(()=>{if(document.activeElement===input)input.setSelectionRange(cursor,cursor);});
 }
-async function parsePasted(){if(parsing.value)return;pasteText.value=normalizePastedNotice(pasteText.value);if(!pasteText.value.trim())return;parsing.value=true;pasteError.value='';try{const body=new FormData();body.append('scope',props.scope);body.append('month',applied.value.month);body.append('work_type',kind.value==='all'?types.value.find(t=>NOTICE_IDS.includes(t.id))?.id||'maintenance':kind.value);body.append('paste_text',pasteText.value);const result=await requestJson('/workbench-lite/parse',{method:'POST',body});parseNoticeForm(result.fragments?.detail||'');pasteOpen.value=false;await openRecord(null,false,'',result.fragments.detail);}catch(e){pasteError.value=(e as Error).message;}finally{parsing.value=false;}}
-const pageNumber=(value:string|null)=>Math.max(1,Math.trunc(Number(value)||1));
-const pages=ref<Record<string,number>>({planned:pageNumber(params.value.get('records_page')||params.value.get('pending_page')),ongoing:pageNumber(params.value.get('ongoing_page'))}),data=ref<Dict>({}),loading=ref(false),error=ref('');
+async function parsePasted(){
+  if(parsing.value)return;
+  pasteText.value=normalizePastedNotice(pasteText.value);if(!pasteText.value.trim())return;
+  parsing.value=true;pasteError.value='';
+  const controller=new AbortController();pasteAbort=controller;
+  try{
+    const body=new FormData();body.append('scope',props.scope);body.append('month',applied.value.month);
+    body.append('work_type',kind.value==='all'?types.value.find(t=>NOTICE_IDS.includes(t.id))?.id||'maintenance':kind.value);
+    body.append('paste_text',pasteText.value);
+    const result=await requestJson('/workbench-lite/parse',{method:'POST',headers:{Accept:'application/json'},body,signal:controller.signal});
+    if(controller.signal.aborted||!pasteOpen.value||!props.active)return;
+    const html=result.fragments?.detail||'',parsed=parseNoticeForm(html),v=parsed.values;
+    pasteOpen.value=false;
+    if((parsed.initialAction||parsed.actions[0])==='start'&&!v.source_record_id&&!v.target_record_id){
+      startIntent.value={work:v.work_type,html,parsed};
+    }else await openRecord(null,false,'',html);
+  }catch(e){if(!controller.signal.aborted)pasteError.value=(e as Error).message;}
+  finally{if(pasteAbort===controller)parsing.value=false;}
+}
+const pages=ref<Record<string,number>>(noticeListPages(params.value)),data=ref<Dict>({}),loading=ref(false),error=ref('');
 const lanes=computed(()=>[{id:'planned',label:'计划通告',rows:(data.value.records||[]) as Dict[],total:Number(data.value.records_pagination?.total??data.value.records?.length??0)}, {id:'ongoing',label:'进行中',rows:(data.value.ongoing||[]) as Dict[],total:Number(data.value.ongoing_pagination?.total??data.value.ongoing?.length??0)}]);
 function total(mode:string) {
   const pagination = data.value[mode==='ongoing'?'ongoing_pagination':'records_pagination'];
@@ -326,7 +427,7 @@ function rowAttention(row:Dict,lane:string){if(lane==='planned'&&rowUnknown(row)
 const actionLabel=(value:string)=>({start:'开始',update:'更新',end:'结束'}[value]||'');
 let listAbort:AbortController|undefined,detailAbort:AbortController|undefined,disposed=false,timer=0;
 const editing=ref(false),detailLoading=ref(false),form=ref<NoticeForm|null>(null),detailError=ref(''),busy=ref(false),saving=ref(false),uploading=ref(false),confirming=ref(false),ambiguous=ref(false);
-const draftWarning=ref('');
+const draftWarning=ref(''),sealWarning=ref('');
 const selectedDingNames=ref<string[]>([]);
 function measureViewport(){void nextTick(revealActiveType);}
 const attempted=ref(false),issueTarget=ref<Omit<NoticeIssue,'message'>|null>(null);
@@ -342,15 +443,15 @@ const sourceChoice=ref<string|null>(null),sourceOptions=ref<{label:string;value:
 function toggleSource(){sourceExpanded.value=!sourceExpanded.value;if(sourceExpanded.value)void loadSources();}
 function chooseSourceMode(value:string){if(!form.value||locked.value||!['bind','unbound'].includes(value))return;form.value.values.manual_binding_choice=value;sourceChoice.value=null;if(value==='bind')void loadSources();persist();}
 const bindingMatch=ref<Dict|null>(null),bindingError=ref(''),bindingRetry=ref(0);
-const bindingQuery=computed(()=>{
+const manualPlanParams=computed(()=>{
   const current=form.value,v=current?.values;
-  if(!editing.value||!v||action.value!=='start'||v.target_record_id||!(v.manual_binding_required||v.manual==='1'||current?.detailMode==='manual'))return '';
-  const title=String(v.title||v.name||'').trim();
-  if(!title)return '';
-  return new URLSearchParams({binding_match:'1',scope:v.scope||props.scope,work_type:v.work_type,
-    title,building_codes:(v.building_codes||[]).join(','),notice_type:v.notice_type||'',
-    specialty:v.specialty||'',maintenance_cycle:v.maintenance_cycle||''}).toString();
+  if(!editing.value||!v||action.value!=='start'||v.target_record_id||!(v.manual_binding_required||v.manual==='1'||current?.detailMode==='manual'))return null;
+  return {scope:v.scope||props.scope,work_type:v.work_type,title:editableNoticeTitle({...v,title:v.title||v.name}),
+    building_codes:(v.building_codes||[]).join(','),notice_type:v.notice_type||'',
+    specialty:v.specialty||'',maintenance_cycle:v.maintenance_cycle||''};
 });
+const bindingQuery=computed(()=>manualPlanParams.value?.title
+  ?new URLSearchParams({binding_match:'1',...manualPlanParams.value}).toString():'');
 let confirmedSuggestion:{form:NoticeForm;query:string}|undefined;
 watch([bindingQuery,bindingRetry],([query],_,onCleanup)=>{
   bindingMatch.value=null;bindingError.value='';
@@ -370,7 +471,6 @@ watch([bindingQuery,bindingRetry],([query],_,onCleanup)=>{
       bindingMatch.value=match;
       if((match.required||match.recommended)&&!current.values.source_record_id){
         sourceExpanded.value=true;
-        if(match.required&&current.values.manual_binding_choice==='unbound')current.values.manual_binding_choice='';
       }
     }catch(error){if(!controller.signal.aborted)bindingError.value=(error as Error).message;}
   },300);
@@ -483,7 +583,11 @@ function stopJobPolling(){
 watch([()=>job.value?.job_id,editing,()=>props.active,()=>props.user.open_id],stopJobPolling,{flush:'sync'});
 const snapshot=()=>JSON.stringify({values:form.value?.values,sop:sop.value,photos:photos.value,aliPhotos:aliPhotos.value,action:action.value});
 const dirty=computed(()=>!!form.value&&(snapshot()!==saved.value||pendingPhotos.value>0));
-function query(){return new URLSearchParams({scope:props.scope,work_type:kind.value,month:applied.value.month,search:applied.value.search,profession_view:applied.value.specialty||'all',sections:'records,ongoing',records_page:String(pages.value.planned),records_page_size:'20',ongoing_page:String(pages.value.ongoing),ongoing_page_size:'20',...(selectedBuildings.value?{buildings:selectedBuildings.value.join(',')}:{})});}
+function query(){
+  const params=noticeListQuery(props.scope,{workType:kind.value,...applied.value},pages.value);
+  if(selectedBuildings.value)params.set('buildings',selectedBuildings.value.join(','));
+  return params;
+}
 // A successful receipt displays the next list item inside the editor.
 const listCovered=computed(()=>changeOpen.value||historyOpen.value||recordsOpen.value||(editing.value&&!succeeded.value));
 let deferredListRead:'normal'|'fresh'|null=null;
@@ -514,7 +618,7 @@ async function load(fresh=false){
   deferredListRead=null;
   listAbort?.abort();const c=new AbortController();listAbort=c;loading.value=true;error.value='';
   try{
-    const read=(q:URLSearchParams)=>requestJson('/api/workbench?'+q,{signal:c.signal,timeoutMs:16000,...(fresh?{fresh:true}:{})});
+    const read=(q:URLSearchParams)=>requestJson(noticeListPath(q),{signal:c.signal,timeoutMs:NOTICE_LIST_TIMEOUT_MS,...(fresh?{fresh:true}:{})});
     const q=query();q.delete('buildings');const buildings=selectedBuildings.value;
     if(buildings?.length===0)throw new Error('当前未选择可访问楼栋。');
     if(buildings?.length===1)q.set('scope',buildings[0]!);
@@ -527,7 +631,12 @@ async function load(fresh=false){
     if(value.source_snapshot_ready===false||!Array.isArray(value.records)||!Array.isArray(value.ongoing))throw new Error('通告资料尚未完整读取，请稍后重试。');data.value=value;
   }
   catch(e){if(!c.signal.aborted)error.value=e instanceof Error?e.message:'读取失败，原页面保留';}
-  finally{if(listAbort===c)loading.value=false;}
+  finally{
+    if(listAbort===c){
+      loading.value=false;
+      if(!c.signal.aborted)emit('listSettled');
+    }
+  }
 }
 function setKind(value:string){const q=query();q.set('work_type',value);q.set('records_page','1');q.set('ongoing_page','1');q.delete('sections');navigate('/workbench-lite?'+q);}
 function changeBuildings(values:string[]){
@@ -541,16 +650,36 @@ function filter(){pages.value={planned:1,ongoing:1};const q=query();q.set('month
 function cacheKey(values:Dict){return noticeCacheKey(values,props.user.open_id);}
 function persist():boolean{if(!form.value||!formKey||job.value?.phase==='success')return true;try{sessionStorage.setItem(formKey,JSON.stringify({schema:2,context:noticeDraftContext({...form.value,values:originalFields.value}),baseValues:originalFields.value,snapshot:JSON.parse(snapshot()),draftVersion,job:job.value,operationId,frozen,at:Date.now()}));return true;}catch{detailError.value='浏览器暂时不能保存恢复信息，请保持页面打开，核对后提交。';return false;}}
 function resetRejected(){if(job.value?.phase!=='failed'||job.value.error_category!=='field_or_payload'||busy.value)return;job.value=null;frozen=null;operationId='';ambiguous.value=false;persist();}
-async function openRecord(row:Dict|null,initial=false,desiredAction='',parsedHtml='',manualType='',focusBinding=false){
+let sealApproval:{day:string;scopes:string[]}|undefined;
+function sealScopes(values:Dict,row?:Dict|null){
+  const explicit=noticeBuildings(values);
+  if(explicit.length)return explicit;
+  const source=row?noticeBuildings(row):[];
+  if(source.length)return source;
+  return selectedBuildings.value?.length?selectedBuildings.value:buildingOptions.value.map(s=>s.value);
+}
+async function canContinueNotice(values:Dict,signal:AbortSignal,row?:Dict|null){
+  const day=beijingDate(),scopes=sealScopes(values,row);
+  if(!signal.aborted&&sealApproval?.day===day&&
+    (scopes.length?scopes.every(code=>sealApproval!.scopes.includes(code)):!sealApproval.scopes.length))return true;
+  sealApproval=undefined;
+  sealWarning.value='';
+  if(!await confirmNoticeSeals(dialog,scopes,day,signal,()=>{
+    sealWarning.value='封网信息暂未核实，请人工核对后办理。';
+  })||signal.aborted)return false;
+  if(!sealWarning.value)sealApproval={day,scopes};
+  return true;
+}
+async function openRecord(row:Dict|null,initial=false,desiredAction='',parsedHtml='',manualType='',focusBinding=false,startChoice?:StartChoice,refreshBound=false){
   if(row&&foreignNotice(row))return;
   if(row&&lanes.value[0].rows.includes(row)&&rowUnknown(row)){message.warning('源表状态未取得，请重新读取后办理。');return;}
   if(busy.value||uploading.value||saving.value)return;
-  if(editing.value&&dirty.value&&!job.value){askLeave(()=>openRecord(row,initial,desiredAction,parsedHtml,manualType,focusBinding));return;}
+  if(editing.value&&dirty.value&&!job.value){askLeave(()=>openRecord(row,initial,desiredAction,parsedHtml,manualType,focusBinding,startChoice,refreshBound));return;}
   attempted.value=false;issueTarget.value=null;confirming.value=false;verifyBeforeStart.value=false;bindingFinished.value=false;attentionKeys.value=[];
-  draftWarning.value='';
+  draftWarning.value='';sealWarning.value='';sealApproval=undefined;
   detailAbort?.abort();const c=new AbortController();detailAbort=c;editing.value=true;detailLoading.value=true;detailError.value='';form.value=null;job.value=null;ambiguous.value=false;frozen=null;operationId='';draftVersion=0;photos.value=[];aliPhotos.value=[];sop.value={};sopField.value={};formKey='';
   const work=row?.work_type||manualType||kind.value;
-  const q=new URLSearchParams({scope:row?._request_scope||props.scope,work_type:work,month:applied.value.month});
+  const q=new URLSearchParams({scope:row?._request_scope||props.scope,work_type:work,month:startChoice?.month||applied.value.month});
   if(row){
     const activeId=row.active_item_id||row.target_record_id;
     q.set(activeId?'active_item_id':'record_id',activeId||rowKey(row));
@@ -560,35 +689,59 @@ async function openRecord(row:Dict|null,initial=false,desiredAction='',parsedHtm
   });
   const knownTarget=row?.target_record_id||(initial&&params.value.get('target_record_id'));
   const expectedAction=desiredAction||'update';
-  const earlyPath=props.recordOnly&&knownTarget&&NOTICE_IDS.includes(work)&&['update','end'].includes(expectedAction)
+  const earlyPath=knownTarget&&NOTICE_IDS.includes(work)&&['update','end'].includes(expectedAction)
     ? draftPath(q.get('scope')||props.scope,work,knownTarget,expectedAction) : '';
   const readDraft=(path:string)=>requestJson(path,{signal:c.signal,cache:'no-store'});
   const detailRead=parsedHtml?Promise.resolve({fragments:{detail:parsedHtml}}):requestJson('/api/workbench/lite-detail?'+q,{signal:c.signal,cache:'no-store'});
   const earlyDraft=earlyPath?readDraft(earlyPath).catch(()=>undefined):undefined;
+  const editorReady=editorUi.value??loadResource(()=>import('./noticeEditorUi'));
   try{
-    const result=await detailRead;if(c.signal.aborted)return;
+    const [result,controls]=await Promise.all([detailRead,editorReady]);if(c.signal.aborted)return;
+    editorUi.value=controls;
     const next=parseNoticeForm(result.fragments?.detail||'');
     next.values.dingtalk_robot_ids=[];
     if(!NOTICE_IDS.includes(next.values.work_type)||!(props.user.modules||[]).includes(next.values.work_type))throw new Error('无权办理此类通告。');
     const preferredAction=desiredAction||next.initialAction;
-    form.value=next;action.value=next.actions.includes(preferredAction)?preferredAction:desiredAction?'':next.actions[0]||'start';formKey=cacheKey(next.values);sourceChoice.value=next.values.source_record_id||null;sourceOptions.value=next.sourceOptions;sourceLoading.value=false;sourceReadError.value='';sourceExpanded.value=focusBinding||!!(next.values.manual_binding_required&&!next.values.source_record_id&&!next.values.target_record_id);
-    if(sourceChoice.value&&!sourceOptions.value.some(o=>o.value===sourceChoice.value))sourceOptions.value.unshift({label:'已绑定源表事项',value:sourceChoice.value});
-    verifyBeforeStart.value=Boolean((row?lanes.value[0].rows.includes(row)&&rowStarted(row):initial&&params.value.get('notice_action')==='verify')
-      &&!next.values.target_record_id&&next.actions.includes('start'));
-    originalFields.value={...next.values};attentionKeys.value=next.fields.filter(f=>f.required&&!String(next.values[f.key]??'').trim()).map(f=>f.key);
-    sop.value={sop_version:0,scope:sopScope.value,exempt:next.values.polling_work_order_exempt===true};sopField.value={notice_scope:sopScope.value,work_type:next.values.work_type};
+    const openingAction=next.actions.includes(preferredAction)?preferredAction:desiredAction?'':next.actions[0]||'';
+    const verifyExisting=(row?lanes.value[0].rows.includes(row)&&rowStarted(row):initial&&params.value.get('notice_action')==='verify')&&!next.values.target_record_id&&next.actions.includes('start');
     if(next.values.target_record_id){
-      const path=draftPath(next.values.scope||q.get('scope')||props.scope,next.values.work_type,next.values.target_record_id,action.value);
-      const prefetched=path===earlyPath?await earlyDraft:undefined;
-      if(c.signal.aborted)return;
-      const draft=prefetched??await readDraft(path);
-      if(c.signal.aborted)return;
-      draftWarning.value=draft.warning||'';
-      draftVersion=Number((draft.draft||draft.draft_base)?.version)||0;
-      for(const field of next.fields){
-        if(draft.draft?.fields?.[field.key]!==undefined)next.values[field.key]=draft.draft.fields[field.key];
+      const path=draftPath(next.values.scope||q.get('scope')||props.scope,next.values.work_type,next.values.target_record_id,openingAction||'start');
+      try {
+        const prefetched=path===earlyPath?await earlyDraft:undefined;
+        if(c.signal.aborted)return;
+        const draft=prefetched??await readDraft(path);
+        if(c.signal.aborted)return;
+        draftWarning.value=draft.warning||'';
+        draftVersion=Number((draft.draft||draft.draft_base)?.version)||0;
+        for(const field of next.fields){
+          const savedField=draft.draft?.fields?.[field.key];
+          if(!field.readonly&&savedField!=null&&(!field.required||String(savedField).trim()))next.values[field.key]=savedField;
+        }
+      }catch{
+        if(c.signal.aborted)return;
+        draftWarning.value='暂未读到草稿，已保留原通告字段。';
       }
     }
+    if(!focusBinding&&!refreshBound&&!verifyExisting&&['start','update','end'].includes(openingAction)&&!await canContinueNotice(next.values,c.signal,row)){
+      if(!c.signal.aborted){editing.value=false;if(props.recordOnly)emit('recordClose');}
+      return;
+    }
+    if(c.signal.aborted)return;
+    if(startChoice?.independent&&!next.values.source_record_id&&!next.values.target_record_id)next.values.manual_binding_choice='unbound';
+    if(startChoice?.plan&&parsedHtml){
+      const plan=startChoice.plan;
+      next.values.source_record_id=plan.source_record_id;next.values.source_month=startChoice.month;
+      next.values.manual_binding_choice='bind';
+      if(next.values.work_type==='repair')next.values.repair_management_record_id=plan.source_record_id;
+      next.sourceOptions=[{value:plan.source_record_id,label:plan.title||plan.label||'已选计划'},...next.sourceOptions.filter(item=>item.value!==plan.source_record_id)];
+    }
+    form.value=next;action.value=openingAction||(!desiredAction?'start':'');
+    if(startChoice?.plan&&parsedHtml)confirmedSuggestion={form:form.value,query:bindingQuery.value};
+    formKey=cacheKey(next.values);sourceChoice.value=next.values.source_record_id||null;sourceOptions.value=next.sourceOptions;sourceLoading.value=false;sourceReadError.value='';sourceExpanded.value=focusBinding||!!(next.values.manual_binding_required&&!next.values.source_record_id&&!next.values.target_record_id);
+    if(sourceChoice.value&&!sourceOptions.value.some(o=>o.value===sourceChoice.value))sourceOptions.value.unshift({label:'已绑定源表事项',value:sourceChoice.value});
+    verifyBeforeStart.value=Boolean(verifyExisting);
+    originalFields.value={...next.values};attentionKeys.value=next.fields.filter(f=>f.required&&!String(next.values[f.key]??'').trim()).map(f=>f.key);
+    sop.value={sop_version:0,scope:sopScope.value,exempt:next.values.polling_work_order_exempt===true};sopField.value={notice_scope:sopScope.value,work_type:next.values.work_type};
     originalFields.value=JSON.parse(JSON.stringify(next.values));originalProgress=String(next.values.progress||'');progressBeforeEnd=originalProgress;saved.value=snapshot();
     try{
       let cached=JSON.parse(sessionStorage.getItem(formKey)||'null');
@@ -677,6 +830,7 @@ async function saveDraft(){
 }
 function preview(){
   if(!form.value||locked.value)return;
+  form.value.values.title=editableNoticeTitle(form.value.values);
   attempted.value=true;issueTarget.value=null;detailError.value=validateNotice(form.value,action.value,sop.value,photos.value);
   if(bindingIssue()){detailError.value=bindingIssue();issueTarget.value={target:'binding',label:'核对计划'};}
   if(verifyBeforeStart.value||needsOriginalNotice(form.value,action.value)){locateOriginal();return;}
@@ -717,6 +871,8 @@ async function submit(){
     if(!frozen){
       const issue=bindingIssue()||validateNotice(form.value,action.value,sop.value,photos.value);
       if(issue)throw new Error(issue);
+      const signal=detailAbort?.signal;
+      if(!signal||!await canContinueNotice(form.value.values,signal)){confirming.value=false;return {ok:false};}
       operationId=planPreviewOperationId||createRepairOperationId('v2-notice');
       frozen=noticeCommand(form.value,action.value,operationId,draftVersion,sop.value,photos.value,aliPhotos.value);
       if(form.value.values.target_record_id&&['update','end'].includes(action.value)){
@@ -839,10 +995,13 @@ function searchSources(q:string){
 async function loadSources(q=''){
   if(!form.value)return;
   const current=form.value,sequence=++sourceSequence;
+  const plan=manualPlanParams.value;
+  const params=new URLSearchParams(plan?{...plan,manual_plan_options:'1',q}
+    :{scope:current.values.scope,work_type:current.values.work_type,month:applied.value.month,q});
   sourceLoading.value=true;sourceReadError.value='';
   try{
-    const value=await requestJson('/api/workbench/source-options?'+new URLSearchParams({scope:current.values.scope,work_type:current.values.work_type,month:applied.value.month,q}));
-    if(form.value!==current||sequence!==sourceSequence)return;
+    const value=await requestJson('/api/workbench/source-options?'+params);
+    if(form.value!==current||sequence!==sourceSequence||manualPlanParams.value!==plan)return;
     sourceOptions.value=(value.items||[]).map((r:Dict)=>({label:[r.title,r.maintenance_cycle,r.building,r.progress].filter(Boolean).join(' · '),value:r.source_record_id,title:r.title,building:r.building,cycle:r.maintenance_cycle,status:r.progress}));
     if(current.values.source_record_id&&!sourceOptions.value.some(o=>o.value===current.values.source_record_id))
       sourceOptions.value.unshift({label:'已绑定源表事项',value:current.values.source_record_id});
@@ -874,7 +1033,9 @@ async function associationBound(result:Dict){
   if(!keepEdits)try{sessionStorage.removeItem(previousKey);}catch{/* Read the canonical association again. */}
   saved.value=snapshot();editing.value=false;busy.value=false;
   window.dispatchEvent(new Event('clipflow-business-changed'));void load(true);
-  await openRecord({work_type:v.work_type,active_item_id:result.active_item_id||v.active_item_id,target_record_id:target,_request_scope:v.scope},false,selectedAction);
+  // A readback after binding does not send a notice. The submit path checks the seal again.
+  await openRecord({work_type:v.work_type,active_item_id:result.active_item_id||v.active_item_id,target_record_id:target,_request_scope:v.scope},
+    false,selectedAction,'','',false,undefined,true);
   const reopened=form.value;
   if(!reopened||reopened===current||reopened.values.target_record_id!==target||action.value!==selectedAction)return;
   if(keepEdits&&!job.value&&!ambiguous.value){
@@ -1019,7 +1180,7 @@ function guardNavigation(proceed:()=>void){
   if(!props.active)return true;
   if(historyOpen.value&&historyDialog.value){
     const resume=()=>{historyOpen.value=false;if(guardNoticeNavigation(proceed))proceed();};
-    if(!historyDialog.value.guardNavigation(resume))return false;
+    if(historyDialog.value.guardNavigation?.(resume)===false)return false;
     historyOpen.value=false;
   }
   return guardNoticeNavigation(proceed);
@@ -1027,11 +1188,11 @@ function guardNavigation(proceed:()=>void){
 defineExpose({guardNavigation});
 const stopGuard=registerNavigationGuard((_target,proceed)=>guardNavigation(proceed));
 function visibility(){if(document.hidden){listAbort?.abort();stopJobPolling();window.clearTimeout(undoTimer);}else if(props.active){void load();void pollJob();void pollUndo();}}
-function beforeUnload(event:BeforeUnloadEvent){persist();if(busy.value||uploading.value||dirty.value){event.preventDefault();event.returnValue='';}}
+function beforeUnload(event:BeforeUnloadEvent){persist();if(busy.value||uploading.value||dirty.value){warnBeforeUnload(event);}}
 const contextKey=()=>JSON.stringify([props.scope,selectedBuildings.value,kind.value,applied.value]);
 let listContext=contextKey();
 watch(()=>JSON.stringify([props.url,props.active,props.scope,props.selectedScopes]),()=>{
-  persist();detailAbort?.abort();editing.value=false;confirming.value=false;undoOpen.value=false;changeOpen.value=false;recordsOpen.value=false;pasteOpen.value=false;window.clearTimeout(timer);syncAbort?.abort();
+  resetStartIntent();persist();pasteAbort?.abort();detailAbort?.abort();editing.value=false;confirming.value=false;undoOpen.value=false;changeOpen.value=false;recordsOpen.value=false;pasteOpen.value=false;window.clearTimeout(timer);syncAbort?.abort();
   if(!props.active){listAbort?.abort();return;}
   kind.value=params.value.get('work_type')||'all';month.value=params.value.get('month')||month.value;
   search.value=params.value.get('search')||'';
@@ -1039,8 +1200,8 @@ watch(()=>JSON.stringify([props.url,props.active,props.scope,props.selectedScope
   applied.value={month:month.value,search:search.value,specialty:specialty.value};
   const nextContext=contextKey();
   if(nextContext!==listContext){pages.value={planned:1,ongoing:1};data.value={};listContext=nextContext;}
-  if(params.value.has('records_page')||params.value.has('pending_page'))pages.value.planned=pageNumber(params.value.get('records_page')||params.value.get('pending_page'));
-  if(params.value.has('ongoing_page'))pages.value.ongoing=pageNumber(params.value.get('ongoing_page'));
+  if(params.value.has('records_page')||params.value.has('pending_page'))pages.value.planned=noticePageNumber(params.value.get('records_page')||params.value.get('pending_page'));
+  if(params.value.has('ongoing_page'))pages.value.ongoing=noticePageNumber(params.value.get('ongoing_page'));
   openRoute();
 });
 function requestedAction(){const value=params.value.get('notice_action')||'';return ['start','update','end'].includes(value)?value:'';}
@@ -1052,7 +1213,7 @@ function openRoute(){
 }
 onMounted(()=>{openRoute();document.addEventListener('visibilitychange',visibility);window.addEventListener('beforeunload',beforeUnload);window.addEventListener('resize',measureViewport);});
 watch(undoOpen,value=>{if(!value)window.clearTimeout(undoTimer);});
-onBeforeUnmount(()=>{persist();disposed=true;stopGuard();listAbort?.abort();detailAbort?.abort();syncAbort?.abort();stopJobPolling();window.clearTimeout(sourceTimer);window.clearTimeout(undoTimer);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('beforeunload',beforeUnload);window.removeEventListener('resize',measureViewport);});
+onBeforeUnmount(()=>{resetStartIntent();persist();disposed=true;stopGuard();listAbort?.abort();pasteAbort?.abort();detailAbort?.abort();syncAbort?.abort();stopJobPolling();window.clearTimeout(sourceTimer);window.clearTimeout(undoTimer);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('beforeunload',beforeUnload);window.removeEventListener('resize',measureViewport);});
 
 useUsagePage('notices', () => !props.active ? '' : historyOpen.value ? 'notices/history' : recordsOpen.value ? 'notices/records' :
   editing.value && !form.value ? '' : noticePage(kind.value, editing.value ? action.value : null));

@@ -29,10 +29,15 @@ await context.route('**/*',async route=>{
     if(req.method()==='PUT')assert.match(url.pathname,/^\/api\/workspace-layouts\/(desktop|mobile)\/(notices|repair)$/);
     return layouts.handle(route,user.open_id);
   }
-  assert.equal(req.method(),'GET','choosing a widget operation never sends or saves a notice');reads.push(url.pathname+url.search);
   const ok=data=>route.fulfill({json:{ok:true,data}});
+  if(url.pathname==='/api/usage/events')return ok({});
+  assert.equal(req.method(),'GET','choosing a widget operation never sends or saves a notice');reads.push(url.pathname+url.search);
   if(url.pathname==='/api/auth/status')return ok({logged_in:true,user,scope_options:[{value:'A',label:'A楼'}]});
   if(url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'widget-fixture'}});
+  if(url.pathname==='/api/personal-calendar'&&url.searchParams.get('view')==='seals'){
+    const day=new Date(Date.now()+8*3600000).toISOString().slice(0,10);
+    return ok({seal_status:'ready',day,seal_windows:[]});
+  }
   if(url.pathname==='/api/workbench')return ok({records:[{record_id:'plan-fixture',title:'A楼冷机月度维护',source_progress:'未开始'},{record_id:'plan-ended',title:'已结束计划',source_progress:'已结束'}],ongoing:[{active_item_id:'active-fixture',title:'A楼BA系统资料维护',status:'开始'}],source_snapshot_ready:true});
   if(url.pathname==='/api/workbench/lite-detail'){
     const ongoing=url.searchParams.has('active_item_id');
@@ -59,6 +64,11 @@ async function saveWidget(url,canvas,title,kind,device){
   await page.getByRole('button',{name:'自定义'+canvas+'布局',exact:true}).click();
   await page.getByRole('button',{name:'添加组件',exact:true}).click();
   await page.locator('.v2-page-library-items').getByRole('button',{name:title,exact:true}).click();
+  await page.getByRole('button',{name:'设置'+title,exact:true}).click();
+  const settings=page.locator('.v2-page-layout-library').filter({hasText:'区块显示设置'});
+  await settings.getByText('宽度',{exact:true}).waitFor();
+  await page.keyboard.press('Escape');
+  await settings.waitFor({state:'hidden'});
   await page.getByRole('button',{name:'保存布局',exact:true}).click();
   await page.getByText('本页布局已同步到账号',{exact:true}).waitFor();
   const key=url===noticePage?'notices':'repair';

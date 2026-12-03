@@ -3,14 +3,14 @@ import { ChevronRight } from 'lucide-vue-next';
 import type { WorkItem } from './sources';
 import { statusTone, taskStatus } from './taskTiles';
 
-defineProps<{ entries: {key:string;time:string;label:string;title:string;meta:string;task?:WorkItem}[];view?:'cards'|'table';compact?:boolean }>();
+defineProps<{ entries: {key:string;time:string;range?:string;label:string;title:string;meta:string;task?:WorkItem}[];view?:'cards'|'table';compact?:boolean }>();
 defineEmits<{ task:[item:WorkItem] }>();
 </script>
 
 <template>
   <ol class="timeline" :data-view="view" :data-compact="compact">
-    <li v-for="entry in entries" :key="entry.key">
-      <time>{{ entry.time }}</time>
+    <li v-for="entry in entries" :key="entry.key" :data-window="!!entry.range">
+      <time v-if="!entry.range">{{ entry.time }}</time>
       <div>
         <small>{{ entry.label }}</small>
         <button v-if="entry.task" type="button" class="agenda-task" :title="entry.title" @click="$emit('task',entry.task)"><span>{{ entry.title }}</span><ChevronRight :size="14" aria-hidden="true" /></button>
@@ -19,6 +19,7 @@ defineEmits<{ task:[item:WorkItem] }>();
           <p>{{ entry.meta }}</p>
         </details>
         <b v-else>{{ entry.title }}</b>
+        <span v-if="entry.range" class="agenda-range">{{ entry.range }}</span>
         <p v-if="entry.task&&(entry.meta||taskStatus(entry.task))">{{ entry.meta }}<template v-if="entry.meta&&taskStatus(entry.task)"> · </template><span :data-wb-state="statusTone(taskStatus(entry.task))">{{ taskStatus(entry.task) }}</span></p>
       </div>
     </li>
@@ -52,5 +53,8 @@ details[open] summary svg{transform:rotate(90deg)}
 .timeline[data-compact=true] .agenda-task{min-height:36px;width:100%;grid-column:1;grid-row:1;justify-content:space-between;color:var(--desk-ink);font-weight:500}
 .timeline[data-compact=true] .agenda-task>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .timeline[data-compact=true] li>div>p{display:none}
+.timeline li[data-window=true]{grid-template-columns:minmax(0,1fr)}
+.timeline[data-compact=true] li[data-window=true]>div{padding:4px 0 6px}
+.agenda-range{grid-column:1/-1;color:var(--desk-blue);font-size:12px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 @media(pointer:coarse){.timeline[data-view=table] li>div{overflow-wrap:anywhere}}
 </style>

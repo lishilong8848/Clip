@@ -224,6 +224,7 @@
   </section>
 </template>
 <script setup lang="ts">
+import { warnBeforeUnload } from '../pageResources';
 import { useUsageOverlay } from '../usageNavigation';
 
 import {computed,nextTick,onBeforeUnmount,onMounted,ref,shallowRef,watch} from 'vue';
@@ -1153,7 +1154,7 @@ function joinProfession(profession:string){
 function allowNavigation(){finishEdit();if(storageUnverified||dirty.value||saving.value||editing.value||abnormal.value||sortOpen.value){error.value='请先保存单元格修改，再离开巡检表。';return false;}return true;}
 const unregister=registerNavigationGuard(allowNavigation);
 defineExpose({allowNavigation});
-function unload(e:BeforeUnloadEvent){if(dirty.value||saving.value||editing.value||abnormal.value)e.preventDefault();}
+function unload(e:BeforeUnloadEvent){if(dirty.value||saving.value||editing.value||abnormal.value)warnBeforeUnload(e);}
 window.addEventListener('beforeunload',unload);
 const progressTimer=window.setInterval(()=>void syncProgress(),12000);
 void loadTemplates();void load();void loadPreferences();

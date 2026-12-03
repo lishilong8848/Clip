@@ -1,4 +1,4 @@
-import { BookOpen, ClipboardList, House, Radio, Server, Settings, ShieldCheck } from 'lucide-vue-next';
+import { BookOpen, Grid2X2, House, Radio, Server, Settings, ShieldCheck } from 'lucide-vue-next';
 import type { Component } from 'vue';
 import { personaFor, type Persona } from './persona';
 import { workbenchRole, type ScopeOption } from './workbench/recipes';
@@ -6,27 +6,25 @@ import type { Dict } from './client';
 
 type Entry = { key: string; label: string; icon?: Component };
 type Branch = { key: string; label: string; entries: string[] };
-type Section = { label: string; icon: Component; branches: Branch[] };
+type Section = { label: string; icon: Component; branches: Branch[]; directoryOnly?: boolean };
 type SidebarRole = Persona | 'manager' | 'administrator';
 export type SidebarGroup = Entry & {
   direct?: Entry;
   branches?: { key: string; label: string; entries: Entry[] }[];
+  directoryOnly?: boolean;
 };
 
 const sections = {
   operations: { label: '运行值守', icon: Radio, branches: [
-    { key: 'shift', label: '当班任务', entries: ['daily_inspection', 'drills'] },
-    { key: 'readings', label: '运行记录', entries: ['cold_source', 'water'] },
-    { key: 'handover', label: '交接办理', entries: ['handover', 'work_handover', 'settings:handover'] },
-    { key: 'notice', label: '通告中心', entries: ['notices', 'notice_timeline'] },
+    { key: 'shift', label: '当班任务', entries: ['daily_inspection'] },
+    { key: 'readings', label: '运行台账', entries: ['cold_source', 'water', 'drills'] },
+    { key: 'handover', label: '交接管理', entries: ['handover', 'work_handover', 'settings:handover'] },
+    { key: 'notice', label: '通告中心', entries: ['notices'] },
+    { key: 'stocktake', label: '库存管理', entries: ['inventory_stocktake'] },
   ] },
   safety: { label: '应急保障', icon: ShieldCheck, branches: [
-    { key: 'events', label: '事件处理', entries: ['event', 'dingtalk_sync'] },
-    { key: 'repairs', label: '', entries: ['repair_management'] },
-    { key: 'risk', label: '风险与保障', entries: ['risk_inspection', 'critical_guard'] },
-  ] },
-  inventory: { label: '库存管理', icon: ClipboardList, branches: [
-    { key: 'stocktake', label: '', entries: ['inventory_stocktake'] },
+    { key: 'events', label: '事件处置', entries: ['event', 'repair_management'] },
+    { key: 'risk', label: '风险与重保', entries: ['risk_inspection', 'critical_guard'] },
   ] },
   resources: { label: '资产管理', icon: Server, branches: [
     { key: 'resources', label: '', entries: ['cabinet', 'tool_management'] },
@@ -39,9 +37,12 @@ const sections = {
   administration: { label: '平台运维', icon: Settings, branches: [
     { key: 'permissions', label: '人员与权限', entries: ['settings:permissions', 'signatures'] },
     { key: 'configuration', label: '业务配置', entries: ['settings:mop'] },
-    { key: 'channels', label: '消息渠道', entries: ['settings:feishu', 'settings:dingtalk'] },
-    { key: 'system', label: '系统运维', entries: ['settings:status', 'zhihang_data', 'notice_history', 'settings:development', 'settings:pressure'] },
+    { key: 'channels', label: '消息推送', entries: ['settings:feishu', 'settings:dingtalk'] },
+    { key: 'system', label: '数据与系统', entries: ['usage_statistics', 'zhihang_data', 'notice_history', 'settings:development'] },
     { key: 'retiring', label: '待下架功能', entries: ['plan_convergence', 'daily'] },
+  ] },
+  otherApplications: { label: '其他应用', icon: Grid2X2, directoryOnly: true, branches: [
+    { key: 'other', label: '', entries: ['notice_timeline', 'dingtalk_sync', 'settings:status', 'settings:pressure'] },
   ] },
 } satisfies Record<string, Section>;
 
@@ -70,17 +71,18 @@ export function sidebarGroups(entries: Entry[], role: SidebarRole): SidebarGroup
   const keys = new Set([...priorities[role], ...(Object.keys(sections) as SectionKey[])]);
   const groups: SidebarGroup[] = [{ key: 'home', label: '个人工作台', icon: House }];
   for (const key of keys) {
-    const { label, icon, branches } = sections[key];
+    const section: Section = sections[key];
+    const { label, icon, branches, directoryOnly } = section;
     const visible = branches.map(branch => ({
       ...branch,
       entries: branch.entries.flatMap(id => available.has(id) ? [available.get(id)!] : []),
     })).filter(branch => branch.entries.length);
     if (!visible.length) continue;
-    if (key !== 'inventory' && visible.length === 1 && visible[0].entries.length === 1 && visible[0].key !== 'retiring') {
+    if (visible.length === 1 && visible[0].entries.length === 1 && !['retiring','stocktake'].includes(visible[0].key)) {
       const entry = visible[0].entries[0];
-      groups.push({ key, label, icon, direct: entry });
+      groups.push({ key, label, icon, directoryOnly, direct: entry });
     } else {
-      groups.push({ key, label, icon, branches: visible });
+      groups.push({ key, label, icon, directoryOnly, branches: visible });
     }
   }
   return groups;

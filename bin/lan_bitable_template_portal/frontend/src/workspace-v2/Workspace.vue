@@ -60,7 +60,7 @@
           <NResult v-else-if="denied" status="403" title="没有该功能权限" description="当前账号未获授此功能，请申请权限或联系管理员。"><template #footer><NButton type="primary" @click="navigate('/?view=permission')">申请权限</NButton></template></NResult>
           <NResult v-else-if="loggedIn && unsupportedScope" status="info" :title="scopeLabel + '尚未接入此业务'" description="原业务目前仅支持 A–E 楼，未使用其他楼栋的数据代替。"><template #footer><NButton v-if="user.role === 'admin' && ['drills','critical_guard'].includes(activeModule)" type="primary" @click="navigate(route.pathname+'?mode=admin')"><Settings :size="16" />管理员入口</NButton></template></NResult>
           <AccessRequest v-else-if="loggedIn && permissionPage" :key="String(user.open_id)" :user="user" @back="navigate('/?view=my')" @changed="loadAuth" />
-          <AuthPanels v-else-if="!publicLink && (!loggedIn || passwordPage || !scopes.length && !['learning','knowledge','documents','eop_scenarios',zhihangDataModule.id].includes(activeModule) && !assignedRiskPage)"
+          <AuthPanels v-else-if="!publicLink && (!loggedIn || passwordPage || !scopes.length && !['learning','knowledge','documents','eop_scenarios',zhihangDataModule.id,usageStatisticsModule.id].includes(activeModule) && !assignedRiskPage)"
             :checking="false" :logged-in="loggedIn" :user="user" :login-url="loginUrl" :busy="permissionBusy" :request="permission" :requestable-scopes="requestableScopes" :password-settings="passwordPage" :show-back="loggedIn" :title="permissionPage?'申请楼栋权限':''" @back="navigate('/?view=my')" @update-request="Object.assign(permission, $event)" @submit="submitPermission" @confirm="submitPermission" />
           <template v-else>
             <header v-if="user.role==='guest' && !publicLink" class="guest-session">
@@ -70,7 +70,12 @@
               </NButton>
             </header>
             <nav v-if="showDutyTabs" class="v2-duty-tabs" aria-label="值班常用业务">
-              <NButton v-for="tab in dutyTabs" :key="tab.id" :type="dutyActive === tab.id ? 'primary' : 'default'" :secondary="dutyActive !== tab.id" @click="navigate(tab.url)"><component :is="tab.icon" :size="18" />{{ tab.label }}</NButton>
+              <NButton v-for="tab in dutyTabs" :key="tab.id" :data-nav-entry="tab.id" :type="dutyActive === tab.id ? 'primary' : 'default'" :secondary="dutyActive !== tab.id" @click="navigate(tab.url)"><component :is="tab.icon" :size="18" />{{ tab.label }}</NButton>
+            </nav>
+            <nav v-if="activeLibrary && libraryModules.length>1" class="v2-library-switch" aria-label="知识库与文件">
+              <NButton v-for="entry in libraryModules" :key="entry.id" secondary
+                :type="entry.id===activeModule?'primary':'default'" :aria-current="entry.id===activeModule?'page':undefined"
+                data-v2-navigation :data-nav-entry="entry.id" @click="selectMenu(entry.id)">{{ entry.label }}</NButton>
             </nav>
             <KeepAlive :key="identityKey">
               <WorkbenchHome v-if="workbenchActive" :user="user" :scopes="scopes" :scope="currentScope"
@@ -97,13 +102,13 @@
             <template v-else-if="route.pathname === '/workbench-lite'" />
             <component v-else-if="activeComponent" :is="activeComponent" :key="componentKey" v-bind="{...componentProps,...(componentName==='daily_inspection'?{immersive:immersiveInspection}:{})}" :embedded="['tool_management','daily_inspection','eop_scenarios'].includes(componentName) || undefined" @switch-scope="changeScope" @status="onStatus" @close="activeModule==='accounts'?navigate('/?view=my'):['daily_inspection','eop_scenarios'].includes(activeModule)?navigate('/?view=functions'):navigateBack()" @select-tab="selectAdminTab" @changed="loadAuth" />
             <NResult v-else status="404" title="没有找到此页面" description="请从功能导航选择要使用的模块。" />
-            <NoticeWorkspace v-if="noticeView" v-show="noticeActive" :key="noticeView.identity" :url="noticeView.url" :active="noticeActive" :scope="currentScope" :scopes="scopes" :user="user" />
+            <NoticeWorkspace v-if="noticeView" v-show="noticeActive" :key="noticeView.identity" :url="noticeView.url" :active="noticeActive" :scope="currentScope" :scopes="scopes" :user="user" @list-settled="enableAssistant" />
           </template>
         </main>
         <HandoverReviewDialog v-if="handoverOpen && loggedIn && canReviewHandover(user) && !impersonationBlocked && !denied && view==='home' && route.pathname==='/'"
           :scopes="scopes" :scope="currentScope" @close="handoverOpen=false" />
         <MobileNavigation v-if="!desktopNavigation && !immersiveInspection && !impersonationBlocked && loggedIn && !publicLink && !printMode && user.role !== 'guest'" :tabs="mobileTabs" :active="mobileActive" @select="selectMobileTab" @direction="animateMobilePage" />
-        <LighthouseAssistant v-if="loggedIn && granted.includes('assistant') && !user.impersonation && user.role !== 'guest' && !printMode && !publicLink" ref="assistantInstance" :key="String(user.open_id)" :user-id="String(user.open_id)" :user-name="String(user.name || '')" />
+        <LighthouseAssistant v-if="assistantLoadIdentity===identityKey && loggedIn && granted.includes('assistant') && !user.impersonation && user.role !== 'guest' && !printMode && !publicLink" ref="assistantInstance" :key="String(user.open_id)" :user-id="String(user.open_id)" :user-name="String(user.name || '')" />
         <NModal v-if="!impersonationBlocked" v-model:show="confirmVersion" preset="dialog" title="切换后需要重新填写" content="当前填写内容尚未提交，切换版本不会保留密码或身份信息。" positive-text="放弃填写并切换" negative-text="继续填写" @positive-click="finishVersion" />
         <NModal v-model:show="accountConfirm" preset="dialog" :title="accountAction==='switch'?'切换账号':'退出登录'" :content="accountAction==='switch'?'将退出当前账号并返回登录页，已保存的资料会保留。':'确定退出当前账号？已保存的资料会保留。'" positive-text="继续" negative-text="取消" @positive-click="confirmAccountAction" />
       </div>
@@ -119,8 +124,9 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, p
 import { NAlert, NAvatar, NButton, NConfigProvider, NDialogProvider, NDropdown, NEmpty, NMenu, NMessageProvider, NModal, NPopover, NResult, NSelect, NSpin, NTag, darkTheme, dateZhCN, zhCN } from 'naive-ui';
 import { Activity, ArrowLeft, Building2, ChevronDown, ChevronRight, ClipboardList, Droplets, Grid2X2, House, KeyRound, LogOut, Menu, MessageCircle, Settings, ShieldCheck, UserRound, Ellipsis } from 'lucide-vue-next';
 import { AUTH_EXPIRED_EVENT, ApiError, requestJson, setReadCacheIdentity, setImpersonationContext, invalidateReadCache, waitWithSignal, type Dict } from './client';
+import { NOTICE_LIST_TIMEOUT_MS, noticeListFilters, noticeListPages, noticeListPath, noticeListQuery } from './noticeListQuery';
 import { canReadStocktake, setModulePermissions } from '../api/modulePermissions';
-import { modules, moduleIcons, modulePermission, navigationModules, moduleForRoute, moduleUrl, NOTICE_IDS, SOP_IDS, beijingDate, canManageZhihangData, canReviewHandover, zhihangDataModule, settingsPermissions } from './modules';
+import { modules, moduleIcons, modulePermission, navigationModules, moduleForRoute, moduleUrl, NOTICE_IDS, SOP_IDS, beijingDate, canManageZhihangData, canReviewHandover, zhihangDataModule, usageStatisticsModule, settingsPermissions } from './modules';
 import { canViewInspectionHistory } from '../inspectionAccess';
 import { mopBuildingOptions } from '../mopSelectionUtils';
 import { personaFor } from './persona';
@@ -145,7 +151,9 @@ import { LighthouseAssistant } from '../lighthouseEntry';
 import ImpersonationBanner, { impersonationIdentity } from '../components/ImpersonationBanner.vue';
 import AsyncPageState from '../components/AsyncPageState.vue';
 import { asyncResourceComponent } from '../asyncResourceComponent';
-import AccountSignature from '../components/AccountSignature.vue';
+import type { WorkspaceInitialAuth } from './main';
+const props = defineProps<{initialAuth?: WorkspaceInitialAuth}>();
+let initialAuth = props.initialAuth;
 const pageLoaders=new WeakMap<object,()=>Promise<unknown>>();
 const lazy = (load: () => Promise<any>, page = true) => {
   let pending:Promise<any>|undefined;
@@ -158,6 +166,7 @@ const lazy = (load: () => Promise<any>, page = true) => {
   return component;
 };
 const AccountHome=lazy(()=>import('./AccountHome.vue'));
+const AccountSignature=lazy(()=>import('../components/AccountSignature.vue'),false);
 const HomePage = lazy(() => import('./HomePage.vue'));
 const WorkbenchHome = lazy(() => import('./workbench/WorkbenchHome.vue'));
 const WorkbenchWeather = lazy(() => import('./workbench/WorkbenchWeather.vue'), false);
@@ -200,6 +209,7 @@ const pages: Record<string, any> = {
   accounts: lazy(() => import('../components/AdminTools.vue')),
   history: lazy(() => import('../components/HistoryMemoryPage.vue')),
   [zhihangDataModule.id]: lazy(() => import('./ZhihangDataPage.vue')),
+  [usageStatisticsModule.id]: lazy(() => import('./UsageStatistics.vue')),
   dingtalk_sync: lazy(() => import('./DingtalkSyncPage.vue')),
 };
 const navigationQuery=window.matchMedia('(min-width:761px) and (hover:hover), (min-width:1025px)'),desktopNavigation=ref(navigationQuery.matches);
@@ -244,6 +254,7 @@ const publicLink = computed(() => route.value.pathname.startsWith('/polling-work
 const printMode = computed(() => route.value.pathname.endsWith('/print'));
 const assignedRiskPage = computed(() => activeModule.value === 'risk_inspection' && user.value.risk_inspection_assigned === true);
 const zhihangDataAllowed = computed(() => canManageZhihangData(user.value));
+const usageStatisticsAllowed = computed(() => user.value.role === 'admin' && !user.value.impersonation);
 const denied = computed(() => {
   if (!loggedIn.value || publicLink.value) return false;
   // Stocktake card links use scope=focus/review. The stocktake session authorizes building.
@@ -251,6 +262,7 @@ const denied = computed(() => {
   if (activeModule.value==='pre_shift' && ['guest','temporary'].includes(user.value.role)) return true;
   if (activeModule.value==='handover' && !canReviewHandover(user.value)) return true;
   if (activeModule.value === zhihangDataModule.id) return !zhihangDataAllowed.value;
+  if (activeModule.value === usageStatisticsModule.id) return !usageStatisticsAllowed.value;
   if(activeModule.value==='accounts') return !visibleSettings.value.some(item=>item.key===(route.value.searchParams.get('tab')||'permissions'));
   if(activeModule.value==='notice_history' && user.value.role!=='admin') return true;
   if(activeModule.value==='tool_management' && !toolManagementAvailable.value) return true;
@@ -281,12 +293,39 @@ provide(pageContext,{user:computed(()=>user.value),scopes:computed(()=>scopes.va
 provide('life-guide-owner',computed(()=>String(user.value.open_id || '')));
 watch([route,identityKey],()=>{const value=route.value.searchParams.get('scope');if(scopeOwner(user.value)&&value&&scopes.value.some(s=>s.value===value)){rememberedScopes.value={...rememberedScopes.value,[scopeFamily(activeModule.value)]:value};saveScopeMemory(user.value,rememberedScopes.value);}},{flush:'sync'});
 const noticeActive = computed(() => loggedIn.value && !checking.value && !denied.value && route.value.pathname === '/workbench-lite');
+const assistantLoadIdentity=ref('');
+function enableAssistant(){assistantLoadIdentity.value=identityKey.value;}
+watch([route,identityKey,loggedIn,checking],(_value,_previous,onCleanup)=>{
+  if(!loggedIn.value||checking.value||!granted.value.includes('assistant')||assistantLoadIdentity.value===identityKey.value)return;
+  const params=route.value.searchParams;
+  const noticeList=noticeActive.value&&params.get('work_type')!=='event'&&
+    !['record_id','active_item_id','change_confirmation'].some(key=>params.has(key));
+  if(!noticeList){enableAssistant();return;}
+  // The assistant remains a separate download. Give primary business data the connection first.
+  const timer=window.setTimeout(enableAssistant,3000);
+  onCleanup(()=>window.clearTimeout(timer));
+},{immediate:true});
 const noticeView = ref<{identity:string;url:string}|null>(null);
 // Keep the V2 workspace warm; permission/account changes discard its private state.
 watch([route,identityKey,loggedIn,checking],()=>{
   if(noticeView.value?.identity!==identityKey.value || !loggedIn.value)noticeView.value=null;
   if(noticeActive.value)noticeView.value={identity:identityKey.value,url:route.value.pathname+route.value.search};
 },{flush:'sync'});
+watch(noticeView,(next,previous,onCleanup)=>{
+  if(!next||previous?.identity===next.identity||document.hidden||impersonationBlocked.value)return;
+  const params=route.value.searchParams;
+  if(['buildings','record_id','active_item_id','change_confirmation'].some(key=>params.has(key)))return;
+  const filters=noticeListFilters(params,user.value),scope=currentScope.value;
+  if(!scopes.value.some(option=>option.value===scope)||filters.workType==='event')return;
+  const controller=new AbortController();
+  onCleanup(()=>controller.abort());
+  const path=noticeListPath(noticeListQuery(scope,filters,noticeListPages(params)));
+  const account=String(user.value.open_id);
+  const initialRead=props.initialAuth?.takeNotice?.()?.then(value=>
+    value?.path===path&&value.account===account&&!user.value.impersonation ? value.data : null);
+  // The workspace joins this read while its own scripts load, through the session-scoped cache.
+  void requestJson(path,{signal:controller.signal,timeoutMs:NOTICE_LIST_TIMEOUT_MS,initialRead}).catch(()=>{});
+},{flush:'pre'});
 const moduleAdminMode=computed(()=>user.value.role==='admin'&&['critical_guard','drills'].includes(activeModule.value)&&(route.value.searchParams.get('mode')==='admin'||['ALL','CAMPUS'].includes(currentScope.value)));
 const unsupportedScope=computed(()=>!moduleAdminMode.value&&['critical_guard','drills','cabinet'].includes(activeModule.value)&&['H','110'].includes(currentScope.value));
 const scopeLabel = computed(() => scopes.value.find(s => s.value === currentScope.value)?.label || currentScope.value);
@@ -302,9 +341,6 @@ const visibleSettings = computed(() => {
     && (diagnosticsAvailable.value || !['status','pressure'].includes(item.key)));
 });
 provide('workspace-visible-settings', visibleSettings);
-const selectedMenu = computed(() => activeModule.value === 'accounts'
-  ? 'settings:' + (route.value.searchParams.get('tab') || 'permissions')
-  : route.value.pathname === '/workbench-lite' ? 'notices' : activeModule.value || view.value);
 // The temporary session can only enter business pages whose reads are allowed by account_impersonation.
 const impersonationPages = new Set(['daily','water','work_handover','notices','plan_convergence','repair_management',
   'engineer_mop','sops','event','drills','risk_inspection','critical_guard','cabinet','learning','links','life_guide']);
@@ -319,10 +355,21 @@ const permittedModules = computed(() => {
     entries.push({ id: 'notices', label: '通告办理', group: '运行管理', path: '/workbench-lite?work_type=event', icon: 'notice' });
   }
   if (zhihangDataAllowed.value) entries.push(zhihangDataModule);
+  if (usageStatisticsAllowed.value) entries.push(usageStatisticsModule);
   return entries;
 });
+const isLibraryModule = (id:string) => id==='knowledge'||id==='documents';
+const libraryModules = computed(() => permittedModules.value.filter(module=>isLibraryModule(module.id)));
+const activeLibrary = computed(() => libraryModules.value.find(module=>module.id===activeModule.value));
+const selectedMenu = computed(() => activeModule.value === 'accounts'
+  ? 'settings:' + (route.value.searchParams.get('tab') || 'permissions')
+  : route.value.pathname === '/workbench-lite' ? 'notices'
+  : activeLibrary.value ? libraryModules.value[0].id : activeModule.value || view.value);
 const menuGroups = computed(() => sidebarGroups([
-  ...permittedModules.value.map(module => ({ key: module.id, label: module.id==='handover'?'交接班链接':module.label, icon: moduleIcons[module.icon as keyof typeof moduleIcons] })),
+  ...permittedModules.value.filter(module=>!isLibraryModule(module.id)||module.id===libraryModules.value[0]?.id)
+    .map(module => ({ key: module.id,
+      label: isLibraryModule(module.id)&&libraryModules.value.length>1?'共享知识库与南通文件':module.id==='handover'?'交接班链接':module.label,
+      icon: moduleIcons[module.icon as keyof typeof moduleIcons] })),
   ...visibleSettings.value.map(item => ({ key: 'settings:' + item.key, label: item.label })),
 ], sidebarRole(user.value, scopes.value)));
 const breadcrumb=computed(()=>{
@@ -330,7 +377,7 @@ const breadcrumb=computed(()=>{
   for(const group of menuGroups.value){
     const entries=group.direct?[group.direct]:group.branches?.flatMap(branch=>branch.entries)||[];
     const entry=entries.find(item=>item.key===selectedMenu.value);
-    if(entry && entry.label!==group.label)return {group:group.label,page:entry.label};
+    if(entry && entry.label!==group.label)return {group:group.label,page:activeLibrary.value?.label||entry.label};
   }
   return null;
 });
@@ -421,7 +468,7 @@ function openWorkspaceModule(target:string,fromHome=false){
  }
  const precise=['record_id','active_item_id','source_record_id','event_id','batch_id','paper_id','job_id','task_id','drill_id','notice_key','token','tool_session','tool_order','tool_view'].some(key=>url.searchParams.has(key));
  const homeScope=fromHome&&scopes.value.some(scope=>scope.value===url.searchParams.get('scope'));
- if(module && ![zhihangDataModule.id,'dingtalk_sync','inventory_stocktake'].includes(module) && !precise&&!homeScope)url.searchParams.set('scope',scopeFor(module));
+ if(module && ![zhihangDataModule.id,usageStatisticsModule.id,'dingtalk_sync','inventory_stocktake'].includes(module) && !precise&&!homeScope)url.searchParams.set('scope',scopeFor(module));
  navigate(url);
 }
 
@@ -450,9 +497,9 @@ async function onStatus(text: string) {
 const componentName = computed(() => route.value.pathname === '/document-library' ? 'documents' : route.value.pathname === '/repair-status' ? 'repair_status' : route.value.pathname === '/cabinet-power/batches' ? 'cabinet_batch' : route.value.pathname === '/signature' ? 'signature' : route.value.pathname === '/admin/history-memory' ? 'history' : activeModule.value);
 const activeComponent = computed(() => pages[componentName.value]);
 onMounted(()=>{
-  if(route.value.searchParams.has('login'))return;
+  if(location.protocol==='https:'||route.value.searchParams.has('login'))return;
   // Fetch the requested page's code while the session check is in flight.
-  // The page still mounts and starts business reads after authorization.
+  // HTTPS opens the authorized page after login so tunnel assets cannot compete with session validation.
   const page=workbenchActive.value?WorkbenchHome
     :route.value.pathname==='/'&&view.value==='my'?AccountHome
     :route.value.pathname==='/'&&homeViews.includes(view.value)&&!route.value.searchParams.has('mode')?HomePage
@@ -476,6 +523,7 @@ const componentProps = computed(() => {
   switch(componentName.value) {
     case 'pre_shift': return {user:user.value,fixedScope:p.get('scope')||undefined};
     case zhihangDataModule.id: return {};
+    case usageStatisticsModule.id: return {};
     case 'dingtalk_sync': return {};
     case 'inventory_stocktake': return {};
     case 'work_handover': return {handoverId:p.get('id')||''};
@@ -504,7 +552,11 @@ async function loadAuth() {
   checkingAuth = true;
   const controller=new AbortController();authRead=controller;
   const path='/api/auth/status?next='+encodeURIComponent(window.location.pathname+window.location.search);
-  const read=()=>requestJson(path,{signal:controller.signal,cache:'no-store',timeoutMs:15000});
+  const read=()=>{
+    const response=initialAuth?.path===path?initialAuth.response:undefined;
+    initialAuth=undefined;
+    return requestJson(path,{signal:controller.signal,cache:'no-store',timeoutMs:15000},{initialAuthResponse:response});
+  };
   try {
     let data:Dict;
     try { data=await read(); }
@@ -556,7 +608,7 @@ provideUsage('web_v2', () => {
   if (checking.value || impersonationBlocked.value || denied.value || loggedIn.value && unsupportedScope.value) return '';
   if (loggedIn.value && permissionPage.value) return 'auth/permission';
   if (!publicLink.value && (!loggedIn.value || passwordPage.value || !scopes.value.length &&
-      !['learning','knowledge','documents','eop_scenarios',zhihangDataModule.id].includes(activeModule.value) && !assignedRiskPage.value)) return 'auth_panel';
+      !['learning','knowledge','documents','eop_scenarios',zhihangDataModule.id,usageStatisticsModule.id].includes(activeModule.value) && !assignedRiskPage.value)) return 'auth_panel';
   if (handoverOpen.value && workbenchActive.value) return 'handover/main';
   return usageRoute(route.value.pathname, route.value.searchParams);
 });

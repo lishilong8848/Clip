@@ -98,6 +98,7 @@
   </section>
 </template>
 <script setup lang="ts">
+import { warnBeforeUnload } from '../pageResources';
 import {computed,nextTick,onMounted,ref,onBeforeUnmount,shallowRef,watch} from 'vue';
 import {NModal,NSelect} from 'naive-ui';
 import {requestJson} from '../api/client';
@@ -263,7 +264,7 @@ function proceedLeave(){
   try{action?.();}finally{leaving=false;}
 }
 defineExpose({canLeave});
-function beforeUnload(event:BeforeUnloadEvent){if(dirty.value||busy.value)event.preventDefault();}
+function beforeUnload(event:BeforeUnloadEvent){if(dirty.value||busy.value)warnBeforeUnload(event);}
 onMounted(()=>{
   window.addEventListener('beforeunload',beforeUnload);
   // AdminTools swaps tabs with v-else-if and no KeepAlive, so leaving used to drop edits silently.

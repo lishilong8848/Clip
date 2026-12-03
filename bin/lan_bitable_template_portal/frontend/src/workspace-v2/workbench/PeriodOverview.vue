@@ -13,24 +13,19 @@ import WorkbenchQuestionReview from './WorkbenchQuestionReview.vue';
 import type { Role, ScopeOption } from './recipes';
 import type { WorkItem } from './sources';
 import type { CalendarItem, SealStatus } from './WorkbenchDailyLayout.vue';
+import { formatSealTimeRange } from '../noticeSeal';
 import { noticeTileLabel, statusTone, taskDeadline, taskIsRunning, taskStart, taskStatus, taskTileKey, taskTilePriority, taskTileStyle } from './taskTiles';
 
 const props=defineProps<{user:Dict;scope:string;scopeLabel:string;scopes:ScopeOption[];role:Role;clock:number;tasks:WorkItem[];
   readBootstrap:(signal:AbortSignal)=>Promise<Dict>;
-  planState?:'loading'|'ok'|'stale'|'down'|'deny';sealStatus?:SealStatus;seals:CalendarItem[];partial:boolean;learningRevision:number;
+  plans:WorkItem[];plansRestricted?:boolean;planState?:'loading'|'ok'|'stale'|'down'|'deny';sealStatus?:SealStatus;seals:CalendarItem[];partial:boolean;learningRevision:number;
   inspectionState?:'loading'|'ok'|'stale'|'down'|'deny';action:(item:WorkItem)=>string; todayTask:(item:WorkItem)=>boolean}>();
 export type OverviewMetric='today'|'late'|'soon'|'running'|'repairs';
 const emit=defineEmits<{task:[item:WorkItem];retry:[];retryInspection:[];metrics:[counts:Record<OverviewMetric,number>]}>();
 const period=ref<'day'|'week'|'month'>('week');
 const view=ref<'cards'|'table'>('table');
 const periods=[{id:'day',label:'今日'},{id:'week',label:'本周'},{id:'month',label:'本月'}] as const;
-const filters=[
-  {id:'today',label:'今日待办'},
-  {id:'all',label:'全部'},{id:'late',label:'逾期'},{id:'soon',label:'今日截止'},
-  {id:'running',label:'进行中'},{id:'planned',label:'未开始'},{id:'seal',label:'封网'},
-  {id:'repairs',label:'未完维修'},
-] as const;
-export type OverviewFilter = typeof filters[number]['id'];
+export type OverviewFilter = OverviewMetric|'all';
 const filter=defineModel<OverviewFilter>('filter',{required:true});
 const category=ref('');
 const pageLimit=ref(8);
@@ -73,15 +68,12 @@ function needsAttention(item:WorkItem){
 }
 function matchesPeriod(item:WorkItem){
   const from=taskStart(item), end=taskDeadline(item);
-  if(planned(item)){
-    const due=urgency(item);
-    return (due===1||due===2)&&end!==undefined&&end>=range.value.start&&end<range.value.end;
-  }
-  if (end!==undefined&&end<=props.clock) return true;
-  if (taskIsRunning(item)) return true;
-  if (item.kind==='repair_management') return from===undefined||from<range.value.end;
-  if (from===undefined&&end===undefined)return true;
-  return (from??end!)<range.value.end&&(end??from!)>=range.value.start;
+  if(from!==undefined&&from>=range.value.end)return false;
+  if(taskIsRunning(item))return true;
+  if(from!==undefined&&end!==undefined&&end<from)return false;
+  if(end!==undefined)return end>=range.value.start&&(from!==undefined||end<range.value.end);
+  if(item.kind==='repair_management')return true;
+  return from===undefined?!planned(item):from>=range.value.start;
 }
 function sortRows(a:WorkItem,b:WorkItem){
   return Number(needsAttention(b))-Number(needsAttention(a))||urgency(a)-urgency(b)||(taskDeadline(a)??Infinity)-(taskDeadline(b)??Infinity)
@@ -116,9 +108,10 @@ const cards=computed(()=>[
   ...(canSeePersonal.value?[{id:'personal',title:'个人',rows:personalRows.value}]:[]),
 ]);
 const sealRows=computed(()=>props.seals.filter(item=>{
-  const start=todoTimestamp(item.start),end=todoTimestamp(item.end);
-  return start!==undefined&&end!==undefined&&start<range.value.end&&end>=range.value.start&&end>=props.clock;
-}).sort((a,b)=>(todoTimestamp(a.start)??0)-(todoTimestamp(b.start)??0)));
+  const composite=['ALL','CAMPUS'].includes(props.scope);
+  return item.kind==='封网'&&Array.isArray(item.scopes)&&(!item.scopes.length||item.scopes.some(code=>
+    composite?props.scopes.some(option=>option.value===code):code===props.scope));
+}));
 const matchesFilter=(item:WorkItem,value:OverviewFilter)=>{
   switch(value){
     case 'today':return props.todayTask(item);
@@ -126,33 +119,26 @@ const matchesFilter=(item:WorkItem,value:OverviewFilter)=>{
     case 'late':return urgency(item)===0;
     case 'soon':return urgency(item)===1;
     case 'running':return taskIsRunning(item);
-    case 'planned':return planned(item);
-    case 'seal':return false;
     default:return true;
   }
 };
 const categoryCards=computed(()=>cards.value.map(card=>({...card,
   rows:category.value?card.rows.filter(item=>taskTileKey(item)===category.value):card.rows,
 })));
-const counts=computed<Record<OverviewFilter,number>>(()=>{
-  const seal=category.value?0:sealRows.value.length;
-  const result={all:seal,seal,late:0,soon:0,running:0,planned:0,today:0,repairs:0};
+const counts=computed<Record<OverviewMetric,number>>(()=>{
+  const result={late:0,soon:0,running:0,today:0,repairs:0};
   for(const card of categoryCards.value) for(const item of card.rows){
-    result.all++;
-    for(const key of ['late','soon','running','planned','today','repairs'] as const)
+    for(const key of ['late','soon','running','today','repairs'] as const)
       if(matchesFilter(item,key))result[key]++;
   }
   return result;
 });
-const statusFilters=computed(()=>filters.map(option=>({...option,count:counts.value[option.id]}))
-  .filter(option=>option.id==='today'||option.id==='repairs'?filter.value===option.id:
-    option.id!=='seal'||option.count>0||filter.value==='seal'));
+const visibleSeals=computed(()=>!category.value||category.value==='seal'?sealRows.value:[]);
 const sealCard=computed(()=>canSeeCampus.value?'campus':'building');
 const visibleCards=computed(()=>categoryCards.value.map(card=>({...card,
   rows:card.rows.filter(item=>matchesFilter(item,filter.value)),
-  seals:!category.value&&card.id===sealCard.value&&(filter.value==='all'||filter.value==='seal')?sealRows.value:[],
   teamSummary:showSummary.value&&canReadTeam.value&&card.id===sealCard.value&&hasTeamSummary.value,
-})).filter(card=>card.rows.length||card.seals.length||card.teamSummary||
+})).filter(card=>card.rows.length||card.teamSummary||
   (showSummary.value&&card.id==='personal'&&(hasPersonalLearning.value||hasQuestionReviews.value||hasPersonalDuty.value))));
 const businessPriority:Record<string,number>={
   seal:5,repair_management:6,
@@ -166,14 +152,13 @@ const periodModules=computed(()=>visibleCards.value.flatMap(card=>{
     if(!groups.has(kind))groups.set(kind,[]);
     groups.get(kind)!.push(item);
   }
-  const group=(kind:string,title:string,rows:WorkItem[]=[],seals:CalendarItem[]=[])=>{
+  const group=(kind:string,title:string,rows:WorkItem[]=[])=>{
     const notice=kind.startsWith('notices:');
     const [icon,hue]=taskTileStyle(['team','my-learning','question'].includes(kind)?'learning':kind);
-    return {key:card.id+'-'+kind,scope:card.id,scopeTitle:card.title,kind,title,rows,seals,notice,icon,hue,
+    return {key:card.id+'-'+kind,scope:card.id,scopeTitle:card.title,kind,title,rows,notice,icon,hue,
       priority:taskTilePriority[kind]??businessPriority[kind]??(notice?4:20)};
   };
   const modules=[...groups].map(([kind,rows])=>group(kind,kind==='planned'?'未开始通告':label(rows[0]),rows));
-  if(card.seals.length)modules.push(group('seal','封网',[],card.seals));
   if(card.teamSummary)modules.push(group('team','画像学练情况汇总'));
   if(showSummary.value&&card.id==='personal'){
     if(hasQuestionReviews.value)modules.push(group('question','待处理题目'));
@@ -186,13 +171,17 @@ const workRows=computed(()=>visibleCards.value.flatMap(card=>card.rows).sort(sor
 const visibleModules=computed(()=>view.value==='cards'?periodModules.value:periodModules.value.filter(block=>!block.rows.length));
 const categories=computed(()=>{
   const entries=new Map<string,{key:string;label:string;count:number;icon:ReturnType<typeof taskTileStyle>[0];hue:number}>();
+  if(sealRows.value.length){
+    const [icon,hue]=taskTileStyle('seal');
+    entries.set('seal',{key:'seal',label:'封网',count:sealRows.value.length,icon,hue});
+  }
   for(const item of cards.value.flatMap(card=>card.rows)){
     const key=taskTileKey(item),found=entries.get(key);
     if(found){found.count++;continue;}
     const [icon,hue]=taskTileStyle(key);
     entries.set(key,{key,label:item.kind==='tool_external'?'送检':item.kind==='repair_management'?'维修':label(item),count:1,icon,hue});
   }
-  return [...entries.values()].sort((a,b)=>(taskTilePriority[a.key]??businessPriority[a.key]??(a.key.startsWith('notices:')?4:20))
+  return [...entries.values()].sort((a,b)=>Number(b.key==='seal')-Number(a.key==='seal')||(taskTilePriority[a.key]??businessPriority[a.key]??(a.key.startsWith('notices:')?4:20))
     -(taskTilePriority[b.key]??businessPriority[b.key]??(b.key.startsWith('notices:')?4:20)));
 });
 function tableStatus(item:WorkItem){
@@ -202,15 +191,43 @@ function tableStatus(item:WorkItem){
   const status=taskStatus(item)||(planned(item)?'未开始':'待处理');
   return {text:status,tone:statusTone(status)};
 }
+const tableRows=computed(()=>{
+  const counts={late:0,soon:0};
+  const first:Partial<Record<keyof typeof counts,number>>={};
+  const rows=workRows.value.map((item,index)=>{
+    const status=tableStatus(item);
+    if(status.tone==='late'||status.tone==='soon'){
+      first[status.tone]??=index;
+      counts[status.tone]++;
+    }
+    return {item,status};
+  });
+  return rows.slice(0,pageLimit.value).map((row,index)=>{
+    const tone=row.status.tone;
+    const heading=(tone==='late'||tone==='soon')&&first[tone]===index?counts[tone]:0;
+    return {...row,heading};
+  });
+});
 const incomplete=computed(()=>props.partial||['loading','stale','down'].includes(props.planState||''));
 const rowScope=(item:WorkItem)=>item.referencedScopes?.length
   ?[...new Set(item.referencedScopes)].sort().map(scopeName).join('、'):scopeName(item.scope);
 const rowMeta=(item:WorkItem)=>[rowScope(item),item.urgentEvent,taskStatus(item)].filter(Boolean).join(' · ');
 const expanded=ref<Partial<Record<string,boolean>>>({});
 const plannedOpen=ref(false);
-watch([period,filter],()=>{expanded.value={};plannedOpen.value=filter.value==='planned';});
+function selectPeriod(id:typeof period.value){period.value=id;filter.value='all';}
+function selectCategory(key:string){category.value=category.value===key?'':key;filter.value='all';}
+const outcome=ref<'应完成'|'已完成'|'未完成'>('应完成');
+const planDetailsOpen=ref(false);
+const outcomeLimit=ref(8);
+const outcomes=['应完成','已完成','未完成'] as const;
+const duePlans=computed(()=>props.plans.filter(item=>item.dueAt!==undefined&&item.dueAt>=range.value.start&&item.dueAt<range.value.end)
+  .sort((a,b)=>a.dueAt!-b.dueAt!||a.title.localeCompare(b.title,'zh-CN')));
+const outcomeRows=computed(()=>({'应完成':duePlans.value,'已完成':duePlans.value.filter(item=>item.planOutcome==='已完成'),
+  '未完成':duePlans.value.filter(item=>item.planOutcome==='未完成')}));
+watch([period,outcome,()=>props.scope],()=>{outcomeLimit.value=8;});
+watch([period,filter],()=>{expanded.value={};plannedOpen.value=false;});
 watch([period,filter,category],()=>{pageLimit.value=8;});
-watch(()=>props.scope,()=>{filter.value='today';category.value='';expanded.value={};plannedOpen.value=false;});
+watch(()=>props.scope,()=>{filter.value='today';category.value='';expanded.value={};plannedOpen.value=false;planDetailsOpen.value=false;});
 watch(categories,values=>{if(category.value&&!values.some(entry=>entry.key===category.value))category.value='';});
 const issuerScopes=computed(()=>new Set(props.scopes.map(item=>item.value)));
 type Count = {done:number;total:number;pending:number;late:number;checking:number;upcoming:number};
@@ -317,57 +334,84 @@ watch(counts,value=>emit('metrics',value),{immediate:true});
 
 <template>
   <section v-if="cards.length" class="wb-period" aria-label="工作状态">
+    <div class="period-surface">
     <header class="period-tools">
       <h2>工作状态</h2>
+      <slot name="metrics" />
       <div class="period-switch" role="group" aria-label="统计周期">
-        <button v-for="option in periods" :key="option.id" type="button" :aria-pressed="period===option.id" @click="period=option.id">{{ option.label }}</button>
+        <button v-for="option in periods" :key="option.id" type="button" :aria-pressed="period===option.id" @click="selectPeriod(option.id)">{{ option.label }}</button>
       </div>
       <RecordViewSwitch v-model="view"/>
     </header>
     <div v-if="categories.length" class="overview-categories" role="group" aria-label="事项类别">
       <button v-for="entry in categories" :key="entry.key" type="button" :aria-pressed="category===entry.key"
-        :style="{'--category-hue':entry.hue}" @click="category=category===entry.key?'':entry.key">
+        :data-category="entry.key" :data-alert="entry.key==='seal'" :style="{'--category-hue':entry.hue}" @click="selectCategory(entry.key)">
         <component :is="entry.icon" :size="17" aria-hidden="true"/><span>{{ entry.label }}</span><b>{{ entry.count }}</b>
       </button>
     </div>
-    <div class="status-filters" role="group" aria-label="工作状态筛选">
-      <button v-for="option in statusFilters" :key="option.id" type="button" :data-filter="option.id" :data-has-items="option.count>0"
-        :aria-pressed="filter===option.id" @click="filter=option.id">{{ option.label }} <b>{{ option.count }}</b></button>
-    </div>
+    <article v-if="visibleSeals.length" class="seal-alert" data-alert="true" aria-label="当前封网">
+      <h3><component :is="taskTileStyle('seal')[0]" :size="18"/>封网 <small v-if="sealStatus==='stale'">上次核验</small></h3>
+      <details v-for="item in visibleSeals" :key="[item.title,item.start,item.end,item.scopes].join('|')">
+        <summary class="seal-row"><span class="period-title" :title="item.title">{{ item.title }}</span>
+          <small class="seal-state">封网中</small>
+          <small class="seal-range">{{ formatSealTimeRange(todoTimestamp(item.start)!, todoTimestamp(item.end)!) }}</small>
+        </summary>
+        <small class="seal-details">{{ [item.source,...(item.scopes||[]).map(scopeName),...(item.notes||[])].filter(Boolean).join(' · ') || '适用范围 '+scopeLabel }}</small>
+      </details>
+    </article>
     <p v-if="planState==='down'||planState==='stale'" class="period-muted" role="status">计划通告待更新 <button type="button" @click="$emit('retry')">重试</button></p>
     <p v-else-if="incomplete" class="period-muted" role="status">{{ planState==='loading'?'正在读取计划通告…':'部分数据待更新' }}</p>
-    <p v-if="!periodModules.length&&!incomplete" class="period-empty" role="status">
-      {{ filter==='seal'&&sealStatus!=='ready'?'封网信息待更新':'本周期暂无此类事项' }}
+    <p v-if="!periodModules.length&&!visibleSeals.length&&!incomplete" class="period-empty" role="status">
+      本周期暂无此类事项
     </p>
     <div v-if="view==='table'&&workRows.length" class="desk-record-list" aria-label="工作状态明细">
       <div class="desk-record-head" aria-hidden="true"><span>事项</span><span>类别</span><span>楼栋</span><span>状态</span><span/></div>
-      <button v-for="item in workRows.slice(0,pageLimit)" :key="item.key" type="button" class="period-entry desk-record"
-        :data-urgent="needsAttention(item)" :data-tone="tableStatus(item).tone"
+      <template v-for="{item,status,heading} in tableRows" :key="item.key">
+      <h3 v-if="heading" class="desk-record-heading" :data-tone="status.tone">{{ status.text }} <span>{{ heading }}</span></h3>
+      <button type="button" class="period-entry desk-record"
+        :data-urgent="needsAttention(item)" :data-tone="status.tone"
         :title="[item.title,rowMeta(item),timing(item)].filter(Boolean).join('\n')"
-        :aria-label="[action(item),item.title,label(item),rowScope(item),tableStatus(item).text].filter(Boolean).join(' ')"
+        :aria-label="[action(item),item.title,label(item),rowScope(item),status.text].filter(Boolean).join(' ')"
         @click="$emit('task',item)">
         <span class="record-title"><i aria-hidden="true"/><span>{{ item.title }}</span></span>
         <span class="record-kind">{{ label(item) }}</span>
         <span class="record-scope" :title="rowScope(item)">{{ rowScope(item) }}</span>
-        <span class="record-status" :data-tone="tableStatus(item).tone">{{ tableStatus(item).text }}</span>
+        <span class="record-status" :data-tone="status.tone">{{ status.text }}</span>
         <ChevronRight :size="16" aria-hidden="true"/>
       </button>
+      </template>
       <button v-if="pageLimit<workRows.length" type="button" class="record-more" @click="pageLimit+=16">
         显示更多 · 还有 {{ workRows.length-pageLimit }} 项 <ChevronDown :size="14" aria-hidden="true"/>
       </button>
+    </div>
+    <details v-if="planState&&planState!=='deny'&&!category" class="plan-details" :key="scope"
+      :open="planDetailsOpen" @toggle="planDetailsOpen=($event.currentTarget as HTMLDetailsElement).open">
+      <summary>通告计划完成明细 <small>按计划截止日 · {{ scopeLabel }}</small></summary>
+      <template v-if="planDetailsOpen">
+      <p>{{ range.caption }} · {{ planState==='ok'&&!plansRestricted?'本范围已读取的通告计划':'来源未读全，仅显示已取得的计划' }}</p>
+      <div class="period-switch" role="group" aria-label="计划完成明细">
+        <button v-for="key in outcomes" :key="key" :aria-pressed="key===outcome" @click="outcome=key">{{ key }} <b>{{ outcomeRows[key].length }}</b></button>
+      </div>
+      <ul v-if="outcomeRows[outcome].length">
+        <li v-for="item in outcomeRows[outcome].slice(0,outcomeLimit)" :key="item.key"><strong>{{ item.title }}</strong><span>{{ rowScope(item) }} · {{ timeText(item.dueAt!) }} 截止 · {{ item.planOutcome||'待核对' }}</span></li>
+      </ul>
+      <p v-else>{{ planState==='ok'&&!plansRestricted?'本周期无此类计划':'尚未取得此类计划' }}</p>
+      <button v-if="outcomeRows[outcome].length>outcomeLimit" type="button" class="record-more" @click="outcomeLimit+=16">显示更多计划</button>
+      </template>
+    </details>
     </div>
     <div v-if="visibleModules.length" class="period-grid" :data-view="view">
       <article v-for="block in visibleModules" :key="block.key" class="period-card workbench-module" :data-card="block.scope"
         :data-module="block.kind" :data-state="block.notice?'ongoing':undefined"
         :style="{'--tile-hue':block.hue}" :aria-label="block.scopeTitle+' · '+block.title">
-        <header v-if="block.rows.length||block.seals.length" class="card-head">
+        <header v-if="block.rows.length" class="card-head">
           <component :is="block.icon" :size="21" aria-hidden="true"/>
           <h3 v-if="block.kind!=='planned'" :title="block.title">{{ block.title }}</h3>
           <button v-else type="button" class="period-fold" data-wb-state="planned" :aria-expanded="plannedOpen" :aria-controls="'period-'+block.key" @click="plannedOpen=!plannedOpen">
             {{ block.title }} <ChevronDown :size="14" aria-hidden="true"/>
           </button>
           <small class="scope-tag">{{ block.scopeTitle }}<template v-if="block.notice"> · <span data-wb-state="running">进行中</span></template></small>
-          <span class="row-count">{{ block.rows.length+block.seals.length }}</span>
+          <span class="row-count">{{ block.rows.length }}</span>
         </header>
 
         <section v-if="block.rows.length" v-show="block.kind!=='planned'||plannedOpen" :id="'period-'+block.key" class="period-group">
@@ -388,16 +432,6 @@ watch(counts,value=>emit('metrics',value),{immediate:true});
           </button>
         </section>
 
-        <div v-else-if="block.seals.length" class="seal-list" aria-label="周期内封网">
-          <details v-for="item in block.seals" :key="item.title+'-'+item.start">
-          <summary class="seal-row">
-            <span class="period-title" :title="item.title">{{ item.title }}</span>
-            <small class="seal-state" :data-wb-state="todoTimestamp(item.start)!<=clock?'running':'planned'">{{ todoTimestamp(item.start)!<=clock?'封网中':'待生效' }}</small>
-          </summary>
-          <small class="seal-details">{{ timeText(todoTimestamp(item.start)!) }} 至 {{ timeText(todoTimestamp(item.end)!) }}</small>
-          <small class="seal-details">{{ [item.source,...(item.scopes||[]).map(scopeName),...(item.notes||[])].filter(Boolean).join(' · ') || '适用范围 '+scopeLabel }}</small>
-          </details>
-        </div>
 
         <div v-else-if="block.kind==='team'" class="learning-summary">
           <button type="button" class="learning-open" aria-haspopup="dialog" @click="teamOpen=true"><BookOpenCheck :size="16" aria-hidden="true"/><span>{{ block.title }}</span><small class="scope-tag" aria-hidden="true">{{ block.scopeTitle }}</small><ChevronRight :size="15" aria-hidden="true"/></button>
@@ -451,17 +485,13 @@ watch(counts,value=>emit('metrics',value),{immediate:true});
 .wb-period{display:grid;gap:8px;min-width:0}
 .period-tools,.period-switch,.card-head,.learning-kpis{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .period-tools h2{margin-inline-end:auto}
-.period-switch button,.status-filters button,.period-expand,.period-muted button,.learning-summary small button{
+.period-switch button,.period-expand,.period-muted button,.learning-summary small button{
   border:1px solid var(--desk-line);background:var(--desk-paper);color:var(--desk-ink);
   border-radius:8px;min-height:34px;padding:4px 10px;cursor:pointer;font:inherit;font-size:.78rem}
-.period-switch button:hover,.status-filters button:hover,.period-expand:hover,.period-fold:hover{border-color:var(--desk-green)}
-.period-switch button[aria-pressed=true],.status-filters button[aria-pressed=true]{
+.period-switch button:hover,.period-expand:hover,.period-fold:hover{border-color:var(--desk-green)}
+.period-switch button[aria-pressed=true]{
   background:var(--desk-green-wash);border-color:var(--desk-green);color:var(--desk-green);font-weight:700}
-.status-filters{display:flex;gap:5px;flex-wrap:wrap}
-.status-filters button,.row-count{font-variant-numeric:tabular-nums;white-space:nowrap}
-.status-filters button b{margin-inline-start:3px;font-size:.82rem}
-.status-filters button[data-filter=late][data-has-items=true]:not([aria-pressed=true]){color:var(--cf-danger,#a43c31)}
-.status-filters button:is([data-filter=soon],[data-filter=planned]):not([aria-pressed=true]){color:var(--cf-warning,#8a4d11)}
+.row-count{font-variant-numeric:tabular-nums;white-space:nowrap}
 .period-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,248px),1fr));gap:8px;align-items:start}
 .period-grid[data-view=table]{grid-template-columns:minmax(0,1fr)}
 .period-card{min-width:0;display:grid;gap:6px;padding:9px;border:1px solid color-mix(in srgb,var(--tile-accent) 26%,var(--desk-line));border-radius:10px;
@@ -494,8 +524,7 @@ watch(counts,value=>emit('metrics',value),{immediate:true});
 button.personal-duty-row{cursor:pointer}
 .personal-duty-row :is(svg,small){color:var(--desk-green)}
 .personal-duty-row button{color:var(--desk-green)}
-.period-entries,.seal-list{display:grid;gap:2px;list-style:none;margin:0;padding:0;min-width:0;
-  max-block-size:14rem;overflow:auto;overscroll-behavior-y:contain;scroll-padding:4px}
+.period-entries{display:grid;gap:2px;list-style:none;margin:0;padding:0;min-width:0}
 .period-group{display:grid;gap:4px;min-width:0}
 .period-entry,.seal-row{width:100%;min-width:0;display:grid;gap:3px 7px;align-items:center;text-align:left;
   border:0;border-radius:6px;background:var(--desk-paper);padding:5px 6px;min-height:32px;color:var(--desk-ink);font:inherit;font-size:var(--cf-font-body)}
@@ -528,6 +557,7 @@ button.personal-duty-row{cursor:pointer}
 .period-expand{justify-self:end;min-height:27px;padding:2px 6px;border:0;color:var(--v2-blue)}
 .seal-row{grid-template-columns:minmax(0,1fr) auto}
 .seal-row .seal-state{white-space:nowrap}
+.seal-range{grid-column:1/-1;font-size:var(--cf-font-meta);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .period-empty{padding:10px 12px;border:1px solid var(--desk-line);border-radius:8px;color:var(--desk-muted);font-size:.8rem}
 @container period-card (min-width:400px){
   .period-entry{grid-template-columns:minmax(0,1fr) auto auto auto}
@@ -536,35 +566,46 @@ button.personal-duty-row{cursor:pointer}
 @container period-card (min-width:560px){
   .period-grid[data-view=table] .period-entry{grid-template-columns:minmax(0,1fr) minmax(0,.38fr) minmax(0,.3fr) auto}
 }
-@media(pointer:coarse){.period-tools button,.status-filters button,.period-entry,.period-expand,.period-fold,.personal-duty-row{min-height:44px}}
-.wb-period{gap:0}
-.period-tools{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px;padding:6px 0 12px}
-.period-tools h2{font-size:clamp(18px,1.6vw,24px);line-height:1.2}
+@media(pointer:coarse){.period-tools button,.period-entry,.period-expand,.period-fold,.personal-duty-row{min-height:44px}}
+.wb-period{gap:12px}
+.period-surface{display:flex;flex-direction:column;min-width:0;padding:clamp(9px,1cqw,16px);border:1px solid var(--desk-line);border-radius:10px;background:var(--desk-paper);container:work-state / inline-size}
+.period-tools{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;gap:10px;padding:0 0 12px}
+.period-tools h2{margin:0;padding-inline-start:10px;border-inline-start:3px solid var(--desk-primary);font-size:clamp(18px,1.55cqw,24px);line-height:1.25;white-space:nowrap}
 .period-switch{gap:0;padding:0;border:1px solid var(--desk-line);border-radius:8px}
 .period-switch button{border:0;border-radius:7px;background:transparent;color:var(--desk-ink)}
 .period-switch button[aria-pressed=true]{background:var(--desk-blue-wash);color:var(--desk-blue);box-shadow:inset 0 0 0 1px var(--desk-blue)}
-.overview-categories,.status-filters{display:flex;align-items:center;flex-wrap:wrap;gap:0;border-top:1px solid var(--desk-line)}
-.overview-categories button,.status-filters button{display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:0 12px;border:0;border-radius:0;background:transparent;color:var(--desk-ink);font-size:.875rem;white-space:nowrap}
-.overview-categories button+button{position:relative}
-.overview-categories button+button::before{content:"";position:absolute;left:0;height:16px;border-left:1px solid var(--desk-line)}
+.overview-categories{display:flex;align-items:center;flex-wrap:wrap;gap:0;border-top:1px solid var(--desk-line)}
+.overview-categories button{display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:0 12px;border:0;border-radius:0;background:transparent;color:var(--desk-ink);font-size:.875rem;white-space:nowrap}
+.overview-categories button[data-alert=true],.seal-alert[data-alert=true]{color:var(--cf-warning,#8a4d11);background:var(--desk-amber-wash,#fff4dc);border:1px solid currentColor;border-inline-start-width:4px}
+.overview-categories button[data-category=seal] svg{color:inherit}
+.overview-categories button[data-category=seal][aria-pressed=true]{box-shadow:inset 0 -3px currentColor}
+.seal-alert{padding:8px 12px;border-radius:8px;min-width:0;border:1px solid var(--desk-line)}
+.seal-alert h3{display:flex;align-items:center;gap:6px;margin:0 0 4px}
+.seal-alert .seal-row{color:inherit;background:transparent}
+.plan-details{border-top:1px solid var(--desk-line);padding:9px 4px 2px;min-width:0}
+.plan-details summary{cursor:pointer;font-weight:600}
+.plan-details small,.plan-details p,.plan-details li span{color:var(--desk-muted);font-size:.8rem}
+.plan-details .period-switch{display:inline-flex}
+.plan-details ul{padding:0;list-style:none}
+.plan-details li{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:4px 12px;padding:6px;border-bottom:1px solid var(--desk-line);overflow-wrap:anywhere}
+:global([data-v2-theme="dark"]) .seal-alert[data-alert=true],:global([data-v2-theme="dark"]) .overview-categories button[data-alert=true]{color:#ffd58a;background:#392f20}
 .overview-categories svg{color:hsl(var(--category-hue) 65% 37%)}
 :global([data-v2-theme="dark"]) .overview-categories svg{color:hsl(var(--category-hue) 65% 70%)}
 .overview-categories button[aria-pressed=true],.overview-categories button:hover{background:var(--desk-blue-wash);color:var(--desk-blue)}
-.overview-categories b,.status-filters b{font-variant-numeric:tabular-nums}
-.overview-categories{gap:5px;padding:6px 0}
-.overview-categories button{min-height:34px;border:1px solid var(--desk-line);border-inline-start:3px solid hsl(var(--category-hue) 50% 48%);border-radius:6px}
-.status-filters{gap:0 7px;border-bottom:1px solid var(--desk-line)}
-.status-filters button[aria-pressed=true]{color:var(--desk-blue);background:transparent;box-shadow:inset 0 -3px var(--desk-primary)}
-.status-filters button:hover{background:var(--desk-blue-wash)}
-.desk-record-list{min-width:0;padding-inline:2px}
-.desk-record-head,.desk-record.period-entry{display:grid;grid-template-columns:minmax(0,1fr) minmax(60px,16%) minmax(44px,13%) minmax(68px,17%) 16px;gap:8px;align-items:center;padding:0 8px}
-.desk-record-head{min-height:43px;border-bottom:1px solid var(--desk-line);font-size:14px;color:var(--desk-muted)}
-.desk-record.period-entry{width:100%;min-height:46px;border:0;border-bottom:1px solid var(--desk-line);border-radius:0;background:transparent;box-shadow:none;color:var(--desk-ink);font:inherit;font-size:15px;text-align:left}
+.overview-categories b{font-variant-numeric:tabular-nums}
+.overview-categories{gap:6px;padding:9px 0}
+.overview-categories button{min-height:32px;padding-inline:8px;border-radius:6px;background:var(--desk-well);color:var(--desk-muted)}
+.desk-record-list{min-width:0}
+.desk-record-head,.desk-record.period-entry{display:grid;grid-template-columns:minmax(0,1fr) minmax(56px,12%) minmax(42px,8%) minmax(60px,10%) 16px;gap:8px;align-items:center;padding:0 10px}
+.desk-record-head{min-height:31px;border-radius:5px;background:var(--desk-well);font-size:.77rem;color:var(--desk-muted)}
+.desk-record-heading{display:flex;align-items:center;gap:8px;margin:0;padding:5px 10px;color:var(--cf-danger,#a24440);background:color-mix(in srgb,currentColor 7%,var(--desk-paper));font-size:.78rem;font-weight:650}
+.desk-record-heading::before{content:"";inline-size:3px;block-size:.8em;border-radius:2px;background:currentColor}
+.desk-record-heading[data-tone=soon]{color:var(--cf-warning,#916623)}
+.desk-record.period-entry{width:100%;min-height:42px;border:0;border-bottom:1px solid var(--desk-line);border-radius:0;background:transparent;box-shadow:none;color:var(--desk-ink);font:inherit;font-size:.875rem;text-align:left}
 .desk-record.period-entry:hover,.desk-record.period-entry:focus-visible{background:var(--desk-blue-wash)}
-.desk-record.period-entry[data-tone=soon]{background:color-mix(in srgb,var(--cf-warning,#b96b17) 7%,transparent)}
-.desk-record.period-entry[data-tone=soon]:hover{background:color-mix(in srgb,var(--cf-warning,#b96b17) 12%,transparent)}
+.desk-record.period-entry[data-tone=soon]:hover{background:color-mix(in srgb,var(--cf-warning,#b96b17) 9%,transparent)}
 .desk-record.period-entry[data-urgent=true] .record-title{font-weight:650}
-.desk-record.period-entry svg{color:var(--desk-ink)}
+.desk-record.period-entry svg,.record-kind,.record-scope{color:var(--desk-muted)}
 .record-title{display:flex;gap:9px;align-items:center;min-width:0}
 .record-title i{width:7px;height:7px;flex:none;border-radius:50%;background:currentColor;visibility:hidden}
 .desk-record[data-urgent=true] .record-title i,.desk-record:is([data-tone=late],[data-tone=soon]) .record-title i{visibility:visible;color:var(--cf-danger,#aa2922)}
@@ -581,13 +622,16 @@ button.personal-duty-row{cursor:pointer}
 .period-grid[data-view=table] .period-card[data-module=team]{background:transparent;box-shadow:none;border:1px solid var(--desk-line);border-inline-start:3px solid var(--tile-accent);padding:5px 9px}
 .period-grid[data-view=table] .period-card[data-module=team] .learning-open{color:var(--desk-blue)}
 .period-grid[data-view=table] .period-card[data-module=team] :is(.learning-kpis,meter){display:none}
-@media(max-width:650px){
-  .period-tools{display:flex}
-  .period-tools h2{flex:1 0 auto}
-  .overview-categories button,.status-filters button{min-height:42px;padding:0 8px;font-size:.78rem}
+@container work-state (max-width:690px){
+  .period-tools{grid-template-columns:minmax(0,1fr) auto auto;gap:6px}
+  .period-tools :slotted(.work-metrics){grid-row:2;grid-column:1/-1}
+}
+@container work-state (max-width:520px){
+  .overview-categories button{min-height:42px;padding:0 8px;font-size:.78rem}
   .desk-record-head,.desk-record.period-entry{grid-template-columns:minmax(0,1fr) 42px minmax(58px,22%) 13px;gap:5px;padding:0 4px}
   .desk-record-head>:nth-child(2),.desk-record .record-kind{display:none}
   .desk-record.period-entry{font-size:.81rem}
+  .desk-record.period-entry{min-height:44px}
   .record-title{gap:4px}
   .record-status{padding:3px 4px;font-size:.7rem}
 }

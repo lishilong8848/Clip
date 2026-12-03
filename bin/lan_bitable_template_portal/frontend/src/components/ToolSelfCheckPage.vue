@@ -269,6 +269,7 @@
 </template>
 
 <script setup lang="ts">
+import { warnBeforeUnload } from '../pageResources';
 import { useUsagePage } from '../usageNavigation';
 
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
@@ -690,7 +691,7 @@ const unregister = registerNavigationGuard((_target, proceed) => {
   afterDiscard.value = proceed;
   return false;
 });
-function beforeUnload(event: BeforeUnloadEvent) { if (dirty.value || busy.value || workspace.value?.dirty || workspace.value?.busy) { event.preventDefault(); event.returnValue = ''; } }
+function beforeUnload(event: BeforeUnloadEvent) { if (dirty.value || busy.value || workspace.value?.dirty || workspace.value?.busy) { warnBeforeUnload(event); } }
 onMounted(() => {
   window.addEventListener('beforeunload', beforeUnload);
   void loadBoard();

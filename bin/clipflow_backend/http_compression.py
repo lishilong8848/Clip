@@ -17,14 +17,27 @@ COMPRESSED_TYPES = {
 OFFLOAD_JSON_BYTES = 128 * 1024
 
 
+def encoding_qualities(header: str) -> dict[str, float]:
+    preferences = {}
+    for part in header.lower().split(","):
+        value, _, params = part.strip().partition(";")
+        try:
+            quality = float(params.strip().removeprefix("q=")) if params else 1.0
+        except ValueError:
+            continue
+        if 0 <= quality <= 1:
+            preferences[value.strip()] = quality
+    return preferences
+
+
 class PortalGZipMiddleware(GZipMiddleware):
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        # For explicit encoding preferences leave negotiation to the upstream middleware.
         accept = Headers(scope=scope).get("accept-encoding", "")
-        simple_negotiation = ";" not in accept
-        accepts_gzip = simple_negotiation and "gzip" in {part.strip().lower() for part in accept.split(",")}
+        accepts_gzip = encoding_qualities(accept).get("gzip", 0) > 0
+        if not accepts_gzip:
+            return await self.app(scope, receive, send)
 
         async def route_response(scope, receive, gzip_send):
             destination = gzip_send
@@ -36,9 +49,9 @@ class PortalGZipMiddleware(GZipMiddleware):
                     headers = Headers(raw=message.get("headers", []))
                     media = headers.get("content-type", "").partition(";")[0].strip().lower()
                     if (message["status"] == 206 or "content-range" in headers or media == "text/event-stream"
-                            or simple_negotiation and media in COMPRESSED_TYPES):
+                            or media in COMPRESSED_TYPES):
                         destination = send
-                    elif (accepts_gzip and media == "application/json" and "content-length" in headers
+                    elif (media == "application/json" and "content-length" in headers
                           and "content-encoding" not in headers):
                         pending_json = (message, headers["content-length"])
                         return

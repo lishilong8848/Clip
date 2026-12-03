@@ -1,7 +1,7 @@
 import { nextTick } from 'vue';
 import { eventI2OrHigher, eventStatusTone, isHighLevelEvent } from '../../eventManagementUtils';
 import { beijingDate } from '../modules';
-import { noticeListSpecialty } from '../noticeListMeta';
+import { noticeListSpecialty, noticeListStatus, noticePlanWindow } from '../noticeListMeta';
 import { plannedNoticeTodo, todoOptions, todoSources, sortTodos, todoTimestamp, type TodoContext, type TodoRead, type TodoRow } from '../businessTodos';
 import { NOTICE_IDS } from '../modules';
 import { ApiError, type Dict } from '../client';
@@ -9,7 +9,7 @@ import type { Role, Section } from './recipes';
 import { isMopBuilding, mopNoticeNeedsAction, noticeIsEnded } from '../../mopSelectionUtils';
 
 export type SourceId = TodoRow['kind'] | 'events' | 'event_notices' | 'drills' | 'engineer_mop' | 'cabinet' | 'tool_management' | 'tool_external' | 'accounts' | 'ali_confirmation' | 'inspection' | 'notice_plans' | 'pre_shift';
-export type WorkItem = Omit<TodoRow, 'kind'> & { kind: SourceId; readOnly?:boolean; urgentEvent?:string };
+export type WorkItem = Omit<TodoRow, 'kind'> & { kind: SourceId; readOnly?:boolean; urgentEvent?:string; planOutcome?:'已完成'|'未完成'|'待核对'; planEvidenceOnly?:boolean; drillShiftExpiry?:number };
 export type SourceResult = { rows: WorkItem[]; more?: boolean; delayed?: boolean; restricted?: boolean; note?: string; snapshot?: Dict };
 type Publish = (partial:SourceResult)=>void;
 export type Source = {
@@ -68,6 +68,29 @@ function deskNoticeRead(get:TodoRead, scopes:string[], section:'records'|'ongoin
   };
 }
 
+function planRecord(record:Dict,scope:string,month:string,readOnly:boolean):WorkItem[] {
+  const progress=noticeListStatus(record,'planned').label;
+  const summary=record.work_summary?.status||'';
+  const statuses=[progress,summary,record.source_status,record.status];
+  if(record.deleted||record.deleted_at||record.cancelled||record.cancelled_at||statuses.some(value=>/取消|撤销|撤回|作废|删除|cancelled|canceled|deleted/i.test(value)))return [];
+  const done=/^(已完成|已结束|正常结束|延期结束|延迟结束|维修完成|已闭环)$/;
+  const endedAt=todoTimestamp(record.work_summary?.ended_at);
+  const completed=done.test(progress)||done.test(summary)||(endedAt!==undefined&&endedAt<=Date.now());
+  const task=plannedNoticeTodo(record,scope,month);
+  if(task&&!completed)return [{...task,readOnly,planOutcome:task.ongoing||/^(未开始|未完成|待实施|待开始|待执行|待完成|待发起)$/.test(progress)?'未完成':'待核对'}];
+  if(!record.record_id||(!completed&&!record.work_summary?.ended_at))return [];
+  const window=noticePlanWindow(record),dueAt=todoTimestamp(window.end);
+  if(dueAt===undefined)return [];
+  return [{key:'notice:'+record.work_type+':plan:'+record.record_id,kind:'notices',module:'notices',
+    title:record.title||record.name||record.notice_title||'未命名通告',scope:record.building_code||record.scope||scope,
+    referencedScopes:Array.isArray(record.building_codes)?record.building_codes:undefined,specialty:noticeListSpecialty(record),
+    ownerLevel:record.owner_level,actorIds:[record.created_by_open_id,record.creator_open_id,record.assignee_open_id,
+      record.owner_open_id,...(Array.isArray(record.assignee_open_ids)?record.assignee_open_ids:[])].filter(Boolean),
+    time:window.start,dueAt,noticeWindow:window,readOnly:true,status:progress,planEvidenceOnly:true,
+    planOutcome:completed&&!record.linked_ongoing?.active_item_id&&!record.linked_ongoing?.target_record_id?'已完成':'待核对',
+    url:scopedUrl('/workbench-lite',{scope,month,work_type:record.work_type,record_id:record.record_id})}];
+}
+
 export function workbenchPlanSource(ctx:HomeContext, months:string[], get:TodoRead):Source[] {
   if(!ctx.scope||!NOTICE_IDS.some(kind=>ctx.user.modules?.includes(kind)))return [];
   const scopes=ctx.selectedScopes?.length
@@ -80,10 +103,12 @@ export function workbenchPlanSource(ctx:HomeContext, months:string[], get:TodoRe
       return readParts(scopes.flatMap(scope=>months.map(month=>async()=>{
         const data=await read(scopedUrl('/api/workbench',{scope,month,work_type:'all',sections:'records',records_page_size:'0'}),signal);
         if(data.scope!==scope)throw new Error('计划通告范围未核验');
-        return {delayed:data.source_snapshot_ready===false,rows:array(data.records).flatMap(row=>{
+        const records=array(data.records);
+        const paging=data.records_pagination;
+        return {delayed:data.source_snapshot_ready!==true||paging?.total_pages>1||
+          (paging?.total!=null&&paging.total!==records.length),rows:records.flatMap(row=>{
           if(!ctx.user.modules?.includes(row.work_type))return [];
-          const task=plannedNoticeTodo(row,scope,month);
-          return task?[{...task,readOnly}]:[];
+          return planRecord(row,scope,month,readOnly);
         })};
       })),signal,publish);
     },
@@ -229,14 +254,20 @@ export function workbenchSources(ctx: HomeContext, get: TodoRead): Source[] {
         {detail:'巡检',time:String(data.duty.date||''),scheduledAt:!active?data.opens_at:undefined,readOnly:!!ctx.user.impersonation})]};
     });
   }
-  if (enabled('drills')) add('drills',link('/drill-management'),operated,async(scope,signal)=>{
-    const month=beijingDate().slice(0,7);
-    const data=await get(link('/api/drills',{scope,month}),signal);
-    return {rows:array(data.items??data.drills).flatMap(item=>{
-      if (item.status!=='published'||!item.drill_id||['synced','completed'].includes(item.execution?.status)) return [];
-      return [row('drills',item.drill_id,scope,item.name||'演练任务',item.execution?.status==='error'?'生成异常':item.execution?.status==='sync_pending'?'待同步':'待完成',
-        link('/drill-management',{scope,month,drill_id:item.drill_id}),
-        {detail:'演练',scheduledAt:item.scheduled_at||item.start_time||item.plan_date,dueAt:todoTimestamp(item.deadline)})];
+  const drillScopes=operated.filter(scope=>(!ctx.selectedScopes?.length||ctx.selectedScopes.includes(scope))
+    &&(ctx.user.category!=='duty'||scope===ctx.user.home_scope));
+  if (enabled('drills')) add('drills',link('/drill-management',{scope:drillScopes[0]}),drillScopes,async(scope,signal)=>{
+    const data=await get(link('/api/drills/workbench',{scope}),signal);
+    const expires=todoTimestamp(data.valid_until);
+    if(data.scope!==scope||!data.date||!['白','夜'].includes(data.shift)||!expires||!/^\d{4}-\d{2}$/.test(data.month))
+      throw new Error('演练待办班次未核验。');
+    if(data.month!==beijingDate().slice(0,7)||expires<=Date.now())return {rows:[]};
+    return {delayed:data.partial===true,rows:array(data.items).flatMap(item=>{
+      if (!item.id||!item.title||!Array.isArray(item.groups)||!item.groups.length) return [];
+      return [row('drills',[data.date,data.shift,item.id,...item.groups].join(':'),scope,item.title,'待完成',
+        link('/drill-management',{scope,month:data.month}),
+        {detail:`智航演练 · ${data.shift}班 · ${item.groups.join('、')}`,time:item.start||'',specialty:item.specialty,
+          scheduledAt:item.start,dueAt:todoTimestamp(item.deadline),drillShiftExpiry:expires})];
     })};
   });
   if (enabled('engineer_mop')) add('engineer_mop',link('/engineer/mop'),buildings.filter(isMopBuilding),async(scope,signal)=>{

@@ -31,8 +31,11 @@ try {
       assert.ok(events.length > 0 && events.length <= 50);
       assert.equal(request.headers().referer,'http://usage.fixture/');
       for (const e of events) {
-        assert.deepEqual(Object.keys(e).sort(),['client','event_id','module','occurred_at','page']);
-        assert.ok(catalog[e.module]?.pages[e.page]);
+        const expected = ['client','event_id','module','occurred_at','page'];
+        if (e.kind === 'click') expected.push('kind','action',...(e.detail ? ['detail'] : []));
+        if (e.kind === 'request') expected.push('kind','duration_ms');
+        assert.deepEqual(Object.keys(e).sort(),expected.sort());
+        assert.ok(e.kind === 'request' ? catalog[e.module]?.requests[e.page] : catalog[e.module]?.pages[e.page]);
         assert.match(e.event_id,/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/);
         assert.ok(Number.isSafeInteger(e.occurred_at));
       }
@@ -46,8 +49,14 @@ try {
     }
     if (u.pathname === '/usage_pages.json') return route.fulfill({contentType:'application/javascript',body:'export default '+JSON.stringify(catalog)});
     if (scripts.has(u.pathname)) return route.fulfill({contentType:'application/javascript',body:scripts.get(u.pathname)});
-    return route.fulfill({contentType:'text/html',body:`<body data-usage-access="${access}" data-usage-module="${module}" data-usage-page="${pageCode}">
-      <title>SECRET-TITLE</title><input value="SECRET-NAME"><script type="module" src="/assets/usageHtml"></script></body>`});
+    if (u.pathname.startsWith('/api/')) return route.fulfill({json:{ok:true}});
+    return route.fulfill({contentType:'text/html; charset=utf-8',body:`<body data-usage-access="${access}" data-usage-module="${module}" data-usage-page="${pageCode}">
+      <title>SECRET-TITLE</title><input value="SECRET-NAME">
+      <button id="generic" data-usage-control="SECRET-INVALID">刷新 SECRET-RECORD</button>
+      <button id="refresh" title="刷新配置">SECRET-TEXT</button>
+      <button id="annotated" data-usage-control="export">SECRET-EXPORT</button>
+      <button id="destination" data-nav-entry="water">SECRET-DESTINATION</button>
+      <script type="module" src="/assets/usageHtml"></script></body>`});
   });
   const page = await context.newPage();
   const errors = [];
@@ -139,8 +148,27 @@ try {
   const routes = await restored.evaluate(async()=>{
     const {usageRoute}=await import('/assets/usageRoutes');
     return [['/learning','q=SECRET'],['/unknown','view=home'],['/','view=SECRET'],['/admin/settings','tab=constructor'],
-      ['/cabinet-power/batches','batch_id=SECRET'],['/risk-inspections','view=tool-self-check']].map(([p,q])=>usageRoute(p,new URLSearchParams(q)));
+      ['/cabinet-power/batches','batch_id=SECRET'],['/risk-inspections','view=tool-self-check'],
+      ['/stocktake','scope=review'],['/stocktake','scope=SECRET'],['/dingtalk-sync',''],['/notice-timeline','']].map(([p,q])=>usageRoute(p,new URLSearchParams(q)));
   });
-  assert.deepEqual(routes,['learning','','','','cabinet/batch_detail','tool_management']);
+  assert.deepEqual(routes,['learning','','','','cabinet/batch_detail','tool_management',
+    'inventory_stocktake/review','inventory_stocktake/focus','dingtalk_sync/main','notice_timeline/main']);
+  await signal(restored,'learning','review','member');
+  await restored.locator('input').click();
+  for (const id of ['generic','refresh','annotated','destination']) await restored.locator('#'+id).click();
+  await restored.evaluate(async () => {
+    await fetch('/api/daily-inspection/day-sheet?token=SECRET-QUERY');
+    await fetch('/api/daily-inspection-private/SECRET-PATH');
+  });
+  await until(() => sent.flat().filter(e => e.kind).length >= 5);
+  const activity = sent.flat().filter(e => e.kind);
+  assert.deepEqual(activity.map(e => [e.kind,e.module,e.page,e.detail]), [
+    ['click','learning','review',undefined], ['click','learning','review','refresh'],
+    ['click','learning','review','export'], ['click','learning','review','nav:water'],
+    ['request','daily_inspection','sheet',undefined],
+  ]);
+  assert.equal(activity[0].action,'button');
+  assert.ok(Number.isInteger(activity.at(-1).duration_ms) && activity.at(-1).duration_ms >= 0);
+  assert.ok(!JSON.stringify(sent).includes('SECRET'));
   console.log('PASS receipts, ACK, 50-item batches, privacy, concurrent tabs, offline reopen, public/guest/private isolation, unknown routes');
 } finally { await browser.close(); }

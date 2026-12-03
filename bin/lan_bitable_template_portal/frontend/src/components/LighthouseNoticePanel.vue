@@ -1,5 +1,5 @@
 <template>
-  <section class="notice-panel" aria-label="通告待办" :aria-busy="busy || preparing">
+  <section ref="panelRoot" class="notice-panel" aria-label="通告待办" :aria-busy="busy || preparing">
     <header class="notice-head">
       <div class="notice-heading"><span class="notice-mark"><ListChecks :size="19" /></span><div><h3>通告待办</h3><small>{{ editionLabel }}</small></div></div>
     </header>
@@ -82,6 +82,7 @@
       <span v-else-if="running" class="notice-meta">已提交，关闭面板后仍会继续办理</span>
       <span v-else-if="run?.state === 'expired'" class="notice-meta">此批待办已跨日，请查看今日待办</span>
     </footer>
+    <ConfirmDialog v-bind="confirmation" :target="confirmationHost" @resolve="resolveConfirmation" />
   </section>
 </template>
 
@@ -91,12 +92,17 @@ import { AlertCircle, Building2, Check, ChevronDown, ChevronLeft, ChevronRight, 
 import { ApiError, requestBinaryJson, requestJson, type Dict } from '../api/client';
 import RepairFieldControl from './RepairFieldControl.vue';
 import LighthouseNoticeSop from './LighthouseNoticeSop.vue';
+import ConfirmDialog from './ConfirmDialog.vue';
+import { usePageConfirmation } from '../usePageConfirmation';
 import { repairDraftInputValue } from '../repairManagementUtils';
 import { focusNoticePhotoArea, noticePhotoFiles } from '../noticePhotoInput';
 import { isMaintenanceNotice, noticeCycleWarnings } from '../noticeCycleWarnings';
 
 const props = defineProps<{ userId: string; active: boolean }>();
 const emit = defineEmits<{ availability: [available: boolean]; edition: [id: string] }>();
+const { confirmation, requestConfirmation, resolveConfirmation } = usePageConfirmation();
+const panelRoot = ref<HTMLElement | null>(null);
+const confirmationHost = computed(() => panelRoot.value?.closest<HTMLElement>('.lighthouse-layer') || undefined);
 const base = '/api/assistant/notice-panel';
 const meta = ref<Dict>({ scopes: [] }), run = ref<Dict | null>(null), scope = ref(''), search = ref(''), page = ref(1);
 const loading = ref(false), busy = ref(false), error = ref(''), draftWarning = ref('');
@@ -308,12 +314,24 @@ async function loadCurrent(latest = false): Promise<void> {
   finally { if (!disposed && serial === epoch) { loading.value = false; schedule(); } }
 }
 async function changeScope(): Promise<void> { saveLocal(); run.value = null; original = null; draftWarning.value = ''; await loadCurrent(); }
+async function confirmForCurrentRun(options: Parameters<typeof requestConfirmation>[0]): Promise<boolean> {
+  if (!run.value || busy.value || uploading.value) return false;
+  const { id, revision } = run.value;
+  const confirmed = await requestConfirmation(options);
+  const current = run.value;
+  return confirmed && !disposed && props.active && !busy.value && !uploading.value
+    && !!current && current.id === id && current.revision === revision;
+}
 async function refreshRows(): Promise<void> {
-  if ((dirty.value || selected.value.length) && !window.confirm('重新读取将清除本批尚未提交的填写和选择，是否继续？')) return;
+  if ((dirty.value || selected.value.length) && !await confirmForCurrentRun({
+    title: '重新读取待办？', message: '本批未提交的填写和选择将被清除。', tone: 'warning', confirmLabel: '重新读取'
+  })) return;
   await act('refresh');
 }
 async function readLatest(): Promise<void> {
-  if (!run.value || busy.value || !window.confirm('读取最新草稿会替换当前尚未提交的填写，是否继续？')) return;
+  if (!await confirmForCurrentRun({
+    title: '读取最新草稿？', message: '最新草稿将替换当前未提交的填写。', tone: 'warning', confirmLabel: '读取最新'
+  }) || !run.value) return;
   busy.value = true;
   try { const result = await requestJson(base + '/' + run.value.id, { timeoutMs: 15000 }); receive(result.run); conflict.value = false; error.value = ''; draftWarning.value = ''; saveLocal(); }
   catch (e) { error.value = e instanceof Error ? e.message : '读取未完成'; }
@@ -325,7 +343,11 @@ async function act(action: string): Promise<void> {
     const warnings=selected.value.flatMap(item=>Object.values(cycleWarnings.value[item.key]||{}));
     if(warnings.length){error.value=warnings.join('\n');return;}
   }
-  if(action === 'confirm_unmatched' && !window.confirm('以下通告尚未匹配计划收敛，是否仍要发送？\n\n'+selected.value.filter(item=>item.convergence_confirmation_required).map(item=>item.title).join('\n')))return;
+  if (action === 'confirm_unmatched' && !await confirmForCurrentRun({
+    title: '发送未匹配通告？', message: '以下通告尚未匹配计划收敛，请核对后确认发送。', tone: 'warning', confirmLabel: '继续发送',
+    details: selected.value.filter(item => item.convergence_confirmation_required).map(item => item.title)
+  })) return;
+  if (!run.value) return;
   saveLocal(); const id = run.value.id; busy.value = true; error.value = ''; window.clearTimeout(timer);
   try {
     const body: Dict = { action, revision: run.value.revision };
@@ -375,7 +397,7 @@ function schedule(): void {
   timer = window.setTimeout(poll, boundary > 0 ? Math.min(interval, Math.max(250, boundary + 100)) : interval);
 }
 function visibility(): void { if (document.hidden) window.clearTimeout(timer); else void poll(); }
-watch(() => props.active, value => { if (value) void poll(); });
+watch(() => props.active, value => { if (value) void poll(); else resolveConfirmation(false); });
 onMounted(() => { document.addEventListener('visibilitychange', visibility); void poll(); });
 onBeforeUnmount(() => { saveLocal(); disposed = true; ++serial; controller?.abort(); window.clearTimeout(timer); window.clearTimeout(saveTimer); document.removeEventListener('visibilitychange', visibility); });
 </script>

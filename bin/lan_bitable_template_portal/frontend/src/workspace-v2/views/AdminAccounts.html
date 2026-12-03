@@ -80,4 +80,5 @@
         <button v-if="bulkNeedsRefresh" type="button" :disabled="saving" @click="load(true)">重新读取账号</button>
         <button v-if="!grantByModule||bulkPreview" type="button" class="decision-submit" :disabled="saving||loading||!bulkPreview||bulkNeedsRefresh" @click="saveBulkModules">{{ saving ? '正在保存' : '确认保存' }}</button></footer></section></div></Teleport>
   <ConfirmDialog :open="!!impersonationTarget" tone="warning" title="进入代登录" :message="'以 '+(impersonationTarget?.name||'')+' 的权限查看工作台'" confirm-label="确认进入" @resolve="confirmImpersonation"/>
+  <ConfirmDialog v-bind="confirmation" @resolve="resolveConfirmation"/>
 </section>

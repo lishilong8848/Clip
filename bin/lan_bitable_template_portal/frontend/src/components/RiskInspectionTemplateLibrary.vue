@@ -55,6 +55,7 @@
   </section>
 </template>
 <script setup lang="ts">
+import { warnBeforeUnload } from '../pageResources';
 import {computed,onBeforeUnmount,onMounted,reactive,ref,toRaw,watch} from 'vue';
 import {NAlert,NButton,NEmpty,NInput,NModal,NPagination,NSelect,NSpin,NSwitch,NTag} from 'naive-ui';
 import {ArrowLeft,CopyPlus,FileSpreadsheet,Pencil,Plus,Search,Table2} from 'lucide-vue-next';
@@ -98,7 +99,7 @@ const discard=ref<{message:string;proceed:()=>void;title?:string;positive?:strin
 function askDiscard(message:string,proceed:()=>void,title?:string,positive?:string){if(!discard.value)discard.value={message,proceed,title,positive};}
 function discardChanges(){const next=discard.value?.proceed;discard.value=null;next?.();return false;}
 function leaveAllowed(proceed?:()=>void){if(busy.value||importBusy.value)return false;if(!(dirty.value||fieldDirty.value||importPreview.value))return true;if(proceed)askDiscard('离开将放弃当前模板尚未保存的修改。',()=>{original.value=JSON.stringify(form);fieldOriginal.value=JSON.stringify(fieldDraft.value);closeImport();proceed();});return false;}
-function unload(e:BeforeUnloadEvent){if(busy.value||importBusy.value||dirty.value||fieldDirty.value||importPreview.value){e.preventDefault();e.returnValue='';}}
+function unload(e:BeforeUnloadEvent){if(busy.value||importBusy.value||dirty.value||fieldDirty.value||importPreview.value){warnBeforeUnload(e);}}
 function openImport(kind:'file'|'bitable'){if(busy.value||loading.value)return;closeImport();importKind.value=kind;}
 function sourceLabel(source:any){return typeof source==='string'?source:[source.filename||source.name||source.url||source.kind||source.type,source.sheet].filter(Boolean).join(' · ');}
 function closeImport(){importAbort?.abort();importAbort=undefined;importKind.value='';importBusy.value=false;importFile.value=null;importPreview.value=null;importError.value='';importStale.value=false;Object.assign(importOptions,{url:'',sheet:null,title_field:null});}

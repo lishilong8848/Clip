@@ -1,4 +1,5 @@
 <template>
+  <Teleport :to="target || 'body'" :disabled="!target">
   <UiTransition name="ui-overlay" appear>
   <div v-if="open" class="confirm-backdrop" @click.self="emit('resolve', false)">
     <section
@@ -9,6 +10,7 @@
       role="dialog"
       aria-modal="true"
       :aria-labelledby="titleId"
+      :aria-describedby="titleId + '-message'"
     >
       <div class="confirm-icon" aria-hidden="true"></div>
       <div class="confirm-content">
@@ -19,9 +21,9 @@
           </div>
           <button type="button" class="confirm-close" aria-label="关闭确认弹窗" @click="emit('resolve', false)">×</button>
         </header>
-        <p>{{ message }}</p>
+        <p :id="titleId + '-message'">{{ message }}</p>
         <ul v-if="details.length">
-          <li v-for="item in details" :key="item">{{ item }}</li>
+          <li v-for="(item, index) in details" :key="index">{{ item }}</li>
         </ul>
         <footer>
           <button v-if="!hideCancel" type="button" class="btn ghost" @click="emit('resolve', false)">
@@ -35,6 +37,7 @@
     </section>
   </div>
   </UiTransition>
+  </Teleport>
 </template>
 
 <script setup lang="ts">
@@ -52,6 +55,7 @@ const props = withDefaults(defineProps<{
   cancelLabel?: string;
   confirmClass?: string;
   hideCancel?: boolean;
+  target?: string | HTMLElement;
 }>(), {
   tone: "primary",
   kicker: "操作确认",
@@ -122,6 +126,7 @@ const defaultConfirmClass = computed(() => (
   padding: 24px;
   background: rgba(9, 32, 74, 0.42);
   backdrop-filter: blur(8px);
+  pointer-events: auto;
 }
 
 .confirm-modal {
@@ -129,6 +134,9 @@ const defaultConfirmClass = computed(() => (
   grid-template-columns: 48px minmax(0, 1fr);
   gap: 16px;
   width: min(540px, calc(100vw - 40px));
+  max-height: calc(100vh - 48px);
+  max-height: calc(100dvh - 48px);
+  overflow: auto;
   border: 1px solid #d8e5f7;
   border-radius: 24px;
   background:
@@ -231,6 +239,7 @@ const defaultConfirmClass = computed(() => (
   margin: 12px 0 0;
   color: #334155;
   line-height: 1.65;
+  overflow-wrap: anywhere;
 }
 
 .confirm-content ul {
@@ -241,6 +250,7 @@ const defaultConfirmClass = computed(() => (
   color: #64748b;
   font-size: 14px;
   line-height: 1.55;
+  overflow-wrap: anywhere;
 }
 
 .confirm-close {

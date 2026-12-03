@@ -8,7 +8,11 @@ import { preview } from 'vite';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const output = path.resolve(root, process.env.PLAN_CONVERGENCE_SCREENSHOT_DIR || '../../../output/playwright/plan-convergence-notices');
 await mkdir(output, { recursive: true });
-const server = await preview({ root, logLevel: 'error', preview: { host: '127.0.0.1', port: 0, strictPort: false } });
+const server = await preview({
+  root, logLevel: 'error',
+  build: { outDir: process.env.PLAN_CONVERGENCE_BUILD_DIR || 'dist' },
+  preview: { host: '127.0.0.1', port: 0, strictPort: false },
+});
 const browser = await chromium.launch({ headless: true });
 const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, timezoneId: 'UTC', serviceWorkers: 'block' });
 page.setDefaultTimeout(15000);
@@ -41,6 +45,9 @@ const blockData = {
   9999: { blockId: 9999, blockName: blockNameMissing, status: '1', alarmBlockDetailResultList: [detailRow('d-9999-1', '楼宇自控', 'Z-999机房', 'Z-999告警', 'Z-999-DEV', 'ins-z999')] },
 };
 const hitSingle = { blockId: 1001, blockName: blockNameSingle, reason: '房间号 B-124' };
+const hitMaintenance = { ...hitSingle, reason: '同楼栋 · 时段重叠 · 设备编号 BAS-101' };
+const candidateMaintenance = { ...hitSingle, reason: '同楼栋 · 时段重叠' };
+const recommendedMaintenance = { ...hitSingle, recommended: true, reason: '同楼栋 · 覆盖维护时段 · 作业名称与屏蔽原因一致' };
 const hitMulti = { blockId: 1002, blockName: blockNameMulti, reason: '房间号 B-150' };
 const hitFail = { blockId: 1003, blockName: blockNameFail, reason: '房间号 F-100' };
 const hitEmpty = { blockId: 1004, blockName: blockNameEmpty, reason: '房间号 E-200' };
@@ -74,6 +81,11 @@ const records = {
     row('same-id', 'B楼控制柜更换变更', { fault: '更换控制柜指示灯', device: 'B-124-BAS-101' }),
     row('change-multi', 'C楼控制柜更换多明细', { device: 'BAS-150-027', auto_check_status: 'ready', auto_checked_at: checkedAt, hits: [hitMulti] }),
   ],
+  'maintenance-notices': [
+    row('same-id', 'B楼BAS-101季度维保', { location: '', device: 'BAS-101', end_time: '2026-10-09 15:30' }),
+    row('review', 'B楼空调定期维护', { location: '', device: '', fault: '例行保养', end_time: '2026-10-09 15:30' }),
+    row('recommended', 'B楼供冷系统传感校准维护', { location: '', device: '', fault: '传感校准', end_time: '2026-10-09 15:30' }),
+  ],
 };
 const initialRecords = structuredClone(records);
 const requests = [], errors = [], snapshots = [], checkCalls = [];
@@ -88,13 +100,14 @@ await page.route('**/*', async route => {
   if (!url.pathname.startsWith('/api/')) return route.continue();
   requests.push(url.pathname);
   const reply = data => route.fulfill({ json: { ok: true, data } });
+  if (url.pathname === '/api/usage/events') return reply({ accepted: route.request().postDataJSON().events.length });
   if (url.pathname === '/api/health') return route.fulfill({ json: { ok: true, service: 'clipflow_backend', instance_id: 'isolated-convergence-review' } });
   if (url.pathname === '/api/auth/status') return reply({ logged_in: true, user: { name: '隔离测试', open_id: 'isolated-review', role: 'building', category: 'engineer', modules: ['plan_convergence'], home_scope: 'B' }, scope_options: [{ value: 'B', label: 'B楼' }], default_scope: 'B' });
   if (url.pathname === '/api/plan-convergence/bootstrap') return reply({ is_admin: false, catalog_ready: true, points_ready: true, blocks: { items: structuredClone(bootstrapBlocks), loaded_at: checkedAt } });
   if (url.pathname === '/api/plan-convergence/rulesets') return reply([]);
-  let match = url.pathname.match(/^\/api\/plan-convergence\/(maintenance|change)\/records$/);
+  let match = url.pathname.match(/^\/api\/plan-convergence\/(maintenance|change|maintenance-notices)\/records$/);
   if (match) return reply(structuredClone(records[match[1]]));
-  match = url.pathname.match(/^\/api\/plan-convergence\/(maintenance|change)\/check$/);
+  match = url.pathname.match(/^\/api\/plan-convergence\/(maintenance|change|maintenance-notices)\/check$/);
   if (match) {
     const kind = match[1];
     const body = route.request().postDataJSON();
@@ -103,7 +116,21 @@ await page.route('**/*', async route => {
     if (failNext) { failNext = false; return route.fulfill({ status: 502, json: { ok: false, error: '无法连接智航，请连接 VPN 后重试' } }); }
     const id = body.record_id;
     const selected = records[kind].filter(row => !id || row.record_id === id);
-    for (const item of selected) Object.assign(item, { hits: kind === 'maintenance' ? [hitSingle] : [], check_status: 'ready', checked_at: checkedAt + checkCalls.length * 60, check_source: 'manual' });
+    for (const item of selected) {
+      const upkeep = kind === 'maintenance-notices';
+      const suggested = upkeep && item.record_id === 'recommended';
+      const needsReview = suggested || upkeep && item.record_id === 'review';
+      Object.assign(item, {
+        hits: kind !== 'change' && !needsReview ? [upkeep ? hitMaintenance : hitSingle] : [],
+        check_status: needsReview ? 'needs_review' : 'ready',
+        checked_at: checkedAt + checkCalls.length * 60,
+        check_source: 'manual',
+      });
+      if (needsReview) Object.assign(item, {
+        check_error: suggested ? '已定位最吻合的屏蔽，请核对设备和规则范围。' : '未提取到完整设备编号。',
+        review_candidates: [suggested ? recommendedMaintenance : candidateMaintenance],
+      });
+    }
     return reply({ records: structuredClone(selected), stats: { [kind]: selected.length, blocks: 1, matched_records: selected.filter(row => row.hits.length).length, orphan_blocks: kind === 'change' ? 1 : 0 } });
   }
   match = url.pathname.match(/^\/api\/plan-convergence\/blocks\/(\d+)$/);
@@ -162,7 +189,7 @@ try {
   await selectedRecord.waitFor();
   assert.match(await selectedRecord.innerText(), new RegExp(blockNameSingle));
   assert.match(await selectedRecord.innerText(), /1001/, 'selected id is 1001 with blue highlight');
-  assert.match(await page.locator('.pc-main > .pc-section-head h3').innerText(), new RegExp(blockNameSingle), 'detail loaded without separate popup');
+  await page.getByRole('region', { name: '屏蔽详情' }).getByRole('heading', { name: blockNameSingle, exact: true }).waitFor();
   assert.ok(requests.includes('/api/plan-convergence/blocks/1001'), 'block detail fetched via numeric id');
   assert.equal(await dlg.count(), 0, 'hit must not open any modal/dialog');
   assert.equal(await page.locator('.pc-focused-detail').count(), 1, 'hit highlights the sole detail row');
@@ -196,7 +223,7 @@ try {
   assert.equal(await dlg.count(), 0, 'multi-detail hit must not open selection modal');
   assert.equal(await page.locator('.pc-focused-detail').filter({ hasText: 'BAS-150-027' }).count(), 1, 'multi-detail hit locates exact equipment and highlights second-page row');
   assert.ok(!snapshots.some(s => String(s.body.blockId) === '1002'), 'multi-detail hit must not auto query any snapshot group');
-  assert.match(await page.locator('.pc-main > .pc-section-head h3').innerText(), new RegExp(blockNameMulti), 'multi block detail loaded without separate popup');
+  await page.getByRole('region', { name: '屏蔽详情' }).getByRole('heading', { name: blockNameMulti, exact: true }).waitFor();
   // User actively flips to detail page 2, then picks row 27 snapshot.
   assert.equal(await page.locator('.pc-main button[aria-label="下一页明细"]').isDisabled(), true, 'target detail page selected automatically');
   const row27 = page.locator('.pc-main tbody tr').filter({ has: page.getByText('BAS-150-027', { exact: true }) });
@@ -370,7 +397,10 @@ try {
   await change.getByText('未找到匹配屏蔽', { exact: true }).waitFor();
   await multiChange.getByText('未找到匹配屏蔽', { exact: true }).waitFor();
   await change.getByText(/手动核对/).waitFor();
-  await desk.getByText('匹配 0 条 · 屏蔽记录 1 条 · 未关联屏蔽 1 条').waitFor();
+  for (const [label, value] of [['已匹配', '0'], ['屏蔽记录', '1'], ['未匹配屏蔽', '1']]) {
+    const metric = desk.locator('.sp-metric').filter({ has: page.getByText(label, { exact: true }) });
+    assert.equal((await metric.locator('dd').innerText()).trim(), value);
+  }
   await page.screenshot({ path: path.join(output, 'v2-change-check.png') });
   await tabs.getByRole('button', { name: '检修核对', exact: true }).click();
   await page.reload();
@@ -381,6 +411,33 @@ try {
     { method: 'POST', kind: 'maintenance', body: { record_id: 'same-id' } },
     { method: 'POST', kind: 'change', body: {} },
   ], 'single/batch checks use separate endpoints and reloading does not resubmit');
+  const upkeepStart = checkCalls.length;
+  await tabs.getByRole('button', { name: '维护核对', exact: true }).click();
+  const needsReview = card('B楼空调定期维护');
+  await needsReview.getByText('尚未核对', { exact: true }).waitFor();
+  await desk.getByRole('button', { name: '核对全部' }).click();
+  const upkeepMatch = card('B楼BAS-101季度维保');
+  await upkeepMatch.getByText('设备编号已匹配', { exact: true }).waitFor();
+  await upkeepMatch.getByText(/10:37 → .*15:30/).waitFor();
+  await needsReview.getByText('待人工核对', { exact: true }).waitFor();
+  await needsReview.getByText('未提取到完整设备编号。', { exact: true }).waitFor();
+  await needsReview.getByRole('button', { name: blockNameSingle + ' · ' + candidateMaintenance.reason }).waitFor();
+  const recommendation = card('B楼供冷系统传感校准维护');
+  const recommendedLink = recommendation.getByRole('button', { name: '推荐 · ' + blockNameSingle + ' · ' + recommendedMaintenance.reason });
+  await recommendation.getByText('待人工核对', { exact: true }).waitFor();
+  await recommendedLink.click();
+  await desk.getByRole('heading', { name: blockNameSingle, exact: true }).waitFor();
+  assert.equal(await desk.locator('.pc-focused-detail').count(), 0);
+  assert.deepEqual(checkCalls.slice(upkeepStart), [{ method: 'POST', kind: 'maintenance-notices', body: {} }]);
+  await page.reload();
+  await tabs.getByRole('button', { name: '维护核对', exact: true }).click();
+  await needsReview.getByText('待人工核对', { exact: true }).waitFor();
+  await recommendedLink.waitFor();
+  for (const [label, value] of [['已比对', '3'], ['设备匹配', '1'], ['待人工核对', '2']]) {
+    const metric = desk.locator('.sp-metric').filter({ has: page.getByText(label, { exact: true }) });
+    assert.equal((await metric.locator('dd').innerText()).trim(), value);
+  }
+  await page.screenshot({ path: path.join(output, 'v2-upkeep-check.png') });
   assert.deepEqual(errors, []);
   assert.ok(!requests.some(url => url === '/api/workbench-actions' || url.startsWith('/api/notice-cards')));
   assert.ok(!requests.some(url => url.includes('/maintenance/points') || url.includes('/change/points')), 'points endpoint is no longer the main hit action');

@@ -15,6 +15,7 @@ from . import plan_convergence_auth as auth
 from .cabinet_power import CabinetFeishu, _stable_uuid4_client_token, equivalent, text_value
 
 NS = "zhihang_data"
+WORKBENCH_DRILL_KEY = "workbench-drill:"
 TZ = ZoneInfo("Asia/Shanghai")
 HISTORY_PAGE_SIZE = 10
 UPLOAD_BATCH_SIZE = 100
@@ -190,7 +191,7 @@ class ZhihangSync:
     @staticmethod
     def _pull(kind, now, **options):
         from .zhihang_data_sources import pull
-        return pull(kind, now, **options)
+        return pull(kind, now, include_workbench=kind == "drill", **options)
 
     def close(self):
         with self.lock:
@@ -257,6 +258,8 @@ class ZhihangSync:
             counts[key] = counts.get(key, 0) + 1
             if counts[key] <= 20:
                 continue
+            if run["kind"] == "drill":
+                self.store.delete_document(self.namespace, WORKBENCH_DRILL_KEY + run["id"])
             for prefix in ("rows:", "journal:", "card:", "run:"):
                 self.store.delete_document(self.namespace, prefix + run["id"])
 
@@ -475,17 +478,22 @@ class ZhihangSync:
         if limited and rows and not run.get("recent_window") and not self.read("journal:" + run["id"]):
             raise SyncError("拉取范围已调整，请重新预览本类数据。")
         if not rows:
+            workbench_batch = None
             if run["preview_id"]:
                 preview = self.read("run:" + run["preview_id"])
                 if limited and not preview.get("recent_window"):
                     raise SyncError("这份预览使用旧日期范围，请重新拉取预览。")
                 rows = self.read("rows:" + preview["id"])
+                if kind == "drill":
+                    workbench_batch = self.store.get_document(self.namespace, WORKBENCH_DRILL_KEY + preview["id"])
                 reference = date_value(preview["created_at"])
             else:
                 report("读取智航源数据")
                 batches = (self.pull(kind, reference) if self.pull is not None else
                            self._pull(kind, reference, report=report, preview=run["mode"] == "preview"))
                 rows = batches.get(target_kind, {})
+                if kind == "drill":
+                    workbench_batch = batches.get("workbench_drill")
                 if kind == "change" and set(rows) != set(batches.get("change_workorder", {})):
                     raise SyncError("变更工单及基础信息数量不一致，保留上次数据。")
                 # The original configuration points both change feeds at the same table.
@@ -495,7 +503,10 @@ class ZhihangSync:
             run["reference_at"] = reference.isoformat()
             if limited:
                 run["recent_window"] = True
-            self.store.put_documents(self.namespace, {"run:" + run["id"]: run, row_key: rows})
+            documents = {"run:" + run["id"]: run, row_key: rows}
+            if workbench_batch is not None:
+                documents[WORKBENCH_DRILL_KEY + run["id"]] = workbench_batch
+            self.store.put_documents(self.namespace, documents)
         reference = date_value(run.get("reference_at") or run["created_at"])
         report("读取飞书原表", 源数据已核验=len(rows))
         client = self.cloud(self.tasks[kind][2][0])

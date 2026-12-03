@@ -34,17 +34,20 @@
   </section>
 </template>
 <script setup lang="ts">
+import { warnBeforeUnload } from '../pageResources';
 import { computed,inject,onBeforeUnmount,onMounted,onUpdated,ref,watch } from 'vue';
-import { NAlert,NButton,NEmpty,NFormItem,NModal,NSelect,useDialog,useMessage } from 'naive-ui';
+import { NAlert,NButton,NEmpty,NModal,NSelect,useDialog,useMessage } from 'naive-ui';
 import { ArrowDown,ArrowUp,Check,GripVertical,Plus,Settings2,SlidersHorizontal,X } from 'lucide-vue-next';
+import { asyncResourceComponent } from '../asyncResourceComponent';
 import WidgetGrid from './dashboard/WidgetGrid.vue';
-import WidgetView from './dashboard/WidgetView.vue';
 import { catalog,displayOptions,widget,reorderWidgets,type WidgetKind } from './dashboard/layout';
 import { defaultPageLayout,extraKinds,PAGE_WIDGET_LIMIT,pageContext,pageLayoutKey,sanitizePageLayout,type PageBlock,type PageLayout,type PageWidget } from './pageLayout';
 import { navigate,registerNavigationGuard } from './navigation';
 import { embeddedContextKey } from './embeddedContext';
 import { useLayoutSync } from './useLayoutSync';
 import {businessViews} from './businessViews';
+const WidgetView=asyncResourceComponent(()=>import('./dashboard/WidgetView.vue'));
+const NFormItem=asyncResourceComponent(()=>import('naive-ui/es/form').then(module=>module.NFormItem));
 const props=withDefaults(defineProps<{page:string;label:string;blocks:PageBlock[];active?:boolean;plain?:boolean}>(),{active:true,plain:false});
 const contentSizedIds=computed(()=>props.page==='repair'?['block_records']:props.page==='events'?['block_overview','block_trend','block_records']:props.page==='daily'?['block_summary']:undefined);
 const context=inject(pageContext)!;
@@ -104,7 +107,7 @@ function move(id:string,direction:number){const ids=new Set(visible.value.map(it
 function resizeItem(key:'w'|'h',value:number){if(!selected.value)return;selected.value[key]=value;selected.value.x=Math.min(selected.value.x,12-selected.value.w);}
 function widthOptions(item:PageWidget){return Array.from({length:12},(_,i)=>i+1).filter(value=>value>=(item.minW||4)).map(value=>({value,label:value===12?'整行':value+' / 12 列'}));}
 function heightOptions(item:PageWidget){return Array.from({length:30},(_,i)=>i+1).filter(value=>value>=(item.minH||4)).map(value=>({value,label:value*64+' 像素'}));}
-function unload(event:BeforeUnloadEvent){if(saving.value||editing.value&&snapshot()!==saved){event.preventDefault();event.returnValue='';}}
+function unload(event:BeforeUnloadEvent){if(saving.value||editing.value&&snapshot()!==saved){warnBeforeUnload(event);}}
 watch(()=>props.blocks,()=>{if(!editing.value){layout.value=sanitizePageLayout(layout.value,props.blocks,context.user.value,context.scopes.value,context.module.value);saved=snapshot();}},{deep:true});
 window.addEventListener('beforeunload',unload);
 onBeforeUnmount(()=>{removeGuard?.();window.removeEventListener('beforeunload',unload);});

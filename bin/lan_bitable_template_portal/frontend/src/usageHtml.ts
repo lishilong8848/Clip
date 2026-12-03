@@ -1,4 +1,4 @@
-import { knownPage, recordPage, setUsageAccess, startUsage } from './usageEvents';
+import { knownPage, observeUsage, recordPage, setUsageAccess, startUsage } from './usageEvents';
 
 // The legacy iframe's visible parent owns the visit, including navigation forwarded by the frame.
 if (!(window.parent !== window && new URLSearchParams(location.search).get('_assistant_frame') === '1')) {
@@ -14,6 +14,7 @@ if (!(window.parent !== window && new URLSearchParams(location.search).get('_ass
     }
   }
   startUsage();
+  observeUsage('web_standalone', () => last);
   document.addEventListener('portal-usage-page',sync);
   window.addEventListener('pageshow',event => { if (event.persisted) { last = ''; sync(); } });
   sync();

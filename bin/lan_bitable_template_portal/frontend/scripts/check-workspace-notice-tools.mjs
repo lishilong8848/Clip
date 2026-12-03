@@ -14,7 +14,7 @@ const output=path.resolve(process.env.CLIPFLOW_NOTICE_TEST_OUTPUT||path.join(roo
 const server=await preview({root,...(process.env.CLIPFLOW_WORKSPACE_BUILD_DIR?{configFile:path.join(root,'vite.workspace-v2.config.ts')}:{}),logLevel:'error',preview:{host:'127.0.0.1',port:0}}),origin='http://127.0.0.1:'+server.httpServer.address().port;
 const browser=await chromium.launch({headless:true}),entry='/assets/workspace-v2/index.html?__page=/workbench-lite&scope=A&work_type=';
 const errors=[],writes=[],planSearches=[];let page,user='fixture-manager',role='admin',target='rec-original',sops=[],changeState='missing_screenshot',canConfirm=true,sopVersion=0,groupState='',orphan=false;
-let failPlanSearch=false;
+let failPlanSearch=false,monthSyncFinished=false,monthSyncStarts=0;
 const escape=v=>String(v).replaceAll('&','&amp;').replaceAll('"','&quot;').replaceAll('<','&lt;');
 const form=(kind='maintenance',ongoing=false,parsed=false)=>`<form id="lite-notice-form" data-detail-mode="${ongoing?'ongoing':'planned'}" data-action="${parsed?'start':ongoing?'update':'start'}">
 ${Object.entries({scope:'A',work_type:kind,notice_type:kind==='change'?'变更通告':kind==='repair'?'设备检修':'维保通告',source_record_id:parsed?'':'plan-fixture',manual:parsed?'1':'',manual_id:parsed?'manual:lite:A:maintenance:fixture':'',active_item_id:ongoing?'active-fixture':'',target_record_id:ongoing?target:'',site_photo_count:1}).map(([k,v])=>`<input type="hidden" name="${k}" value="${escape(v)}">`).join('')}
@@ -32,14 +32,37 @@ try{
   if(req.method()!=='GET')writes.push({path:url.pathname,method:req.method(),body:req.headers()['content-type']?.includes('application/json')?body():null});
   if(url.pathname==='/api/auth/status')return ok(route,{logged_in:true,user:{open_id:user,name:'隔离管理员',role,level:role==='admin'?'L1':'L4',can_delete_business:role==='admin',modules:['maintenance','change','repair','polling','adjust','power','engineer_mop','accounts','sops']},scope_options:[{value:'A',label:'A楼'},{value:'B',label:'B楼'}]});
   if(url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'isolated-tools'}});
+  if(url.pathname==='/api/personal-calendar'&&url.searchParams.get('view')==='seals')return ok(route,{
+    day:new Date(Date.now()+8*3600000).toISOString().slice(0,10),seal_status:'ready',seal_windows:[],
+  });
   if(url.pathname==='/api/workbench/dingtalk-options')return ok(route,{robots:[{id:'fixture-only',name:'隔离测试群',types:[],scopes:[]}],selected_robot_ids:['fixture-only']});
-  if(url.pathname==='/api/workbench')return ok(route,{records:[{record_id:'plan-fixture',title:'A楼计划',work_type:kind,source_progress:orphan?'进行中':'未开始'}],ongoing:[{active_item_id:'active-fixture',title:'A楼进行中',work_type:kind,status:'开始',scope:'A'}],records_pagination:{total:1},ongoing_pagination:{total:1}});
+  if(url.pathname==='/api/workbench'){
+    assert.equal(url.searchParams.get('view'),'notice-list');
+    return ok(route,{records:[{record_id:'plan-fixture',title:monthSyncFinished?'A楼更新后计划':'A楼计划',work_type:kind,source_progress:orphan?'进行中':'未开始'}],ongoing:[{active_item_id:'active-fixture',title:'A楼进行中',work_type:kind,status:'开始',scope:'A'}],records_pagination:{total:1},ongoing_pagination:{total:1}});
+  }
+  if(url.pathname==='/api/maintenance-refresh'){
+    assert.equal(url.searchParams.get('scope'),'A');
+    monthSyncStarts++;
+    return ok(route,{maintenance_refresh_inflight:true});
+  }
+  if(url.pathname==='/api/source-refresh-status'){
+    assert.equal(url.searchParams.get('kind'),'maintenance');
+    return ok(route,monthSyncFinished?{status:'success',result:{maintenance_refresh_month:'12月',maintenance_month_count:1}}:{status:'running'});
+  }
   if(url.pathname==='/api/workbench/lite-detail')return ok(route,{fragments:{detail:form(kind,url.searchParams.has('active_item_id'))}});
   if(url.pathname==='/api/workbench/draft')return ok(route,{draft:null});
+  if(url.pathname==='/api/workbench-actions'&&req.method()==='POST'){
+    const request=body();
+    assert.equal(request.action,'start');
+    assert.equal(request.patch.manual_binding_choice,'unbound');
+    for(const key of ['source_record_id','target_record_id','active_item_id'])assert.equal(request[key],'');
+    return ok(route,{job_id:'isolated-independent-start',phase:'success'});
+  }
+  if(url.pathname==='/api/jobs/isolated-independent-start')return ok(route,{job_id:'isolated-independent-start',phase:'success'});
   if(url.pathname==='/api/workbench/source-options'){
     const plan={source_record_id:'plan-parsed-fixture',title:'本期冷机维保',building:'A楼',maintenance_cycle:'半年',progress:'未开始'};
     if(url.searchParams.get('binding_match')==='1'){
-      const required=url.searchParams.get('title')===plan.title;
+      const required=url.searchParams.get('title')==='EA118_C01机房'+plan.title;
       return ok(route,{required,reason:required?'名称匹配本期计划':'',recommended:required?plan:null,items:required?[plan]:[]});
     }
     const term=url.searchParams.get('q')||'';
@@ -81,7 +104,23 @@ try{
    await page.locator('[data-list="planned"]').getByRole('button',{name:'A楼计划',exact:true}).waitFor();
    assert.equal(listReads,before+1,'returning to the list loads it once');
  }
- await goto();await page.getByRole('button',{name:'新建通告'}).click();await page.getByText('粘贴原文解析',{exact:true}).click();
+ await goto();
+ await page.locator('[data-list="planned"]').getByRole('button',{name:'A楼计划',exact:true}).waitFor();
+ const refresh=page.getByRole('button',{name:'刷新通告',exact:true});
+ await refresh.click();
+ await page.getByText('同步本月维保计划',{exact:true}).click();
+ await page.getByText('本月维保计划在后台同步，可继续办理',{exact:true}).waitFor();
+ assert(await page.locator('[data-list="planned"]').getByRole('button',{name:'A楼计划',exact:true}).isVisible());
+ await refresh.click();
+ const refreshedWhileSyncing=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/workbench');
+ await page.getByText('刷新本页',{exact:true}).click();
+ await refreshedWhileSyncing;
+ monthSyncFinished=true;
+ await page.getByText('已同步12月维保计划 · 1 条',{exact:true}).waitFor();
+ await page.locator('[data-list="planned"]').getByRole('button',{name:'A楼更新后计划',exact:true}).waitFor();
+ assert.equal(monthSyncStarts,1);
+ monthSyncFinished=false;
+ await page.getByRole('button',{name:'新建通告'}).click();await page.getByText('粘贴原文解析',{exact:true}).click();
  const original=page.getByRole('textbox',{name:'通告原文',exact:true});
  const paste=async text=>original.evaluate((input,text)=>{const data=new DataTransfer();data.setData('text/plain',text);input.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));},text);
  await paste('\r\n【维保通告】状态：开始\r\n\t \r\n【名称】原文识别通告\r\n\r\n');
@@ -91,15 +130,25 @@ try{
  await original.fill('');await paste('x'.repeat(30010));assert.equal((await original.inputValue()).length,30000,'paste respects the existing length limit');
  const initialPlanRead=page.waitForResponse(r=>r.url().includes('binding_match=1'));
  await original.fill('\n【维保通告】状态：开始\n\t\n【名称】原文识别通告\n\n');
- await page.getByRole('button',{name:'解析并填写',exact:true}).click();await page.getByRole('textbox',{name:'名称',exact:true}).waitFor();assert.equal(await page.getByRole('textbox',{name:'名称',exact:true}).inputValue(),'原文识别通告');assert(!await page.evaluate(()=>window.badLegacyScript));
+ await page.getByRole('button',{name:'解析并填写',exact:true}).click();
+ await page.getByRole('button',{name:'作为独立通告',exact:true}).click();
+ await page.getByRole('textbox',{name:'名称',exact:true}).waitFor();assert.equal(await page.getByRole('textbox',{name:'名称',exact:true}).inputValue(),'原文识别通告');assert(!await page.evaluate(()=>window.badLegacyScript));
  assert.match(writes.find(w=>w.path==='/workbench-lite/parse').text.replace(/\r\n/g,'\n'),/name="paste_text"\n\n【维保通告】状态：开始\n【名称】原文识别通告\n--/,'parse normalizes typed blank lines too');
  await initialPlanRead;
  await page.getByLabel('隔离测试群',{exact:true}).check();
  const planBinding=page.locator('[data-notice-section="binding"]');
- await planBinding.getByRole('alert').filter({hasText:'独立通告 · 未关联计划'}).waitFor();
- await planBinding.getByText('独立通告',{exact:true}).click();assert.equal(await planBinding.getByRole('alert').count(),0);assert.equal(await planBinding.getByLabel('源表计划事项',{exact:true}).count(),0);assert.equal(await planBinding.getByRole('button',{name:'确认关联',exact:true}).count(),0);
- await page.getByRole('button',{name:'预览并确认开始',exact:true}).click();await page.getByLabel('发送前确认',{exact:true}).waitFor();assert.equal(await page.locator('.n-modal:visible').count(),1,'preview stays in one modal');assert.match(await page.getByLabel('待发送通告全文',{exact:true}).innerText(),/原文识别通告/);assert(!writes.some(w=>w.path==='/api/workbench-actions'));
+ await planBinding.getByText('已选择独立通告',{exact:true}).waitFor();
+ assert.equal(await planBinding.getByRole('alert').count(),0);assert.equal(await planBinding.getByLabel('源表计划事项',{exact:true}).count(),0);assert.equal(await planBinding.getByRole('button',{name:'确认关联',exact:true}).count(),0);
+ await page.getByRole('button',{name:'预览并确认开始',exact:true}).click();await page.getByLabel('发送前确认',{exact:true}).waitFor();assert.equal(await page.locator('.n-modal:visible').count(),1,'preview stays in one modal');assert.match(await page.getByLabel('待发送通告全文',{exact:true}).innerText(),/EA118_C01机房原文识别通告/);assert(!writes.some(w=>w.path==='/api/workbench-actions'));
  await page.getByRole('button',{name:'返回修改',exact:true}).click();assert.equal(await page.getByRole('textbox',{name:'内容',exact:true}).inputValue(),'原有内容');
+ const suffixTitle='EA118_C01机房B楼／110站联调';
+ const suffixMatch=page.waitForResponse(r=>new URL(r.url()).searchParams.get('title')===suffixTitle);
+ await page.getByRole('textbox',{name:'名称',exact:true}).fill(suffixTitle);
+ await suffixMatch;
+ await page.getByRole('button',{name:'预览并确认开始',exact:true}).click();
+ await page.getByLabel('发送前确认',{exact:true}).waitFor();
+ assert((await page.getByLabel('待发送通告全文',{exact:true}).innerText()).includes(suffixTitle));
+ await page.getByRole('button',{name:'返回修改',exact:true}).click();
  await page.getByRole('textbox',{name:'名称',exact:true}).fill('本期冷机维保');
  const suggested=planBinding.getByRole('button',{name:'确认绑定此计划',exact:true});
  await suggested.waitFor();
@@ -107,6 +156,10 @@ try{
  await page.getByRole('button',{name:'预览并确认开始',exact:true}).click();
  await page.getByRole('alert').filter({hasText:'此通告须先确认绑定计划'}).waitFor();
  assert.equal(await page.getByLabel('发送前确认',{exact:true}).count(),0);
+ await page.getByRole('textbox',{name:'名称',exact:true}).fill('明确独立的设备检查');
+ await planBinding.getByText('已选择独立通告',{exact:true}).waitFor();
+ await page.getByRole('textbox',{name:'名称',exact:true}).fill('本期冷机维保');
+ await suggested.waitFor();
  await suggested.click();await planBinding.getByText('已关联计划',{exact:true}).waitFor();
  await page.getByRole('textbox',{name:'名称',exact:true}).fill('另一项手填通告');
  await planBinding.getByRole('button',{name:'确认关联',exact:true}).waitFor({state:'hidden'});
@@ -194,5 +247,19 @@ await page.getByLabel('添加阿里确认截图',{exact:true}).setInputFiles({na
  groupState='in_progress';await goto();await page.locator('[data-list="ongoing"]').getByRole('button',{name:'结束',exact:true}).click();await page.getByText('工单执行中',{exact:true}).waitFor();await page.getByRole('button',{name:'预览并确认结束',exact:true}).click();await page.getByRole('alert').filter({hasText:'关联工单步骤尚未全部完成'}).waitFor();assert.equal(await page.getByLabel('发送前确认',{exact:true}).count(),0);groupState='upload_pending';await page.getByRole('button',{name:'刷新工单状态',exact:true}).click();await page.getByText('步骤已全部完成，工单表格正在上传',{exact:true}).waitFor();await page.getByRole('button',{name:'预览并确认结束',exact:true}).click();await page.getByLabel('发送前确认',{exact:true}).waitFor();await page.getByRole('button',{name:'返回修改',exact:true}).click();await page.locator('.v2-notice-editor-footer').getByRole('button',{name:'关闭',exact:true}).click();await page.getByRole('button',{name:'保留副本并离开',exact:true}).click();groupState='';
  orphan=true;await goto();await page.locator('[data-list="planned"]').getByRole('button',{name:'核验',exact:true}).click();await page.getByText('计划已在进行中，请核对并关联已发通告。',{exact:true}).waitFor();assert.equal(await page.getByRole('button',{name:'预览并确认开始',exact:true}).count(),0);await page.getByRole('button',{name:'查找原通告',exact:true}).click();await picker.getByRole('searchbox',{name:'搜索目标通告',exact:true}).waitFor();assert.equal(await page.getByLabel('发送前确认',{exact:true}).count(),0);await page.keyboard.press('Escape');await picker.waitFor({state:'hidden'});await page.locator('.v2-notice-editor-footer').getByRole('button',{name:'关闭',exact:true}).click();orphan=false;
  for(const width of [390,1366]){await page.setViewportSize({width,height:width<700?844:900});await more('SOP与工单模板');await page.getByRole('button',{name:'新增SOP',exact:true}).click();assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false);await page.screenshot({path:path.join(output,'sop-'+width+'.png'),fullPage:true});assert.equal(await page.getByRole('button',{name:'返回SOP列表',exact:true}).count(),0);await page.getByRole('button',{name:'取消修改',exact:true}).click();await page.getByRole('button',{name:'放弃修改',exact:true}).click();assert.match(decodeURIComponent(page.url()),/view=sops/);await goto();}
- assert.deepEqual(errors,[]);console.log('PASS: notice parsing, single-modal review, SOP CRUD/version/attachments/repeat, target and event binding, change confirmation, isolated task recovery. All writes mocked.');
+ await page.getByRole('button',{name:'新建通告'}).click();await page.getByText('粘贴原文解析',{exact:true}).click();
+ await original.fill('【维保通告】状态：开始\n【名称】原文识别通告');
+ const independentMatch=page.waitForResponse(r=>r.url().includes('binding_match=1'));
+ await page.getByRole('button',{name:'解析并填写',exact:true}).click();
+ await page.getByRole('button',{name:'作为独立通告',exact:true}).click();
+ await independentMatch;
+ await page.getByLabel('隔离测试群',{exact:true}).check();
+ await page.getByRole('button',{name:'预览并确认开始',exact:true}).click();
+ await page.getByLabel('发送前确认',{exact:true}).waitFor();
+ assert(!writes.some(w=>w.path==='/api/workbench-actions'),'preparing an independent start never sends it');
+ const submittedIndependent=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/workbench-actions');
+ await page.getByRole('button',{name:'确认发送开始',exact:true}).click();
+ assert((await submittedIndependent).ok());
+ assert.equal(writes.filter(w=>w.path==='/api/workbench-actions').length,1);
+ assert.deepEqual(errors,[]);console.log('PASS: notice parsing, single-modal review, independent start, SOP CRUD/version/attachments/repeat, target and event binding, change confirmation, isolated task recovery. All writes mocked.');
 }catch(error){if(page){await page.screenshot({path:path.join(output,'tools-error.png'),fullPage:true});console.error(errors,await page.locator('.n-modal').allTextContents());}throw error;}finally{await browser.close();await server.close();}

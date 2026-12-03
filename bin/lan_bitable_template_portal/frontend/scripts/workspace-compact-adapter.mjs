@@ -103,16 +103,15 @@ const v2MopWorkOpen=inject('workspace-v2:mop-work-open',ref(false));
   }else if(file==='PlanConvergencePage.vue'){
     const settings=nodes(source,node=>node.tag==='button'&&node.loc.source.includes('@click="openSettings"'))[0].loc.source;
     const refresh=nodes(source,node=>node.tag==='button'&&node.loc.source.includes('@click="loadBlocks"'))[0].loc.source;
-    source=replace(source,byClass('pc-head'),'');
-    source=replace(source,byClass('pc-tabs'),text=>`<div class="v2-command-row v2-plan-command">${text}<div class="v2-command-actions">${settings}<span class="v2-toolbar-end" :data-v2-layout-tools="tab==='review'?'plan-review':tab==='rules'?'plan-rules':'plan-audit'"></span></div></div>`);
+    const planTabs=nodes(source,byClass('pc-tabs'))[0].loc.source;
+    source=replace(source,byClass('pc-head'),`<div class="v2-command-row v2-plan-command">${planTabs}<div class="v2-command-actions">${settings}<span class="v2-toolbar-end" :data-v2-layout-tools="tab==='review'?'plan-review':tab==='rules'?'plan-rules':'plan-audit'"></span></div></div>`);
     source=replace(source,node=>classes(node).includes('pc-section-head')&&node.loc.source.includes('filteredBlocks.length'),'');
     source=source.replace('<aside class="pc-list">',`<aside class="pc-list"><div class="v2-plan-record-head"><h3>屏蔽记录 <small>{{filteredBlocks.length}}</small></h3><span class="pc-badge">屏蔽中 {{activeCount}}</span>${refresh}</div><small v-if="loadedAt" class="muted">更新于 {{timeText(loadedAt)}}</small>`);
     const status=nodes(source,node=>node.tag==='VnetSelect'&&node.loc.source.includes('input-id="pc-block-status"'))[0];
     if(status){source=replace(source,node=>node.loc.source===status.loc.source,'');source=replace(source,byClass('v2-plan-record-head'),text=>text.replace(refresh,status.loc.source+refresh));}
     source=source.replace('v-show="tab === \'review\'"','v-if="tab === \'review\'"').replace('v-if="visitedRules" v-show="tab === \'rules\'"','v-if="tab === \'rules\'"');
-    source=replace(source,node=>node.tag==='div'&&classes(node).includes('pc-alert')&&node.loc.source.includes('智航查询需要运行灯塔'),'');
     const old=source.match(/function switchTab\(value:Tab\)\{[^\n]+/)[0];
-    source=source.replace(old,`function v2ApplyPlanTab(value:Tab){noticeJumpRequest++;tab.value=value;if(value==='rules'){visitedRules.value=true;void loadRuleSets();}if((value==='maintenance'||value==='change')&&!noticeAudits[value].visited)void loadNoticeAudit(value);}
+    source=source.replace(old,`function v2ApplyPlanTab(value:Tab){noticeJumpRequest++;tab.value=value;if(value==='rules'){visitedRules.value=true;void loadRuleSets();}if(isAuditTab(value)&&!noticeAudits[value].visited)void loadNoticeAudit(value);}
 function switchTab(value:Tab){const url=new URL(location.href);url.searchParams.set('tab',value);navigate(url);}
 function v2PlanRoute(){if(loading.value)return;const value=new URL(location.href).searchParams.get('tab')||'review';if(tabs.some(item=>item.id===value)&&value!==tab.value)v2ApplyPlanTab(value as Tab);}
 onMounted(()=>window.addEventListener('popstate',v2PlanRoute));onBeforeUnmount(()=>window.removeEventListener('popstate',v2PlanRoute));`);

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { warnBeforeUnload } from '../pageResources';
 import {computed,nextTick,onBeforeUnmount,onMounted,reactive,ref,watch} from 'vue';
 import {NAlert,NButton,NCheckbox,NCheckboxGroup,NInput,NSelect,NTag,useDialog,useMessage} from 'naive-ui';
 import {ArrowLeft,LayoutGrid,RefreshCw,Send,ShieldCheck} from 'lucide-vue-next';
@@ -86,7 +87,7 @@ async function submit(){
   catch(e){error.value=(e as Error).message;if(!(e instanceof ApiError)||!e.status||e.status>=500){uncertain.value=true;error.value+=' 提交结果尚未确认，请先刷新申请结果，勿重复提交。';}}finally{busy.value=false;}
 }
 async function retry(){busy.value=true;error.value='';try{await requestJson('/api/auth/permission-requests/'+encodeURIComponent(request.value.request_id)+'/notify',{method:'POST',body:'{}'});await status();}catch(e){error.value=(e as Error).message;}finally{busy.value=false;}}
-function unload(event:BeforeUnloadEvent){if(busy.value||dirty.value){event.preventDefault();event.returnValue='';}}
+function unload(event:BeforeUnloadEvent){if(busy.value||dirty.value){warnBeforeUnload(event);}}
 onMounted(()=>{void load();window.addEventListener('beforeunload',unload);});onBeforeUnmount(()=>{disposed=true;abort.abort();window.clearTimeout(timer);stop();window.removeEventListener('beforeunload',unload);});
 </script>
 <template>

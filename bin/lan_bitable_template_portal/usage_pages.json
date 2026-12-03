@@ -1,5 +1,67 @@
 {
   "portal": {
+    "control_details": {
+      "refresh": ["刷新", "重新读取", "重新加载", "刷新配置", "刷新状态", "刷新链接", "刷新申请", "刷新事件"],
+      "save": ["保存", "保存草稿", "保存设置", "保存配置", "保存修改"],
+      "submit": ["提交", "提交审批", "提交审核", "提交申请", "提交结果"],
+      "query": ["查询", "搜索", "检索", "筛选"],
+      "detail": ["查看详情", "详情", "查看明细"],
+      "confirm": ["确认", "确定", "确认提交", "批量确认"],
+      "export": ["导出", "下载", "导出 Excel", "导出Excel", "导出清单", "导出报表", "下载成品"],
+      "previous": ["上一步", "上一页"],
+      "next": ["下一步", "下一页"]
+    },
+    "navigation_details": {
+      "home": "个人工作台",
+      "notices": "通告办理",
+      "maintenance": "维保通告",
+      "change": "变更通告",
+      "repair": "检修通告",
+      "polling": "设备轮巡",
+      "adjust": "设备调整",
+      "power": "上下电通告",
+      "notice_timeline": "通告时间台账",
+      "event": "事件管理",
+      "cold_source": "冷源运行状态",
+      "engineer_mop": "维保单办理",
+      "repair_management": "维修跟进",
+      "critical_guard": "重保管理",
+      "risk_inspection": "专项排查",
+      "tool_management": "工具管理",
+      "eop_scenarios": "EOP 场景维护",
+      "daily": "每日任务",
+      "daily_inspection": "日常巡检",
+      "inventory_stocktake": "盘点与核盘",
+      "cabinet": "机柜管理",
+      "water": "水耗管理",
+      "plan_convergence": "计划收敛审查",
+      "drills": "演练记录处理",
+      "learning": "画像学练",
+      "knowledge": "共享知识库",
+      "documents": "南通文件",
+      "links": "多维表导航",
+      "dingtalk_sync": "钉钉文档同步",
+      "life_guide": "参考人生指南",
+      "signatures": "签名管理",
+      "handover": "交接班审核",
+      "work_handover": "人员工作交接",
+      "assistant": "灯塔助手",
+      "sops": "SOP 步骤编辑",
+      "zhihang_data": "智航数据拉取",
+      "notice_history": "通告历史记忆",
+      "usage_statistics": "使用统计",
+      "settings:permissions": "账号权限",
+      "settings:handover": "交接班设置",
+      "settings:mop": "维保单设置",
+      "settings:feishu": "飞书设置",
+      "settings:dingtalk": "钉钉设置",
+      "settings:development": "版本记录",
+      "settings:status": "后台状态",
+      "settings:pressure": "诊断工具"
+    },
+    "requests": {
+      "workbench": {"label": "工作台数据", "paths": ["/api/scope-overview", "/api/pre-shift-checks", "/api/personal-calendar", "/api/workspace-layouts"]}
+    },
     "label": "工作台",
     "pages": {
       "home": "首页",
@@ -15,6 +77,9 @@
     }
   },
   "auth": {
+    "requests": {
+      "account": {"label": "认证会话", "paths": ["/api/auth"]}
+    },
     "label": "登录与授权",
     "pages": {
       "feishu": "飞书登录",
@@ -30,6 +95,9 @@
     ]
   },
   "event": {
+    "requests": {
+      "events": {"label": "事件业务接口", "paths": ["/api/events"]}
+    },
     "label": "事件管理",
     "pages": {
       "main": "事件管理",
@@ -39,6 +107,10 @@
     }
   },
   "notices": {
+    "requests": {
+      "list": {"label": "通告清单", "paths": ["/api/workbench", "/api/ongoing-items", "/api/workbench-events"]},
+      "process": {"label": "通告办理", "paths": ["/api/workbench-actions", "/api/jobs", "/api/notice-undo", "/api/notice-attachments", "/api/change-confirmations"]}
+    },
     "label": "通告办理",
     "pages": {
       "main": "通告工作台",
@@ -65,12 +137,18 @@
     }
   },
   "cold_source": {
+    "requests": {
+      "monitor": {"label": "冷源监控请求", "paths": ["/api/cold-source-monitor"]}
+    },
     "label": "冷源运行状态",
     "pages": {
       "main": "运行监控"
     }
   },
   "engineer_mop": {
+    "requests": {
+      "forms": {"label": "维保单业务接口", "paths": ["/api/engineer"]}
+    },
     "label": "维保单办理",
     "pages": {
       "main": "维保单列表",
@@ -81,6 +159,9 @@
     }
   },
   "repair_management": {
+    "requests": {
+      "repair": {"label": "维修业务接口", "paths": ["/api/repair-management", "/api/repair-refresh"]}
+    },
     "label": "维修项目",
     "pages": {
       "project": "项目管理",
@@ -91,6 +172,9 @@
     }
   },
   "critical_guard": {
+    "requests": {
+      "guard": {"label": "重保业务接口", "paths": ["/api/critical-guard"]}
+    },
     "label": "重保管理",
     "pages": {
       "main": "重保任务",
@@ -99,6 +183,9 @@
     }
   },
   "risk_inspection": {
+    "requests": {
+      "risk": {"label": "专项排查业务接口", "paths": ["/api/risk-inspections"]}
+    },
     "label": "专项排查",
     "pages": {
       "published": "已发布排查",
@@ -109,6 +196,9 @@
     }
   },
   "tool_management": {
+    "requests": {
+      "tools": {"label": "工具自查业务接口", "paths": ["/api/tool-self-check"]}
+    },
     "label": "工具管理",
     "pages": {
       "workspace": "工具工作台",
@@ -118,12 +208,18 @@
     }
   },
   "eop_scenarios": {
+    "requests": {
+      "eop": {"label": "EOP 业务接口", "paths": ["/api/eop-scenarios"]}
+    },
     "label": "EOP 场景维护",
     "pages": {
       "main": "场景维护"
     }
   },
   "daily": {
+    "requests": {
+      "tasks": {"label": "每日任务业务接口", "paths": ["/api/daily-tasks"]}
+    },
     "label": "每日任务",
     "pages": {
       "main": "任务清单",
@@ -133,6 +229,11 @@
     }
   },
   "daily_inspection": {
+    "requests": {
+      "sheet": {"label": "生成及读取巡检表", "paths": ["/api/daily-inspection/day-sheet", "/api/daily-inspection/view-sheet"]},
+      "export": {"label": "导出巡检表", "paths": ["/api/daily-inspection/day-export"]},
+      "inspection": {"label": "巡检业务接口", "paths": ["/api/daily-inspection"]}
+    },
     "label": "日常巡检",
     "pages": {
       "main": "日常巡检",
@@ -141,6 +242,9 @@
     }
   },
   "cabinet": {
+    "requests": {
+      "cabinet": {"label": "机柜业务接口", "paths": ["/api/cabinet-power", "/api/capacity"]}
+    },
     "label": "机柜管理",
     "pages": {
       "overview": "包间汇总",
@@ -155,6 +259,9 @@
     }
   },
   "water": {
+    "requests": {
+      "water": {"label": "水耗业务接口", "paths": ["/api/capacity/water"]}
+    },
     "label": "水耗管理",
     "pages": {
       "overview": "用水总览",
@@ -164,15 +271,22 @@
     }
   },
   "plan_convergence": {
+    "requests": {
+      "review": {"label": "计划审查业务接口", "paths": ["/api/plan-convergence"]}
+    },
     "label": "计划收敛审查",
     "pages": {
       "review": "计划审查",
       "rules": "规则维护",
-      "maintenance": "维保核对",
+      "maintenance": "检修核对",
+      "maintenance-notices": "维护核对",
       "change": "变更核对"
     }
   },
   "drills": {
+    "requests": {
+      "drill": {"label": "演练业务接口", "paths": ["/api/drills", "/api/workbench/drills"]}
+    },
     "label": "演练管理",
     "pages": {
       "main": "演练列表",
@@ -182,6 +296,9 @@
     }
   },
   "learning": {
+    "requests": {
+      "learning": {"label": "学练业务接口", "paths": ["/api/learning"]}
+    },
     "label": "画像学练",
     "pages": {
       "home": "个人学习",
@@ -201,6 +318,9 @@
     }
   },
   "knowledge": {
+    "requests": {
+      "knowledge": {"label": "知识资料业务接口", "paths": ["/api/assistant/knowledge"]}
+    },
     "label": "共享知识库",
     "pages": {
       "main": "知识目录",
@@ -209,6 +329,9 @@
     }
   },
   "documents": {
+    "requests": {
+      "documents": {"label": "文件目录业务接口", "paths": ["/api/document-library"]}
+    },
     "label": "南通文件",
     "pages": {
       "main": "文件目录",
@@ -217,6 +340,9 @@
     }
   },
   "links": {
+    "requests": {
+      "directory": {"label": "多维表导航接口", "paths": ["/api/link-directory"]}
+    },
     "label": "多维表导航",
     "pages": {
       "main": "多维表目录"
@@ -229,6 +355,9 @@
     }
   },
   "signatures": {
+    "requests": {
+      "signature": {"label": "签名业务接口", "paths": ["/api/signatures"]}
+    },
     "label": "签名管理",
     "pages": {
       "main": "签名管理",
@@ -246,12 +375,18 @@
     ]
   },
   "handover": {
+    "requests": {
+      "review": {"label": "交接班审核业务接口", "paths": ["/api/handover", "/api/handover-links"]}
+    },
     "label": "交接班审核",
     "pages": {
       "main": "交接班审核"
     }
   },
   "work_handover": {
+    "requests": {
+      "handover": {"label": "人员交接业务接口", "paths": ["/api/work-handovers"]}
+    },
     "label": "人员工作交接",
     "pages": {
       "received": "我的接续工作",
@@ -261,6 +396,9 @@
     }
   },
   "assistant": {
+    "requests": {
+      "conversation": {"label": "助手业务接口", "paths": ["/api/assistant"]}
+    },
     "label": "灯塔助手",
     "pages": {
       "chat": "助手对话",
@@ -269,6 +407,9 @@
     }
   },
   "accounts": {
+    "requests": {
+      "settings": {"label": "平台设置接口", "paths": ["/api/admin", "/api/backend", "/api/module-permissions", "/api/release-journal", "/api/dingtalk-notices"]}
+    },
     "label": "系统管理",
     "pages": {
       "permissions": "账号权限",
@@ -282,12 +423,18 @@
     }
   },
   "notice_history": {
+    "requests": {
+      "history": {"label": "通告记忆接口", "paths": ["/api/notice-history"]}
+    },
     "label": "通告历史记忆",
     "pages": {
       "main": "历史记忆"
     }
   },
   "notice_timeline": {
+    "requests": {
+      "timeline": {"label": "通告时间台账接口", "paths": ["/api/notice-timeline"]}
+    },
     "label": "通告时间台账",
     "pages": {
       "main": "通告时间台账"
@@ -300,18 +447,27 @@
     }
   },
   "sops": {
+    "requests": {
+      "sops": {"label": "SOP 编辑接口", "paths": ["/api/polling-sops"]}
+    },
     "label": "SOP 步骤编辑",
     "pages": {
       "main": "SOP编辑"
     }
   },
   "zhihang_data": {
+    "requests": {
+      "acquisition": {"label": "智航数据拉取接口", "paths": ["/api/zhihang-data"]}
+    },
     "label": "智航数据拉取",
     "pages": {
       "main": "智航数据管理"
     }
   },
   "work_order": {
+    "requests": {
+      "orders": {"label": "现场工单业务接口", "paths": ["/api/polling-work-orders"]}
+    },
     "label": "现场工单",
     "pages": {
       "overview": "工单总览",
@@ -321,6 +477,19 @@
       "overview",
       "steps"
     ]
+  },
+  "inventory_stocktake": {
+    "label": "盘点与核盘",
+    "pages": {"focus": "重点抽盘", "review": "库存核盘"},
+    "requests": {
+      "export": {"label": "导出盘点清单", "paths": ["/api/inventory-management/stocktake/export"]},
+      "stocktake": {"label": "盘点业务接口", "paths": ["/api/inventory-management/stocktake"]}
+    }
+  },
+  "dingtalk_sync": {
+    "label": "钉钉文档同步",
+    "pages": {"main": "钉钉文档同步"},
+    "requests": {"sync": {"label": "钉钉文档同步接口", "paths": ["/api/dingtalk-sync"]}}
   },
   "alarm_scan": {
     "label": "告警扫码",

@@ -1138,7 +1138,7 @@ def _drill_detail(source, plan, event):
     return score
 
 
-def _drill(source, now):
+def _drill(source, now, *, include_workbench=False):
     filters = dict.fromkeys("""
         actualExerciseEndTime actualExerciseStartTime dcCode evaluationCompleteEndTime evaluationCompleteStartTime
         exerciseCategory exerciseMonth exerciseScenarioName overdue planApprovalStatusMulti
@@ -1187,6 +1187,9 @@ def _drill(source, now):
         for key in dict.fromkeys(filter(None, (_first(event, "drillId"), _first(event, "eventNumber")))):
             by_key[key].append((event_key, event))
 
+    if include_workbench:
+        from .workbench_drills import project_plan
+
     def enrich(plan):
         plan_id = _first(plan, "id")
         keys = ([f"plan_id_{plan_id}"] if plan_id else []) + [
@@ -1200,13 +1203,18 @@ def _drill(source, now):
         score = _drill_detail(source, plan, primary) if primary and not _event_score(primary) else ""
         if not matched and _first(plan, "orderStatus") in {"11", "12"} and not _event_score(plan):
             raise _incomplete("drill", "已评估计划缺少对应评估事件。")
-        return _drill_map(plan, matched, score)
+        fields = _drill_map(plan, matched, score)
+        return fields, project_plan(plan, fields, matched, now) if include_workbench else None
 
     with ThreadPoolExecutor(max_workers=4) as executor:
-        return {"drill": dict(zip(plans, executor.map(enrich, plans.values())))}
+        enriched = dict(zip(plans, executor.map(enrich, plans.values())))
+    batch = {"drill": {key: fields for key, (fields, _) in enriched.items()}}
+    if include_workbench:
+        batch["workbench_drill"] = {key: plan for key, (_, plan) in enriched.items()}
+    return batch
 
 
-def pull(kind, now, *, report=None, preview=False):
+def pull(kind, now, *, report=None, preview=False, include_workbench=False):
     """Return a complete batch as {target_key: {identity: Feishu fields}}.
 
     Naive datetimes use Beijing time. A failed pull returns no partial data.
@@ -1216,4 +1224,5 @@ def pull(kind, now, *, report=None, preview=False):
         raise ZhihangSourceError("invalid_kind", "未知的智航数据类别。")
     if not isinstance(now, datetime):
         raise _incomplete(kind, "拉取时间必须是有效的日期时间。")
-    return adapters[kind](_Source(report, preview=preview), _local(now))
+    options = {"include_workbench": True} if kind == "drill" and include_workbench else {}
+    return adapters[kind](_Source(report, preview=preview), _local(now), **options)

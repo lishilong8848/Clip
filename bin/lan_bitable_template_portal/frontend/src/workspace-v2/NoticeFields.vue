@@ -5,7 +5,8 @@
       <NDatePicker v-if="field.type==='datetime-local'" :formatted-value="String(values[field.key]||'').replace('T',' ')||null" type="datetime" value-format="yyyy-MM-dd HH:mm" format="yyyy-MM-dd HH:mm" clearable :disabled="locked||field.readonly" :input-props="inputProps(field)" @update:formatted-value="value=>values[field.key]=value||''" />
       <NSelect v-else-if="field.options.length" v-model:value="values[field.key]" :options="field.options" filterable :tag="field.type!=='select-one'" :disabled="locked||field.readonly" :aria-label="field.label" :input-props="inputProps(field)" />
       <NInputNumber v-else-if="field.type==='number'" :value="String(values[field.key]??'').trim()?Number(values[field.key]):null" :min="field.min" :max="field.max" :step="field.step" :disabled="locked||field.readonly" :input-props="inputProps(field)" @update:value="value=>values[field.key]=value===null?'':String(value)" />
-      <NInput v-else v-model:value="values[field.key]" :type="field.type==='textarea'?'textarea':'text'" :autosize="compact?false:{minRows:2,maxRows:5}" :rows="compact?2:undefined" :disabled="locked||field.readonly" :input-props="inputProps(field)" />
+      <NInput v-else v-model:value="values[field.key]" :type="field.type==='textarea'?'textarea':'text'" :autosize="compact?false:{minRows:2,maxRows:5}" :rows="compact?2:undefined" :disabled="locked||field.readonly" :input-props="inputProps(field)"
+        :placeholder="field.key==='title'&&titlePrefix?titlePrefix+'…':undefined" @blur="field.key==='title'&&!locked&&!field.readonly&&(values.title=editableNoticeTitle(values))" />
       <span v-if="compact&&!warnings[field.key]&&(invalid(field)||field.hint)" :id="'v2-notice-help-'+field.key" class="v2-notice-field-description">{{ invalid(field)?'请填写'+field.label:field.hint }}</span>
       <template v-if="warnings[field.key]||!compact&&(invalid(field)||field.hint)" #feedback><span :id="'v2-notice-help-'+field.key" :data-cycle-warning="warnings[field.key]?field.key:undefined" role="status">{{ invalid(field)?'请填写'+field.label:warnings[field.key]||field.hint }}</span></template>
     </NFormItem>
@@ -17,10 +18,11 @@ import { computed } from 'vue';
 import { NButton,NDatePicker,NFormItem,NInput,NInputNumber,NPopover,NSelect } from 'naive-ui';
 import { Info } from 'lucide-vue-next';
 import type { Dict } from './client';
-import type { NoticeField } from './noticeForm';
+import { editableNoticeTitle,NOTICE_TITLE_PREFIX,type NoticeField } from './noticeForm';
 import { noticeCycleWarnings, type MaintenanceCycleRule } from '../noticeCycleWarnings';
 const props=defineProps<{fields:NoticeField[];values:Dict;locked:boolean;attempted:boolean;compact?:boolean;cycleRules?:MaintenanceCycleRule[]}>();
 const warnings=computed<Record<string,string|undefined>>(()=>noticeCycleWarnings(props.values,props.cycleRules));
+const titlePrefix=computed(()=>props.values.work_type==='event'?'':NOTICE_TITLE_PREFIX);
 const invalid=(field:NoticeField)=>props.attempted&&field.required&&!String(props.values[field.key]??'').trim();
 const inputProps=(field:NoticeField)=>({'aria-label':field.label,'aria-invalid':invalid(field),'aria-describedby':invalid(field)||warnings.value[field.key]||field.hint?'v2-notice-help-'+field.key:undefined});
 </script>

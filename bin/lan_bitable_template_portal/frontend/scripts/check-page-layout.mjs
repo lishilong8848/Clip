@@ -54,7 +54,12 @@ for(const dir of ['src/components','src/workspace-v2'])for(const file of (await 
   assert.equal(adaptPageLayouts(layout,filename),layout,file+' layout adaptation is idempotent');
   assert.equal(adaptEmbeddedNavigation(embedded,filename),embedded,file+' route adaptation is idempotent');
 }
-assert.deepEqual(adapted.sort(),Object.keys(pageLayoutPlans).sort(),'every configured business page retains its layout and bindings');
+for(const [file,page] of [['NoticeSopManager.vue','sops'],['RepairWorkspace.vue','repair']]){
+  const source=await readFile('src/workspace-v2/'+file,'utf8');
+  assert(source.includes(`<PageCanvas page="${page}"`),file+' uses an explicit PageCanvas');
+  adapted.push(file);
+}
+assert.deepEqual(adapted.sort(),Object.keys(pageLayoutPlans).sort(),'each configured business page has exactly one layout implementation');
 const scoped=adaptEmbeddedNavigation('<template><div /></template><script setup lang="ts">import {navigate,navigateBack} from "./navigation";const query=window.location.search;function show(){window.history.replaceState({},"","/water-management");navigate("/water-management");navigateBack();}</script>','/src/workspace-v2/WaterWorkspace.vue');
 assert.match(scoped,/useEmbeddedBrowser\(\)/);assert.match(scoped,/useEmbeddedBack/);assert(!scoped.includes('window.location.search'));
 console.log(`PASS: complete module permissions, uniqueness, sizes, account/page isolation, compatible widgets, restored forms; ${adapted.length} layout templates retain original bindings.`);

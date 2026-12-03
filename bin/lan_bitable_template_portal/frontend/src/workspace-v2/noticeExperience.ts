@@ -1,5 +1,5 @@
 import type { Dict } from './client';
-import type { NoticeForm } from './noticeForm';
+import { noticeTitleIssue, type NoticeForm } from './noticeForm';
 import { noticeCycleWarnings } from '../noticeCycleWarnings';
 
 const buildingCodes = ['110', ...'ABCDEH'];
@@ -46,10 +46,7 @@ export function noticeIssueTarget(form: NoticeForm, action: string, sop: Dict, p
   const time = (v: unknown) => Date.parse(String(v || '').replace(' ', 'T') + '+08:00');
   const v = form.values, start = time(v.work_type === 'repair' ? v.end_time : v.start_time), end = time(v.work_type === 'repair' ? v.start_time : v.end_time);
   if (Number.isFinite(start) && Number.isFinite(end) && end - start < 3600000) return { target: 'field:start_time', label: '修改时间' };
-  if (v.work_type === 'repair' && action === 'start') {
-    const prefix = 'EA118_C01机房' + ([...'ABCDEH'].includes(v.scope) ? v.scope + '楼' : '');
-    if (!v.title?.startsWith(prefix) || !v.title.endsWith('检修') || !v.title.slice(prefix.length, -2).trim()) return { target: 'field:title', label: '修改标题' };
-  }
+  if (noticeTitleIssue(v))return { target: 'field:title', label: '修改标题' };
   if (action === 'end' && form.photoRequired && Number(v.site_photo_count || 0) + photos.length === 0) return { target: 'photos', label: '补充现场照片' };
   if (form.sop && action === 'start' && !sop.exempt) return { target: 'sop', label: '选择工单及人员' };
   return { target: 'action', label: '核对本次操作' };

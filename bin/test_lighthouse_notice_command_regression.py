@@ -102,10 +102,14 @@ class _IsolatedService:
         self.service._state_store = SimpleNamespace(
             historical_plan_bindings=lambda work_type: [],
             list_qt_active_items=lambda include_deleted=False: [],
+            get_source_scope_snapshot=lambda _scope: {'exists':True, 'meta':{'source_refresh_status':{
+                'maintenance':{'status':'ready'}, 'change':{'status':'ready'}, 'repair':{'status':'ready'},
+            }}},
             list_documents=lambda _namespace: [],
             resolve_notice_identity=lambda **_kwargs: None,
             put_documents=lambda _namespace, _documents: None,
         )
+        self.service.ensure_snapshot_loaded = lambda: None
         self.service._jobs_lock = self._jobs_lock
         self.service.list_bindable_source_items = lambda **kwargs: []
         self.service._jobs = self._jobs

@@ -1,15 +1,42 @@
 """Manual-start binding through the production web read and admission routes, with isolated plan data."""
 import copy
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fastapi.testclient import TestClient
 import test_planned_notices
 from clipflow_backend.main import FastAPIPortalController, PortalRuntime
+from lan_bitable_template_portal.notice_plan_binding import _title_key
+from lan_bitable_template_portal.plan_convergence_send import NoticeConvergenceGuard
+from upload_event_module.core.notice_titles import canonical_notice_text, canonical_notice_title
+
+
+class NoticeTitlePrefixTests(unittest.TestCase):
+    def test_title_prefix_and_legacy_plan_matching(self):
+        for original, expected in (
+            ('消防报警系统维护', 'EA118_C01机房消防报警系统维护'),
+            ('EA118机房A栋消防报警系统维护', 'EA118_C01机房A栋消防报警系统维护'),
+            ('EA118数据中心AB楼电池检查', 'EA118_C01机房AB楼电池检查'),
+            ('EA118-110KV阿里中天变例行维护', 'EA118_C01机房110KV阿里中天变例行维护'),
+            ('EA118_C01机房H楼 → A-E楼联调', 'EA118_C01机房H楼 → A-E楼联调'),
+            ('EA118_C01机房', 'EA118_C01机房'),
+        ):
+            with self.subTest(original=original):
+                self.assertEqual(canonical_notice_title(original), expected)
+                self.assertEqual(canonical_notice_title(expected), expected)
+        self.assertEqual(_title_key('EA118机房A楼消防报警系统维护', ['A']),
+                         _title_key('EA118_C01机房A楼消防报警系统维护', ['A']))
+
+    def test_clipboard_normalizes_title_without_rewriting_other_sections(self):
+        before = '【维保通告】状态：更新\n【名称】  EA118机房A楼维护\n【内容】EA118机房B楼通报\n'
+        after = before.replace('EA118机房A楼维护','EA118_C01机房A楼维护')
+        self.assertEqual(canonical_notice_text(before, '维保通告'), after)
+        event = before.replace('维保通告','事件通告')
+        self.assertEqual(canonical_notice_text(event, '事件通告'), event)
 
 
 class BindingWebTests(unittest.TestCase):
@@ -30,7 +57,7 @@ class BindingWebTests(unittest.TestCase):
         self.enterContext(patch.object(PortalRuntime,'service',self.service))
         self.enterContext(patch('clipflow_backend.main.LanPortalStateStore',return_value=self.store))
         auth = PortalRuntime.auth_manager
-        self.enterContext(patch.object(auth,'account_profile',return_value={'modules':['maintenance'],'level':'L2',
+        self.enterContext(patch.object(auth,'account_profile',return_value={'modules':['maintenance','change'],'level':'L2',
             'specialties':['电气'],'category':'engineer','can_delete_business':False}))
         self.enterContext(patch.object(auth,'scope_allowed',side_effect=lambda session,scope:scope=='C'))
         self.enterContext(patch.object(auth,'is_admin',return_value=False))
@@ -38,30 +65,52 @@ class BindingWebTests(unittest.TestCase):
         controller = FastAPIPortalController(host='127.0.0.1')
         self.enterContext(patch.object(controller,'_current_session',return_value=session))
         self.enterContext(patch.object(controller,'_get_ongoing',return_value=[]))
+        self.controller = controller
         self.enqueue = self.enterContext(patch.object(PortalRuntime,'enqueue_initial_message_or_upload_job'))
         self.client = TestClient(controller._build_app())
         self.addCleanup(self.client.close)
+        convergence = Mock()
+        convergence._check_records.return_value = {'records':[{'hits':[{'id':'fixture-plan'}]}]}
+        guard = NoticeConvergenceGuard(self.service, self.store, lambda: convergence)
+        self.enterContext(patch.object(self.service, '_notice_plan_guard', guard.check, create=True))
 
     def history(self, source='recPrevious', title=None):
         self.store.upsert_notice_identity({'work_type':'maintenance','notice_type':'维保通告','title':title or self.title,
             'building_codes':['C'],'specialty':'电气','source_record_id':source,'target_record_id':'recAlreadySent',
             'status':'结束'})
 
-    def match(self, title=None, cycle='非计划性'):
-        resp=self.client.get('/api/workbench/source-options',params={'scope':'C','work_type':'maintenance',
-            'binding_match':'1','building_codes':'C','notice_type':'维保通告','title':title or self.title,
-            'specialty':'电气','maintenance_cycle':cycle})
+    def test_paste_start_returns_v2_fragment_and_legacy_html_without_sending(self):
+        text = f'【维保通告】状态：开始\n【名称】{self.title}\n【位置】C楼机房'
+        form = {'scope':'C', 'work_type':'maintenance', 'month':self.fixture.month, 'paste_text':text}
+        with patch.object(self.controller, '_ensure_source_snapshot_background'), \
+             patch.object(self.controller, '_reconcile_orphan_started_items'), \
+             patch.object(self.service, 'query_records', return_value={'records': [], 'ongoing': []}):
+            v2 = self.client.post('/workbench-lite/parse', data=form, headers={'Accept':'application/json'})
+            legacy = self.client.post('/workbench-lite/parse', data=form, headers={'Sec-Fetch-Dest':'iframe'})
+        self.assertEqual(v2.status_code, 200, v2.text)
+        detail = v2.json()['data']['fragments']['detail']
+        self.assertIn('id="lite-notice-form"', detail)
+        self.assertIn(self.title, detail)
+        self.assertEqual(legacy.status_code, 200)
+        self.assertIn('text/html', legacy.headers['content-type'])
+        self.assertIn('id="lite-notice-form"', legacy.text)
+        self.enqueue.assert_not_called()
+
+    def match(self, title=None, cycle='非计划性', *, work='maintenance', **options):
+        resp=self.client.get('/api/workbench/source-options',params={'scope':'C','work_type':work,
+            'binding_match':'1','building_codes':'C','notice_type':'变更通告' if work=='change' else '维保通告',
+            'title':title or self.title,'specialty':'电气','maintenance_cycle':cycle,**options})
         self.assertEqual(resp.status_code,200,resp.text)
         return resp.json()['data']
 
-    def start(self, *, source='', title=None, cycle='非计划性', ok=True):
+    def start(self, *, source='', title=None, cycle='非计划性', ok=True, work='maintenance', month=None):
         self.count+=1
         day=date.today().isoformat()
-        payload={'scope':'C','work_type':'maintenance','action':'start','command_format':'notice_command',
+        payload={'scope':'C','work_type':work,'action':'start','command_format':'notice_command',
             'manual':True,'manual_id':f'manual_test_{self.count}','operation_id':f'fixture-{self.count}',
-            'source_record_id':source,'source_month':self.fixture.month,'manual_binding_required':True,
+            'source_record_id':source,'source_month':month or self.fixture.month,'manual_binding_required':True,
             'manual_binding_choice':'bind' if source else 'unbound','patch':{'title':title or self.title,
-            'notice_type':'维保通告','building_codes':['C'],'maintenance_cycle':cycle,'specialty':'电气',
+            'notice_type':'变更通告' if work=='change' else '维保通告','building_codes':['C'],'maintenance_cycle':cycle,'specialty':'电气','level':'低',
             'execution_party':'自维','start_time':f'{day}T09:00','end_time':f'{day}T09:30',
             'content':'设备维护','reason':'现场处理','impact':'无','progress':'开始'}}
         calls=self.enqueue.call_count
@@ -115,6 +164,41 @@ class BindingWebTests(unittest.TestCase):
         items=response.json()['data']['items']
         self.assertEqual([item['source_record_id'] for item in items],['recCurrent'])
         self.start(source=items[0]['source_record_id'],title=title)
+
+    def test_diesel_short_title_can_bind_new_current_change_plan(self):
+        today=date.today()
+        previous=today.replace(day=1)-timedelta(days=1)
+        title='EA118机房C楼柴发空载测试'
+        def plan(record_id, day, **fields):
+            return {'record_id':record_id,'work_type':'change','display_fields':{
+                '变更简述':'EA118机房C楼12台柴油发电机组月度空载测试变更','变更楼栋':'C楼',
+                '专业':'电气','变更进度':'未开始','计划开始日期（阿里）':f'{day} 09:00',**fields}}
+        self.store.upsert_notice_identity({'work_type':'change','notice_type':'变更通告','title':title,
+            'building_codes':['C'],'specialty':'电气','source_record_id':'recPrevious',
+            'target_record_id':'recPreviousTarget','status':'结束'})
+        self.fixture.records=[
+            plan('recCurrent',today),plan('recPrevious',previous),
+            plan('recWrongScope',today,变更楼栋='D楼'),plan('recWrongProfession',today,专业='暖通'),
+            plan('recLoadTest',today,变更简述='C楼柴发带载测试变更'),
+        ]
+        suggestion=self.match(title,'',work='change')
+        self.assertFalse(suggestion['required'])
+        self.assertEqual(suggestion['recommended']['source_record_id'],'recCurrent')
+        result=self.match(title,'',work='change',manual_plan_options='1',q='柴发空载测试',month=f'{previous.month}月')
+        self.assertEqual([item['source_record_id'] for item in result['items']],['recCurrent'])
+        job=self.start(source='recCurrent',title=title,cycle='',work='change',month=f'{previous.month}月')
+        self.assertEqual(job['request']['source_month'],self.fixture.month)
+        self.start(source='recPrevious',title=title,cycle='',work='change',ok=False)
+        self.fixture.records.append(plan('recSecond',today,变更简述='C楼6台柴油发电机组空载测试变更'))
+        self.assertIsNone(self.match(title,'',work='change')['recommended'])
+        self.assertEqual(self.match('C楼12台柴发空载测试','',work='change')['recommended']['source_record_id'],
+                         'recCurrent')
+        self.store.upsert_notice_identity({'work_type':'change','notice_type':'变更通告',
+            'title':'EA118机房C楼12台柴油发电机组月度空载测试变更',
+            'building_codes':['C'],'source_record_id':'recCurrent','target_record_id':'recAlreadySent','status':'开始'})
+        result=self.match(title,'',work='change',manual_plan_options='1',q='柴发空载测试')
+        self.assertEqual([item['source_record_id'] for item in result['items']],['recSecond'])
+        self.start(source='recCurrent',title=title,cycle='',work='change',ok=False)
 
     def test_available_exact_source_does_not_prevent_an_independent_start(self):
         self.plan['display_fields']['维护总项']='HVDC均充维护通告（非计划性）'

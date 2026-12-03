@@ -14,6 +14,7 @@ from urllib.parse import quote, urlencode
 from lan_bitable_template_portal.identity_utils import is_local_record_id
 from lan_bitable_template_portal.notice_undo_time import undo_time_text
 from upload_event_module.building_normalizer import extract_building_codes
+from upload_event_module.core.notice_titles import LEGACY_NOTICE_SITE_PATTERN, NOTICE_SITE_PREFIX, canonical_notice_title
 from upload_event_module.services.handlers.base import notice_field_text
 from upload_event_module.services.notice_cycle_warnings import maintenance_cycle_rules, MAINTENANCE_CYCLE_DURATION_PATTERN, MAINTENANCE_CYCLE_DATE_PATTERN
 
@@ -422,56 +423,6 @@ def _explicit_source_id(record: dict[str, Any] | None) -> str:
     return str(record.get("source_record_id") or "").strip()
 
 
-def _record_building_code(record: dict[str, Any], title: str = "") -> str:
-    values: list[str] = []
-    raw_codes = record.get("building_codes")
-    if isinstance(raw_codes, list):
-        values.extend(str(item or "") for item in raw_codes)
-    values.extend(
-        [
-            str(record.get("building_code") or ""),
-            str(record.get("scope") or ""),
-            _field(record, "楼栋", "变更楼栋", "所属数据中心/楼栋-使用"),
-            str(record.get("building") or ""),
-            str(title or ""),
-        ]
-    )
-    codes = extract_building_codes(values)
-    return codes[0] if codes else ""
-
-
-def _maintenance_prefixed_title(record: dict[str, Any], raw_title: str) -> str:
-    title = str(raw_title or "").strip()
-    if not title:
-        return ""
-    code = _record_building_code(record, title)
-    if code == "110":
-        prefix = "EA118-110KV阿里中天变"
-        if title.startswith(prefix):
-            return title
-        title = re.sub(
-            r"^EA118\s*(?:机房)?\s*[-－]?\s*110\s*(?:站|KV|千伏)?\s*",
-            "",
-            title,
-            flags=re.I,
-        ).strip()
-        title = re.sub(r"^110\s*(?:站|KV|千伏)?\s*", "", title, flags=re.I).strip()
-        return f"{prefix}{title}".strip()
-    if code in BUILDING_SCOPE_CODES:
-        prefix = f"EA118机房{code}楼"
-        if title.startswith(prefix):
-            return title
-        title = re.sub(
-            r"^EA118\s*(?:机房)?\s*[ABCDEH]\s*[楼栋]?\s*",
-            "",
-            title,
-            flags=re.I,
-        ).strip()
-        title = re.sub(r"^[ABCDEH]\s*[楼栋]\s*", "", title, flags=re.I).strip()
-        return f"{prefix}{title}".strip()
-    return title
-
-
 def _repair_title_candidate(value: Any) -> str:
     if isinstance(value, dict):
         for key in ("text", "name", "value", "title"):
@@ -539,7 +490,7 @@ def _record_title(record: dict[str, Any]) -> str:
         text_title,
         record.get("record_id"),
     )
-    return _maintenance_prefixed_title(record, title)
+    return title if work_type == "event" else canonical_notice_title(title)
 
 
 def _record_display_title(record: dict[str, Any]) -> str:
@@ -767,17 +718,15 @@ def _attachment_items(record: dict[str, Any], *keys: str) -> list[dict[str, Any]
 
 
 def _site_photo_count(record: dict[str, Any]) -> int:
-    for key in ("site_photo_count", "site_photos_count", "extra_image_count"):
-        count = _to_int(record.get(key), -1)
-        if count >= 0:
-            return count
+    cached_count = max(_to_int(record.get(key), 0)
+                       for key in ("site_photo_count", "site_photos_count", "extra_image_count"))
     fields = record.get("display_fields") if isinstance(record.get("display_fields"), dict) else {}
     count = 0
     for key in ("extra_images", "site_photos", "process_site_images"):
         count += _attachment_count(record.get(key))
     for key in ("过程现场图片", "现场图片"):
         count += _attachment_count(fields.get(key))
-    return count
+    return max(cached_count, count, len(_attachment_items(record, "local_site_images")))
 
 
 def _site_photo_chip(record: dict[str, Any], work_type: str) -> str:
@@ -1562,24 +1511,12 @@ def _form_fields(work_type: str, draft: dict[str, Any], *, scope: str) -> str:
     def field(name: str, label: str, value: Any = "", **kwargs: Any) -> str:
         return _input(name, label, value, required=_is_required_upload_field(work_type, name), **kwargs)
 
-    normalized_scope = str(scope or "").strip().upper()
-    repair_title_hint = (
-        f"格式：EA118_C01机房{normalized_scope}楼+故障现象+检修；"
-        "“故障现象”为实际填写内容，无需输入括号。"
-        if normalized_scope in {"A", "B", "C", "D", "E", "H"}
-        else "格式：EA118_C01机房+故障现象+检修；"
-        "“故障现象”为实际填写内容，无需输入括号。"
-    )
     primary_fields: list[str] = [
         field(
             "title",
             "名称" if work_type not in {"repair", "polling"} else "标题",
             draft.get("title"),
-            hint=(
-                repair_title_hint
-                if work_type == "repair"
-                else ""
-            ),
+            hint=f"通告名称以 {NOTICE_SITE_PREFIX} 开头。" if work_type != "event" else "",
         ),
         _building_scope_field(draft, scope=scope),
         field("start_time", "开始时间" if work_type != "repair" else "期望完成时间", draft.get("start_time"), input_type="datetime-local"),
@@ -2436,7 +2373,7 @@ def _detail_form(
     mop_status = _mop_status_text(source, work)
     require_manual_binding = bool(
         not source_record_id
-        and not prefill_draft
+        and (not prefill_draft or (action == "start" and not active_item_id and not target_record_id and not prefill_context_id))
         and (
             effective_manual
             or ongoing_item and work in BINDABLE_TARGET_WORK_TYPES
@@ -2569,8 +2506,9 @@ def _detail_form(
     cycle_rules_attr = (f' data-maintenance-cycle-rules="{_e(_json_dumps(maintenance_cycle_rules()))}"'
         if work == 'maintenance' and notice_type_value == '维保通告' else '')
     cycle_warning_html = '<div id="lite-cycle-warning" class="notice-cycle-warning" role="status" hidden></div>' if cycle_rules_attr else ''
+    start_stage = ' data-start-stage="checking"' if action in {"start", "update", "end"} else ""
     return f"""
-      <form id="lite-notice-form" class="detail-form" data-action="{_e(action)}" data-detail-mode="{_e(detail_mode)}" data-work-type="{_e(work)}" data-draft-context="{draft_context}"{parsed_keys_attr}{cycle_rules_attr}>
+      <form id="lite-notice-form" class="detail-form" data-action="{_e(action)}" data-detail-mode="{_e(detail_mode)}" data-work-type="{_e(work)}" data-draft-context="{draft_context}"{parsed_keys_attr}{cycle_rules_attr}{start_stage}>
         {datalists}
         <input type="hidden" name="scope" value="{_e(scope)}">
         <input type="hidden" name="source_month" value="{_e(source_month)}">
@@ -2590,6 +2528,7 @@ def _detail_form(
           <strong>{_e(title)}</strong>
           {mode_note_html}
         </header>
+        <p class="start-gate-status" role="status">正在核对今天的封网安排…</p>
         {mop_action_panel}
         {source_link_html}
         {repair_event_link_panel}
@@ -2905,7 +2844,7 @@ def render_workbench_lite(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="stylesheet" href="/assets/page-navigation.css">
-  <script src="/assets/connection-guard.js?v=4" defer></script>
+  <script src="/assets/connection-guard.js?v=6" defer></script>
   <title>南通基地-运维灯塔工作台</title>
   <style>
     .notice-alert-tags {{ border-top:1px solid #dce5ef; margin-top:14px; padding-top:12px; font-size:13px; line-height:1.6; overflow-wrap:anywhere; }}
@@ -2977,6 +2916,23 @@ def render_workbench_lite(
     .btn.danger-ghost {{ color:#b42318; border:1px solid #ffc7bf; background:#fff1f0; }}
     .btn.danger-ghost:hover {{ border-color:#f58b88; background:#ffe9e7; }}
     [hidden] {{ display:none !important; }}
+    .start-gate-status {{ display:none; }}
+    .detail-form[data-start-stage] > :where(:not(.detail-head,.start-gate-status,input,datalist)) {{ display:none !important; }}
+    .detail-form:is([data-start-stage="checking"],[data-start-stage="scope"]) > .start-gate-status {{ display:block; }}
+    .detail-form > .start-gate-status[data-seal-unverified] {{ display:block; }}
+    .detail-form[data-start-stage="choice"] > .manual-source-binding,
+    .detail-form:is([data-start-stage="scope"],[data-start-stage="choice"]) > .form-section:has([data-building-picker]) {{ display:grid !important; }}
+    .detail-form[data-start-stage] .form-section > header,
+    .detail-form[data-start-stage] .form-grid > :not([data-building-picker]):not(:has([name="notice_type"])),
+    .detail-form[data-start-stage] .manual-source-recommendations,
+    .workspace:has(.detail-form[data-start-stage]) [data-bind-current-manual],
+    .notice-drawer-body:has(.detail-form[data-start-stage]) > .paste-drawer {{ display:none; }}
+    #lite-start-seal {{ width:min(500px,calc(100% - 28px)); max-height:85vh; box-sizing:border-box; padding:20px; border:1px solid #d0dced; border-radius:14px; color:#142c46; }}
+    #lite-start-seal::backdrop {{ background:rgb(16 35 57 / 45%); }}
+    #lite-start-seal h3 {{ margin:0; }}
+    #lite-start-seal ul {{ padding-left:20px; max-height:45vh; overflow:auto; overflow-wrap:anywhere; }}
+    #lite-start-seal li {{ margin:.5em 0; }}
+    #lite-start-seal footer {{ display:flex; flex-wrap:wrap; gap:8px; justify-content:flex-end; }}
     .btn.is-busy,.btn[aria-busy="true"] {{ position:relative; color:transparent !important; pointer-events:none; }}
     .btn.is-busy::after,.btn[aria-busy="true"]::after {{ content:""; width:16px; height:16px; border-radius:999px; border:2px solid rgba(255,255,255,.55); border-top-color:#fff; animation:liteSpin .8s linear infinite; position:absolute; inset:auto; }}
     .btn.ghost.is-busy::after,.btn.ghost[aria-busy="true"]::after {{ border-color:rgba(10,79,196,.25); border-top-color:#0a4fc4; }}
@@ -3178,7 +3134,6 @@ def render_workbench_lite(
     .field-hint {{ display:inline; margin-left:8px; color:#64748b; font-size:10px; font-weight:650; }}
     label.required > span::after {{ content:"必填"; display:inline-flex; margin-left:6px; border-radius:999px; padding:1px 6px; color:#b42318; background:#fff1f0; font-size:10px; font-weight:950; vertical-align:middle; }}
     input:required:invalid,textarea:required:invalid {{ border-color:#ffc7bf; background:#fffafa; }}
-    #lite-notice-form [name="title"].format-invalid {{ border-color:#ef4444; background:#fff1f2; box-shadow:0 0 0 3px rgba(239,68,68,.12); }}
     #lite-notice-form textarea.cycle-mismatch {{ border-color:#dc2626; box-shadow:0 0 0 2px rgba(220,38,38,.16); }}
     .notice-cycle-warning {{ color:#b91c1c; border-left:3px solid #dc2626; padding:8px 12px; font-size:13px; white-space:pre-wrap; overflow-wrap:anywhere; }}
     .notice-cycle-warning[hidden] {{ display:none; }}
@@ -3655,6 +3610,15 @@ def render_workbench_lite(
       </div><!--LITE_FRAGMENT:detail:END-->
     </section><!--LITE_FRAGMENT:workspace:END-->
   </main>
+  <dialog id="lite-start-seal" aria-labelledby="lite-start-seal-title">
+    <h3 id="lite-start-seal-title">今日封网详情</h3>
+    <p data-seal-message></p><ul data-seal-windows></ul>
+    <footer>
+      <button type="button" class="btn ghost" data-seal-retry hidden>重新核对</button>
+      <button type="button" class="btn ghost" data-seal-cancel autofocus>不发送，取消</button>
+      <button type="button" class="btn primary" data-seal-continue>发送，继续填写</button>
+    </footer>
+  </dialog>
   <div class="end-check-backdrop" id="lite-polling-sop-modal" hidden>
     <section class="end-check-dialog polling-sop-dialog" role="dialog" aria-modal="true" aria-labelledby="lite-polling-sop-title">
       <header class="end-check-head"><span>工单 SOP</span><strong id="lite-polling-sop-title">SOP 管理</strong><button class="end-check-close" type="button" data-dialog-dismiss="#lite-polling-sop-close" aria-label="关闭 SOP 管理" title="关闭">×</button></header>
@@ -4365,6 +4329,8 @@ def render_workbench_lite(
         try {{
           for (const [name, value] of Object.entries(fields)) {{
             if (name === 'building_codes' || name === 'dingtalk_robot_ids_json') continue;
+            const control = form.elements.namedItem(name);
+            if (control?.readOnly || (control?.required && !String(value ?? '').trim())) continue;
             setFormValue(form, name, value == null ? '' : String(value));
           }}
           if (Array.isArray(fields.building_codes)) {{
@@ -4373,6 +4339,7 @@ def render_workbench_lite(
               input.checked = selected.has(String(input.value || '').toUpperCase());
             }});
             syncBuildingSelection(form);
+            if (form.isConnected) checkStartGate(form);
           }}
           const actualTime = form.querySelector('[name="actual_action_time"]');
           if (actualTime && Object.prototype.hasOwnProperty.call(fields, 'actual_action_time')) {{
@@ -4482,6 +4449,129 @@ def render_workbench_lite(
       const heading = document.getElementById('lite-notice-drawer-title');
       if (heading && String(title || '').trim()) heading.textContent = String(title).trim();
     }}
+    let startCheck = null;
+    const sealDialog = document.getElementById('lite-start-seal');
+    const sealDay = () => new Date(Date.now() + 8*3600000).toISOString().slice(0,10);
+    function resetStartCheck() {{
+      startCheck?.controller.abort();
+      startCheck = null;
+      if (sealDialog.open) sealDialog.close();
+    }}
+    function showStartChoice(form) {{
+      if (startCheck?.form !== form || !startCheck.ready) return;
+      const needsChoice = form.dataset.action === 'start' && form.dataset.detailMode === 'manual' && form.querySelector('[data-manual-source-binding]')
+        && !previewValue(form,'source_record_id') && previewValue(form,'manual_binding_choice') !== 'unbound';
+      if (needsChoice && !startCheck.entered) form.dataset.startStage = 'choice';
+      else {{
+        startCheck.entered = true;
+        delete form.dataset.startStage;
+      }}
+    }}
+    function checkStartGate(form, retry = false) {{
+      if (!form || !noticeDrawerOverlay()?.classList.contains('open') || !['start','update','end'].includes(form.dataset.action)
+          || form.dataset.localOnly === '1' || form.dataset.pendingActionJobId || form.classList.contains('is-submitting')) {{
+        resetStartCheck();
+        if (form) delete form.dataset.startStage;
+        return;
+      }}
+      const codes = selectedBuildingCodes(form).sort();
+      const scope = previewValue(form,'scope') || getCurrentScope();
+      const day = sealDay();
+      const identity = previewValue(form,'target_record_id') || previewValue(form,'active_item_id')
+        || previewValue(form,'manual_id') || previewValue(form,'source_record_id');
+      const key = JSON.stringify([identity, form.dataset.workType, form.dataset.detailMode, scope, codes, day]);
+      if (!retry && startCheck?.key === key && (startCheck.form === form || startCheck.ready && identity)) {{
+        startCheck.form = form;
+        showStartChoice(form);
+        return;
+      }}
+      const entered = startCheck?.form === form && startCheck.identity === identity && startCheck.entered;
+      resetStartCheck();
+      const check = startCheck = {{form, identity, key, entered, ready:false, controller:new AbortController()}};
+      const status = form.querySelector('.start-gate-status');
+      delete status.dataset.sealUnverified;
+      if (!codes.length) {{
+        form.dataset.startStage = 'scope';
+        status.textContent = '请选择本次通告的楼栋，以核对今日封网安排。';
+        return;
+      }}
+      form.dataset.startStage = 'checking';
+      status.textContent = '正在核对今天的封网安排…';
+      const current = () => startCheck === check && form.isConnected && noticeDrawerOverlay()?.classList.contains('open');
+      const continueFilling = (uncertain = false) => {{
+        check.ready = true;
+        if (uncertain) {{
+          status.dataset.sealUnverified = '1';
+          status.textContent = '封网信息暂未核实，请人工核对后办理。';
+        }}
+        showStartChoice(form);
+      }};
+      const show = (message, windows, canRetry) => {{
+        sealDialog.querySelector('[data-seal-message]').textContent = message;
+        const time = value => new Date(value).toLocaleString('sv-SE',{{timeZone:'Asia/Shanghai',hourCycle:'h23'}});
+        sealDialog.querySelector('[data-seal-windows]').replaceChildren(...windows.map(row => {{
+          const line = document.createElement('li');
+          const range = row.scopes.length ? row.scopes.map(buildingLabelFromCode).join('、') : '全园区';
+          line.textContent = row.title + ' · ' + range + ' · ' + time(row.start) + ' 至 ' + time(row.end);
+          return line;
+        }}));
+        sealDialog.querySelector('[data-seal-retry]').hidden = !canRetry;
+        sealDialog.showModal();
+      }};
+      async function read() {{
+        const queryScope = codes.length === 1 ? codes[0] : scope === 'CAMPUS' ? 'CAMPUS' : 'ALL';
+        const params = new URLSearchParams({{scope:queryScope, month:day.slice(0,7), view:'seals'}});
+        if (retry) params.set('retry','seal');
+        const timeout = setTimeout(() => check.controller.abort(), 12000);
+        try {{
+          const response = await fetch('/api/personal-calendar?' + params, {{credentials:'same-origin',cache:'no-store',signal:check.controller.signal}});
+          const payload = await response.json();
+          if (!current() || handleLiteAuthRequired(response,payload)) return;
+          if (sealDay() !== day) {{ checkStartGate(form); return; }}
+          if (response.status === 403) {{
+            continueFilling(true);
+            return;
+          }}
+          const data = payload.data;
+          if (!response.ok || !payload.ok || !(data?.day || data?.month)
+              || (data.month && data.month !== params.get('month')) || (data.day && data.day !== day)
+              || !['ready','stale'].includes(data.seal_status) || !Array.isArray(data.seal_windows)) throw Error();
+          const midnight = Date.parse(day + 'T00:00:00+08:00');
+          let uncertain = data.seal_status === 'stale';
+          const windows = data.seal_windows.filter(row => {{
+            if (!row?.title || !Array.isArray(row.scopes) || !(Date.parse(row.start) < Date.parse(row.end))) {{
+              uncertain = true;
+              return false;
+            }}
+            return Date.parse(row.start) < midnight + 86400000 && Date.parse(row.end) > midnight
+              && (!row.scopes.length || row.scopes.some(code => codes.includes(code)));
+          }});
+          if (windows.length) show(uncertain ? '下列封网来自最近一次核验，请核对后决定是否继续填写。'
+            : '本次通告楼栋今天有封网安排。请选择是否继续填写。', windows, uncertain);
+          else continueFilling(uncertain);
+        }} catch {{
+          if (current()) continueFilling(true);
+        }} finally {{ clearTimeout(timeout); }}
+      }}
+      void read();
+    }}
+    sealDialog.querySelector('[data-seal-continue]').onclick = () => {{
+      const check = startCheck;
+      sealDialog.close();
+      if (check?.form.isConnected) {{
+        check.ready = true;
+        showStartChoice(check.form);
+      }}
+    }};
+    sealDialog.querySelector('[data-seal-retry]').onclick = () => {{
+      if (startCheck) checkStartGate(startCheck.form, true);
+    }};
+    function cancelSealNotice() {{
+      if (liteFormDirty && liteDraftContext(startCheck?.form)) void requestCloseNoticeDrawer();
+      else closeNoticeDrawer();
+    }}
+    sealDialog.querySelector('[data-seal-cancel]').onclick = cancelSealNotice;
+    sealDialog.addEventListener('cancel', event => {{ event.preventDefault(); cancelSealNotice(); }});
     function syncNoticeDrawerState() {{
       const overlay = noticeDrawerOverlay();
       if (!overlay) {{
@@ -4505,6 +4595,7 @@ def render_workbench_lite(
       document.body.classList.add('notice-drawer-open');
       updateNoticeDrawerTitle(title);
       syncManualSourceBindingControls(document.getElementById('lite-notice-form'));
+      checkStartGate(document.getElementById('lite-notice-form'));
       if (!wasOpen) {{
         requestAnimationFrame(() => {{
           const body = overlay.querySelector('.notice-drawer-body');
@@ -4514,6 +4605,7 @@ def render_workbench_lite(
       }}
     }}
     function closeNoticeDrawer({{ resetUrl = true }} = {{}}) {{
+      resetStartCheck();
       stopNoticeTags();
       const overlay = noticeDrawerOverlay();
       if (!overlay) return;
@@ -6164,32 +6256,13 @@ def render_workbench_lite(
         .map(field => String(field.value || '').trim().toUpperCase())
         .filter((code, index, values) => ['110', 'A', 'B', 'C', 'D', 'E', 'H'].includes(code) && values.indexOf(code) === index);
     }}
-    function repairTitleIssue(form) {{
+    const noticeTitlePrefix = {json.dumps(NOTICE_SITE_PREFIX, ensure_ascii=False)};
+    const legacyTitlePrefix = new RegExp({json.dumps(LEGACY_NOTICE_SITE_PATTERN, ensure_ascii=False)}, 'i');
+    function noticeTitle(form) {{
       const workType = previewValue(form, 'work_type') || form?.dataset.workType || '';
-      if (workType !== 'repair' || String(form?.dataset.action || 'start') !== 'start') return '';
       const title = previewValue(form, 'title');
-      if (!title) return '';
-      const scope = previewValue(form, 'scope').toUpperCase();
-      if (['A', 'B', 'C', 'D', 'E', 'H'].includes(scope)) {{
-        const prefix = `EA118_C01机房${{scope}}楼`;
-        if (!title.startsWith(prefix) || !title.endsWith('检修') || !title.slice(prefix.length, -2).trim()) {{
-          return `标题格式不正确：应为 ${{prefix}}+故障现象+检修；故障现象无需输入括号。`;
-        }}
-        return '';
-      }}
-      const prefix = 'EA118_C01机房';
-      return title.startsWith(prefix) && title.endsWith('检修') && title.slice(prefix.length, -2).trim()
-        ? ''
-        : '标题格式不正确：应为 EA118_C01机房+故障现象+检修；故障现象无需输入括号。';
-    }}
-    function syncRepairTitleValidity(form) {{
-      const field = form?.querySelector('[name="title"]');
-      if (!field) return '';
-      const issue = repairTitleIssue(form);
-      field.classList.toggle('format-invalid', Boolean(issue));
-      field.setAttribute('aria-invalid', issue ? 'true' : 'false');
-      field.title = issue;
-      return issue;
+      if (workType === 'event' || !title || title.startsWith(noticeTitlePrefix)) return title;
+      return noticeTitlePrefix + title.replace(legacyTitlePrefix,'');
     }}
     function buildingLabelFromCode(code) {{
       return code === '110' ? '110站' : `${{code}}楼`;
@@ -6312,7 +6385,7 @@ def render_workbench_lite(
         const end = previewDate(previewValue(form, 'end_time'));
         value = start && end ? `${{start}}~${{end}}` : (start || end);
       }} else {{
-        const rawValue = previewValue(form, key);
+        const rawValue = key==='title' ? noticeTitle(form) : previewValue(form, key);
         value = isPreviewDateField(key) ? previewDate(rawValue) : rawValue;
       }}
       return `【${{label}}】${{value}}`;
@@ -6432,7 +6505,6 @@ def render_workbench_lite(
         setActionReason(cycleIssues.join('\\n'),'blocked');
         return;
       }}
-      const titleIssue = syncRepairTitleValidity(targetForm);
       const bindingIssue = manualBindingIssue(targetForm);
       if (bindingIssue) {{
         buttons.forEach(button => button.disabled = true);
@@ -6443,11 +6515,6 @@ def render_workbench_lite(
       if (missing.length) {{
         buttons.forEach(button => button.disabled = true);
         setActionReason('缺少' + missing.join('、') + '，暂不能发送', 'blocked');
-        return;
-      }}
-      if (titleIssue) {{
-        buttons.forEach(button => button.disabled = true);
-        setActionReason(titleIssue, 'blocked');
         return;
       }}
       const durationIssue = noticeDurationIssue(targetForm);
@@ -6502,17 +6569,24 @@ def render_workbench_lite(
     function manualSourceModal() {{
       return document.getElementById('lite-manual-source-candidates');
     }}
-    function schedulePlanMatch(form) {{
-      const panel = form.querySelector('[data-plan-match]');
-      if (!panel || form.dataset.action !== 'start' || previewValue(form,'target_record_id')) return;
-      const params = new URLSearchParams({{binding_match:'1'}});
+    function manualStartPlanParams(form) {{
+      if (!form.querySelector('[data-manual-source-binding]') || form.dataset.action !== 'start' || previewValue(form,'target_record_id')) return null;
+      const params = new URLSearchParams();
       for (const field of ['title','scope','work_type','notice_type','specialty','maintenance_cycle']) {{
         params.set(field,previewValue(form,field) || '');
       }}
       params.set('building_codes', selectedBuildingCodes(form).join(','));
+      return params;
+    }}
+    function schedulePlanMatch(form) {{
+      const panel = form.querySelector('[data-plan-match]');
+      const params = manualStartPlanParams(form);
+      if (!panel || !params) return;
+      const bound = previewValue(form,'manual_binding_choice') === 'bind' && previewValue(form,'source_record_id');
+      params.set(bound ? 'manual_plan_options' : 'binding_match','1');
+      if (bound) params.set('q',bound);
       const key = params.toString();
       if (panel.dataset.query === key) return;
-      const previous = panel.dataset.query;
       panel.dataset.query = key;
       window.clearTimeout(panel.matchTimer);
       panel.matchRequest?.abort();
@@ -6521,8 +6595,7 @@ def render_workbench_lite(
       delete form.dataset.requiredPlan;
       const independent = form.querySelector('[data-manual-binding-mode="unbound"]');
       if (independent) independent.disabled = false;
-      if (previous && previewValue(form,'source_record_id')) setManualBindingChoice(form,'',null);
-      if (!params.get('title').trim()) return;
+      if (!bound && !params.get('title').trim()) return;
       const request = panel.matchRequest = new AbortController();
       panel.matchTimer = window.setTimeout(async () => {{
         try {{
@@ -6531,12 +6604,17 @@ def render_workbench_lite(
           if (request.signal.aborted || !form.isConnected) return;
           if (!response.ok || !body.ok) throw new Error(body.error || '计划核对失败');
           const match = body.data;
+          if (bound && !(match.items || []).some(row => row.source_record_id === bound)) {{
+            setManualBindingChoice(form,'',null);
+            setLiteStatus('已选计划与当前条件不符或状态已变化，请重新选择。');
+            return;
+          }}
           if (match.required) {{
             form.dataset.requiredPlan = '1';
             if (independent) independent.disabled = true;
             if (previewValue(form,'manual_binding_choice')==='unbound') setManualBindingChoice(form,'',null);
           }}
-          panel.hidden = !match.reason;
+          panel.hidden = !match.reason || Boolean(previewValue(form,'source_record_id'));
           panel.textContent = match.reason ? match.reason+' ' : '';
           for (const row of match.items || []) {{
             const button = document.createElement('button');
@@ -6574,6 +6652,8 @@ def render_workbench_lite(
       if (heading) heading.textContent = selectedSourceId ? '源表' : optionalUpdate ? '源表事项关联（更新前可选）' : '计划通告关联（必须选择一种）';
       const recommendations = panel?.querySelector('.manual-source-recommendations');
       if (recommendations) recommendations.hidden = Boolean(selectedSourceId);
+      const suggestion = panel?.querySelector('[data-plan-match]');
+      if (suggestion) suggestion.hidden = Boolean(selectedSourceId) || !suggestion.hasChildNodes();
       const empty = panel?.querySelector('.manual-source-empty');
       if (empty) empty.textContent = optionalUpdate ? '当前筛选范围没有可绑定的源表事项。' : '当前筛选范围没有可绑定记录，可选择不绑定。';
       const bindButton = panel?.querySelector('.manual-source-binding-actions [data-manual-binding-mode="bind"]');
@@ -6648,6 +6728,7 @@ def render_workbench_lite(
       }}
       delete form.dataset.unboundSubmitApproved;
       syncManualSourceBindingControls(form, candidate?.title || '');
+      showStartChoice(form);
       setLiteFormDirty(true);
       updateNoticePreview(form);
     }}
@@ -6703,8 +6784,14 @@ def render_workbench_lite(
       const url = new URL('/api/workbench/source-options', location.origin);
       url.searchParams.set('scope', previewValue(form, 'scope') || getCurrentScope());
       url.searchParams.set('work_type', previewValue(form, 'work_type') || form.dataset.workType || 'maintenance');
-      const sourceMonth = previewValue(form, 'source_month') || new URLSearchParams(location.search).get('month') || '';
-      if (sourceMonth) url.searchParams.set('month', sourceMonth);
+      const plan = manualStartPlanParams(form);
+      if (plan) {{
+        url.search = plan.toString();
+        url.searchParams.set('manual_plan_options', '1');
+      }} else {{
+        const sourceMonth = previewValue(form, 'source_month') || new URLSearchParams(location.search).get('month') || '';
+        if (sourceMonth) url.searchParams.set('month', sourceMonth);
+      }}
       if (String(search || '').trim()) url.searchParams.set('q', String(search || '').trim());
       const response = await fetch(url.pathname + url.search, {{ credentials: 'same-origin', cache: 'no-store' }});
       const data = await response.json().catch(() => ({{}}));
@@ -7712,6 +7799,7 @@ def render_workbench_lite(
       resetActualActionTime(form);
       updateNoticePreview(form);
       syncNoticeDrawerState();
+      checkStartGate(form);
       syncManualSourceBindingControls(form);
       resetLiteDraftTracking(form);
       restoreLiteDraft(form).catch(() => null).finally(()=>hydrateDingTalkPicker(form));
@@ -7878,6 +7966,8 @@ def render_workbench_lite(
       if (workType && form.dataset.workType && workType !== form.dataset.workType) return false;
       const draft = draftFromRow(link);
       const linkedOngoing = isOngoing || link.getAttribute('data-linked-ongoing') === '1';
+      // A selected source needs the source-bound form, not the previous manual choice controls.
+      if (form.querySelector('[data-manual-source-binding]') && link.dataset.sourceRecordId) return false;
       const action = linkedOngoing && link.getAttribute('data-target-record-id') ? 'update' : (link.getAttribute('data-action') || 'start');
       if (workType === 'maintenance' && !linkedOngoing && action === 'start' && draft._auto_plan_times === '1') {{
         const base = Date.now() + 8 * 3600000;
@@ -9090,6 +9180,7 @@ def render_workbench_lite(
     }});
     document.addEventListener('keydown', (event) => {{
       if (event.key === 'Escape') {{
+        if (sealDialog.open) return;
         if(document.getElementById('lite-convergence-confirm')?.open)return;
         const changeScreenshotPreview=document.getElementById('lite-change-screenshot-preview');
         if(changeScreenshotPreview&&!changeScreenshotPreview.hidden){{closeChangeScreenshotPreview();return}}
@@ -9922,6 +10013,8 @@ def render_workbench_lite(
       if (!form) return;
       event.preventDefault();
       if (form.classList.contains('is-submitting') || form.dataset.pendingActionJobId) return;
+      checkStartGate(form);
+      if (form.dataset.startStage) return;
       const cycleIssues=updateMaintenanceCycleWarnings(form);
       if(cycleIssues.length) {{ showLiteError(cycleIssues.join('\\n')); updateActionAvailability(form); return; }}
       const submitter = event.submitter;
@@ -9952,13 +10045,8 @@ def render_workbench_lite(
         updateActionAvailability(form);
         return;
       }}
-      const titleIssue = syncRepairTitleValidity(form);
-      if (titleIssue) {{
-        showLiteError(titleIssue);
-        setLiteStatus('提交失败：' + titleIssue);
-        updateActionAvailability(form);
-        return;
-      }}
+      const titleField = form.querySelector('[name="title"]');
+      if (titleField) titleField.value = noticeTitle(form);
       const durationIssue = noticeDurationIssue(form);
       if (durationIssue) {{
         showLiteError(durationIssue);
@@ -10042,7 +10130,9 @@ def render_workbench_lite(
       if (event.target && event.target.closest('[data-ali-confirmation-panel]')) return;
       if (event.target && event.target.closest('#lite-notice-form')) {{
         if (event.target.name === 'building_codes') {{
-          syncBuildingSelection(event.target.closest('#lite-notice-form'));
+          const form = event.target.closest('#lite-notice-form');
+          syncBuildingSelection(form);
+          checkStartGate(form);
         }}
         if (event.target.name === 'actual_action_time') {{
           event.target.dataset.autoActualTime = event.target.value ? '0' : '1';
@@ -10067,6 +10157,9 @@ _POLLING_WORK_ORDER_STYLE = r"""*{box-sizing:border-box}html{background:#eef4ff}
 
 _POLLING_WORK_ORDER_STYLE += r"""
 .status.loading::before{content:"";display:inline-block;width:14px;height:14px;vertical-align:middle;margin-right:8px;border:2px solid #cfe0ff;border-top-color:#075bd8;border-radius:50%;animation:work-order-loading 1s linear infinite}
+.work-confirm{width:min(420px,calc(100% - 24px));max-height:calc(100% - 24px);padding:18px;border:1px solid #cfe0f7;border-radius:14px;color:#0f274d;box-shadow:0 16px 48px #174f9433}
+.work-confirm::backdrop{background:#17314f73}.work-confirm h2{margin:0;font-size:18px}.work-confirm p{color:#526780;line-height:1.6}
+.work-confirm footer{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px}.work-confirm footer button:focus-visible{outline:3px solid #8ab7fa;outline-offset:2px}
 @keyframes work-order-loading{to{transform:rotate(360deg)}}
 @view-transition{navigation:auto}::view-transition-old(root),::view-transition-new(root){animation-duration:180ms}
 @media(prefers-reduced-motion:reduce){::view-transition-old(root),::view-transition-new(root){animation-duration:.01ms!important}}
@@ -10077,7 +10170,7 @@ _WORK_ORDER_DOM_HELPERS = r"""function appendChildrenSafe(target,nodes){for(cons
 
 def render_polling_work_order_page() -> str:
     return r"""<!doctype html>
-<html lang="zh-CN"><head><script src="/assets/connection-guard.js?v=4" defer></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>轮巡工单总览</title><style>""" + _POLLING_WORK_ORDER_STYLE + r"""</style></head>
+<html lang="zh-CN"><head><script src="/assets/connection-guard.js?v=6" defer></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>轮巡工单总览</title><style>""" + _POLLING_WORK_ORDER_STYLE + r"""</style></head>
 <body data-usage-module="work_order"><script type="module" referrerpolicy="no-referrer" src="/assets/usage-pages.js"></script><main class="shell"><section class="head"><span id="role">轮巡工单总览</span><h1 id="title">正在加载...</h1><p id="summary"></p></section><div id="status" class="status loading" role="status" aria-live="polite">正在读取工单状态...</div><button id="retry" class="action" type="button" hidden>重试上传工单附件</button><div class="toolbar"><button id="cancel-selection" class="secondary danger" type="button" hidden>取消当前选择</button></div><section id="overview" class="work-orders" aria-label="轮巡工单列表"></section><p class="links">选择一个未完成工单后，将进入独立步骤页面。</p></main>
 <script>
 const token=new URLSearchParams(location.search).get('token')||'';let current=null,timer=0,busy=false,loading=false;const q=id=>document.getElementById(id);const status=(text,type='')=>{q('status').textContent=text;q('status').className='status '+type+(!type&&/正在(?:读取|加载|进入|退出|取消|上传|处理)/.test(text)?' loading':'')};const stepsUrl=run=>`/polling-work-order/steps?token=${encodeURIComponent(token)}&run_index=${Number(run)}`;""" + _WORK_ORDER_DOM_HELPERS + r"""
@@ -10093,8 +10186,15 @@ q('retry').onclick=retryUpload;q('cancel-selection').onclick=cancelSelection;if(
 
 def render_polling_work_order_steps_page() -> str:
     return r"""<!doctype html>
-<html lang="zh-CN"><head><script src="/assets/connection-guard.js?v=4" defer></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>轮巡工单步骤</title><link rel="stylesheet" href="/assets/page-navigation.css"><style>""" + _POLLING_WORK_ORDER_STYLE + r"""</style></head>
+<html lang="zh-CN"><head><script src="/assets/connection-guard.js?v=6" defer></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>轮巡工单步骤</title><link rel="stylesheet" href="/assets/page-navigation.css"><style>""" + _POLLING_WORK_ORDER_STYLE + r"""</style></head>
 <body data-usage-module="work_order"><script type="module" referrerpolicy="no-referrer" src="/assets/usage-pages.js"></script><main class="shell"><section id="page-navigation" class="head"><div id="page-back-slot"><button id="back" class="vnet-back-button" type="button" aria-label="返回" title="返回工单总览"><span aria-hidden="true">&#8592;</span>返回</button></div><span id="role">轮巡工单步骤</span><h1 id="title">正在加载...</h1><p id="summary"></p></section><div id="status" class="status loading" role="status" aria-live="polite">正在读取工单状态...</div><section id="steps" class="steps" aria-label="当前工单步骤"></section><p class="links">页面会自动刷新；浏览器返回不会取消当前选择。</p></main>
+<dialog id="rollback-confirmation" class="work-confirm" aria-labelledby="rollback-title" aria-describedby="rollback-description">
+  <form method="dialog">
+    <h2 id="rollback-title">回退至上一步？</h2>
+    <p id="rollback-description">回退会清空上一步和当前步骤的确认记录及操作照片，相关步骤需重新执行、确认。</p>
+    <footer><button class="secondary" value="cancel" autofocus>取消</button><button class="secondary danger" value="rollback">确认回退</button></footer>
+  </form>
+</dialog>
 <script>
 const params=new URLSearchParams(location.search),token=params.get('token')||'',runIndex=Number.parseInt(params.get('run_index')||'',10),overviewUrl=`/polling-work-order?token=${encodeURIComponent(token)}`;let current=null,timer=0,clock=0,busy=false,loading=false,navigating=false,receivedAt=Date.now();const q=id=>document.getElementById(id);const status=(text,type='')=>{q('status').textContent=text;q('status').className='status '+type+(!type&&/正在(?:读取|加载|进入|退出|取消|上传|处理)/.test(text)?' loading':'')};const remaining=step=>Math.max(0,Math.ceil(Number(step.remaining_seconds||0)-(Date.now()-receivedAt)/1000));const goOverview=()=>{if(!navigating){navigating=true;location.replace(overviewUrl)}};const goSelected=run=>{if(!navigating){navigating=true;location.replace(`/polling-work-order/steps?token=${encodeURIComponent(token)}&run_index=${Number(run)}`)}};""" + _WORK_ORDER_DOM_HELPERS + r"""
 function card(step){const article=document.createElement('article');article.className='step '+step.position;const head=document.createElement('header'),title=document.createElement('b'),badge=document.createElement('span');title.textContent=`第 ${Number(step.step_index||0)} 步`;badge.textContent=step.position==='current'?'当前步骤':step.position==='previous'?'上一步':'下一步';appendChildrenSafe(head,[title,badge]);const run=document.createElement('small');run.textContent=step.run_label;const content=document.createElement('p');content.textContent=step.content;const checks=document.createElement('div');checks.className='checks';for(const [needed,done,label] of [[step.operator_required,step.operator_confirmed,'操作人'],[step.reviewer_required,step.reviewer_confirmed,'现场审核人']]){const mark=document.createElement('em');mark.className=done?'done':'';mark.textContent=!needed?`${label}不需要`:done?`${label}已确认`:`${label}待确认`;appendChildrenSafe(checks,[mark])}const photoRequired=step.photo_required!==false,photoCount=(step.photos||[]).length,hasPhoto=photoCount>0,photoMark=document.createElement('em');photoMark.className=hasPhoto||!photoRequired?'done':'waiting';photoMark.textContent=hasPhoto?`操作凭据 ${photoCount} 项`:photoRequired?'操作照片待拍':'无需拍照';appendChildrenSafe(checks,[photoMark]);const wait=remaining(step);if(step.position==='current'&&wait>0){const mark=document.createElement('em');mark.className='waiting';mark.dataset.countdown='1';mark.textContent=`倒计时 ${wait} 秒`;appendChildrenSafe(checks,[mark])}appendChildrenSafe(article,[head,run,content,checks]);if(hasPhoto){const gallery=document.createElement('div');gallery.className='photos';for(const photo of step.photos){const link=document.createElement('a');link.href=photo.preview_url;link.target='_blank';link.rel='noopener';if(photo.mime_type==='application/octet-stream'){link.textContent='附件 · '+(photo.name||'下载文件');link.download=photo.name||'操作附件';link.style.overflowWrap='anywhere';appendChildrenSafe(gallery,[link]);continue}const image=document.createElement('img');image.className='photo-thumb';image.src=photo.preview_url;image.alt=photo.name||'操作照片';image.loading='eager';image.decoding='async';image.onerror=()=>status('操作照片已保存，但缩略图加载失败，请刷新页面重试','error');appendChildrenSafe(link,[image]);appendChildrenSafe(gallery,[link])}appendChildrenSafe(article,[gallery])}if(step.position==='current'&&current&&!step.reviewer_confirmed&&(current.role==='reviewer'||!step.operator_confirmed)){const upload=document.createElement('label'),input=document.createElement('input');upload.className='photo-upload';upload.textContent=hasPhoto?'继续添加照片':'拍照/上传操作照片';input.type='file';input.accept='image/*,.heic,.heif,.avif';input.setAttribute('capture','environment');input.disabled=busy;input.onchange=()=>uploadStepPhoto(step,input.files&&input.files[0]);appendChildrenSafe(upload,[input]);appendChildrenSafe(article,[upload])}if(step.position==='current'&&current){const required=current.role==='operator'?step.operator_required:step.reviewer_required,done=current.role==='operator'?step.operator_confirmed:step.reviewer_confirmed,waiting=current.role==='reviewer'&&step.operator_required&&!step.operator_confirmed;const button=document.createElement('button');button.className='action';button.dataset.confirmAction='1';button.textContent=busy?'处理中...':done?'已确认':waiting?'等待操作人确认':photoRequired&&!hasPhoto?'请先拍照':wait>0?`等待 ${wait} 秒`:`确认当前步骤（${current.role_label}）`;button.disabled=busy||!required||done||waiting||(photoRequired&&!hasPhoto)||wait>0;button.onclick=()=>confirmStep(step.step_key);appendChildrenSafe(article,[button]);if(current.role==='reviewer'&&current.can_rollback_previous){const rollback=document.createElement('button');rollback.type='button';rollback.className='secondary danger rollback';rollback.textContent='回退上一步';rollback.disabled=busy;rollback.onclick=()=>rollbackPrevious(step.step_key);appendChildrenSafe(article,[rollback])}}return article}
@@ -10104,6 +10204,28 @@ async function leaveWorkOrder(){if(!current||busy)return;if(!current.can_release
 async function load(){if(busy||loading||navigating)return;loading=true;try{const r=await fetch(`/api/polling-work-orders/session?token=${encodeURIComponent(token)}`,{credentials:'same-origin'}),body=await r.json();if(busy)return;if(!r.ok||body.ok===false){const error=new Error(body.error||'工单读取失败');error.terminal=[403,404].includes(r.status);throw error}window.ClipFlowConnectionGuard?.reachable(r.headers.get('X-ClipFlow-Instance'));const next=body.data,sameView=current&&Number(current.version)===Number(next.version)&&Number(current.current_run_index)===Number(next.current_run_index)&&Number(current.current_index)===Number(next.current_index);current=next;receivedAt=Date.now();if(sameView)refreshCountdown();else render(current)}catch(error){status(error.message||'工单读取失败','error');if(error.terminal){clearInterval(timer);clearInterval(clock)}}finally{loading=false}}
 async function uploadStepPhoto(step,file){if(!current||busy||!file)return;if(file.size>20*1024*1024){status('单个照片或附件不能超过 20MB。','error');return}busy=true;let message='',tone='';render(current);try{const url=`/api/polling-work-orders/photo?token=${encodeURIComponent(token)}&step_key=${encodeURIComponent(step.step_key)}&expected_version=${current.version}&file_name=${encodeURIComponent(file.name||'step_photo.png')}`,r=await fetch(url,{method:'POST',headers:{'Content-Type':file.type||'image/png'},body:file}),body=await r.json();if(!r.ok||body.ok===false)throw new Error(body.error||'操作照片上传失败');current=body.data;receivedAt=Date.now();message=`操作凭据已保存，共 ${(current.steps||[]).find(item=>item.step_key===step.step_key)?.photos?.length||0} 项`;tone='success'}catch(error){message=error.message||'操作照片上传失败';tone='error'}finally{busy=false;if(current&&!navigating)render(current);if(!navigating)status(message,tone)}}
 async function confirmStep(stepKey){if(!current||busy)return;busy=true;let message='';render(current);try{const r=await fetch('/api/polling-work-orders/confirm',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token,step_key:stepKey,expected_version:current.version})}),body=await r.json();if(!r.ok||body.ok===false)throw new Error(body.error||'确认失败');receivedAt=Date.now();const session=body.data.session;if(Number(session?.current_run_index||0)!==runIndex){goOverview();return}current=session;render(current)}catch(error){message=error.message||'确认失败'}finally{busy=false;if(message&&!navigating){if(current)render(current);status(message,'error')}}}
-async function rollbackPrevious(stepKey){if(!current||busy||current.role!=='reviewer'||!current.can_rollback_previous)return;if(!window.confirm('确定回退至上一步吗？\n\n回退后，上一步和当前步骤的确认记录、操作照片将被清空；请按步骤要求重新执行并确认。'))return;busy=true;let message='',tone='';render(current);try{const r=await fetch('/api/polling-work-orders/rollback',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token,step_key:stepKey,expected_version:current.version})}),body=await r.json();if(!r.ok||body.ok===false)throw new Error(body.error||'回退失败');current=body.data;receivedAt=Date.now();message='已回退至上一步，请按步骤要求重新执行并确认。';tone='success'}catch(error){message=error.message||'回退失败';tone='error'}finally{busy=false;if(current&&!navigating)render(current);if(message&&!navigating)status(message,tone)}}
+let rollbackPending=false;
+async function rollbackPrevious(stepKey){
+  if(!current||busy||rollbackPending||current.role!=='reviewer'||!current.can_rollback_previous)return;
+  const version=current.version,modal=q('rollback-confirmation');
+  if(typeof modal.showModal!=='function'){status('暂时无法打开回退确认，请重新加载后重试。','error');return;}
+  rollbackPending=true;modal.returnValue='cancel';
+  const approved=await new Promise(resolve=>{
+    modal.addEventListener('close',()=>resolve(modal.returnValue==='rollback'),{once:true});
+    modal.showModal();
+  });
+  rollbackPending=false;
+  if(!approved||navigating)return;
+  if(!current||busy||current.version!==version||current.role!=='reviewer'||!current.can_rollback_previous){
+    status('工单状态已更新，请重新核对当前步骤。','error');return;
+  }
+  busy=true;let message='',tone='';render(current);
+  try{
+    const r=await fetch('/api/polling-work-orders/rollback',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token,step_key:stepKey,expected_version:version})}),body=await r.json();
+    if(!r.ok||body.ok===false)throw new Error(body.error||'回退失败');
+    current=body.data;receivedAt=Date.now();message='已回退至上一步，请按步骤要求重新执行并确认。';tone='success';
+  }catch(error){message=error.message||'回退失败';tone='error';}
+  finally{busy=false;if(current&&!navigating)render(current);if(message&&!navigating)status(message,tone);}
+}
 q('back').onclick=leaveWorkOrder;if(!token)status('工单链接缺少令牌。','error');else if(!Number.isInteger(runIndex)||runIndex<1||runIndex>6)goOverview();else{load();timer=setInterval(load,3000);clock=setInterval(refreshCountdown,1000)}
 </script></body></html>"""

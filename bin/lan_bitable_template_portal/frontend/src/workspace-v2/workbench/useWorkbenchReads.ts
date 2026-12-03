@@ -184,7 +184,7 @@ export function useWorkbenchReads(context: Ref<string>, sources: Ref<Source[]>, 
     const cacheKey=reusableSources.has(id)?JSON.stringify(['desk-rows',key,beijingDate(Date.now()),id,source.url]):'';
     const stamp=readCacheGeneration(cacheKey);
     const cached=cacheKey&&!old&&!retry&&!more?cachedRead(cacheKey)?.data:undefined;
-    let previous:SourceResult|undefined=old?.result??cached?.result;
+    let previous:SourceResult|undefined=id==='drills'?undefined:old?.result??cached?.result;
     if(firstScreen && !previous)firstTaskReads.add(controller.signal);
     const previousPages=old?.pages??cached?.pages;
     const pages=(previousPages??1)+(more?1:0);

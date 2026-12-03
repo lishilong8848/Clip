@@ -75,4 +75,5 @@
     :positive-button-props="{loading:busy,disabled:busy||(confirmAction==='return'&&!returnReason.trim())}" :negative-button-props="{disabled:busy}" :mask-closable="false" @positive-click="confirmed" @negative-click="confirmAction=''" @update:show="show=>{if(!show&&!busy)confirmAction=''}">
     <p>{{ detail?.title }} · {{ detail?.recipient_name || peopleOptions.find(p=>p.value===form.recipient_id)?.label }}</p>
     <NInput v-if="confirmAction==='return'" v-model:value="returnReason" type="textarea" :maxlength="1000" :disabled="busy" :input-props="{'aria-label':'退回原因'}" placeholder="填写退回原因"/></NModal>
+  <ConfirmDialog v-bind="confirmation" @resolve="resolveConfirmation" />
 </section>

@@ -28,6 +28,7 @@
   </component>
 </template>
 <script setup lang="ts">
+import { warnBeforeUnload } from '../pageResources';
 import {computed,onBeforeUnmount,onMounted,ref,watch} from 'vue';
 import {NAlert,NButton,NCard,NEmpty,NImage,NImageGroup,NInput,NModal,NPagination,NSpin,NTag,useDialog,useMessage} from 'naive-ui';
 import {ImagePlus,Trash2} from 'lucide-vue-next';
@@ -70,7 +71,7 @@ function close(){if(busy.value)return;if(Object.keys(pending.value).length)dialo
 function guardNavigation(proceed:()=>void){if(busy.value){message.warning('正在处理变更确认，请等待结果');return false;}if(Object.keys(pending.value).length){dialog.warning({title:'截图尚未提交',positiveText:'离开',negativeText:'继续处理',onPositiveClick:proceed});return false;}return true;}
 defineExpose({guardNavigation});
 const stop=registerNavigationGuard((_target,proceed)=>guardNavigation(proceed));
-function unload(event:BeforeUnloadEvent){if(busy.value||Object.keys(pending.value).length){event.preventDefault();event.returnValue='';}}
+function unload(event:BeforeUnloadEvent){if(busy.value||Object.keys(pending.value).length){warnBeforeUnload(event);}}
 watch([filter,search],()=>page.value=1);onMounted(()=>{void load();window.addEventListener('beforeunload',unload);});onBeforeUnmount(()=>{controller?.abort();stop();window.removeEventListener('beforeunload',unload);});
 </script>
 <style>

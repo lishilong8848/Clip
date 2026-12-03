@@ -19,10 +19,12 @@ await context.route('**/*',async route=>{
  const req=route.request(),url=new URL(req.url());if(url.origin!==origin)return route.abort();if(!url.pathname.startsWith('/api/'))return route.continue();
  if(await layouts.handle(route,user.open_id))return;
  const ok=data=>route.fulfill({json:{ok:true,data}}),fail=(status,message)=>route.fulfill({status,json:{ok:false,error:message}});
+ if(url.pathname==='/api/usage/events'&&req.method()==='POST')return ok({accepted:req.postDataJSON().events.length});
  if(req.method()==='GET')reads.push(url.pathname);else writes.push({path:url.pathname,body:req.postDataJSON()});
  if(url.pathname==='/api/auth/status')return ok({logged_in:true,user,scope_options:scopes});
  if(url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'account-workflow-test'}});
  if(url.pathname==='/api/auth/accounts')return ok({items:[account],scope_options:scopes,module_options:modules,category_options:categories,level_options:levels,policy:{level:user.level,scope_rules:['A','B'],modules:user.modules}});
+ if(req.method()==='DELETE'&&url.pathname==='/api/auth/accounts/rec-fixture')return ok({revoked:true});
  if(url.pathname==='/api/auth/accounts/permissions'){
   if(saveFailure)return fail(saveFailure,'隔离验收保存失败');
   const change=req.postDataJSON().changes[0];
@@ -44,6 +46,7 @@ await context.route('**/*',async route=>{
  return ok({items:[],users:[],records:[],scope_options:scopes,settings:{}});
 });
 const page=await context.newPage();page.setDefaultTimeout(12000);page.on('pageerror',e=>errors.push(e.message));
+page.on('dialog',dialog=>{errors.push(dialog.message());void dialog.dismiss();});
 const entry=origin+'/assets/workspace-v2/index.html';
 try{
  await page.goto(entry+'?__page=/admin/settings');await page.locator('.account-directory article').filter({hasText:'隔离验收人员'}).getByRole('button',{name:'查看账号'}).click();
@@ -77,6 +80,18 @@ try{
   else await grant.getByRole('button',{name:'关闭批量授权'}).click();
  }
  assert.deepEqual(account.modules,['learning','maintenance']);
+ await page.locator('.account-directory article').filter({hasText:'隔离验收人员'}).getByRole('button',{name:'查看账号'}).click();
+ const revokeButton=editor.getByRole('button',{name:'撤销登录权限',exact:true});
+ const revokeDialog=page.getByRole('dialog',{name:'撤销「隔离验收人员」的登录权限？'});
+ await revokeButton.click();
+ await revokeDialog.getByRole('button',{name:'取消',exact:true}).click();
+ await revokeDialog.waitFor({state:'hidden'});
+ assert(!writes.some(row=>row.path==='/api/auth/accounts/rec-fixture'));
+ await revokeButton.click();
+ await revokeDialog.getByRole('button',{name:'确认撤销',exact:true}).click();
+ await page.getByText('已撤销隔离验收人员的登录权限（历史记录保留）',{exact:true}).waitFor();
+ assert.deepEqual(writes.filter(row=>row.path==='/api/auth/accounts/rec-fixture').map(row=>row.body),[{revision:account.revision}]);
+ if(await editor.isVisible())await editor.getByRole('button',{name:'关闭账号详情'}).click();
  await page.setViewportSize({width:1440,height:900});
  await page.getByRole('button',{name:'权限申请',exact:true}).click();await page.getByText('完整权限申请人',{exact:true}).waitFor();
  assert(!reads.includes('/api/auth/permissions'),'V2 must not fetch an unrestricted legacy directory');

@@ -220,6 +220,7 @@
 </template>
 
 <script setup lang="ts">
+import { warnBeforeUnload } from '../pageResources';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { NAlert, NButton, NEmpty, NInput, NModal, NPagination, NSelect } from 'naive-ui';
 import { ArrowDown, ArrowLeft, ArrowUp, ChevronRight, ImagePlus, Pencil, Plus, RefreshCw, Search, Trash2, Upload } from 'lucide-vue-next';
@@ -686,7 +687,7 @@ const unregister = registerNavigationGuard((_target,proceed) => {
   discardAction.value = proceed;
   return false;
 });
-function beforeUnload(event: BeforeUnloadEvent) { if (writing.value || dirty.value) event.preventDefault(); }
+function beforeUnload(event: BeforeUnloadEvent) { if (writing.value || dirty.value) warnBeforeUnload(event); }
 let refreshTimer:ReturnType<typeof setInterval> | undefined;
 onMounted(() => { void loadList(); refreshTimer=setInterval(()=>{if (!record.value && !opening.value && !loading.value) void loadList();},300000); window.addEventListener('beforeunload',beforeUnload); });
 onBeforeUnmount(() => { disposed = true; clearTimeout(syncCheck); if (refreshTimer) clearInterval(refreshTimer); activeRead?.abort(); unregister(); revokePictures(); window.removeEventListener('beforeunload',beforeUnload); });

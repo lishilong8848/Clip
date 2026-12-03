@@ -10,6 +10,17 @@ export function noticeCacheKey(values:Dict,userId:string):string {
   return 'v2-notice:'+userId+':'+values.scope+':'+values.work_type+':'+identity;
 }
 export function normalizePastedNotice(value:string):string {return value.replace(/\r\n?/g,'\n').split('\n').filter(line=>line.trim()).join('\n');}
+export const NOTICE_TITLE_PREFIX='EA118_C01机房';
+const legacySitePrefix=/^EA118\s*(?:[_\-－—]?\s*C01\s*)?(?:机房|数据中心)|^EA118(?=[-－—]?110(?:KV|站|楼)|[A-EH]{1,6}(?:楼|栋)|园区)[-－—]?/i;
+export function editableNoticeTitle(values:Dict):string {
+  const title=String(values.title||'').trim();
+  if(values.work_type==='event'||!title||title.startsWith(NOTICE_TITLE_PREFIX))return title;
+  return NOTICE_TITLE_PREFIX+title.replace(legacySitePrefix,'');
+}
+export function noticeTitleIssue(values:Dict):string {
+  return values.work_type!=='event'&&!String(values.title||'').trim().startsWith(NOTICE_TITLE_PREFIX)
+    ? `通告名称应以「${NOTICE_TITLE_PREFIX}」开头。` : '';
+}
 const patchKeys = new Set(`dingtalk_robot_ids manual manual_id scope source_month action work_type notice_type operation_id manual_binding_choice manual_binding_required active_item_id source_record_id target_record_id record_id repair_management_record_id source_work_type converted_from_work_type converted_to_work_type sync_maintenance_target paired_maintenance_target_record_id paired_maintenance_original_title paired_maintenance_actual_start_time building buildings building_code building_codes title name specialty maintenance_cycle execution_party level start_time end_time actual_action_time response_time location content reason impact progress repair_device repair_fault fault_type repair_mode discovery symptom solution spare_parts fault_time expected_time cabinet quantity device status site_photo_count site_photos extra_images ali_confirmation_images polling_work_order_exempt polling_sop_id polling_sop_version polling_run_count polling_runs polling_operator_record_id polling_operator_record_ids polling_reviewer_record_id mop_status zhihang_record_id lan_zhihang_record_id zhihang_involved`.split(' '));
 
 // The existing read-only detail endpoint remains the source of field metadata.
@@ -46,12 +57,14 @@ export function parseNoticeForm(html:string):NoticeForm {
   const source=form.querySelector<HTMLSelectElement>('select[name=source_record_id]');
   const eventId=form.querySelector<HTMLInputElement>('[data-repair-event-link] input[name=related_event_record_id]')?.value||'';
   const projectId=values.repair_management_record_id||values.source_record_id||'';
+  const photos=json('[data-site-photo-panel]','data-existing-images');
+  values.site_photo_count=Math.max(Number(values.site_photo_count)||0,photos.length);
   values.manual_binding_required=['1','true'].includes(String(values.manual_binding_required||''));
   if(form.querySelector('[data-manual-source-binding]'))values.manual_binding_required=true;
   return {values,fields,cycleRules:isMaintenanceNotice(values)?maintenanceCycleRules(form.dataset.maintenanceCycleRules):[],contextVersion:form.dataset.draftContext||'',actions:[...form.querySelectorAll<HTMLButtonElement>('button[name=submit_action]')].filter(b=>!b.disabled).map(b=>b.value),
     ...(values.work_type==='repair'?{repairRelation:{eventId,eventTitle:eventId?form.querySelector('#lite-repair-event-link-status')?.textContent?.trim()||'':'',projectId,projectTitle:source?[...source.options].find(o=>o.value===projectId)?.label||'':''}}:{}),
     initialAction:form.dataset.action||'',detailMode:form.dataset.detailMode||'planned',
-    canDelete:!!form.querySelector('[data-ongoing-delete-mode]'),photoRequired:!!form.querySelector('[data-site-photo-panel]'),photos:json('[data-site-photo-panel]','data-existing-images'),aliPhotos:json('[data-ali-confirmation-panel]','data-existing-images'),
+    canDelete:!!form.querySelector('[data-ongoing-delete-mode]'),photoRequired:!!form.querySelector('[data-site-photo-panel]'),photos,aliPhotos:json('[data-ali-confirmation-panel]','data-existing-images'),
     sop:!!form.querySelector('[data-polling-work-order-select]'),groupId:form.querySelector('[data-polling-group-id]')?.getAttribute('data-polling-group-id')||'',
     sopLinks:[...form.querySelectorAll('[data-polling-copy-link]')].flatMap(el=>{
       try{const url=new URL(el.getAttribute('data-polling-copy-link')||'',location.origin);return url.origin===location.origin&&url.pathname==='/polling-work-order'&&url.searchParams.has('token')?[{label:(el.textContent||'查看工单').replace(/^复制/,'打开'),url:url.pathname+url.search}]:[];}catch{return [];}
@@ -83,12 +96,12 @@ const previewKeys:Record<string,string[]>={
 };
 export function noticePreview(form:NoticeForm,action:string):string {
   const v=form.values, labels:Record<string,string>={title:['polling','repair'].includes(v.work_type)?'标题':'名称',__range:'时间',location:v.work_type==='repair'?'地点':'位置',progress:v.work_type==='repair'?'完成情况':'进度',end_time:'发现故障时间',start_time:'期望完成时间',reason:v.work_type==='repair'?'故障原因（事件发生原因）':'原因',solution:'解决方案（事件解决措施）',discovery:'故障发现方式'};
-  const value=(key:string)=>{const text=String(v[key]??'').trim();return ['start_time','end_time','actual_action_time','response_time'].includes(key)?text.replace('T',' '):text;};
+  const value=(key:string)=>{const text=key==='title'?editableNoticeTitle(v):String(v[key]??'').trim();return ['start_time','end_time','actual_action_time','response_time'].includes(key)?text.replace('T',' '):text;};
   return [`【${v.notice_type}】状态：${{start:'开始',update:'更新',end:'结束'}[action]||''}`,...(previewKeys[v.work_type]||[]).map(key=>`【${labels[key]||form.fields.find(f=>f.key===key)?.label||key}】${key==='__range'?[value('start_time'),value('end_time')].filter(Boolean).join('~'):value(key)}`)].join('\n');
 }
 export function beijingMinute():string {return new Date(Date.now()+8*3600000).toISOString().slice(0,16).replace('T',' ');}
 export function noticeCommand(form:NoticeForm,action:string,operationId:string,draftVersion:number,sop:Dict,photos:Dict[],aliPhotos:Dict[]):Dict {
-  const raw={...form.values},values:Dict={};
+  const raw:Dict={...form.values,title:editableNoticeTitle(form.values)},values:Dict={};
   for(const key of patchKeys)if(raw[key]!==undefined&&raw[key]!==null&&raw[key]!=='')values[key]=raw[key];
   values.manual=['1','true','yes','on'].includes(String(raw.manual).toLowerCase());
   values.action=action;values.operation_id=operationId;
@@ -125,10 +138,8 @@ export function validateNotice(form:NoticeForm,action:string,sop:Dict,photos:Dic
   const start=time(values.work_type==='repair'?values.end_time:values.start_time);
   const end=time(values.work_type==='repair'?values.start_time:values.end_time);
   if(Number.isFinite(start)&&Number.isFinite(end)&&end-start<3600000)return '开始与结束时间之间不能少于1小时（检修按故障发现与期望完成时间核对）。';
-  if(values.work_type==='repair'&&action==='start'){
-    const prefix='EA118_C01机房'+(['A','B','C','D','E','H'].includes(values.scope)?values.scope+'楼':'');
-    if(!values.title?.startsWith(prefix)||!values.title.endsWith('检修')||!values.title.slice(prefix.length,-2).trim())return '检修标题格式应为：'+prefix+'故障现象检修。';
-  }
+  const titleIssue=noticeTitleIssue(values);
+  if(titleIssue)return titleIssue;
   if(action==='end'&&form.photoRequired&&Number(form.values.site_photo_count||0)+photos.length===0)return '结束前至少需要一张现场照片，请先添加。';
   if(form.sop&&action==='start'&&!sop.exempt&&(!sop.sop_id||!(sop.operator_record_ids??(sop.operator_record_id?[sop.operator_record_id]:[])).length||!sop.reviewer_record_id))return '请完成本次工单、操作人及审核人选择，或确认本次不使用工单。';
   if(form.sop&&action==='start'&&!sop.exempt&&(sop.operator_record_ids??[sop.operator_record_id]).includes(sop.reviewer_record_id))return '操作人与现场审核人不能是同一人。';

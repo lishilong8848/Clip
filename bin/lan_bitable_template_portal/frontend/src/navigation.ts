@@ -1,4 +1,4 @@
-import { hasEditedInputs, reloadWithFreshAssets } from './pageResources';
+import { hasEditedInputs, navigateAfterConfirmation, reloadWithFreshAssets } from './pageResources';
 
 export type NavigateOptions = {
   replace?: boolean;
@@ -42,7 +42,12 @@ export function toAbsoluteUrl(target: string | URL): string {
 
 export function navigate(target: string | URL, options: NavigateOptions = {}): void {
   const url = toAbsoluteUrl(target);
-  if (!options.bypassGuard && navigationGuard && !navigationGuard(url, () => navigate(target, { ...options, bypassGuard: true }))) return;
+  const proceed = () => {
+    const go = () => navigate(target, { ...options, bypassGuard: true });
+    if (options.hard || new URL(url).origin !== window.location.origin) navigateAfterConfirmation(go);
+    else go();
+  };
+  if (!options.bypassGuard && navigationGuard && !navigationGuard(url, proceed)) return;
   if (options.hard) {
     window.location.assign(url);
     return;
@@ -69,10 +74,13 @@ export function navigateHard(target: string | URL): void {
 }
 
 export function requestPageReload(confirm: (proceed: () => void) => void, resourceFailure = false): void {
-  const proceed = resourceFailure ? reloadWithFreshAssets : () => window.location.reload();
-  const guarded = () => { if (hasEditedInputs()) confirm(proceed); else proceed(); };
-  if (!navigationGuard) confirm(proceed);
-  else if (navigationGuard(window.location.href, proceed)) guarded();
+  const reload = resourceFailure ? reloadWithFreshAssets : () => window.location.reload();
+  const approved = () => navigateAfterConfirmation(reload);
+  if (!navigationGuard) confirm(approved);
+  else if (navigationGuard(window.location.href, approved)) {
+    if (hasEditedInputs()) confirm(approved);
+    else reload();
+  }
 }
 
 export function canReloadPage(): boolean {

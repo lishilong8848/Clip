@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { warnBeforeUnload } from '../pageResources';
 import {computed,onBeforeUnmount,ref,watch} from 'vue';
 import {NButton,NModal,NSelect,useDialog,useMessage} from 'naive-ui';
 import {ArrowLeft,ScanSearch} from 'lucide-vue-next';
@@ -41,7 +42,7 @@ const stopGuard=registerNavigationGuard((_target,proceed)=>{
   if(!dirty.value)return true;
   dialog.warning({title:'历史记忆尚未保存',content:'离开将丢弃本页尚未保存的填写和勾选。',positiveText:'放弃并离开',negativeText:'继续核对',onPositiveClick:()=>{dirty.value=false;proceed();}});return false;
 });
-function beforeUnload(event:BeforeUnloadEvent){if(dirty.value||props.r.busy){event.preventDefault();event.returnValue='';}}
+function beforeUnload(event:BeforeUnloadEvent){if(dirty.value||props.r.busy){warnBeforeUnload(event);}}
 window.addEventListener('beforeunload',beforeUnload);
 onBeforeUnmount(()=>{stopGuard();window.removeEventListener('beforeunload',beforeUnload);});
 

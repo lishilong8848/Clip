@@ -188,7 +188,8 @@ const taskView=ref<TaskView>('all');
 const allTasks=computed(()=>orderedSources.value
   .filter(source=>source.id!=='notice_plans')
   .flatMap(source=>(states.value[source.id]?.result?.rows||[]).map(item=>source.readOnly?{...item,readOnly:true}:item))
-  .filter(item=>(accountLevel.value!=='L2'||inDeskScope(item,dataScope.value))
+  .filter(item=>(item.kind!=='drills'||(item.drillShiftExpiry??0)>clock.value)
+    &&(accountLevel.value!=='L2'||inDeskScope(item,dataScope.value))
     &&deskTaskVisible(accountLevel.value,props.user,item,ownScope.value)));
 const missingOwnership=computed(()=>['L2','L3','L4'].includes(accountLevel.value||'')&&orderedSources.value.some(source=>
   source.id==='engineer_mop' && states.value[source.id]?.result?.rows.some(item=>
@@ -202,10 +203,11 @@ const readIdentity=(item:WorkItem)=>JSON.stringify([item.kind,item.scope,item.ke
 const isRead=(item:WorkItem)=>readKeys.value.has(readIdentity(item));
 const inQueueScope=(row:WorkItem)=>composite(selectedScope.value)||inDeskScope(row,selectedScope.value);
 const queueTasks=computed(()=>allTasks.value.filter(inQueueScope));
+const periodPlans=computed(()=>(states.value.notice_plans?.result?.rows||[]).filter(item=>
+  inQueueScope(item)&&deskTaskVisible(accountLevel.value,props.user,item,ownScope.value)));
 const periodTasks=computed(()=>{
-  const current=new Set(queueTasks.value.filter(item=>item.ongoing&&item.sourceKey).map(item=>item.sourceKey));
-  return [...queueTasks.value,...(states.value.notice_plans?.result?.rows||[]).filter(item=>
-    !current.has(item.sourceKey)&&inQueueScope(item)&&deskTaskVisible(accountLevel.value,props.user,item,ownScope.value))];
+  const current=new Set(queueTasks.value.flatMap(item=>item.sourceKey?[item.sourceKey]:[]));
+  return [...queueTasks.value,...periodPlans.value.filter(item=>!item.planEvidenceOnly&&(!item.sourceKey||!current.has(item.sourceKey)))];
 });
 const unreadTasks=computed(()=>queueTasks.value.filter(item=>!isRead(item)));
 watch(context,()=>{
@@ -447,6 +449,12 @@ function openItem(item:WorkItem){
   if(!module){message.warning('这条记录暂时无法定位，请刷新工作台。');return;}
   const scope=explicitScope||authorizedScopes.value.find(option=>option.value===selectedScope.value)?.value||authorizedScopes.value[0]?.value||'';
   const path=url.pathname+url.search;
+  if(item.kind==='drills'){
+    if(module!=='drills'||!explicitScope||!props.user.modules?.includes('drills')||(item.drillShiftExpiry??0)<=Date.now())return;
+    markRead(item);
+    emit('open',path);
+    return;
+  }
   if(item.kind==='ali_confirmation')changeCase({item,scope,url:path,mode:'change',focusId:url.searchParams.get('change_confirmation')||''});
   else if(work==='event'&&(item.kind==='event_notices'||item.kind==='notices'))changeCase({item,scope,url:path,mode:'event',focusId:url.searchParams.get('event_id')||''});
   else if(item.kind==='notices')changeCase({item,scope,url:path,mode:'notice'});
@@ -598,18 +606,6 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
         </select>
         <span v-else-if="currentScopeLabel" class="scope-current">{{ currentScopeLabel }}</span>
       </template>
-      <template #summary>
-        <section class="work-metrics" aria-label="待办概览">
-          <button v-for="metric in metricItems" :key="metric.id" type="button" class="work-metric" :data-metric="metric.id"
-            :aria-pressed="overviewFilter===metric.id" :title="overviewReadNote||undefined" @click="overviewFilter=metric.id">
-            <ClipboardList v-if="metric.id==='today'" class="metric-icon" :size="25" aria-hidden="true"/>
-            <span>{{ metric.label }}</span>
-            <strong>{{ overviewCounts[metric.id] }}</strong>
-            <ChevronRight v-if="metric.id!=='today'" :size="16" aria-hidden="true"/>
-          </button>
-          <small v-if="overviewReadNote" class="metric-read-note" role="status">{{ overviewReadNote }}</small>
-        </section>
-      </template>
       <template #shortcuts>
         <nav v-if="shortcuts.length" class="wb-shortcuts business-strip" aria-label="常用业务">
           <strong>常用业务</strong>
@@ -681,12 +677,22 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
       </section>
       </details>
       <template #overview="{seals,sealStatus}"><PeriodOverview :key="accessKey" :user="user" :scope="dataScope" :scope-label="currentScopeLabel" :read-bootstrap="readBootstrap"
-        :scopes="concreteScopes" :role="role" :clock="clock" :tasks="periodTasks" :plan-state="states.notice_plans?.status"
+        :scopes="concreteScopes" :role="role" :clock="clock" :tasks="periodTasks" :plans="periodPlans"
+        :plan-state="states.notice_plans?.status" :plans-restricted="states.notice_plans?.result?.restricted"
         :seal-status="sealStatus" :seals="seals" :partial="!!queueNote && queueNote!=='暂无待办'" :action="actionLabel"
         :inspection-state="orderedSources.some(source=>source.id==='inspection')?states.inspection?.status||'loading':undefined"
         v-model:filter="overviewFilter" :learning-revision="learningRevision" :today-task="isTodayTask"
         @metrics="overviewCounts=$event" @task="openItem" @retry="load('notice_plans',true)"
-        @retry-inspection="load('inspection',true)" /></template>
+        @retry-inspection="load('inspection',true)">
+        <template #metrics>
+          <div class="work-metrics" role="group" aria-label="待办概览" :aria-busy="overviewReadNote.startsWith('统计中')">
+            <button v-for="metric in metricItems" :key="metric.id" type="button" class="work-metric" :data-metric="metric.id"
+              :aria-pressed="overviewFilter===metric.id" :title="overviewReadNote||undefined" @click="overviewFilter=metric.id">
+              <span>{{ metric.label }}</span><strong>{{ overviewCounts[metric.id] }}</strong>
+            </button>
+          </div>
+        </template>
+      </PeriodOverview></template>
     </WorkbenchDailyLayout>
 
     <NModal :show="!!activeCase" :mask-closable="false" :close-on-esc="!caseListOpen" :auto-focus="false" @update:show="visible=>!visible&&closeCase()">
@@ -727,27 +733,19 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
 
 <style scoped>
 .task-desk.wb-home { display:block; width:100%; min-width:0; max-width:none; margin:0; padding:0 }
-.work-metrics{display:grid;grid-template-columns:1.16fr 1fr 1fr 1fr 1fr;min-width:0;border:1px solid var(--desk-line);border-radius:10px;overflow:hidden}
-.task-desk .work-metric{position:relative;min-height:74px;min-width:0;display:flex;align-items:center;justify-content:center;gap:clamp(4px,1vw,15px);padding:8px 6px;border:0;background:transparent;color:var(--desk-ink);font-size:clamp(12px,1.35vw,19px);font-weight:650;white-space:nowrap}
-.work-metric strong{font-size:clamp(21px,2.7vw,39px);line-height:1;font-weight:740;font-variant-numeric:tabular-nums}
-.work-metric svg{flex:none}
-.metric-read-note{grid-column:1/-1;padding:2px 8px;color:var(--desk-muted);font-size:.75rem;text-align:end;border-top:1px solid var(--desk-line)}
-.work-metric:nth-child(n+3)::before{content:"";position:absolute;left:0;height:45%;border-inline-start:1px solid var(--desk-line)}
-.task-desk .work-metric[aria-pressed=true]{background:linear-gradient(112deg,var(--desk-primary),color-mix(in srgb,var(--desk-primary) 80%,#0032b8));color:#fff}
-.task-desk .work-metric[data-metric=late]:not([aria-pressed=true]){color:var(--cf-danger,#bc3029)}
-.task-desk .work-metric[data-metric=soon]:not([aria-pressed=true]){color:var(--cf-warning,#985517)}
-.task-desk .work-metric:not([aria-pressed=true]):hover{background-color:var(--desk-blue-wash)}
+.work-metrics{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:3px;min-width:0}
+.task-desk .work-metric{display:grid;justify-items:start;gap:3px;min-height:44px;min-width:0;padding:4px clamp(3px,1cqw,14px);border:0;border-radius:6px;background:transparent;color:var(--desk-muted);font-size:.77rem;line-height:1.2;white-space:nowrap}
+.work-metric strong{color:var(--desk-ink);font-size:clamp(18px,1.65cqw,24px);line-height:1.15;font-weight:700;font-variant-numeric:tabular-nums}
+.work-metric[data-metric=late] strong{color:var(--cf-danger,#a24440)}
+.work-metric[data-metric=soon] strong{color:var(--cf-warning,#916623)}
+.task-desk .work-metric:is([aria-pressed=true],:hover){background:var(--desk-blue-wash);color:var(--desk-blue)}
+.work-metric[aria-pressed=true] strong{color:inherit}
 .task-desk .work-metric:focus-visible{outline-offset:-3px}
 .work-queue-drawer{min-width:0;color:var(--desk-ink)}
 .work-queue-drawer>summary{display:flex;align-items:center;gap:6px;min-height:37px;width:max-content;max-width:100%;padding:4px 7px;color:var(--desk-blue);font-size:.82rem;cursor:pointer}
 .work-queue-drawer>summary small{color:var(--desk-muted)}
 .work-queue-drawer[open]>summary svg:last-child{transform:rotate(90deg)}
 .work-queue-drawer[open]>.priority-board{margin-bottom:9px}
-@media(max-width:720px){
-  .task-desk .work-metric{min-height:62px;flex-direction:column;gap:4px;padding:6px 2px;font-size:clamp(10px,2.6vw,14px)}
-  .work-metric strong{font-size:clamp(19px,5vw,30px)}
-  .work-metric svg{display:none}
-}
 .task-desk :is(button,select,input) { font:inherit }
 .task-desk button,.task-dialog button { cursor:pointer }
 .task-dialog[data-case=pre_shift] { max-width:min(760px,calc(100vw - 16px)) }

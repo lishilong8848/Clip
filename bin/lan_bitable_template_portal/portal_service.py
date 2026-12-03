@@ -40,6 +40,7 @@ from upload_event_module.config import (
     get_field_config,
 )
 from upload_event_module.building_normalizer import extract_building_codes
+from upload_event_module.core.notice_titles import canonical_notice_title, split_notice_title
 from upload_event_module.services.service_registry import (
     ensure_feishu_token,
     feishu_auth_error,
@@ -18179,7 +18180,31 @@ class MaintenancePortalService(RepairOperationsMixin):
             ):
                 raise PortalError("所有源表刷新均失败，且本地没有可用的历史快照。")
 
-    def refresh_maintenance_source(self) -> dict[str, Any]:
+    def _read_maintenance_plan_month(self, month: str) -> list[dict[str, Any]]:
+        field = "计划维护月份"
+        meta = self._field_meta_by_name.get(field)
+        if meta is None or meta.field_type not in {1, 3, 4}:
+            raise PortalError("维保源表的计划维护月份字段无法筛选，本次未更新。")
+        labels = list(dict.fromkeys(name for name in meta.option_names
+                                   if self._normalize_month_label(name) == month))
+        if meta.field_type == 1:
+            number = int(month.rstrip("月"))
+            labels = [month, f"{number:02d}月", f"{number} 月", f"{number:02d} 月", *(
+                str((record.get("display_fields") or {}).get(field) or "").strip()
+                for record in self._records if self._maintenance_record_matches_month_window(record, month)
+            )]
+        conditions = [{"field_name": field, "operator": "contains" if meta.field_type == 4 else "is", "value": [name]}
+                      for name in dict.fromkeys(labels or [month]) if name]
+        return self._search_table_records(
+            app_token=self.app_token or DEFAULT_APP_TOKEN,
+            table_id=self.table_id or DEFAULT_TABLE_ID,
+            meta_by_name=self._field_meta_by_name,
+            work_type=WORK_TYPE_MAINTENANCE, notice_type=NOTICE_TYPE_MAINTENANCE,
+            field_names=list(self._field_meta_by_name), limit=None, require_complete=True,
+            filter_payload={"conjunction": "or", "conditions": conditions},
+        )
+
+    def refresh_maintenance_source(self, *, month: str = "") -> dict[str, Any]:
         """Refresh only maintenance plans while preserving every local work state."""
         with self._refresh_lock:
             if not (
@@ -18193,16 +18218,30 @@ class MaintenancePortalService(RepairOperationsMixin):
                 str(item)
                 for item in (self._load_warnings or [])
                 if not str(item or "").startswith("维保源表同步失败")
-                and not str(item or "").startswith("维保目标表同步失败")
+                and (month or not str(item or "").startswith("维保目标表同步失败"))
             ]
             source_refreshed = False
             previous_field_meta_list = list(self._field_meta_list)
             previous_field_meta_by_name = dict(self._field_meta_by_name)
             previous_records = list(self._records)
             previous_loaded_once = bool(self._maintenance_loaded_once)
+            month_count = 0
             try:
                 self._load_fields()
-                self._load_records()
+                if month:
+                    requested_month = self._specific_recent_month_label(month)
+                    if not requested_month:
+                        raise PortalError("维保计划刷新月份已变更，请重新刷新。")
+                    records = [row for row in self._read_maintenance_plan_month(requested_month)
+                               if self._maintenance_record_matches_month_window(row, requested_month)]
+                    replaced_ids = {row["record_id"] for row in records}
+                    month_count = len(records)
+                    self._records = records + [row for row in previous_records
+                        if row.get("record_id") not in replaced_ids
+                        and not self._maintenance_record_matches_month_window(row, requested_month)]
+                    self._maintenance_loaded_once = True
+                else:
+                    self._load_records()
                 source_refreshed = True
             except Exception as exc:
                 self._field_meta_list = previous_field_meta_list
@@ -18227,7 +18266,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             target_result: dict[str, Any] = {}
             target_warning = ""
             target_refreshed = False
-            if self._repair_snapshots_enabled:
+            if self._repair_snapshots_enabled and not month:
                 try:
                     target_result = self._refresh_notice_target_replica(
                         work_type=WORK_TYPE_MAINTENANCE,
@@ -18266,6 +18305,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                 "maintenance_target_reconcile": target_result,
                 "maintenance_target_warning": target_warning,
                 "maintenance_target_refreshed": target_refreshed,
+                **({"maintenance_refresh_month": month, "maintenance_month_count": month_count} if month else {}),
             }
 
     def refresh_repair_source(self) -> dict[str, Any]:
@@ -22161,39 +22201,6 @@ class MaintenancePortalService(RepairOperationsMixin):
         if (end_dt - start_dt).total_seconds() < 3600:
             raise PortalError(f"{start_label}和{end_label}之间不能少于1小时。")
 
-    @classmethod
-    def _validate_repair_notice_title(
-        cls,
-        title: Any,
-        *,
-        scope: Any = "",
-    ) -> None:
-        title_text = str(title or "").strip()
-        normalized_scope = cls._normalize_scope(scope)
-        if normalized_scope in {"A", "B", "C", "D", "E", "H"}:
-            prefix = f"EA118_C01机房{normalized_scope}楼"
-            if (
-                title_text.startswith(prefix)
-                and title_text.endswith("检修")
-                and title_text[len(prefix) : -2].strip()
-            ):
-                return
-            raise PortalError(
-                f"检修标题格式不正确：应为 {prefix}+故障现象+检修；"
-                "故障现象无需输入括号。"
-            )
-        prefix = "EA118_C01机房"
-        if (
-            title_text.startswith(prefix)
-            and title_text.endswith("检修")
-            and title_text[len(prefix) : -2].strip()
-        ):
-            return
-        raise PortalError(
-            "检修标题格式不正确：应为 EA118_C01机房+故障现象+检修；"
-            "故障现象无需输入括号。"
-        )
-
     @staticmethod
     def _has_site_photo_payload(payload: dict[str, Any] | None) -> bool:
         payload = payload if isinstance(payload, dict) else {}
@@ -22279,11 +22286,8 @@ class MaintenancePortalService(RepairOperationsMixin):
         source_record_id = canonical_source_record_id(request_payload)
         target_record_id = canonical_target_record_id(request_payload)
         request_record_id = str(request_payload.get("record_id") or "").strip()
-        target_ids = {
-            item
-            for item in (target_record_id, request_record_id)
-            if item and not is_local_record_id(item)
-        }
+        if not target_record_id and request_record_id != source_record_id and not is_local_record_id(request_record_id):
+            target_record_id = request_record_id
 
         def matches_notice(payload: dict[str, Any]) -> bool:
             payload = normalize_notice_identity_payload(payload)
@@ -22292,11 +22296,14 @@ class MaintenancePortalService(RepairOperationsMixin):
             ).strip()
             if work_type_text and payload_work_type != work_type_text:
                 return False
+            item_target_id = canonical_target_record_id(payload)
+            if target_record_id and item_target_id:
+                return item_target_id == target_record_id
             if active_item_id and str(payload.get("active_item_id") or "").strip() == active_item_id:
                 return True
+            if target_record_id:
+                return False
             if source_record_id and canonical_source_record_id(payload) == source_record_id:
-                return True
-            if target_ids and canonical_target_record_id(payload) in target_ids:
                 return True
             return False
 
@@ -22328,6 +22335,13 @@ class MaintenancePortalService(RepairOperationsMixin):
             if matches_notice(merged_payload) and (
                 self._has_site_photo_payload(merged_payload)
                 or self._site_photo_count_value(merged_payload) > 0
+            ):
+                return True
+        if target_record_id:
+            from .local_notice_images import LocalNoticeImageStore
+
+            if LocalNoticeImageStore(self._state_store).list_for_target(
+                target_record_id, kind="site", target_written=True
             ):
                 return True
         return False
@@ -22599,12 +22613,6 @@ class MaintenancePortalService(RepairOperationsMixin):
         allow_scope_fallback: bool = False,
     ) -> tuple[str, list[str]]:
         codes = self._clean_building_codes(building_codes)
-        title_codes = self._building_codes_from_notice_text(
-            title,
-            request_payload.get("title"),
-        )
-        if title_codes == ["110"]:
-            codes = ["110"]
         payload_codes = self._building_codes_from_request_payload(request_payload)
         if not codes:
             codes = payload_codes
@@ -23833,7 +23841,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         fields = record.get("display_fields") or {}
         building = str(fields.get("楼栋") or "").strip()
         maintenance_total = str(fields.get("维护总项") or "").strip()
-        title = f"EA118机房{building}{maintenance_total}" if maintenance_total else ""
+        title = self._maintenance_title(record) if maintenance_total else ""
         if record.get("work_type") == WORK_TYPE_CHANGE:
             fields = record.get("display_fields") or {}
             return self._work_status_fallback_key(
@@ -23859,7 +23867,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         fields = record.get("display_fields") or {}
         building = str(fields.get("楼栋") or "").strip()
         maintenance_total = str(fields.get("维护总项") or "").strip()
-        title = f"EA118机房{building}{maintenance_total}" if maintenance_total else ""
+        title = self._maintenance_title(record) if maintenance_total else ""
         return self._summary_key(title=title, building=building)
 
     def _work_status_path(self, building: str = "", building_code: str = "") -> Path:
@@ -29911,8 +29919,10 @@ class MaintenancePortalService(RepairOperationsMixin):
     def _memory_item_key(
         self, work_type: str, item_name: str, maintenance_cycle: str = ""
     ) -> str:
-        normalized = self._normalize_memory_key(item_name)
         work_type = str(work_type or WORK_TYPE_MAINTENANCE).strip() or WORK_TYPE_MAINTENANCE
+        if work_type == WORK_TYPE_MAINTENANCE and str(item_name or "").startswith("EA118_C01机房"):
+            item_name, _ = split_notice_title(item_name)
+        normalized = self._normalize_memory_key(item_name)
         name = normalized if work_type == WORK_TYPE_MAINTENANCE else f"{work_type}:{normalized}"
         cycle = self._normalize_memory_cycle(maintenance_cycle)
         return f"{name}|cycle:{cycle}" if cycle else name
@@ -29920,6 +29930,8 @@ class MaintenancePortalService(RepairOperationsMixin):
     def _converted_change_memory_key(
         self, maintenance_total: str, maintenance_cycle: str = ""
     ) -> str:
+        if str(maintenance_total or "").startswith("EA118_C01机房"):
+            maintenance_total, _ = split_notice_title(maintenance_total)
         name = self._normalize_memory_key(maintenance_total)
         cycle = self._normalize_memory_cycle(maintenance_cycle)
         return f"change-from-maintenance:{name}|cycle:{cycle}"
@@ -30462,11 +30474,8 @@ class MaintenancePortalService(RepairOperationsMixin):
             text = re.sub(r"(?:通告)+$", "", text).strip()
         else:
             text = self._strip_notice_title_suffix(text, work_type)
-        text = re.sub(r"^EA118\s*(?:机房)?", "", text, flags=re.IGNORECASE).strip()
         text = re.sub(r"^(?:南通基地|南通)?", "", text).strip()
-        for code in BUILDING_SCOPE_CODES:
-            label = self._building_label_from_code(code)
-            text = re.sub(rf"^{re.escape(label)}", "", text).strip()
+        text, _ = split_notice_title(text)
         text = re.sub(r"(?:通告)+$", "", text).strip()
         text = re.sub(r"[\s,，;；:：。.【】（）()《》<>\"'“”‘’\-－_/\\]+", "", text)
         return text.lower()
@@ -30620,7 +30629,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             maintenance_total = str(fields.get("维护总项") or "").strip()
             building = str(fields.get("楼栋") or "").strip()
             maintenance_cycle = str(fields.get("维护周期") or "").strip()
-            title = f"{building}{maintenance_total}{('-' + maintenance_cycle) if maintenance_cycle else ''}".strip()
+            title = self._maintenance_title(record) + (f"-{maintenance_cycle}" if maintenance_cycle else "")
             memory_name = maintenance_total
             building_codes = self._building_codes_from_value(building)
             specialty = str(fields.get("专业类别") or "").strip()
@@ -31081,6 +31090,8 @@ class MaintenancePortalService(RepairOperationsMixin):
             if work_type == WORK_TYPE_REPAIR
             else str(record.get("title") or (record.get("display_fields") or {}).get("名称") or (record.get("display_fields") or {}).get("标题") or (record.get("display_fields") or {}).get("维护总项") or "")
             if work_type in {WORK_TYPE_POWER, WORK_TYPE_POLLING, WORK_TYPE_ADJUST}
+            else self._maintenance_title(record)
+            if work_type == WORK_TYPE_MAINTENANCE
             else ""
         )
         return {
@@ -31164,14 +31175,9 @@ class MaintenancePortalService(RepairOperationsMixin):
 
     def _maintenance_title(self, record: dict[str, Any]) -> str:
         fields = record.get("display_fields") or {}
-        building = str(fields.get("楼栋") or "").strip()
         maintenance_total = str(fields.get("维护总项") or "").strip()
-        title = f"EA118机房{building}{maintenance_total}" if maintenance_total else ""
-        return self._normalize_110_station_notice_title(
-            title or str(record.get("title") or record.get("record_id") or "").strip(),
-            building=building,
-            building_codes=self._building_codes_from_value(building),
-        )
+        title = maintenance_total or str(record.get("title") or record.get("record_id") or "").strip()
+        return canonical_notice_title(title)
 
     def _apply_source_work_type_rules(
         self, records: list[dict[str, Any]]
@@ -31239,41 +31245,6 @@ class MaintenancePortalService(RepairOperationsMixin):
             return bool(value)
         text = str(value or "").strip().lower()
         return text in {"1", "true", "yes", "y", "on", "是", "涉及"}
-
-    @staticmethod
-    def _normalize_110_station_notice_title(
-        title: Any,
-        *,
-        building: Any = "",
-        building_codes: list[str] | tuple[str, ...] | None = None,
-    ) -> str:
-        value = str(title or "").strip()
-        if not value:
-            return value
-        target_prefix = "EA118-110KV阿里中天变"
-        if value.startswith(target_prefix):
-            return value
-        codes = {
-            str(code or "").strip().upper()
-            for code in (building_codes or [])
-            if str(code or "").strip()
-        }
-        building_text = str(building or "").strip()
-        looks_like_110 = bool(
-            "110" in codes
-            or "110站" in building_text
-            or re.match(r"^EA118\s*(?:机房)?\s*[-－]?\s*110\s*(?:站|KV)?", value, re.I)
-        )
-        if not looks_like_110:
-            return value
-        normalized = re.sub(
-            r"^EA118\s*(?:机房)?\s*[-－]?\s*110\s*(?:站|KV)?\s*",
-            target_prefix,
-            value,
-            count=1,
-            flags=re.I,
-        ).strip()
-        return normalized or value
 
     def _date_keys_from_values(self, *values: Any) -> set[str]:
         keys: set[str] = set()
@@ -33189,7 +33160,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                 self._repair_record_building_codes(record),
             )
         building = str(fields.get("楼栋") or "").strip()
-        title = f"EA118机房{building}{str(fields.get('维护总项') or '').strip()}"
+        title = self._maintenance_title(record)
         return (
             title,
             self._date_keys_from_values(
@@ -35219,14 +35190,19 @@ class MaintenancePortalService(RepairOperationsMixin):
                 continue
             if target_finished and not include_finished and not only_finished:
                 continue
-            if self._match_text(fields.get(title_field)) != source_title_key:
+            target_title = str(fields.get(title_field) or "")
+            target_codes = self._target_record_building_codes(fields, field_config)
+            # Prefix aliases can omit the building in the plan title. Require
+            # matching structured scopes before treating different titles as equal.
+            if (self._match_text(target_title) != source_title_key
+                    and not (source_codes and source_codes == target_codes
+                             and self._source_candidate_title_matches(source_title, target_title, work_type))):
                 continue
             target_dates = self._date_keys_from_values(
                 *[fields.get(field_name) for field_name in date_fields]
             )
             if not target_dates or not (source_dates & target_dates):
                 continue
-            target_codes = self._target_record_building_codes(fields, field_config)
             if source_codes and target_codes and source_codes != target_codes:
                 continue
             record_id = str(target.get("record_id") or "").strip()
@@ -36187,9 +36163,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             explicit = str(record.get("title") or fields.get("名称") or fields.get("标题") or "").strip()
             if explicit:
                 return explicit
-            building = str(fields.get("楼栋") or "").strip()
-            total = str(fields.get("维护总项") or "").strip()
-            return f"EA118机房{building}{total}".strip()
+            return self._maintenance_title(record)
         return str(record.get("title") or record.get("record_id") or "").strip()
 
     def _source_candidate_building_codes(self, record: dict[str, Any], work_type: str) -> list[str]:
@@ -36616,7 +36590,12 @@ class MaintenancePortalService(RepairOperationsMixin):
             if self._is_ongoing_hidden(copied):
                 continue
             projected.append(copied)
-        return self._merge_ongoing_items(scope, projected)
+        merged = self._merge_ongoing_items(scope, projected)
+        for row in merged:
+            if row['work_type'] == WORK_TYPE_EVENT or not row.get('title'):
+                continue
+            row['title'] = canonical_notice_title(row['title'])
+        return merged
 
     def _ongoing_identity_conflicts(
         self, existing: dict[str, Any], incoming: dict[str, Any]
@@ -36680,14 +36659,15 @@ class MaintenancePortalService(RepairOperationsMixin):
 
     def _ongoing_exact_duplicate_signature(self, item: dict[str, Any]) -> tuple[str, ...]:
         item = normalize_notice_identity_payload(item or {})
-        title_key = self._ongoing_business_text_key(
-            item.get("title") or item.get("content") or item.get("name") or ""
-        )
+        work_type = self._item_work_type(item)
+        raw_title = item.get("title") or item.get("content") or item.get("name") or ""
+        title = raw_title if work_type == WORK_TYPE_EVENT else split_notice_title(raw_title)[0]
+        title_key = self._ongoing_business_text_key(title)
         if not title_key:
             return ()
         item_fields = item.get("fields") if isinstance(item.get("fields"), dict) else {}
         return (
-            self._item_work_type(item),
+            work_type,
             str(item.get("notice_type") or "").strip(),
             title_key,
             self._ongoing_business_text_key(item.get("building") or ""),
@@ -37169,6 +37149,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         allowed_work_types: set[str] | frozenset[str] | None = None,
         professions: tuple[str, ...] | None = None,
         desk_list: bool = False,
+        notice_list: bool = False,
     ) -> dict[str, Any]:
         from .module_access import profession_visible, professional_record_visible
 
@@ -37182,6 +37163,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         if not requested_sections:
             requested_sections = {"records", "ongoing", "stats", "zhihang"}
         desk_list = desk_list and requested_sections in ({"records"}, {"ongoing"})
+        notice_list = notice_list and bool(requested_sections) and requested_sections <= {"records", "ongoing"}
         ongoing_only = requested_sections == {"ongoing"}
         if not ongoing_only:
             self.ensure_snapshot_loaded()
@@ -37210,7 +37192,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         include_records = "records" in requested_sections
         include_record_counts = include_records or "stats" in requested_sections
         include_ongoing = "ongoing" in requested_sections
-        include_zhihang = "zhihang" in requested_sections or (include_records and requested_work_type == WORK_TYPE_CHANGE)
+        include_zhihang = not notice_list and ("zhihang" in requested_sections or (include_records and requested_work_type == WORK_TYPE_CHANGE))
         try:
             if ongoing_only:
                 scope_snapshot = {"exists": bool(self._state_store.active_source_snapshot_meta().get("snapshot_id"))}
@@ -37236,11 +37218,10 @@ class MaintenancePortalService(RepairOperationsMixin):
             include_zhihang = include_zhihang and WORK_TYPE_CHANGE in allowed_work_types
         if professions is not None:
             scoped_records = [record for record in scoped_records if professional_record_visible(professions, record)]
-        linked_zhihang_ids = self._linked_zhihang_record_ids(merged_ongoing)
         zhihang_records = self._filter_zhihang_change_records(
             month=selected_month,
             scope=scope,
-            exclude_record_ids=linked_zhihang_ids,
+            exclude_record_ids=self._linked_zhihang_record_ids(merged_ongoing),
             source_snapshot=scope_snapshot,
         ) if include_zhihang else []
         if professions is not None:
@@ -37254,7 +37235,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         record_type_counts = self._pending_work_type_counts(
             scoped_records,
             merged_ongoing,
-        ) if not desk_list else {}
+        ) if not (desk_list or notice_list) else {}
         filtered_records = [
             record
             for record in scoped_records
@@ -37270,10 +37251,10 @@ class MaintenancePortalService(RepairOperationsMixin):
         daily_summary = self.get_daily_summary(
             scope=scope, ongoing_items=merged_ongoing, **({'professions': professions} if professions is not None else {})
         ) if requested_sections & {"stats", "daily", "closed"} else {"stats": {}, "items": []}
-        if allowed_work_types is not None and not desk_list:
+        if allowed_work_types is not None and not (desk_list or notice_list):
             from .module_access import filter_workbench
             daily_summary = filter_workbench({"daily_summary": daily_summary, "ongoing_type_counts": self._work_type_counts(merged_ongoing)}, allowed_work_types)["daily_summary"]
-        if not desk_list and requested_sections & {"records", "stats", "daily", "closed"}:
+        if not (desk_list or notice_list) and requested_sections & {"records", "stats", "daily", "closed"}:
             merged_ongoing = self._annotate_undo_items(merged_ongoing, scope=scope, professions=professions)
         if "closed" in requested_sections or "daily" in requested_sections:
             daily_summary["items"] = self._annotate_undo_items(
@@ -37281,7 +37262,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             )
         else:
             daily_summary["items"] = []
-        ongoing_type_counts = self._work_type_counts(merged_ongoing) if not desk_list else {}
+        ongoing_type_counts = self._work_type_counts(merged_ongoing) if not (desk_list or notice_list) else {}
         filtered_ongoing_for_response = [
             item
             for item in merged_ongoing
@@ -37351,7 +37332,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                     record,
                     summary_by_record,
                     building_memory_cache,
-                    **({"include_memory": False} if desk_list else {}),
+                    **({"include_memory": False} if (desk_list or notice_list) else {}),
                 )
                 source_record_id = str(record.get("record_id") or "").strip()
                 linked_items = ongoing_by_source.get(
@@ -37370,6 +37351,10 @@ class MaintenancePortalService(RepairOperationsMixin):
                 "source_snapshot_ready": bool(scope_snapshot.get("exists")),
                 "records" if include_records else "ongoing": serialized_records if include_records else visible_ongoing,
             }
+        if notice_list:
+            return {"scope": scope, "source_snapshot_ready": bool(scope_snapshot.get("exists")),
+                    "records": serialized_records, "ongoing": visible_ongoing if include_ongoing else [],
+                    "records_pagination": records_pagination, "ongoing_pagination": ongoing_pagination}
         return {
             "maintenance_status": DEFAULT_MAINTENANCE_STATUS,
             "scope": scope,
@@ -37779,7 +37764,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         if not maintenance_total and not building:
             return None
         maintenance_cycle = str(fields.get("维护周期") or "").strip()
-        title = f"{building}{maintenance_total}{('-' + maintenance_cycle) if maintenance_cycle else ''}".strip()
+        title = self._maintenance_title(record) + (f"-{maintenance_cycle}" if maintenance_cycle else "")
         signed_attachments = self._extract_mop_attachments(fields, MOP_SIGNED_ATTACHMENT_FIELD)
         item = {
             "work_type": WORK_TYPE_MAINTENANCE,
@@ -43826,7 +43811,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             text = (
                 self.build_notice_text(
                     status="开始",
-                    title=f"EA118机房{building}{maintenance_total}",
+                    title=self._maintenance_title(record),
                     start_time=start_time,
                     end_time=end_time,
                     location=location,
@@ -43842,7 +43827,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             generated.append(
                 {
                     "record_id": record_id,
-                    "title": f"EA118机房{building}{maintenance_total}",
+                    "title": self._maintenance_title(record),
                     "building": building,
                     "target_building": (
                         f"{self._building_code_from_value(building)}楼"
@@ -44103,12 +44088,10 @@ class MaintenancePortalService(RepairOperationsMixin):
         if not title:
             return ""
         title = re.sub(r"^【[^】]+】\s*状态[:：]?\s*(开始|更新|结束)?", "", title).strip()
-        title = re.sub(
-            r"^EA118(?:机房)?(?:[-－—]?)?(?:110KV阿里中天变|110站|[ABCDEH]楼|[ABCDEH]栋)",
-            "",
-            title,
-            flags=re.IGNORECASE,
-        ).strip()
+        if cls._manual_payload_notice_work_type(request_payload, cls._request_work_type_fallback(request_payload)) != WORK_TYPE_EVENT:
+            title, _ = split_notice_title(title)
+        else:
+            title = re.sub(r"^EA118(?:机房)?[-－—]?(?:110KV阿里中天变|110站|[ABCDEH]楼|[ABCDEH]栋)", "", title, flags=re.I).strip()
         title = re.sub(r"(?:通告)$", "", title).strip()
         return cls._semantic_notice_text(title)
 
@@ -44655,7 +44638,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         """Recover a published notice only from an unambiguous, full occurrence match."""
         if work_type not in BINDABLE_NOTICE_TARGET_WORK_TYPES:
             return None
-        title = self._ongoing_business_text_key(draft.get("title") or "")
+        title = self._ongoing_business_text_key(canonical_notice_title(draft.get("title")))
         buildings = self._building_codes_from_request_payload(draft)
         if not buildings and scope in BUILDING_SCOPE_CODES:
             buildings = [scope]
@@ -44677,7 +44660,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             if (not target or self._item_work_type(item) != work_type
                     or notice_type and item.get("notice_type") != notice_type
                     or self._target_status_is_finished(item.get("status"))
-                    or self._ongoing_business_text_key(item.get("title") or "") != title
+                    or self._ongoing_business_text_key(canonical_notice_title(item.get("title"))) != title
                     or self._building_codes_from_request_payload(item) != buildings
                     or occurrence(item) != times):
                 continue
@@ -44747,6 +44730,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             if manual_binding_choice not in {"bind", "unbound"}:
                 raise PortalError("发送开始前必须选择绑定计划通告或不绑定。")
             if manual_source_binding:
+                source_month = self._current_month_label()
                 self.validate_manual_source_binding(
                     scope=scope,
                     work_type=work_type,
@@ -45046,6 +45030,8 @@ class MaintenancePortalService(RepairOperationsMixin):
                 continue
             if value not in (None, ""):
                 expanded[key] = value
+        if action == "start" and manual_source_binding:
+            expanded["source_month"] = source_month
         if manual and not manual_source_binding:
             expanded.pop("source_record_id", None)
         if manual:
@@ -45123,15 +45109,8 @@ class MaintenancePortalService(RepairOperationsMixin):
         request_work_type = str(request_payload.get("work_type") or "").strip()
         if request_work_type == WORK_TYPE_EVENT and not request_payload.get('start_time'):
             request_payload['start_time'] = request_payload.get('time_str') or request_payload.get('occurrence_date') or ''
-        if (
-            is_workbench_command
-            and request_work_type == WORK_TYPE_REPAIR
-            and action == "start"
-        ):
-            self._validate_repair_notice_title(
-                request_payload.get("title"),
-                scope=request_payload.get("scope"),
-            )
+        if request_work_type != WORK_TYPE_EVENT and request_payload.get("title"):
+            request_payload["title"] = canonical_notice_title(request_payload["title"])
         if is_workbench_command and request_work_type in {
             WORK_TYPE_MAINTENANCE,
             WORK_TYPE_CHANGE,
@@ -46349,11 +46328,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             work_type_label=f"{self._history_work_type_label(work_type)}通告",
             allow_scope_fallback=manual,
         )
-        title = self._normalize_110_station_notice_title(
-            title,
-            building=building,
-            building_codes=building_codes,
-        )
+        title = canonical_notice_title(title)
         text = self.build_simple_notice_text(
             work_type=work_type,
             status=status,
@@ -46482,7 +46457,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                     raise PortalError("该计划维护项缺少专业类别，无法上传。")
                 title = str(request_payload.get("title") or "").strip()
                 if not title:
-                    title = f"EA118机房{building}{maintenance_total}"
+                    title = self._maintenance_title(record)
         else:
             if source_record_id:
                 try:
@@ -46579,11 +46554,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             work_type_label="维保通告",
             allow_scope_fallback=manual,
         )
-        title = self._normalize_110_station_notice_title(
-            title,
-            building=building,
-            building_codes=building_codes,
-        )
+        title = canonical_notice_title(title)
         from upload_event_module.services.notice_cycle_warnings import maintenance_cycle_warnings
         cycle_issues = maintenance_cycle_warnings(NOTICE_TYPE_MAINTENANCE, maintenance_cycle, content, reason)
         if cycle_issues:
@@ -46761,17 +46732,9 @@ class MaintenancePortalService(RepairOperationsMixin):
         ).strip()
         if action == "start" and not paired_actual_start:
             paired_actual_start = response_time
-        title = self._normalize_110_station_notice_title(
-            original_title or request_payload.get("paired_maintenance_original_title") or "",
-            building=building,
-            building_codes=building_codes,
-        )
+        title = canonical_notice_title(original_title or request_payload.get("paired_maintenance_original_title") or "")
         if not title:
-            title = self._normalize_110_station_notice_title(
-                request_payload.get("title") or "",
-                building=building,
-                building_codes=building_codes,
-            )
+            title = canonical_notice_title(request_payload.get("title") or "")
         text = self.build_notice_text(
             status=status,
             title=title,
@@ -47172,17 +47135,9 @@ class MaintenancePortalService(RepairOperationsMixin):
             raise PortalError("该变更当前源进度已结束，不能更新/结束。")
         if action != "start" and not target_record_id:
             raise PortalError("该变更缺少目标变更通告表 record_id，不能更新/结束。")
-        title = self._normalize_110_station_notice_title(
-            title,
-            building=building,
-            building_codes=building_codes,
-        )
+        title = canonical_notice_title(title)
         if source_work_type == WORK_TYPE_MAINTENANCE:
-            paired_maintenance_original_title = self._normalize_110_station_notice_title(
-                paired_maintenance_original_title or title,
-                building=building,
-                building_codes=building_codes,
-            )
+            paired_maintenance_original_title = canonical_notice_title(paired_maintenance_original_title or title)
         level = self._default_change_level(level)
         zhihang_involved = self._truthy_flag(request_payload.get("zhihang_involved"))
         zhihang_record_id = str(request_payload.get("zhihang_record_id") or "").strip()
@@ -47871,13 +47826,9 @@ class MaintenancePortalService(RepairOperationsMixin):
             content = requested_content or default_content
         else:
             content = ""
-        if content and title.endswith(content):
+        if content and title.endswith(content) and not request_text("title"):
             title = title[: -len(content)].strip() or title
-        title = self._normalize_110_station_notice_title(
-            title,
-            building=building,
-            building_codes=building_codes,
-        )
+        title = canonical_notice_title(title)
         reason = request_text(
             "reason", self._repair_first_field(fields, "故障原因", "故障维修原因")
         )
@@ -48246,9 +48197,9 @@ class MaintenancePortalService(RepairOperationsMixin):
         record = self._find_record_by_id(record_id)
         fields = record.get("display_fields") or {}
         building = str(fields.get("楼栋") or "").strip()
-        maintenance_total = str(fields.get("维护总项") or "").strip()
-        expected_name = f"EA118机房{building}{maintenance_total}"
-        if expected_name and expected_name not in text:
+        expected_name = self._maintenance_title(record)
+        actual_name = self._manual_payload_title_text({"text": text})
+        if expected_name and not self._source_candidate_title_matches(actual_name, expected_name, WORK_TYPE_MAINTENANCE):
             return None, record_id, building, expected_name, "通告名称与多维记录不一致"
         return record, record_id, building, expected_name, ""
 

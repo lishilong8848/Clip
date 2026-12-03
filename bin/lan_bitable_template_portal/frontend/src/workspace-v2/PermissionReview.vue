@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { warnBeforeUnload } from '../pageResources';
 import {computed,onBeforeUnmount,onMounted,ref,watch} from 'vue';
 import {NAlert,NButton,NCheckbox,NCheckboxGroup,NEmpty,NInput,NModal,NPagination,NSelect,NSpin,NTag,useMessage} from 'naive-ui';
 import {Check,RefreshCw,Search,X} from 'lucide-vue-next';
@@ -48,7 +49,7 @@ async function submit(){
 }
 function close(){if(!busy.value)review.value=[];}
 const stop=registerNavigationGuard(()=>{if(busy.value){message.warning('正在提交审批，请等待结果');return false;}return true;});
-function unload(event:BeforeUnloadEvent){if(busy.value){event.preventDefault();event.returnValue='';}}
+function unload(event:BeforeUnloadEvent){if(busy.value){warnBeforeUnload(event);}}
 watch([status,search],()=>{page.value=1;});watch(status,load);watch(()=>filtered.value.length,()=>{page.value=Math.min(page.value,Math.max(1,Math.ceil(filtered.value.length/20)));});
 onMounted(()=>{void load();window.addEventListener('beforeunload',unload);});onBeforeUnmount(()=>{disposed=true;read?.abort();stop();window.removeEventListener('beforeunload',unload);});
 </script>

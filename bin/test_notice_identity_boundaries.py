@@ -1097,6 +1097,35 @@ class NoticeIdentityBoundaryTests(unittest.TestCase):
             work_type="maintenance",
         )
 
+    def test_existing_site_photo_on_same_target_is_verified_even_with_stale_projection(self):
+        from lan_bitable_template_portal.local_notice_images import LOCAL_NOTICE_IMAGE_NAMESPACE
+        from lan_bitable_template_portal.portal_service import PortalNoticePhotoRequiredError
+
+        self.service._summary_lock = threading.RLock()
+        with tempfile.TemporaryDirectory() as directory:
+            store = self.service._state_store = LanPortalStateStore(Path(directory) / "isolated.sqlite3")
+            self.service._load_work_status_items_locked = lambda _scope: [{
+                "work_type": "maintenance", "source_record_id": "recPlan", "target_record_id": "recPrior",
+                "site_photo_count": 3,
+            }]
+            request = {"work_type": "maintenance", "source_record_id": "recPlan", "target_record_id": "recCurrent"}
+            pending = {"target_record_id": "recCurrent", "kind": "site", "target_written": False}
+            store.put_document(LOCAL_NOTICE_IMAGE_NAMESPACE, "pending", pending)
+            store.put_document(LOCAL_NOTICE_IMAGE_NAMESPACE, "screenshot", {**pending, "kind": "ali", "target_written": True})
+            with self.assertRaises(PortalNoticePhotoRequiredError):
+                self.service._require_end_site_photo_cumulative(request, "end", work_type="maintenance")
+            store.put_document(LOCAL_NOTICE_IMAGE_NAMESPACE, "receipt", {**pending, "target_written": True})
+            self.service._require_end_site_photo_cumulative(request, "end", work_type="maintenance")
+
+            self.assertEqual(workbench_lite._site_photo_count({
+                **request, "site_photo_count": 0,
+                "local_site_images": [{"local_image_id": "site", "target_written": True}],
+            }), 1)
+            self.assertEqual(workbench_lite._site_photo_count({
+                "site_photo_count": 0,
+                "display_fields": {"过程现场图片": [{"file_token": "fixture"}]},
+            }), 1)
+
     def test_workbench_lite_preserves_site_photo_upload_id(self) -> None:
         workbench_lite = (BIN_DIR / "lan_bitable_template_portal" / "workbench_lite.py").read_text(
             encoding="utf-8",

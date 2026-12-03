@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 from fastapi import Request
 from starlette.responses import JSONResponse
 
+from .handover_review_frame import FRAME_PATH, install_frame_assets, render_frame, source_version
+
 from .module_access import allowed_modules
 from .portal_auth import request_profile_read
 
@@ -198,24 +200,29 @@ def project_review(scope, payload):
     return {"scope": scope, "status": "ready" if tables else "empty", "batch": batch, "title": title, "tables": tables}
 
 
-def read_upstream(scope):
+def read_resource(path, content_types, *, limit=MAX_BYTES):
     target = urlsplit(ORIGIN)
     deadline = time.monotonic() + TIMEOUT
     connection = http.client.HTTPConnection(target.hostname, target.port, timeout=TIMEOUT)
     try:
-        connection.request("GET", API_PREFIX + READ_PATHS[scope], headers={"Accept": "application/json"})
+        connection.request("GET", path, headers={"Accept": ", ".join(sorted(content_types))})
         with connection.getresponse() as response:
-            if response.status != 200 or response.headers.get_content_type() != "application/json":
+            if response.status != 200 or response.headers.get_content_type() not in content_types:
                 raise ValueError("unexpected upstream response")
             body = bytearray()
-            while len(body) <= MAX_BYTES and time.monotonic() < deadline:
-                chunk = response.read1(min(65536, MAX_BYTES + 1 - len(body)))
+            while len(body) <= limit and time.monotonic() < deadline:
+                chunk = response.read1(min(65536, limit + 1 - len(body)))
                 if not chunk:
-                    return project_review(scope, json.loads(body))
+                    return bytes(body)
                 body.extend(chunk)
             raise ValueError("upstream response exceeded limit")
     finally:
         connection.close()
+
+
+def read_upstream(scope):
+    body = read_resource(API_PREFIX + READ_PATHS[scope], {"application/json"})
+    return project_review(scope, json.loads(body))
 
 
 def install_handover_review(app, controller, runtime):
@@ -224,32 +231,57 @@ def install_handover_review(app, controller, runtime):
         return (session and not session.get("impersonation") and session.get("role") != "guest"
                 and "handover" in allowed_modules(auth, session) and auth.scope_allowed(session, scope))
 
-    @app.get(API_PREFIX + "{scope}")
-    async def handover_review(scope: str, request: Request):
+    async def review_for_request(scope, request, *, frame=False):
         session = controller._current_session(request)
         if session is None:
-            return controller._auth_required_response()
+            return (render_frame(scope, {"status": "forbidden"}, status_code=401) if frame else
+                    controller._auth_required_response())
         if scope not in LABELS:
-            return JSONResponse({"ok": False, "error": "未知的审核楼栋。"}, status_code=404, headers=NO_STORE)
-        if not can_review(session, scope):
+            return (render_frame(scope, {"status": "unconfigured"}, status_code=404) if frame else
+                    JSONResponse({"ok": False, "error": "未知的审核楼栋。"}, status_code=404, headers=NO_STORE))
+
+        def denied():
+            if frame:
+                return render_frame(scope, {"status": "forbidden"}, status_code=403)
             return JSONResponse({"ok": False, "error": "当前账号没有该楼栋的审核查看权限。"},
                                 status_code=403, headers=NO_STORE)
+
+        if not can_review(session, scope):
+            return denied()
         configured = runtime.service.get_handover_links()["links"].get(scope)
+        version = None
         if not original_url(scope, configured):
             data = {"scope": scope, "status": "unconfigured"}
         else:
+            def load():
+                data = read_upstream(scope)
+                return data, source_version(scope) if frame and data["status"] == "ready" else None
+
             try:
-                data = await asyncio.wait_for(asyncio.to_thread(read_upstream, scope), timeout=TIMEOUT)
+                data, version = await asyncio.wait_for(asyncio.to_thread(load), timeout=TIMEOUT)
             except (TimeoutError, OSError, ValueError, RecursionError, http.client.HTTPException):
                 data = {"scope": scope, "status": "unavailable"}
             with request_profile_read(None):
                 current = controller._current_session(request)
                 if current is None:
-                    return controller._auth_required_response()
+                    return (render_frame(scope, {"status": "forbidden"}, status_code=401) if frame else
+                            controller._auth_required_response())
                 if ((current.get("user") or {}).get("open_id") != (session.get("user") or {}).get("open_id")
                         or not can_review(current, scope)):
-                    return JSONResponse({"ok": False, "error": "当前账号没有该楼栋的审核查看权限。"},
-                                        status_code=403, headers=NO_STORE)
+                    return denied()
             if not original_url(scope, runtime.service.get_handover_links()["links"].get(scope)):
                 data = {"scope": scope, "status": "unconfigured"}
+                version = None
+        if frame:
+            return render_frame(scope, data, version)
         return JSONResponse({"ok": True, "data": data}, headers=NO_STORE)
+
+    @app.get(API_PREFIX + "{scope}")
+    async def handover_review(scope: str, request: Request):
+        return await review_for_request(scope, request)
+
+    @app.get(FRAME_PATH + "{code}")
+    async def handover_review_frame(code: str, request: Request):
+        return await review_for_request(code.upper(), request, frame=True)
+
+    install_frame_assets(app)

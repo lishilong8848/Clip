@@ -1,7 +1,7 @@
 import { logicalUrl, workspaceUrl, WORKSPACE_ENTRY } from './version';
 import { moduleForRoute, modules, NOTICE_IDS, zhihangDataModule } from './modules';
 import { currentEmbedded } from './embeddedContext';
-import { hasEditedInputs, loadResource, reloadWithFreshAssets } from '../pageResources';
+import { hasEditedInputs, loadResource, navigateAfterConfirmation, reloadWithFreshAssets } from '../pageResources';
 export type NavigateOptions = { replace?: boolean; hard?: boolean; bypassGuard?: boolean; legacy?: boolean };
 const pagePaths = new Set(['/', '/admin/settings', '/admin/history-memory', '/signature', '/signature-management',
   '/engineer/mop', '/repair-management', '/repair-status', '/learning', '/plan-convergence', '/life-guide',
@@ -51,7 +51,11 @@ export function requestEmbeddedChange(owner:string,proceed:()=>void){if(allowNav
 export function toAbsoluteUrl(target: string | URL): string { return logicalUrl(new URL(target, window.location.origin).href).href; }
 export function navigate(target: string | URL, options: NavigateOptions = {}): void {
   const logical = toAbsoluteUrl(target);
-  const proceed = () => navigate(target, { ...options, bypassGuard: true });
+  const proceed = () => {
+    const go = () => navigate(target, { ...options, bypassGuard: true });
+    if (options.hard || !isWorkspacePage(target)) navigateAfterConfirmation(go);
+    else go();
+  };
   if (!options.bypassGuard && !allowNavigation(logical, proceed)) return;
   const next = options.legacy ? new URL(target, window.location.origin).href : destination(target);
   if (options.hard || !isWorkspacePage(target)) { window.location.assign(next); return; }
@@ -93,11 +97,12 @@ export function loadPageResource<T>(load: () => Promise<T>): Promise<T> {
   return loadResource(load, canReloadPage);
 }
 export function requestPageReload(confirm: (proceed: () => void) => void, resourceFailure = false) {
-  const proceed = resourceFailure ? reloadWithFreshAssets : () => window.location.reload();
-  if (!guards.size) confirm(proceed);
-  else if (allowNavigation(toAbsoluteUrl(window.location.href), proceed)) {
-    if (hasEditedInputs()) confirm(proceed);
-    else proceed();
+  const reload = resourceFailure ? reloadWithFreshAssets : () => window.location.reload();
+  const approved = () => navigateAfterConfirmation(reload);
+  if (!guards.size) confirm(approved);
+  else if (allowNavigation(toAbsoluteUrl(window.location.href), approved)) {
+    if (hasEditedInputs()) confirm(approved);
+    else reload();
   }
 }
 window.addEventListener('popstate', event => {

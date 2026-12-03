@@ -553,6 +553,7 @@ body.todo-open .doc{max-width:920px}
   <div class="todo-list" id="todo-list"></div>
   <div class="todo-rail-foot">
     <button class="rail-btn" id="rail-export">导出待办 HTML</button>
+    <span id="rail-export-status" role="status"></span>
   </div>
 </aside>
 <div id="todo-pop" hidden></div>
@@ -1175,6 +1176,7 @@ function todoSyncRail(){
   const list = document.getElementById('todo-list');
   const tcount = document.getElementById('rail-tcount');
   const dot = document.getElementById('rail-count');
+  document.getElementById('rail-export-status').textContent = '';
   // 计数
   tcount.textContent = TODOS.length;
   dot.textContent = TODOS.length;
@@ -1277,7 +1279,10 @@ function todoRenderModal(){
 function todoOpenModal(){ todoRenderModal(); document.getElementById('todo-mask').hidden = false; }
 function todoCloseModal(){ document.getElementById('todo-mask').hidden = true; }
 function todoExportHTML(){
-  if (!TODOS.length){ alert('待办是空的，先加几条再导出。'); return; }
+  if (!TODOS.length){
+    document.getElementById('rail-export-status').textContent = '暂无待办，添加条目后可导出。';
+    return;
+  }
   const items = TODOS.map(todoMeta).filter(Boolean);
   const date = new Date().toLocaleString('zh-CN', { hour12:false });
   const cardHTML = items.map((m, i) => {

@@ -1,5 +1,5 @@
 import { computed, inject, onBeforeUnmount, onMounted, provide, watch, type InjectionKey } from 'vue';
-import { knownPage, recordPage, startUsage, type UsageClient } from './usageEvents';
+import { knownPage, observeUsage, recordPage, startUsage, type UsageClient } from './usageEvents';
 
 export const usageClientKey: InjectionKey<UsageClient> = Symbol('usage-client');
 type Scope = { owner: () => string; enter: (key: string) => void };
@@ -24,8 +24,16 @@ export function provideUsage(client: UsageClient, screen: () => string, enabled 
   function restored(event: PageTransitionEvent) {
     if (event.persisted && last) { const key = last; last = ''; enter(key); }
   }
-  onMounted(() => { startUsage(); window.addEventListener('pageshow',restored); });
-  onBeforeUnmount(() => window.removeEventListener('pageshow',restored));
+  let stopObserving: (() => void) | undefined;
+  onMounted(() => {
+    startUsage();
+    stopObserving = observeUsage(client, () => enabled() ? last : '');
+    window.addEventListener('pageshow',restored);
+  });
+  onBeforeUnmount(() => {
+    stopObserving?.();
+    window.removeEventListener('pageshow',restored);
+  });
 }
 
 export function useUsagePage(owner: string, screen: () => string) {

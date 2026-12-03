@@ -56,6 +56,7 @@ function readableError(message: string): string {
 }
 
 export type ApiClientHooks = {
+  initialAuthResponse?: Promise<Response | null>;
   onOnline?: () => void;
   onOffline?: (message: string, error: unknown) => void;
   onAuthExpired?: (message: string, response: Response, payload: Dict) => void;
@@ -333,7 +334,9 @@ async function requestResponseJson(
   const sessionRead = path.startsWith('/api/') && !path.startsWith('/api/auth/') &&
     ['GET', 'HEAD'].includes((fetchOptions.method || 'GET').toUpperCase());
   try {
-    const response = await fetch(path, {
+    const preloaded = path.startsWith('/api/auth/status?') ? await hooks.initialAuthResponse : null;
+    if (requestSignal.signal.aborted) throw new ApiError('请求已取消。');
+    const response = preloaded ?? await fetch(path, {
       ...fetchOptions,
       credentials: fetchOptions.credentials || "same-origin",
       headers,
@@ -484,7 +487,7 @@ export async function refreshRemoteSourceAndWait(
 ): Promise<Dict> {
   const startPayload = await requestJson(
     startPath,
-    { method: kind === "event" ? "POST" : "GET", signal: options.signal || undefined },
+    { method: kind === "event" ? "POST" : "GET", cache: "no-store", signal: options.signal || undefined },
   );
   options.onProgress?.(startPayload);
   if (startPayload.mock_external === true) return startPayload;

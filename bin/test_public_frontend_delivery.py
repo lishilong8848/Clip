@@ -89,6 +89,46 @@ class FrontendDeliveryTests(unittest.TestCase):
             self.assertEqual(missing.status_code, 404)
             self.assertEqual(missing.headers['cache-control'], 'no-store')
 
+    def test_workspace_entry_and_auth_do_not_wait_for_the_business_executor(self):
+        from clipflow_backend.main import PortalRuntime
+        from starlette.responses import Response
+        controller = FastAPIPortalController(host="127.0.0.1", port=18766)
+        endpoints = {route.path: route.endpoint for route in controller._build_app().routes if hasattr(route, "endpoint")}
+        request = Request({"type": "http", "method": "GET", "scheme": "http", "path": "/",
+                           "query_string": b"", "headers": [(b"host", b"testserver")],
+                           "server": ("testserver", 80)})
+        entered, release = threading.Event(), threading.Event()
+
+        def hold_business_worker():
+            entered.set()
+            release.wait(5)
+
+        async def check():
+            loop = asyncio.get_running_loop()
+            loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+            blocked = loop.run_in_executor(None, hold_business_worker)
+            try:
+                self.assertTrue(entered.wait(1))
+                with patch.object(controller, "_static_file_response", return_value=Response("entry")), patch.object(
+                    controller, "_current_session", return_value=None
+                ), patch.object(PortalRuntime, "auth_manager", Mock(
+                    public_status=Mock(return_value={"logged_in": False}), is_admin=Mock(return_value=False)
+                )):
+                    asset, auth = await asyncio.wait_for(asyncio.gather(
+                        endpoints["/assets/{asset_path:path}"]("workspace-v2/index.html", request),
+                        endpoints["/api/auth/status"](request),
+                    ), timeout=1)
+                self.assertEqual(asset.body, b"entry")
+                self.assertEqual(auth.status_code, 200)
+            finally:
+                release.set()
+                await blocked
+
+        try:
+            asyncio.run(check())
+        finally:
+            controller._frontend_entry_executor.shutdown()
+
     def test_slow_cold_asset_does_not_block_a_cached_page_asset(self):
         ctrl = FastAPIPortalController(host='127.0.0.1', port=18766)
         with tempfile.TemporaryDirectory() as temp, patch('clipflow_backend.main.portal_static_roots', return_value=[Path(temp)]):
@@ -142,6 +182,37 @@ class FrontendDeliveryTests(unittest.TestCase):
                 path.write_bytes(plain + b'changed')
                 self.assertEqual(gzip.decompress(get(**enc).body), plain + b'changed')
                 self.assertEqual(compress.call_count, 2)
+
+
+    def test_v2_brotli_sidecar_keeps_separate_cache_validators(self):
+        controller = FastAPIPortalController(host="127.0.0.1", port=18766)
+        with tempfile.TemporaryDirectory() as temp, patch("clipflow_backend.main.portal_static_roots", return_value=[Path(temp)]):
+            v2 = Path(temp) / "workspace-v2"
+            v2.mkdir()
+            script = v2 / "part-v2-Fixture1.js"
+            plain = b"const workbench = true;\n" * 120
+            script.write_bytes(plain)
+            sidecar = script.with_suffix(".js.br")
+            packed = b"opaque compressed build bytes"
+            sidecar.write_bytes(packed)
+
+            def read(accept, etag=""):
+                return controller._static_file_response(Mock(headers={
+                    "accept-encoding": accept, "if-none-match": etag,
+                }), script)
+
+            brotli = read("gzip, br")
+            self.assertEqual(brotli.headers["content-encoding"], "br")
+            self.assertEqual(brotli.headers["vary"], "Accept-Encoding")
+            self.assertEqual(brotli.body, packed)
+            self.assertEqual(read("br", brotli.headers["etag"]).status_code, 304)
+            gzip_response = read("br;q=0, gzip", brotli.headers["etag"])
+            self.assertEqual(gzip_response.status_code, 200)
+            self.assertEqual(gzip.decompress(gzip_response.body), plain)
+            self.assertEqual(read("identity", brotli.headers["etag"]).body, plain)
+            sidecar.unlink()
+            script.write_bytes(plain + b"changed")
+            self.assertEqual(gzip.decompress(read("gzip, br").body), plain + b"changed")
 
 
 if __name__ == '__main__':

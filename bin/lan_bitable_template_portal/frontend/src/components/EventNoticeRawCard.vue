@@ -1,8 +1,9 @@
 <template>
-  <article class="raw-event-card" :style="{height:cardHeight+'px'}">
+  <article class="raw-event-card" :style="{height:creation&&!composerOpen?'auto':cardHeight+'px'}">
     <header><button type="button" aria-label="缩小事件卡片" :disabled="cardHeight<=360" @click="cardHeight=Math.max(360,cardHeight-120)">−</button><button type="button" aria-label="放大事件卡片" :disabled="cardHeight>=960" @click="cardHeight=Math.min(960,cardHeight+120)">＋</button><div><h3>{{ creation?'新建事件通告':title }}</h3><small>{{ stateLabel }}<span v-if="!creation&&unfilled.length"> · 待补充 {{ unfilled.length }} 项资料</span></small></div><button v-if="!creation&&options.can_delete" class="danger" :disabled="busy" @click="deleteOpen=true">删除</button></header>
     <div v-if="deleteOpen" role="alertdialog" class="feedback"><p>确认删除这条事件？已发群消息不会撤回，后台确认删除成功后才移除卡片。</p><button :disabled="busy" @click="deleteOpen=false">保留</button><button class="danger" :disabled="busy" @click="remove"><span v-if="busy" class="delete-spinner" aria-hidden="true"></span>{{busy?'正在删除…':'确认删除'}}</button></div>
-    <div class="raw-event-layout">
+    <div v-if="creation&&!composerOpen" class="feedback"><button class="primary" :disabled="busy" @click="edit('start')">{{busy?'正在核对封网…':'填写独立事件通告'}}</button></div>
+    <div v-else class="raw-event-layout">
       <section class="message-side" aria-label="事件通告原文">
         <template v-if="creation||editingAction">
           <label>本次通告原文<textarea ref="textBox" v-model="text" rows="9" maxlength="15000" :disabled="busy||!!frozen" placeholder="粘贴本次完整的事件通告。按原文发送，并自动识别右侧事件资料。" @input="scheduleParse" /></label>
@@ -40,21 +41,27 @@
 </template>
 <script setup lang="ts">
 import {computed,nextTick,onBeforeUnmount,ref,watch} from 'vue';
+import {useDialog} from 'naive-ui';
 import {ApiError,requestJson,type Dict} from '../workspace-v2/client';
-const props=defineProps<{row?:Dict;creation?:boolean;initialText?:string;scope:string;options:Dict}>();
+import {confirmNoticeSeals} from '../workspace-v2/noticeSeal';
+import {beijingDate} from '../workspace-v2/modules';
+import {noticeBuildings} from '../workspace-v2/noticeExperience';
+const props=defineProps<{row?:Dict;creation?:boolean;scope:string;options:Dict}>();
 const emit=defineEmits<{changed:[receipt?:Dict];accepted:[receipt:Dict]}>();
+const dialog=useDialog(),composerOpen=ref(false),sealCheck=new AbortController();
+let reviewed:{day:string;scopes:string[]}|undefined;
 import {randomHexId as uuid} from '../browserStorage';
 const pointer='event-compose:'+props.options.user_id+':'+props.scope;
 let initial=props.row?.event_id||'';
 try{if(props.creation)initial=sessionStorage.getItem(pointer)||'';}catch{}
 const cardHeight=ref(600);
-const eventId=ref(initial||'web_'+uuid()),current=ref<Dict>(props.row||{}),text=ref(props.initialText||''),editingAction=ref(''),busy=ref(false),saving=ref(false),error=ref(''),saveError=ref(''),frozen=ref<Dict|null>(null),deleteOpen=ref(false),retryOpen=ref(false),metadataOpen=ref(innerWidth>=850),textBox=ref<HTMLTextAreaElement|null>(null);
+const eventId=ref(initial||'web_'+uuid()),current=ref<Dict>(props.row||{}),text=ref(''),editingAction=ref(''),busy=ref(false),saving=ref(false),error=ref(''),saveError=ref(''),frozen=ref<Dict|null>(null),deleteOpen=ref(false),retryOpen=ref(false),metadataOpen=ref(innerWidth>=850),textBox=ref<HTMLTextAreaElement|null>(null);
 const fields:Record<string,string>={summary:'告警描述',building:'楼栋',specialty:'专业',level:'事件等级',event_source:'来源',occurrence_time:'发生时间'};
 const empty=()=>({summary:'',building:'',specialty:'',level:'',event_source:'',occurrence_time:'',recover_time:'',transfer_to_overhaul:false});
 const base=ref<Dict>({...empty(),...(props.row?.metadata||{})}),metadata=ref<Dict>({...base.value});
 const deliveryLabels:Record<string,string>={pending:'等待发送',posting:'发送中',sent:'已送达',failed:'部分或全部未送达',uncertain:'结果待核对',superseded:'已由后续通告替代'};
 const title=computed(()=>current.value.metadata?.summary||String(current.value.text||'事件通告').split('\n').slice(0,2).join(' ').slice(0,140));
-const stateLabel=computed(()=>props.creation?'粘贴即可发送，右侧资料可后补':current.value.state==='ended'?'已结束':current.value.state==='active'?'进行中':'等待发送');
+const stateLabel=computed(()=>props.creation?(composerOpen.value?'粘贴通告原文，事件资料可后补':'独立通告'):current.value.state==='ended'?'已结束':current.value.state==='active'?'进行中':'等待发送');
 const unfilled=computed(()=>Object.entries(fields).filter(([key])=>!metadata.value[key]).map(([,label])=>label));
 const syncLabel=computed(()=>current.value.sync_error||({synced:'多维资料已同步',pending:'资料已保存，后台同步中',retry:'资料已保存，后台将重试同步',waiting:'资料可稍后补充'} as Record<string,string>)[current.value.sync_state]||'填写后自动保存');
 const datetime=(value:unknown)=>String(value||'').replace(' ','T').slice(0,16);
@@ -67,7 +74,8 @@ function guardNavigation(){
   return !text.value&&!frozen.value&&!Object.keys(patch()).length || persist();
 }
 defineExpose({guardNavigation});
-try{const saved=JSON.parse(sessionStorage.getItem(cacheKey())||'null');if(saved){metadata.value={...empty(),...saved.metadata};base.value={...empty(),...saved.base};text.value=props.initialText||saved.text||'';editingAction.value=saved.editingAction||'';frozen.value=saved.frozen||null;manualFields.value=Array.isArray(saved.manualFields)?saved.manualFields:[];autoFields.value=saved.autoFields||{};}}catch{}
+try{const saved=JSON.parse(sessionStorage.getItem(cacheKey())||'null');if(saved){metadata.value={...empty(),...saved.metadata};base.value={...empty(),...saved.base};text.value=saved.text||'';editingAction.value=saved.editingAction||'';frozen.value=saved.frozen||null;manualFields.value=Array.isArray(saved.manualFields)?saved.manualFields:[];autoFields.value=saved.autoFields||{};}}catch{}
+composerOpen.value=!!frozen.value;
 function merge(value:Dict){const previous=base.value,next={...empty(),...(value.metadata||{})};for(const key of Object.keys(next))if(metadata.value[key]===previous[key])metadata.value[key]=next[key];base.value=next;const issues=Object.fromEntries(Object.entries(value.metadata_issues||{}).filter(([key])=>metadata.value[key]!==next[key]));current.value={...value,metadata_issues:issues};if(!Object.keys(patch()).length&&!Object.keys(issues).length)saveError.value='';persist();}
 watch(()=>props.row,value=>{if(value&&!props.creation)merge(value);},{deep:true});
 function patch(){return Object.fromEntries(Object.keys(empty()).filter(key=>metadata.value[key]!==base.value[key]).map(key=>[key,metadata.value[key]]));}
@@ -77,12 +85,32 @@ function setDate(key:string,event:Event){metadata.value[key]=(event.target as HT
 function scheduleParse(){persist();clearTimeout(parseTimer);const version=++parseVersion,identity=eventId.value,raw=text.value;if(!raw.trim())return;parseTimer=window.setTimeout(async()=>{try{const parsed=await requestJson('/api/workbench-events/parse?work_type=event',{method:'POST',body:JSON.stringify({scope:props.scope,text:raw})});if(disposed||version!==parseVersion||identity!==eventId.value||text.value!==raw)return;let changed=false;const keys=new Set([...Object.keys(parsed),...(props.creation?Object.keys(autoFields.value):[])]);for(const key of keys){if(!(key in metadata.value)||manualFields.value.includes(key))continue;const owned=Object.prototype.hasOwnProperty.call(autoFields.value,key)&&metadata.value[key]===autoFields.value[key];if(!metadata.value[key]||owned){const value=parsed[key]||'';if(metadata.value[key]!==value){metadata.value[key]=value;changed=true;}if(value)autoFields.value[key]=value;else delete autoFields.value[key];}}if(changed)queueSave();}catch{/* Raw text remains sendable if local parsing is unavailable. */}},200);}
 
 async function saveMetadata(){clearTimeout(saveTimer);if(saving.value||removed)return;const changes=patch();if(!Object.keys(changes).length)return;const identity=eventId.value;saving.value=true;saveError.value='';try{const result=await requestJson('/api/workbench-events/metadata?work_type=event',{method:'POST',body:JSON.stringify({scope:props.scope,event_id:identity,patch:changes,base:base.value})});if(!disposed&&!removed&&eventId.value===identity){merge(result);if(current.value.metadata_issues&&Object.keys(current.value.metadata_issues).length)saveError.value='部分资料需核对，填写已保留。';}}catch(e){if(!disposed&&eventId.value===identity)saveError.value=(e as Error).message;}finally{saving.value=false;if(!disposed&&!removed&&Object.keys(patch()).length&&!saveError.value)saveTimer=window.setTimeout(saveMetadata,650);}}
-function edit(action:string){editingAction.value=action;error.value='';persist();void nextTick(()=>textBox.value?.focus());}
+async function checkSeals(){
+  const day=beijingDate(),buildings=noticeBuildings({building:metadata.value.building,scope:props.scope});
+  const scopes=buildings.length?buildings:Array.isArray(props.options.scopes)?props.options.scopes:[];
+  if(reviewed?.day===day&&(scopes.length?scopes.every((code:string)=>reviewed!.scopes.includes(code)):!reviewed.scopes.length))return true;
+  let uncertain=false;
+  if(!await confirmNoticeSeals(dialog,scopes,day,sealCheck.signal,()=>{
+    uncertain=true;
+    error.value='封网信息暂未核实，请人工核对后办理。';
+  }))return false;
+  if(!uncertain)reviewed={day,scopes};
+  return true;
+}
+async function edit(action:string){
+  if(busy.value)return;
+  busy.value=true;error.value='';reviewed=undefined;
+  try{
+    if(!await checkSeals()||disposed)return;
+    editingAction.value=action;composerOpen.value=true;persist();void nextTick(()=>textBox.value?.focus());
+  }finally{busy.value=false;}
+}
 async function send(){
   if(busy.value||!text.value.trim())return;
   busy.value=true;error.value='';
-  clearTimeout(saveTimer);clearTimeout(parseTimer);parseVersion++;
   try{
+    if(!frozen.value&&(!await checkSeals()||disposed))return;
+    clearTimeout(saveTimer);clearTimeout(parseTimer);parseVersion++;
     if(!frozen.value){
       frozen.value={scope:props.scope,event_id:eventId.value,operation_id:uuid(),action:props.creation?'start':editingAction.value,
         text:text.value,metadata_patch:patch(),metadata_base:base.value,manual_fields:[...manualFields.value],auto_fields:{...autoFields.value}};
@@ -93,6 +121,7 @@ async function send(){
     if(result.event_id!==eventId.value)throw new Error('发送回执未匹配，请核验原发送。');
     merge(result);frozen.value=null;editingAction.value='';text.value='';persist();
     if(props.creation){
+      composerOpen.value=false;reviewed=undefined;
       eventId.value='web_'+uuid();current.value={};metadata.value=empty();base.value=empty();
       manualFields.value=[];autoFields.value={};saveError.value='';persist();
       emit('accepted',result);
@@ -118,6 +147,7 @@ async function remove(){
   }catch(e){if(!disposed)error.value=(e as Error).message;}finally{busy.value=false;}
 }
 onBeforeUnmount(()=>{
+  sealCheck.abort();
   clearTimeout(saveTimer);clearTimeout(parseTimer);parseVersion++;
   if(!removed){persist();void saveMetadata();}
   disposed=true;

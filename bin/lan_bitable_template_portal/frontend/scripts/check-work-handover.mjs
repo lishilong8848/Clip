@@ -51,6 +51,7 @@ try{
         if(!u.pathname.startsWith('/api/'))return route.continue();
         if(await layouts.handle(route,who))return;
         const ok=data=>route.fulfill({json:{ok:true,data}});
+        if(u.pathname==='/api/usage/events'&&req.method()==='POST')return ok({accepted:req.postDataJSON().events.length});
         if(u.pathname==='/api/auth/status')return ok({logged_in:true,user:{open_id:'ou_'+who,name,level:category==='supervisor'?'L3':'L4',role:'building',category,home_scope:'A',scope_rules:['A'],modules:['work_handover','maintenance',...responsibilities()]},scope_options:[{value:'A',label:'A楼'}],default_scope:'A'});
         if(u.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'handover-fixture'}});
         if(!u.pathname.startsWith('/api/work-handovers')){assert.equal(req.method(),'GET','No unrelated business writes');return ok({items:[],records:[],scopes:{},summary:{},total:0});}
@@ -120,7 +121,7 @@ try{
       });
     }
     const sender=await contexts[0].newPage();currentPage=sender;
-    sender.on('pageerror',e=>errors.push(e.message));sender.on('dialog',dialog=>dialog.accept());
+    sender.on('pageerror',e=>errors.push(e.message));sender.on('dialog',dialog=>{errors.push(dialog.message());void dialog.dismiss();});
     async function evidence(page,state){
       if(!devOrigin)return;
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false,state+' fits viewport');
@@ -167,7 +168,7 @@ try{
     assert.equal(d.status,'pending');
     assert.equal(await sender.getByRole('button',{name:'确认接收',exact:true}).count(),0);
     const receiver=await contexts[1].newPage();currentPage=receiver;
-    receiver.on('pageerror',e=>errors.push(e.message));receiver.on('dialog',dialog=>dialog.accept());
+    receiver.on('pageerror',e=>errors.push(e.message));receiver.on('dialog',dialog=>{errors.push(dialog.message());void dialog.dismiss();});
     await receiver.goto(entry(d.id));
     await receiver.getByRole('button',{name:'确认接收',exact:true}).waitFor();
     assert.equal(await receiver.getByRole('button',{name:'撤回交接',exact:true}).count(),0);
@@ -209,11 +210,30 @@ try{
     assert.equal(await restrictedRow.getByRole('button',{name:'打开业务',exact:true}).count(),0);
     const beforeRemoval=writes.length;
     await restrictedRow.getByRole('button',{name:version==='v2'?'移除事项':'移除',exact:true}).click();
+    const removeConfirmation=sender.getByRole('dialog',{name:'移除交接事项？'});
+    await removeConfirmation.getByRole('button',{name:'取消',exact:true}).click();
+    await removeConfirmation.waitFor({state:'hidden'});
+    await restrictedRow.waitFor();
+    assert.equal(writes.length,beforeRemoval);
+    await restrictedRow.getByRole('button',{name:version==='v2'?'移除事项':'移除',exact:true}).click();
+    await removeConfirmation.getByRole('button',{name:'确认移除',exact:true}).click();
     await restrictedRow.waitFor({state:'detached'});
     assert.equal(writes.length,beforeRemoval,'Removing a restricted item from an editable draft is local until saved');
     assert.equal(d.items.length,2);
     restrictSenderSource=false;
     await sender.getByRole('button',{name:'刷新',exact:true}).click();
+    const discardConfirmation=sender.getByRole('dialog',{name:'放弃未保存的交接内容？'});
+    const discardToList=async()=>{
+      if(version==='v2')await sender.getByRole('button',{name:'返回交接清单',exact:true}).click();
+      else await sender.getByRole('tab',{name:'我的接续工作',exact:true}).click();
+      await discardConfirmation.getByRole('button',{name:'放弃修改',exact:true}).click();
+      await sender.getByLabel('交接名称',{exact:true}).waitFor({state:'hidden'});
+    };
+    await discardConfirmation.getByRole('button',{name:'继续填写',exact:true}).click();
+    await discardConfirmation.waitFor({state:'hidden'});
+    assert.equal(await restrictedRow.count(),0,'cancelling a refresh keeps the unsaved item removal');
+    await sender.getByRole('button',{name:'刷新',exact:true}).click();
+    await discardConfirmation.getByRole('button',{name:'放弃修改',exact:true}).click();
     await sender.locator(version==='v2'?'[data-handover-item]':'.handover-item').filter({hasText:'A楼测试维保通告'}).waitFor();
     await sender.getByRole('button',{name:'发送交接',exact:true}).click();
     await confirmButton(sender,'发送工作交接').click();
@@ -242,6 +262,7 @@ try{
     await receiver.getByText('已确认清单事项完成',{exact:true}).waitFor();
     await receiver.getByRole(version==='v2'?'button':'tab',{name:/已完成/}).click();
     await receiver.locator(version==='v2'?'[data-handover-item]':'.handover-item').getByRole('button',{name:version==='v2'?'移除事项':'移除',exact:true}).click();
+    await receiver.getByRole('dialog',{name:'移除交接事项？'}).getByRole('button',{name:'确认移除',exact:true}).click();
     await receiver.getByText('已从接续清单移除，原业务记录保留',{exact:true}).waitFor();
     await receiver.getByRole(version==='v2'?'button':'tab',{name:/已移除/}).click();
     await receiver.locator(version==='v2'?'[data-handover-item]':'.handover-item').getByRole('button',{name:version==='v2'?'恢复事项':'恢复',exact:true}).click();
@@ -300,6 +321,7 @@ try{
         assert.equal(await sender.getByRole('button',{name:'发送交接',exact:true}).isEnabled(),true);
       }
       await sender.setViewportSize({width:1440,height:900});
+      await discardToList();
     }
     defaultFailure=true;await sender.goto(entry());
     await sender.getByRole('button',{name:'发起交接',exact:true}).click();
@@ -312,7 +334,9 @@ try{
     assert(defaultReads>=6);
     pauseDefaults=true;
     const defaultStart=new Promise(resolve=>{defaultStarted=resolve;}),defaultFinish=new Promise(resolve=>{defaultFinished=resolve;});
-    await sender.getByRole('button',{name:'发起交接',exact:true}).click();await defaultStart;
+    await sender.getByRole('button',{name:'发起交接',exact:true}).click();
+    await discardConfirmation.getByRole('button',{name:'放弃修改',exact:true}).click();
+    await defaultStart;
     assert.equal(await sender.getByRole('button',{name:'保存草稿',exact:true}).isDisabled(),true);
     assert.equal(await sender.getByRole('button',{name:'添加资料',exact:true}).isDisabled(),true);
     await sender.getByRole('button',{name:'发起交接',exact:true}).click();
@@ -321,6 +345,7 @@ try{
     await sender.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
     assert.equal(await sender.getByText('过期岗位事项不得串入新草稿',{exact:true}).count(),0);
     assert.equal(await sender.locator(version==='v2'?'[data-handover-item]':'.handover-item').count(),4);
+    await discardToList();
     directoryFailure=true;await sender.goto(entry(d.id));
     await sender.locator(version==='v2'?'.transfer-desk h1':'.handover-detail h2').filter({hasText:'A楼岗位工作交接'}).waitFor();
     assert.equal(await sender.locator(version==='v2'?'[data-handover-item]':'.handover-item').count(),2,'Directory failure never hides existing handover records');

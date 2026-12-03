@@ -12,9 +12,9 @@ export function deskRole(user:Dict):DeskRole|undefined {
 const common:SourceId[]=['notices','events','engineer_mop','repair_management','critical_guard','risk_inspection','drills','accounts','cabinet','water','tool_management','tool_external'];
 export const deskSources:Record<DeskRole,SourceId[]> = {
   L0:[...common,'ali_confirmation'], L1:[...common,'ali_confirmation'],
-  L2:['notices','repair_management','events','engineer_mop','water'],
-  L3:['events','critical_guard','risk_inspection','notices','engineer_mop','repair_management','water'],
-  L4:['notices','events','repair_management','water','inspection','learning'],
+  L2:['notices','repair_management','events','engineer_mop','water','drills'],
+  L3:['events','critical_guard','risk_inspection','notices','engineer_mop','repair_management','water','drills'],
+  L4:['notices','events','repair_management','water','inspection','learning','drills'],
   duty:['ali_confirmation','inspection','notices','event_notices','events','repair_management','critical_guard','drills','engineer_mop','water','learning'],
 };
 const owned = (user:Dict,item:WorkItem) =>
@@ -27,6 +27,7 @@ export function deskTaskVisible(role:DeskRole|undefined,user:Dict,item:WorkItem,
   if ((role==='L3'||role==='L4'||role==='duty')&&(!ownScope||!inDeskScope(item,ownScope))) return false;
   const engineer = role!=='L0'&&role!=='L1'&&role!=='duty'&&(user.category==='engineer'||!user.category&&role==='L2');
   if (engineer && !deskProfessionVisible(user, item.specialty)) return false;
+  if (item.kind==='drills') return true; // The drill endpoint already verifies roster membership and scope.
   if (item.kind==='tool_management'||item.kind==='tool_external') return true;
   if (['notices','events','repair_management'].includes(item.kind)) {
     if (role==='L0'||role==='L1'||['operator','shift_leader','duty','supervisor','manager','administrator'].includes(user.category)) return true;

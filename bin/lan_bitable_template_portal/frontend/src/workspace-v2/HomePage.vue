@@ -4,6 +4,7 @@
 </template>
 
 <script setup lang="ts">
+import { warnBeforeUnload } from '../pageResources';
 import { computed, onBeforeUnmount, ref } from 'vue';
 import { NAlert, NButton, useDialog, useMessage } from 'naive-ui';
 import type { Dict } from './client';
@@ -57,7 +58,7 @@ const releaseTodoGuard=registerNavigationGuard((_target,proceed)=>{
   dialog.warning({title:'待办选择尚未同步',content:'离开后本次选择可能丢失。',positiveText:'放弃并离开',negativeText:'继续保存',onPositiveClick:()=>{todoPending.value=false;proceed();}});
   return false;
 });
-function beforeUnload(event:BeforeUnloadEvent){if(saving.value||todoPending.value){event.preventDefault();event.returnValue='';}}
+function beforeUnload(event:BeforeUnloadEvent){if(saving.value||todoPending.value){warnBeforeUnload(event);}}
 window.addEventListener('beforeunload',beforeUnload);
 onBeforeUnmount(()=>{releaseTodoGuard();window.removeEventListener('beforeunload',beforeUnload);});
 </script>

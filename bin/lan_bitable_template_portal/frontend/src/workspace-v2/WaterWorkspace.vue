@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { warnBeforeUnload } from '../pageResources';
 import { useUsagePage } from '../usageNavigation';
 
 import { computed, h, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
@@ -291,7 +292,7 @@ onMounted(()=>window.addEventListener('popstate',restoreRouteFilters));
 onBeforeUnmount(()=>window.removeEventListener('popstate',restoreRouteFilters));
 function viewport(){mobile.value=media.matches;}
 function visibility(){clearTimeout(pollTimer);if(!document.hidden){if(queryDay.value!==waterDay())void loadRecords();if(refreshing.value)void loadBootstrap(true);else if(!bootstrap.value.snapshot?.exists&&!bootstrapLoading.value)void loadBootstrap();}}
-function unload(event:BeforeUnloadEvent){if(busy.value||dirty.value||uncertain.value){event.preventDefault();event.returnValue='';}}
+function unload(event:BeforeUnloadEvent){if(busy.value||dirty.value||uncertain.value){warnBeforeUnload(event);}}
 function escape(event:KeyboardEvent){if(event.key!=='Escape'||event.defaultPrevented||isAssistantEvent(event)||lightbox.url||abnormalOpen.value||(event.target as Element)?.closest('.n-dialog,.water-abnormal-sheet,.water-photo-dialog'))return;if(editorOpen.value){event.preventDefault();leaveEditing(closeEditor);}}
 onMounted(()=>{void Promise.all([loadBootstrap(),loadRecords()]);const target=logicalUrl().searchParams.get('record_id');if(target&&!showOverview.value)void readRecord(target);media.addEventListener('change',viewport);window.addEventListener('beforeunload',unload);document.addEventListener('visibilitychange',visibility);window.addEventListener('keydown',escape);});
 onBeforeUnmount(()=>{disposed=true;bootstrapRead?.abort();listRead?.abort();detailRead?.abort();lifetime.abort();clearTimeout(filterTimer);clearTimeout(pollTimer);clearPhotos();removeGuard();media.removeEventListener('change',viewport);window.removeEventListener('beforeunload',unload);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('keydown',escape);});

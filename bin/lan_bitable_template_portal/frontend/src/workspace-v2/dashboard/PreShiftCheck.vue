@@ -91,6 +91,7 @@
   </section>
 </template>
 <script setup lang="ts">
+import { warnBeforeUnload } from '../../pageResources';
 import { computed,nextTick,onActivated,onBeforeUnmount,onDeactivated,onMounted,ref,watch } from 'vue';
 import { NAlert,NButton,NEmpty,NInput,NModal,NRadioButton,NRadioGroup,NSelect,NSkeleton,useDialog,useMessage } from 'naive-ui';
 import { CheckCircle2,ClipboardCheck,History,Paperclip,Pencil,Plus,RefreshCw,Settings2,Trash2 } from 'lucide-vue-next';
@@ -198,7 +199,7 @@ function guardNavigation(proceed:()=>void){
 }
 defineExpose({guardNavigation});
 const removeGuard=(props.registerGuard||registerNavigationGuard)((_target,proceed)=>guardNavigation(proceed));
-function beforeUnload(event:BeforeUnloadEvent){if(busy.value||saving.value||uploading.value||showCheck.value&&(dirty.value||editing.value)){event.preventDefault();event.returnValue='';}}
+function beforeUnload(event:BeforeUnloadEvent){if(busy.value||saving.value||uploading.value||showCheck.value&&(dirty.value||editing.value)){warnBeforeUnload(event);}}
 let activeView=true, loadedAt=0;
 function refresh(){if(activeView&&!document.hidden&&!busy.value&&!saving.value&&!editing.value&&!uploading.value&&!recordId.value)void load();}
 onActivated(()=>{activeView=true;if(Date.now()-loadedAt>=30000)refresh();});

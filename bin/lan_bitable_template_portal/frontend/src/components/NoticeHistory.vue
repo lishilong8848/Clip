@@ -111,6 +111,7 @@
 </template>
 
 <script setup lang="ts">
+import { warnBeforeUnload } from '../pageResources';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue';
 import { ApiError, AUTH_EXPIRED_EVENT, requestJson } from '../api/client';
 import { readCacheKey } from '../api/readCache';
@@ -404,7 +405,7 @@ function identityChanged() {
   if (visible.value) closeNow(); else { target.value = null; clearEditor(); }
 }
 function authExpired() { cancelConfirmation(); closeNow(); }
-function beforeUnload(event: BeforeUnloadEvent) { if (visible.value && (hasUnsaved.value || saving.value)) { event.preventDefault(); event.returnValue = ''; } }
+function beforeUnload(event: BeforeUnloadEvent) { if (visible.value && (hasUnsaved.value || saving.value)) { warnBeforeUnload(event); } }
 watch(() => props.show, value => { if (value) void open(); else if (visible.value) requestClose(); });
 watch(() => [props.scope, props.workType], () => {
   listAbort?.abort(); ++listSequence; loading.value = false;

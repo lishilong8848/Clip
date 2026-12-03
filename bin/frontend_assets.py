@@ -27,7 +27,8 @@ _MAP_NAMES = re.compile(r'''["'`]([A-Za-z0-9_-]+\.(?:js|css))["'`]''')
 
 
 def is_frontend_asset(path: Path) -> bool:
-    return path.is_relative_to(FRONTEND_DIST / "assets") and path.suffix in {".js", ".css"}
+    return (path.is_relative_to(FRONTEND_ASSETS) and path.suffix in {".js", ".css"}
+            or path.is_relative_to(V2_DIR) and path.name.endswith((".js.br", ".css.br")))
 
 
 def _unsafe_reference(name: str) -> bool:
@@ -87,6 +88,10 @@ def _v2_closure(source, *, strict: bool) -> set[Path]:
             return
         if asset.suffix in {".js", ".css"}:
             pending.append((asset.read_text(encoding="utf-8"), rel.parent, asset.suffix == ".css"))
+            if rel.is_relative_to(V2_DIR):
+                packed = rel.with_name(rel.name + ".br")
+                if source(packed).is_file():
+                    found.add(packed)
 
     manifest_asset = source(V2_MANIFEST)
     if not manifest_asset.is_file():

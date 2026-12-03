@@ -13,7 +13,7 @@ const screenshots=path.resolve(process.env.CLIPFLOW_NOTICE_TEST_OUTPUT||path.joi
 await mkdir(screenshots,{recursive:true});
 const browser=await chromium.launch({headless:true});
 const errors=[],writes=[];
-let bound=false;
+let bound=false,sealReads=0,releaseBoundDetail,boundDetailReturned=false,draftReadDuringBoundDetail=false;
 const title='B楼手填过滤器检查';
 const details=()=>`<form id="lite-notice-form" data-action="${bound?'start':'update'}" data-detail-mode="ongoing">
   ${Object.entries({scope:'B',work_type:'maintenance',notice_type:'维保通告',active_item_id:'active-manual',target_record_id:'rec-manual',source_record_id:bound?'rec-month':'',source_month:'10月',site_photo_count:'1'}).map(([key,value])=>`<input type="hidden" name="${key}" value="${value}">`).join('')}
@@ -33,6 +33,10 @@ try{
   if(request.method()!=='GET')writes.push(url.pathname);
   if(url.pathname==='/api/auth/status')return ok(route,{logged_in:true,user:{open_id:'source-fixture',name:'隔离测试',role:'admin',modules:['maintenance']},scope_options:[{value:'B',label:'B楼'}]});
   if(url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'source-fixture'}});
+  if(url.pathname==='/api/personal-calendar'&&url.searchParams.get('view')==='seals'){
+   sealReads++;
+   return ok(route,{seal_status:'ready',day:new Date(Date.now()+8*3600000).toISOString().slice(0,10),seal_windows:[]});
+  }
   if(url.pathname==='/api/workbench')return ok(route,{source_snapshot_ready:true,records:[],ongoing:[
    {active_item_id:'active-manual',target_record_id:'rec-manual',source_record_id:bound?'rec-month':'',work_type:'maintenance',title,status:'开始',building:'B楼'},
    {active_item_id:'active-source',target_record_id:'rec-source-target',source_record_id:'rec-source',work_type:'maintenance',title:'B楼已绑定计划',status:'开始',building:'B楼'}
@@ -47,9 +51,20 @@ try{
      .replace('<button name="submit_action" value="start"></button>','')
      .replace('data-action="start"','data-action="update"')
      :recovered?details().replace('active-manual','active-recovered').replace('rec-manual','rec-recovered'):details();
+   if(bound&&!recovered&&!boundDetailReturned){
+    let timeout;
+    if(!draftReadDuringBoundDetail)await new Promise(resolve=>{releaseBoundDetail=resolve;timeout=setTimeout(resolve,2000);});
+    clearTimeout(timeout);boundDetailReturned=true;
+   }
    return ok(route,{fragments:{detail}});
   }
-  if(url.pathname==='/api/workbench/draft')return ok(route,{draft:null});
+  if(url.pathname==='/api/workbench/draft'){
+   if(bound&&!boundDetailReturned&&url.searchParams.get('target_record_id')==='rec-manual'){
+    draftReadDuringBoundDetail=true;
+    releaseBoundDetail?.();
+   }
+   return ok(route,{draft:null});
+  }
   if(url.pathname==='/api/workbench/source-options')return ok(route,{items:[
    {source_record_id:'rec-month',title:'同名过滤器检查',maintenance_cycle:'月度',building:'B楼',progress:'未开始'},
    {source_record_id:'rec-quarter',title:'同名过滤器检查',maintenance_cycle:'季度',building:'B楼',progress:'未开始'}
@@ -105,6 +120,8 @@ try{
  await binding.getByRole('button',{name:'确认关联',exact:true}).click();
  await page.getByRole('button',{name:'确认绑定',exact:true}).click();
  await binding.getByText('已关联计划',{exact:true}).first().waitFor();
+ assert.equal(sealReads,0,'binding alone never requests a send confirmation');
+ assert(draftReadDuringBoundDetail,'loading the known draft overlaps the canonical detail read');
   await page.getByRole('button',{name:'预览并确认更新',exact:true}).waitFor();
   assert.equal(await page.getByRole('button',{name:'预览并确认开始',exact:true}).count(),0,'binding preserves the user-selected update even if a stale source proposes start');
  await manual.getByText('源表事项',{exact:true}).waitFor();

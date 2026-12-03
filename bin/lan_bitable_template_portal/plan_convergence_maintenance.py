@@ -1,18 +1,30 @@
 # -*- coding: utf-8 -*-
-"""当前程序未结束检修通告与智航屏蔽中记录核对，不读取飞书。"""
+"""Match local ongoing notices against alarm blocks without reading Feishu."""
 import re
 import time
 import datetime as dt
+import unicodedata
 from difflib import SequenceMatcher
+from upload_event_module.building_normalizer import extract_building_codes
+from upload_event_module.core.notice_titles import split_notice_title
 from upload_event_module.core.parser import is_notice_confirmed_ended
+from .workbench_calendar import timestamp
 
 # 房间号: A-120 / C-241 / A178 / B-077 等。
 # lookbehind 排除 EA118 中误提取的 A118(E 为字母前缀);lookahead 排除 A-1201 四位数截断
 ROOM_RE = re.compile(r"(?<![A-Za-z0-9])[ABCDEH]-?\d{3}(?![0-9])", re.IGNORECASE)
 # 楼栋: 「A楼」/「南通A楼」/「C楼」等（字母+楼）
 BUILDING_RE = re.compile(r"([A-Z])\s*楼", re.IGNORECASE)
+STATION_RE = re.compile(r"(?<!\d)110\s*(?:站|KV)", re.IGNORECASE)
 # 设备关键词: 英文字母开头的词段(HUM-01 / EA118 / ADD-001 等)
 DEV_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,}")
+NUMBERED_DEVICE = re.compile(r"(?:[A-EH]-?\d{3}-)?[A-Z][A-Z0-9]+(?:[-_][A-Z0-9]+)*[-_]\d{1,4}[A-Z]?", re.I)
+ABBREVIATED_DEVICE_RANGE = re.compile(r"[A-Z][A-Z0-9_-]*[-_]\d{1,4}\s*[/~～至]\s*\d{1,4}(?![A-Z0-9-])", re.I)
+GENERIC_OPERATION_WORDS = re.compile(r"日常|例行|定期|周期性?|日度|月度|季度|年度|设备|系统|维保|维护|保养|巡检|检查|告警|屏蔽|计划")
+NOTICE_TYPES = {
+    'repair': {'设备检修', '检修通告'}, 'change': {'变更通告'}, 'maintenance': {'维保通告', '维护通告'},
+}
+NOTICE_LABELS = {'repair': '检修通告', 'change': '变更通告', 'maintenance': '维保通告'}
 
 def _as_text(v):
     """Text 字段[{text:..}]/SingleSelect 字符串/MultiSelect 列表 → 纯文本。"""
@@ -45,15 +57,11 @@ def ongoing_records(items, work_type='repair'):
     """Normalize the portal's shared local projection without querying remote records.
 
     ``work_type='repair'`` keeps the original 检修 normalization.
-    ``work_type='change'`` projects 变更通告 with the same output shape and only
-    includes the shared local ongoing list (no remote reads, no Feishu).
+    Change and maintenance notices use the same output shape and local source.
     """
     out = []
     for item in items:
-        if work_type == 'change':
-            if item.get('work_type') != 'change' and item.get('notice_type') not in {'变更通告'}:
-                continue
-        elif item.get('work_type') != 'repair' and item.get('notice_type') not in {'设备检修', '检修通告'}:
+        if item.get('work_type') != work_type and item.get('notice_type') not in NOTICE_TYPES[work_type]:
             continue
         if is_notice_confirmed_ended(item):
             continue
@@ -67,9 +75,10 @@ def ongoing_records(items, work_type='repair'):
             return direct or next((_as_text(fields[name]).strip() for name in names if fields.get(name)), '')
 
         record_id = value('target_record_id') or value('record_id') or value('active_item_id') or value('source_record_id')
+        if work_type == 'maintenance' and item.get('_is_placeholder_record') and not value('target_record_id'):
+            continue
         if not record_id:
-            label = '变更通告' if work_type == 'change' else '检修通告'
-            raise ValueError('本地%s缺少记录标识，请刷新当前程序的通告列表' % label)
+            raise ValueError('本地%s缺少记录标识，请刷新当前程序的通告列表' % NOTICE_LABELS[work_type])
         if work_type == 'change':
             rec = {
                 'record_id': record_id,
@@ -86,6 +95,25 @@ def ongoing_records(items, work_type='repair'):
                 'start_time': _as_time(value('started_at', '实际开始时间') or value('actual_start_time')),
                 'end_time': _as_time(value('actual_end_time', '实际结束时间')),
             }
+        elif work_type == 'maintenance':
+            rec = {
+                'record_id': record_id,
+                'name': value('title', '名称（标题）', '名称', '标题', '维护总项'),
+                'status': value('status', '当前状态', '进度'),
+                'location': value('location', '位置', '地点'),
+                'device': value('device', '设备编号', '维护设备', '维保设备'),
+                'fault': value('content', '内容', '维护内容', '维保内容'),
+                'building': '、'.join(f'{code}楼' if code != '110' else '110站'
+                                     for code in extract_building_codes(item.get('building_codes')))
+                or value('building', '楼栋'),
+                'major': value('specialty', '专业', '专业类别'),
+                'fault_time': '',
+                'start_time': value('start_time', '计划开始维护时间', '计划开始时间')
+                or value('started_at', '实际开始时间') or value('actual_start_time'),
+                'end_time': value('end_time', '计划结束维护时间', '计划结束时间'),
+            }
+            if not rec['device']:
+                rec['device'] = '、'.join(sorted(_numbered_devices(rec['name'], rec['fault'])))
         else:
             rec = {
                 'record_id': record_id,
@@ -106,6 +134,134 @@ def ongoing_records(items, work_type='repair'):
         rec["rooms"] = sorted(set(x.upper() for x in ROOM_RE.findall(hay)))
         out.append(rec)
     return out
+
+
+def _time_window(start, end):
+    def read(value):
+        text = str(value or '').strip()
+        if text.isdecimal():
+            return timestamp(int(text))
+        return timestamp(text.replace('/', '-')) if ':' in text else None
+
+    first, last = read(start), read(end)
+    return (first, last) if first and last and first < last else None
+
+
+def maintenance_scope_and_window(record):
+    buildings = set(extract_building_codes(record['building']))
+    window = _time_window(record['start_time'], record['end_time'])
+    return (buildings, window) if len(buildings) == 1 and window else None
+
+
+def _numbered_devices(*values):
+    return {word.upper() for text in values for word in DEV_WORD_RE.findall(text)
+            if NUMBERED_DEVICE.fullmatch(word) and word.upper() not in {'EA118_C01', 'EA118'}}
+
+
+def _instance_names(detail_rows):
+    names = []
+    for row in detail_rows:
+        raw = row.get('instances') or row.get('instanceNames')
+        if isinstance(raw, list):
+            names.extend(_as_text(value.get('instanceName') or value.get('name') or value.get('text'))
+                         if isinstance(value, dict) else _as_text(value) for value in raw)
+        else:
+            names.append(_as_text(raw))
+    return names
+
+
+def _operation_key(text):
+    name, _ = split_notice_title(unicodedata.normalize('NFKC', text).strip().removeprefix('南通'))
+    key = ''.join(char for char in name.casefold() if char.isalnum())
+    return key.removesuffix('通告').removesuffix('告警屏蔽').removesuffix('屏蔽')
+
+
+def _confirmed_operation_name(name, reason):
+    """A short screening name needs independent support from its recorded reason."""
+    key = _operation_key(name)
+    if len(GENERIC_OPERATION_WORDS.sub('', key)) >= 4 and key == _operation_key(reason):
+        return key
+    return ''
+
+
+def match_maintenance_notices(records, blocks, details):
+    """Match configured devices, or suggest a named record for manual review."""
+    candidates = []
+    for block in blocks:
+        block_id = str(block.get('blockId') or block.get('id') or '')
+        if not block_id:
+            continue
+        detail = details.get(block_id) or {}
+        detail_rows = [row for row in detail.get('alarmBlockDetailResultList') or [] if isinstance(row, dict)]
+        name = _as_text(block.get('blockName'))
+        spaces = [_as_text(row.get('spaceModel') or row.get('spaceModelName')) for row in detail_rows]
+        instances = _instance_names(detail_rows)
+        resource_buildings = _extract_building_letters(*spaces) | (set(extract_building_codes(spaces)) - {'110'})
+        if STATION_RE.search(' '.join(spaces)):
+            resource_buildings.add('110')
+        buildings = _extract_building_letters(name, *instances) | resource_buildings
+        buildings.update(extract_building_codes(block.get('building') or block.get('buildingCode')))
+        if STATION_RE.search(name):
+            buildings.add('110')
+        start = block.get('startTime') or block.get('start_time') or block.get('beginTime') or detail.get('startTime')
+        end = block.get('endTime') or block.get('end_time') or detail.get('endTime')
+        window = _time_window(start, end)
+        if len(buildings) != 1 or not window:
+            continue
+        hit = {'blockId': block_id, 'blockName': name, 'startTime': _as_time(start), 'endTime': _as_time(end)}
+        reason = _as_text(detail.get('blockReason') or block.get('blockReason'))
+        operation = _confirmed_operation_name(name, reason) if resource_buildings == buildings else ''
+        candidates.append((buildings, window, _numbered_devices(*instances), operation, hit))
+
+    results, inspected = [], set()
+    for record in records:
+        if excluded_buildings(record):
+            results.append(dict(record, hits=[], check_status='skipped', check_error='D/E楼不参与计划收敛匹配'))
+            continue
+        context = maintenance_scope_and_window(record)
+        if context is None:
+            results.append(dict(record, hits=[], check_status='needs_review',
+                                check_error='缺少可核验的单一楼栋或维护时段，请按屏蔽 ID 人工核对。'))
+            continue
+        buildings, window = context
+        notice_texts = (record['device'], record['name'], record['fault'])
+        requested = _numbered_devices(*notice_texts)
+        abbreviated = any(ABBREVIATED_DEVICE_RANGE.search(text) for text in notice_texts)
+        title_key = _operation_key(record['name'])
+        hits, manual, recommended = [], [], []
+        for block_buildings, (start, end), covered, operation, hit in candidates:
+            if block_buildings != buildings or start >= window[1] or end <= window[0]:
+                continue
+            inspected.add(hit['blockId'])
+            if requested and requested <= covered:
+                hits.append(dict(hit, reason='同楼栋 · 时段重叠 · 设备编号 ' + '、'.join(sorted(requested))))
+            else:
+                candidate = dict(hit, reason='同楼栋 · 时段重叠')
+                manual.append(candidate)
+                if (not requested and operation and title_key.endswith(operation)
+                        and start <= window[0] and end >= window[1]):
+                    recommended.append(candidate)
+        if abbreviated:
+            results.append(dict(record, hits=[], check_status='needs_review',
+                                check_error='设备编号含简写或区间，请核对全部设备。',
+                                review_candidates=hits + manual))
+        elif len(hits) == 1:
+            results.append(dict(record, hits=hits))
+        elif hits:
+            results.append(dict(record, hits=[], check_status='needs_review',
+                                check_error='有多条屏蔽覆盖同一设备，请确认实际使用的屏蔽记录。',
+                                review_candidates=hits))
+        elif not requested or manual:
+            error = '未提取到完整设备编号。' if not requested else '候选屏蔽未覆盖通告中的全部设备编号。'
+            if len(recommended) == 1:
+                candidate = recommended[0]
+                candidate.update(recommended=True, reason='同楼栋 · 覆盖维护时段 · 作业名称与屏蔽原因一致')
+                manual = [candidate] + [row for row in manual if row is not candidate]
+                error = '已定位最吻合的屏蔽，请核对设备和规则范围。'
+            results.append(dict(record, hits=[], check_status='needs_review', check_error=error, review_candidates=manual))
+        else:
+            results.append(dict(record, hits=[]))
+    return results, len(inspected)
 
 
 # Normalized business fields that identify a record's source state. Hits and

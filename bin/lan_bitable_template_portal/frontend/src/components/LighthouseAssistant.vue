@@ -351,7 +351,7 @@ import { recordPage } from '../usageEvents';
 import { assistantProgressText, recoveryAction, startupFailure } from '../assistantProgress';
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue';
 import { asyncResourceComponent } from '../asyncResourceComponent';
-import { loadResource } from '../pageResources';
+import { loadResource, warnBeforeUnload } from '../pageResources';
 import { focusNoticePhotoArea, noticePhotoFiles } from '../noticePhotoInput';
 import type { Chat } from '@ai-sdk/vue';
 import type { UIMessage } from 'ai';
@@ -2085,8 +2085,7 @@ function resolvePageExit(leave: boolean): void {
   if (leave && proceed) { saveDrafts(); proceed(); }
 }
 function guardPageUnload(event: BeforeUnloadEvent): void {
-  event.preventDefault();
-  event.returnValue = '';
+  warnBeforeUnload(event);
 }
 watch(needsPageGuard, (needed, _, onCleanup) => {
   if (!needed) return;
@@ -2839,6 +2838,7 @@ watch(() => workspaceOpen.value ? 'workspace' : settingsOpen.value ? 'settings' 
 button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 8px 12px; min-height: 34px; font: inherit; border: 1px solid var(--lh-border-strong); border-radius: 8px; color: var(--lh-charcoal); background: var(--lh-surface); cursor: pointer; }
 button:hover:not(:disabled) { background: var(--lh-surface-hover); }button:disabled { opacity: .5; cursor: not-allowed; }button:focus-visible, textarea:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid var(--lh-accent); outline-offset: 2px; }
 .lighthouse-layer { position: fixed; inset: 0; margin: 0; padding: 0; border: 0; background: transparent; overflow: visible; pointer-events: none; z-index: 10020; }
+.lighthouse-layer :deep(.confirm-backdrop), .lighthouse-layer :deep(.serenity-scrim) { z-index: 10100; }
 .lighthouse-launcher { position: fixed; display: flex; inset: auto 24px max(24px, env(safe-area-inset-bottom)) auto; margin: 0; padding: 0; border: 0; background: transparent; overflow: visible; z-index: 10200; pointer-events: none; }
 .lighthouse-launcher { view-transition-name: lighthouse-bot; }
 :global(::view-transition-group(lighthouse-bot)) { animation-duration: 360ms; animation-timing-function: cubic-bezier(.22, 1, .36, 1); }

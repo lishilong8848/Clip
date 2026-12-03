@@ -142,18 +142,28 @@ def public_schedule(month, scopes, month_data, seals_data, changes_data, today):
                     compare = clip_period(actual, work_window)
                 windows.append((item, title, authorized, elevated, window, compare))
         for index, (item, title, authorized, elevated, window, compare) in enumerate(windows):
-            relevant_seals = [(seal['title'], seal_window) for seal, seal_window in sealing
-                              if not seal['scopes'] or set(seal['scopes']).intersection(authorized)]
-            conflicts = [name for name, seal_window in relevant_seals if compare and overlap(compare, seal_window)]
+            seal_notes = []
+            for seal, seal_window in sealing:
+                if seal['scopes'] and not set(seal['scopes']).intersection(authorized):
+                    continue
+                conflict = compare is not None and overlap(compare, seal_window)
+                name = seal['title']
+                seal_notes.append({
+                    'title': name, 'start': seal['start'], 'end': seal['end'], 'conflict': conflict,
+                    'text': f'与封网 {name} 冲突' if conflict else f'当日有封网 {name}',
+                })
+            seal_notes.sort(key=lambda note: not note['conflict'])
             related = ([name for other, (_, name, _, other_risk, other_window, _) in enumerate(windows)
                         if other != index and other_risk and overlap(window, other_window)] if elevated else [])
-            notes = [f'与封网 {name} 冲突' for name in conflicts]
-            notes += [f'当日有封网 {name}' for name, _ in relevant_seals if name not in conflicts]
+            notes = [note['text'] for note in seal_notes]
             notes += [f'与变更 {name} 时段重叠' for name in related]
-            days[key]['items'].append({'kind': '冲突' if conflicts else '提醒' if notes else '变更',
-                                      'title': title, 'scopes': authorized, 'notes': notes,
-                                      'source_id': item.get('source_id', ''),
-                                      'start': window[0].isoformat(), 'end': window[1].isoformat()})
+            entry = {'kind': '冲突' if seal_notes and seal_notes[0]['conflict'] else '提醒' if notes else '变更',
+                     'title': title, 'scopes': authorized, 'notes': notes,
+                     'source_id': item.get('source_id', ''),
+                     'start': window[0].isoformat(), 'end': window[1].isoformat()}
+            if seal_notes:
+                entry['seal_notes'] = seal_notes
+            days[key]['items'].append(entry)
         previous = (day - dt.timedelta(days=1)).isoformat()
         for (duty_day, shift, name), staff_scopes in assignments.items():
             if duty_day != key or shift != 'white':
@@ -576,6 +586,17 @@ def install_workbench_calendar(app, controller, runtime):
             seal_read = reads.read(('seals', sealing_app, sealing_table), lambda: (read_seals(service, sealing_app, sealing_table), True), **seal_wait)
         else:
             seal_read = reads.read(('seals', 'panorama', year), lambda: read_panorama_seals(service, year), **seal_wait)
+        if request.query_params.get('view') == 'seals':
+            seal_snapshot, fresh = await seal_read
+            seals, upstream_fresh = seal_snapshot if seal_snapshot is not None else (None, False)
+            status = ('ready' if fresh and upstream_fresh else 'stale') if seals is not None else 'failed'
+            start = dt.datetime.combine(today, dt.time.min, tzinfo=TZ)
+            end = start + dt.timedelta(days=1)
+            windows = [entry for entry in sealing_windows(scopes, seals)
+                       if overlap((timestamp(entry['start']), timestamp(entry['end'])), (start, end))]
+            return JSONResponse({'ok': True, 'data': {'month': month, 'day': today.isoformat(),
+                'seal_status': status, 'seal_windows': windows}},
+                headers={'Cache-Control': 'private, no-store'})
         zhihang_key = ('zhihang', config.app_id, month, frozenset(scopes), frozenset(modules),
                        None if professions is None else frozenset(professions))
         staff_data, seal_result, change_result, zhihang_result = await asyncio.gather(

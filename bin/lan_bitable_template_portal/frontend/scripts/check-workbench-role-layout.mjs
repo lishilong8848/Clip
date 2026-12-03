@@ -78,7 +78,7 @@ try {
     questions:[{id:'desk-question',version:'1',stem:'隔离工作台答题',type:'single',bank:'written',options:[{id:'yes',text:'隔离选项'}],
       ...(answerSaved?{attempt:{correct:true,option_ids:['yes'],submitted_at:'2026-11-18T11:00:00+08:00'}}:{})}]});
   const checkItems=[{id:'valves',text:'核查机房阀门编号、位置和现场状态'},{id:'keys',text:'核对值班钥匙'}];
-  await page.route('**/*', async route=>{
+  const routeFixture=async route=>{
     const request=route.request(), url=new URL(request.url()), scope=url.searchParams.get('scope')||'A';
     if (url.origin!==origin) { unexpected.push('external '+url.origin); return route.abort(); }
     if (url.pathname==='/fixture') return route.fulfill({contentType:'text/html',body:
@@ -146,22 +146,28 @@ try {
       return ok({warning_ready:true,alerts:[],guard_level:'一级',guard_actions:[]});
     }
     if(url.pathname==='/api/personal-calendar'&&url.searchParams.get('retry')==='seal')sealFresh=true;
+    if(url.pathname==='/api/personal-calendar'&&url.searchParams.get('view')==='seals')
+      return ok({day:'2026-11-18',seal_status:'ready',seal_windows:[]});
+    const sealWindows=referenceOnly&&sealFresh?[{kind:'封网',title:'隔离跨日封网',scopes:['A'],
+      start:'2026-11-17T23:30:00+08:00',end:'2026-11-18T19:15:00+08:00'}]:[];
     if (url.pathname==='/api/personal-calendar') return calendarFailure?route.fulfill({status:503,json:{ok:false,error:'fixture unavailable'}}):
-      ok({month:url.searchParams.get('month'),days:{'2026-11-18':{items:delegatedCalendar?[{
+      ok({month:url.searchParams.get('month'),days:{'2026-11-18':{items:[...sealWindows,...(delegatedCalendar?[{
         key:'delegated-plan',title:'隔离代登录维保日程',kind:'maintenance',scope,
-      }]:[],staff:[]}},
+      }]:[])],staff:[]}},
         roster_dates:['2026-11-18'],unavailable:[],
-        ...(referenceOnly?{seal_status:sealFresh?'ready':'stale',seal_windows:[]}:{}),
+        ...(referenceOnly?{seal_status:sealFresh?'ready':'stale',seal_windows:sealWindows}:{}),
         handover:{current:{date:'2026-11-18',shift:'白',end:'2026-11-18T17:50:00+08:00',verified:true,staff:denseRoster?['H','A','B','C','D','E','110'].map(building=>({
-          scope:building,people:referenceOnly&&building==='110'?[{name:'单独实习人员',position:'实习生'}]:[
-            {name:building+'人员甲'},{name:building+'人员乙'},{name:building+'人员丙'},
+          scope:building,people:referenceOnly&&building==='110'?[{name:'单独实习人员',position:'实习生',duty_kind:'长白'}]:referenceOnly&&building==='B'?[{
+            name:'张德海',position:'值班长',
+          },{name:'廖栩',position:'运维实习生',group:'长白'}]:[
+            {name:building+'人员甲'},{name:referenceOnly&&building==='A'?'沈林':building+'人员乙'},{name:building+'人员丙'},
             ...(referenceOnly&&building==='H'?[{name:'白班实习人员',position:'运维实习生',duty_kind:'长白'}]:[]),
           ],
         })):[{scope,people:[
           {name:scope+'楼排班测试',position:'运维值班员',system_position:'值班长'},{name:'刘冉',system_position:'值班长'},{name:'薛小明',position:'运维实习生',duty_kind:'长白'},
         ]}]},...(referenceOnly?{incoming:{date:'2026-11-18',shift:'夜',verified:true,staff:['H','A','B','C','D','E'].map(scope=>({
           scope,people:[{name:scope+'接班甲'},{name:scope+'接班乙'},
-            ...(scope==='A'?[{name:'夜班实习人员',system_position:'运维实习生'}]:[])]
+            ...(scope==='A'?[{name:'刘应习',system_position:'运维实习生'}]:[])]
             .map((person,index)=>index===1&&scope==='H'?{...person,name:'王甲'}:person)
             .filter((_person,index)=>scope!=='B'||index===0),
         }))}}:{})}});
@@ -259,7 +265,8 @@ try {
     if (url.pathname==='/api/cold-source-monitor') return ok({items:[{scope:'A',mode:'机械制冷',date:'2026-11-18',temperature:16}]});
     if (url.pathname==='/api/daily-tasks') return ok({scope,date:'2026-11-18',stats:{total:5,completed:3,ongoing:1,attention:1}});
     unexpected.push(url.pathname); return route.fulfill({status:404,json:{ok:false,error:'No isolated fixture'}});
-  });
+  };
+  await page.route('**/*',routeFixture);
   if(!currentOnly){
     await page.goto(origin+'/fixture',{waitUntil:'domcontentloaded',timeout:60_000});
     await page.waitForFunction(()=>!!window.setAccount,undefined,{timeout:60_000});
@@ -344,7 +351,11 @@ try {
     await set(actor('reference-layout','manager',full,{testScopes:['H','A','B','C','D','E']}));
     await page.evaluate(()=>window.setScope('CAMPUS'));
     await page.getByRole('button',{name:'重试封网',exact:true}).click();
-    await page.getByText('当日无封网',{exact:true}).waitFor();
+    const sealRange=/11月17日\s*23:30 至 11月18日\s*19:15/;
+    const sealSummary=page.locator('summary.seal-row');
+    await sealSummary.getByText(sealRange).waitFor();
+    assert.equal(await sealSummary.evaluate(el=>el.parentElement.hasAttribute('open')),false,'封网时间在折叠时即可看到');
+    await page.getByRole('region',{name:'所选日期日程'}).getByText(sealRange).waitFor();
     const warnings=page.getByRole('region',{name:'天气预警与戒备'});
     await warnings.getByRole('button',{name:'重试',exact:true}).click();
     await warnings.getByText('隔离寒潮蓝色预警',{exact:true}).waitFor();
@@ -354,18 +365,44 @@ try {
     await roster.getByText('H接班甲',{exact:true}).waitFor();
     await roster.getByText('E接班乙',{exact:true}).waitFor();
     assert.equal(await roster.locator('.roster-arrow').count(),6);
-    const hiddenInterns=['白班实习人员','夜班实习人员','单独实习人员'];
+    const hiddenInterns=['白班实习人员','单独实习人员'];
     for(const name of hiddenInterns)assert.equal(await roster.getByText(name,{exact:true}).count(),0);
+    const buildingB=roster.getByRole('row').filter({has:page.getByRole('rowheader',{name:'B楼',exact:true})});
+    assert.deepEqual(await buildingB.locator('.current-shift .person-name').allTextContents(),['张德海','廖栩']);
+    await roster.getByText('刘应习',{exact:true}).waitFor();
     await roster.getByRole('button',{name:/查看H人员甲.*负责人/}).waitFor();
     const internsOnly=roster.getByRole('row').filter({has:page.getByRole('rowheader',{name:'110站',exact:true})});
     await internsOnly.getByText('—',{exact:true}).waitFor();
-    for(const width of [1568,390]){
+    const buildingKey=roster.getByRole('button',{name:'H楼当班名单',exact:true});
+    const buildingRoster=page.getByRole('dialog',{name:'H楼当班名单',exact:true});
+    await buildingKey.hover();
+    await buildingRoster.getByText('白班实习人员',{exact:true}).waitFor();
+    assert.deepEqual(await buildingRoster.locator('li > span').allTextContents(),['H人员甲','H人员乙','H人员丙','白班实习人员']);
+    await buildingRoster.hover();
+    await page.waitForTimeout(250);
+    assert.equal(await buildingRoster.isVisible(),true,'鼠标移入楼栋名单后可以继续查看');
+    await page.mouse.move(1,1);
+    await buildingRoster.waitFor({state:'hidden'});
+    await buildingKey.focus();
+    await buildingKey.press('Enter');
+    await buildingRoster.getByText('白班实习人员',{exact:true}).waitFor();
+    await buildingKey.press('Escape');
+    await buildingRoster.waitFor({state:'hidden'});
+    for(const width of [1568,768,390,320]){
       await page.setViewportSize({width,height:950});
-      await page.evaluate(wide=>document.querySelector('.v2-shell').classList.toggle('has-topnav',wide),width===1568);
+      await page.evaluate(wide=>{
+        const shell=document.querySelector('.v2-shell');
+        shell.classList.toggle('has-topnav',wide);
+        shell.classList.toggle('is-mobile-workspace',!wide);
+      },width===1568);
       const layout=await page.evaluate(()=>{
         const grid=document.querySelector('.overview-first.working-grid');
         const rail=grid.querySelector('.day-planner').getBoundingClientRect();
         const status=grid.querySelector('.desk-supplement').getBoundingClientRect();
+        const shortcuts=grid.querySelector('.desk-shortcuts').getBoundingClientRect();
+        const rosterBottom=grid.querySelector('.roster-module').getBoundingClientRect().bottom;
+        const queueBottom=grid.querySelector('.work-queue-drawer').getBoundingClientRect().bottom;
+        const metricHeader=grid.querySelector('.period-tools .work-metrics');
         const incoming=Array.from(grid.querySelectorAll('.roster-compact .roster-row:not(.roster-columns) .roster-shift:last-child')).slice(0,3);
         const nameSlots=incoming.map(cell=>Array.from(cell.querySelectorAll('.person-key')).map(button=>{
           const {x,width}=button.getBoundingClientRect();
@@ -374,18 +411,50 @@ try {
           const name=range.getBoundingClientRect();
           return {x,width,centered:Math.abs(name.x+name.width/2-x-width/2)<1};
         }));
-        return {ratio:rail.width/(status.width+rail.width),stacked:rail.top>=status.bottom,nameSlots,
+        const shortNames=[...grid.querySelectorAll('.roster-compact .two-character-name')].map(name=>{
+          const range=document.createRange();
+          range.selectNodeContents(name);
+          return {width:range.getBoundingClientRect().width / parseFloat(getComputedStyle(name).fontSize),text:name.textContent};
+        });
+        return {ratio:rail.width/(status.width+rail.width),stacked:rail.top>=status.bottom,nameSlots,shortNames,
+                columnsAligned:Math.abs(rail.bottom-status.bottom)<1,shortcutsBelow:shortcuts.top>=Math.max(rail.bottom,status.bottom),
+                rosterFits:rosterBottom<=rail.bottom+1,contentBottomsAligned:Math.abs(rosterBottom-queueBottom)<1,
+                shortcutsGap:shortcuts.top-rosterBottom,inlineMetrics:metricHeader?.children.length,metrics:document.querySelectorAll('.work-metrics').length,
                 overflow:document.documentElement.scrollWidth>innerWidth+1};
       });
       assert.equal(layout.overflow,false);
-      assert.deepEqual(layout.nameSlots.map(row=>row.length),[2,2,1]);
+      assert(await sealSummary.locator('.seal-range').evaluate(el=>el.scrollWidth<=el.clientWidth+1), '封网时间区间在窄屏可完整显示');
+      assert.deepEqual(layout.nameSlots.map(row=>row.length),[2,3,1]);
+      assert.deepEqual(layout.shortNames.map(name=>name.text),['王甲','沈林','廖栩']);
+      for(const name of layout.shortNames)assert(Math.abs(name.width-3)<.15,JSON.stringify(name));
       const slot=layout.nameSlots[0][0];
       assert(layout.nameSlots.flat().every(name=>Math.abs(name.width-slot.width)<.1&&name.centered),JSON.stringify(layout.nameSlots));
       assert(layout.nameSlots.every(row=>row[0].x===slot.x),JSON.stringify(layout.nameSlots));
-      if(width===1568)assert(layout.ratio>=.29&&layout.ratio<=.32&&!layout.stacked,JSON.stringify(layout));
+      assert(layout.inlineMetrics===5&&layout.metrics===1&&layout.shortcutsBelow&&layout.rosterFits,JSON.stringify(layout));
+      if(width===1568)assert(layout.ratio>=.29&&layout.ratio<=.32&&!layout.stacked&&layout.columnsAligned
+        &&layout.contentBottomsAligned&&layout.shortcutsGap<20,JSON.stringify(layout));
       else assert(layout.stacked);
       await page.screenshot({path:path.join(output,`workbench-reference-${width}.png`),fullPage:true,animations:'disabled'});
     }
+    const mobile=await browser.newPage({viewport:{width:393,height:852},isMobile:true,hasTouch:true,reducedMotion:'reduce'});
+    try {
+      mobile.on('pageerror',error=>errors.push(error.stack||error.message));
+      await mobile.clock.install({time:new Date('2026-11-18T03:00:00Z')});
+      await mobile.route('**/*',routeFixture);
+      await mobile.goto(origin+'/fixture');
+      await mobile.waitForFunction(()=>!!window.setAccount);
+      await mobile.evaluate(async account=>{
+        document.querySelector('.v2-shell').classList.add('is-mobile-workspace');
+        await window.setAccount(account);
+        await window.setScope('CAMPUS');
+      },fixtureAccount);
+      const mobileRoster=mobile.getByRole('dialog',{name:'B楼当班名单',exact:true});
+      await mobile.getByRole('button',{name:'B楼当班名单',exact:true}).tap();
+      await mobileRoster.getByText('廖栩',{exact:true}).waitFor();
+      assert.deepEqual(await mobileRoster.locator('li > span').allTextContents(),['张德海','廖栩']);
+      assert.equal(await mobile.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false);
+      await mobile.screenshot({path:path.join(output,'workbench-roster-tap-393.png'),animations:'disabled'});
+    } finally {await mobile.close();}
     await roster.getByRole('button',{name:'排班详情',exact:true}).click();
     const details=page.locator('.wb-roster-dialog');
     for(const name of hiddenInterns)await details.getByText(name,{exact:true}).waitFor();
@@ -434,7 +503,7 @@ try {
     await drawer.getByRole('button',{name:'关闭待办办理'}).click();
     await drawer.waitFor({state:'hidden'});
     assert.deepEqual(errors,[]);
-    console.log('工作台比例、六楼交接班列、负责人、实习人员仅在详情显示及记录草稿并行读取：通过');
+    console.log('工作台比例、封网跨日时间、交接班列、当班实习生显示及记录草稿并行读取：通过');
   } else {
   const todo=page.getByRole('region',{name:'待办办理',exact:true});
   const queue=todo.getByRole('list',{name:'待办模块',exact:true});
@@ -909,17 +978,18 @@ try {
   await set(actor('period-panels','manager',['maintenance','change','learning','event','repair_management'],{level:'L1'}));
   const overview=page.getByRole('region',{name:'工作状态'});
   await overview.getByRole('button',{name:'卡片显示',exact:true}).click();
-  await overview.getByRole('group',{name:'工作状态筛选'}).getByRole('button',{name:/^全部 /}).click();
-  const fold=overview.getByRole('button',{name:/未开始通告/});
+  await overview.getByRole('button',{name:'本周',exact:true}).click();
+  const plannedCard=overview.getByRole('article',{name:'楼栋 · 未开始通告',exact:true});
+  const fold=plannedCard.getByRole('button',{name:/未开始通告/});
   await fold.waitFor();
   assert.equal(await fold.getAttribute('aria-expanded'),'false');
   assert.equal(await overview.getByText(/^隔离维保计划 19/).isVisible(),false);
   await fold.click();
-  await overview.getByText('隔离维保计划',{exact:true}).first().waitFor();
-  await overview.getByRole('button',{name:/展开其余 18 项/}).first().click();
-  for(const index of [20,21,22]) assert.equal(await overview.getByText('隔离维保计划 '+index,{exact:true}).count(),0);
+  await plannedCard.locator('.period-entry').first().waitFor();
+  await plannedCard.getByRole('button',{name:/展开其余/}).click();
+  for(const index of [20,22]) await plannedCard.getByText('隔离维保计划 '+index,{exact:true}).waitFor();
+  assert.equal(await plannedCard.getByText('隔离维保计划 21',{exact:true}).count(),0);
   const campusCard=overview.getByRole('article',{name:'园区 · 事件',exact:true});
-  const plannedCard=overview.getByRole('article',{name:'楼栋 · 未开始通告',exact:true});
   const buildingRepairCard=overview.getByRole('article',{name:'楼栋 · 维修跟进',exact:true});
   await buildingRepairCard.waitFor();
   assert.equal(await overview.locator('.period-card').first().getAttribute('data-module'),'events','the event module is first');
@@ -929,12 +999,12 @@ try {
   await activeNotice.first().locator('.scope-tag').getByText(/进行中/).waitFor();
   const [campusBox,plannedBox]=await Promise.all([campusCard.boundingBox(),plannedCard.boundingBox()]);
   assert(campusBox&&plannedBox&&campusBox.height<plannedBox.height-40,'the short module keeps its own height');
-  assert(await plannedCard.locator('.period-entries').evaluate(el=>el.scrollHeight>el.clientHeight),'long modules scroll inside their list');
+  assert(await plannedCard.locator('.period-entries').evaluate(el=>el.scrollHeight<=el.clientHeight+1),'expanded rows use the page scroll');
   const longTitle=plannedCard.locator('.period-title').filter({hasText:/^隔离维保计划 19/});
   assert(await longTitle.evaluate(el=>el.scrollWidth>el.clientWidth&&getComputedStyle(el).whiteSpace==='nowrap'
     &&getComputedStyle(el).textOverflow==='ellipsis'&&el.closest('button').title.includes(el.textContent)));
   await page.screenshot({path:path.join(output,'period-cards-desktop.png'),animations:'disabled'});
-  checks.push('planned notices start folded, only near deadlines qualify, and work-state cards fit their contents');
+  checks.push('planned notices start folded, overlap the selected period, and expand to their full height');
   const periodUrl=page.url();
   await campusCard.getByRole('button',{name:/隔离处理中事件/}).click();
   await eventPanel.locator('[data-module-widget="event"]').waitFor();

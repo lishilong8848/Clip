@@ -22,7 +22,8 @@ now=dt.datetime.now()
 row={**VALID_STARTS['change'],'title':'EA118数据中心ABCDEH楼消防月度维保超低风险变更（二阶段）',
  'active_item_id':'active_fixture','record_id':'recTarget','target_record_id':'recTarget',
  'source_record_id':'recSource','scope':'A','building':'A楼','work_type':'change','notice_type':'变更通告',
- 'status':'开始','site_photo_count':1,'start_time':(now-dt.timedelta(hours=2)).strftime('%Y-%m-%d %H:%M'),
+ 'status':'开始','site_photo_count':0,'local_site_images':[{'local_image_id':'a'*32,'file_name':'此前的现场照片.png','target_written':True,'preview_url':'/api/notice-images/'+'a'*32}],
+ 'start_time':(now-dt.timedelta(hours=2)).strftime('%Y-%m-%d %H:%M'),
  'end_time':(now+dt.timedelta(hours=2)).strftime('%Y-%m-%d %H:%M')}
 html=render_workbench_lite(session={'role':'building','allowed_modules':['change']},scope='A',work_type='change',
  month='10月',payload={'records':[],'ongoing':[row]},active_item_id='active_fixture')
@@ -42,7 +43,7 @@ try{
   const page=await context.newPage(),errors=[],requests=[],accepted=[],browserDialogs=[];
   page.setDefaultTimeout(15000);page.on('pageerror',error=>errors.push(error.message));
   page.on('dialog',async dialog=>{browserDialogs.push(dialog.message());await dialog.dismiss();});
-  let draft=null,ticket='a'.repeat(48),expire=width===1440&&action==='update';
+  let draft=width===402?{version:1,client_revision:1,fields:{title:'',content:''}}:null,ticket='a'.repeat(48),expire=width===1440&&action==='update';
   await context.route('**/*',async route=>{
    const request=route.request(),url=new URL(request.url());
    if(url.origin!==origin)return route.abort();
@@ -52,18 +53,27 @@ try{
    if(url.pathname==='/api/usage/events')return ok({});
    if(url.pathname==='/api/auth/status')return ok({logged_in:true,user:{open_id:'ou_fixture',name:'测试用户',role:'building',level:'L4',modules:['change']},scope_options:[{value:'A',label:'A楼'}]});
    if(url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend'}});
+   if(url.pathname==='/api/personal-calendar'&&url.searchParams.get('view')==='seals'){
+    const day=new Date(Date.now()+8*3600000).toISOString().slice(0,10);
+    const scopes=width===402?['A']:width===1440&&action==='end'?['110']:[];
+    return ok({day,seal_status:width===440?'stale':'ready',seal_windows:scopes.length?[
+     {title:'隔离测试封网',start:day+'T09:00:00+08:00',end:day+'T18:00:00+08:00',scopes},
+    ]:[]});
+   }
    if(url.pathname==='/api/workbench')return ok({records:[],ongoing:[fixture.row],source_snapshot_ready:true,records_pagination:{total:0},ongoing_pagination:{total:1}});
    if(url.pathname==='/api/workbench/lite-detail')return ok({fragments:{detail:fixture.detail}});
+   if(url.pathname==='/api/notice-images/'+'a'.repeat(32))return route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"><rect width="12" height="12" fill="green"/></svg>'});
    if(url.pathname==='/api/workbench/dingtalk-options')return ok({robots:[{id:robotId,name:robotName,types:['变更通告'],scopes:['A']}],selected_robot_ids:[]});
    if(url.pathname==='/api/workbench/draft'){
     if(request.method()==='PUT'){assert(legacy,'V2 saves the draft with the submission');const body=request.postDataJSON();draft={...body,version:(draft?.version||0)+1};}
-    return ok({draft});
+    return ok({exists:Boolean(draft),draft});
    }
    if(url.pathname==='/api/workbench-actions'){
     const body=request.postDataJSON();requests.push(body);
     assert.equal(body.action,action);
     assert.deepEqual(body.dingtalk_robot_ids,[robotId]);
     assert.deepEqual(body.patch.dingtalk_robot_ids,[robotId]);
+    assert(!body.patch.site_photos?.length&&!body.patch.extra_images?.length,'existing pictures are never submitted as new attachments');
     if(!legacy)assert.equal(body.submit_draft.fields.content,body.patch.content);
     if(body.plan_convergence_confirmation&&expire){expire=false;ticket='b'.repeat(48);}
     if(body.plan_convergence_confirmation!==ticket)return route.fulfill({status:409,json:{ok:false,error_code:'confirmation_required',error:'核对未完成，当前尚未发送。',details:{kind:'plan_convergence_unmatched',confirmation:ticket,notice_name:fixture.row.title,reason:'计划收敛核对未完成，请检查 VPN 和智航登录；不能判断为已匹配。'}}});
@@ -76,7 +86,18 @@ try{
   try{
    await page.goto(origin+(legacy?'/__legacy':'/assets/workspace-v2/index.html?scope=A&__page=/workbench-lite&work_type=change&active_item_id=active_fixture'));
    const field=legacy?page.locator('#lite-notice-form [name=content]'):page.locator('[data-notice-field=content] textarea').first();
-   await field.waitFor();await field.fill('用户手填内容，取消确认后必须保留。');
+   const seal=legacy?page.locator('#lite-start-seal'):page.locator('.n-dialog').filter({hasText:'今日封网提醒'});
+   if(width===402){
+    await seal.getByText(/隔离测试封网/).waitFor();
+    assert.equal(requests.length,0);
+    await seal.getByRole('button',{name:legacy?'发送，继续填写':'确认发送',exact:true}).click();
+   }
+   await field.waitFor();
+   assert((await field.inputValue()).trim(),'approval and an incomplete draft preserve the original data');
+   assert.equal(await seal.isVisible(),false);
+   await page.getByText('此前的现场照片.png',{exact:true}).waitFor();
+   if(width===440)await page.getByText('封网信息暂未核实，请人工核对后办理。',{exact:true}).waitFor();
+   await field.fill('用户手填内容，取消确认后必须保留。');
    if(!legacy)await page.locator('.v2-notice-submit-group .n-radio-button').filter({hasText:label}).click();
    const entry=legacy?page.locator('#lite-notice-form button[value='+action+']'):page.getByRole('button',{name:'预览并确认'+label,exact:true});
    async function submit(){

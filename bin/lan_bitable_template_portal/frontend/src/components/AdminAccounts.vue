@@ -65,7 +65,10 @@
       <div class="table-wrap"><table><thead><tr><th>时间</th><th>操作人</th><th>操作</th><th>账号及变更</th><th>结果</th></tr></thead>
         <tbody><tr v-for="row in audits" :key="row.audit_id"><td>{{ formatTime(row.updated_at) }}</td><td>{{ row.actor_name || '管理员' }}</td><td>{{ actionLabel(row.action) }}</td><td><template v-if="row.metadata?.impersonation">代办账号：{{ row.metadata.impersonation.target_name }}<div v-if="row.metadata.path">{{ row.metadata.method }} {{ row.metadata.path }}</div></template><template v-else-if="row.action === 'password' || row.action === 'delete'">{{ row.metadata?.name }}</template><div v-for="(change, i) in row.metadata?.changes || []" :key="i">{{ change.name }}：{{ scopesLabel(change.before?.scopes || []) }} → {{ scopesLabel(change.after?.scopes || []) }}；{{ change.after?.enabled === false ? '停用' : change.after?.role === 'admin' ? '管理员' : '普通用户' }}</div></td><td>{{ statusLabel(row.status) }}</td></tr><tr v-if="!audits.length"><td colspan="5" class="empty">暂无变更记录</td></tr></tbody></table></div>
     </template>
-    <Teleport to="body"><div style="--cf-z-confirm:5100" data-v2-inline-feedback><ConfirmDialog :open="!!impersonationTarget" tone="warning" kicker="管理员临时代办" :title="`临时以${impersonationTarget?.name||''}身份办理？`" message="临时代登录有效期20分钟，可查看及办理已开放的业务，所有操作记录真实管理员。" :details="['仅限同级或低级账号，且其楼栋、模块均须在你的授权范围内。不能代签、代审批、代答题、修改账号权限或读取私人聊天。','确认后将整页进入当前版本首页，当前页面未提交的填写不会保留。']" confirm-label="确认临时代登录" @resolve="confirmImpersonation" /></div></Teleport>
+    <Teleport to="body"><div style="--cf-z-confirm:5100" data-v2-inline-feedback>
+      <ConfirmDialog :open="!!impersonationTarget" tone="warning" kicker="管理员临时代办" :title="`临时以${impersonationTarget?.name||''}身份办理？`" message="临时代登录有效期20分钟，可查看及办理已开放的业务，所有操作记录真实管理员。" :details="['仅限同级或低级账号，且其楼栋、模块均须在你的授权范围内。不能代签、代审批、代答题、修改账号权限或读取私人聊天。','确认后将整页进入当前版本首页，当前页面未提交的填写不会保留。']" confirm-label="确认临时代登录" @resolve="confirmImpersonation" />
+      <ConfirmDialog v-bind="confirmation" @resolve="resolveConfirmation" />
+    </div></Teleport>
     <Teleport to="body">
       <UiTransition name="ui-overlay">
         <div v-if="bulkOpen" class="account-overlay" @click.self="closeBulkModules">
@@ -169,6 +172,7 @@ import { ChevronLeft, ChevronRight, KeyRound, RefreshCw, Save, Search, Settings2
 import { invalidateReadCache, requestJson, type Dict } from '../api/client';
 import { cachedRead, readCacheGeneration, readCacheKey, saveRead } from '../api/readCache';
 import { acquireModal } from '../modalState';
+import { usePageConfirmation } from '../usePageConfirmation';
 import AccountSignature from './AccountSignature.vue';
 import ConfirmDialog from './ConfirmDialog.vue';
 import { finishImpersonation } from './ImpersonationBanner.vue';
@@ -177,6 +181,7 @@ type ModuleChange = Pick<Account, 'id' | 'revision' | 'enabled'> & ({ modules: s
 type ModuleOption = { value: string; label: string; group?: string; includes?: string; admin_only?: boolean };
 const props = defineProps<{ pendingCount: number; permissions: Dict[] }>();
 const emit = defineEmits<{ changed: [] }>();
+const { confirmation, requestConfirmation, resolveConfirmation } = usePageConfirmation();
 const kinds: Record<string, string> = { vnet: 'VNET人员', external: '非VNET人员', duty: '值班账号', legacy: '历史账号', unknown: '类型待核对' };
 const levelLabels: Record<string, string> = { L0: 'L0 超级管理员', L1: 'L1 跨楼超级管理员', L2: 'L2 工程师编辑', L3: 'L3 楼栋主管', L4: 'L4 普通账号' };
 function levelLabel(level?: string) { return level ? levelLabels[level] || level : '未分级'; }
@@ -535,12 +540,17 @@ function saveEnabled() { if (draft.value) void savePermissions([{ ...permissionC
 function saveAccess() { if (draft.value && canSaveAccess(draft.value)) void savePermissions([accessChange(draft.value)]); }
 async function deleteAccount(item: Account) {
   if (saving.value) return;
-  const target = item.name;
-  const confirmed = window.confirm(`确定撤销「${target}」的登录权限吗？\n撤销后该人员将无法登录系统，但其HR、学习与业务历史记录会完整保留。`);
-  if (!confirmed) return;
+  const { id, revision, name: target } = item;
+  const confirmed = await requestConfirmation({
+    title: `撤销「${target}」的登录权限？`,
+    message: '撤销后该人员将无法登录灯塔，人员资料、学习与业务历史记录会保留。',
+    confirmLabel: '确认撤销',
+    tone: 'danger'
+  });
+  if (!confirmed || saving.value || abort.signal.aborted) return;
   saving.value = true; error.value = '';
   try {
-    await requestJson(`/api/auth/accounts/${encodeURIComponent(item.id)}`, { method: 'DELETE', signal: abort.signal, body: JSON.stringify({ revision: item.revision }) });
+    await requestJson(`/api/auth/accounts/${encodeURIComponent(id)}`, { method: 'DELETE', signal: abort.signal, body: JSON.stringify({ revision }) });
     notice.value = `已撤销${target}的登录权限（历史记录保留）`;
     await load(); emit('changed'); dispatchAuthChanged();
   } catch (e: any) { if (!abort.signal.aborted) error.value = e.message || '撤销登录权限未完成'; }

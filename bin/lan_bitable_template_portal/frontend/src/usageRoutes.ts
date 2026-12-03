@@ -18,7 +18,7 @@ export function usageRoute(path: string, p: URLSearchParams, legacy = false): st
         return !p.has('view') ? 'scope_home' : '';
       }
       switch (p.get('view') || 'home') {
-        case 'home': return 'portal/home';
+        case 'home': return p.get('entry') === 'pre_shift' || p.get('pre_shift') === '1' ? 'pre_shift/main' : 'portal/home';
         case 'tasks': return 'portal/tasks';
         case 'functions': return 'portal/functions';
         case 'my': return 'portal/my';
@@ -45,19 +45,25 @@ export function usageRoute(path: string, p: URLSearchParams, legacy = false): st
     case '/cold-source-monitor': return legacy ? '' : 'cold_source/main';
     case '/zhihang-data': return legacy ? '' : 'zhihang_data/main';
     case '/eop-scenarios': return 'eop_scenarios/main';
-    case '/daily-tasks': case '/daily-tasks/morning-meeting/print': return 'daily';
+    case '/daily-tasks': return 'daily';
+    case '/daily-tasks/morning-meeting/print': return 'daily/print';
     case '/daily-inspection': return 'daily_inspection/main';
     case '/cabinet-power': return 'cabinet';
     case '/cabinet-power/batches': return p.has('batch_id') ? 'cabinet/batch_detail' : p.get('mode') === 'new' ? 'cabinet/batch_new' : 'cabinet/batches';
     case '/water-management': return 'water';
     case '/plan-convergence': return 'plan_convergence';
-    case '/drill-management': case '/drill-management/print': return 'drills';
+    case '/drill-management': return 'drills';
+    case '/drill-management/print': return 'drills/print';
     case '/learning': return 'learning';
     case '/knowledge-base': return 'knowledge';
     case '/document-library': return 'documents';
     case '/link-directory': return 'links/main';
     case '/life-guide': return 'life_guide/main';
     case '/work-handover': return 'work_handover';
+    case '/notice-timeline': return 'notice_timeline/main';
+    case '/dingtalk-sync': return 'dingtalk_sync/main';
+    case '/stocktake': case '/stocktake/':
+      return p.get('scope') === 'review' ? 'inventory_stocktake/review' : 'inventory_stocktake/focus';
     default: return '';
   }
 }

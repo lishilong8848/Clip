@@ -1,48 +1,92 @@
 <section class="sp-page" aria-label="计划收敛">
-  <header class="sp-bar">
-    <VnetBackButton to="/"/><h1>计划收敛</h1>
-    <nav class="sp-tabs pc-tabs" aria-label="核对任务"><button v-for="t in tabs" :key="t.id" :aria-pressed="tab===t.id" :class="{active:tab===t.id}" @click="switchTab(t.id)">{{ t.label }}</button></nav>
-    <button v-if="boot.is_admin" @click="openSettings"><Settings :size="15"/>平台设置</button>
+  <header class="sp-card sp-command">
+    <div class="sp-title"><VnetBackButton to="/"/><ClipboardCheck :size="20" aria-hidden="true"/><h1>计划收敛审查</h1></div>
+    <nav class="sp-tabs pc-tabs" aria-label="核对任务">
+      <button v-for="t in tabs" :key="t.id" type="button" :aria-pressed="tab===t.id"
+        :class="{active:tab===t.id}" @click="switchTab(t.id)">{{ t.label }}</button>
+    </nav>
+    <button v-if="boot.is_admin" class="sp-settings-button" @click="openSettings"><Settings :size="15" aria-hidden="true"/>平台设置</button>
   </header>
   <p v-if="loading" role="status">正在读取核对工作区…</p>
   <div v-if="error" class="sp-alert" role="alert">{{ error }} <button aria-label="关闭错误提示" @click="error=''"><X :size="14"/></button></div>
   <p v-if="notice" role="status">{{ notice }} <button aria-label="关闭提示" @click="notice=''"><X :size="14"/></button></p>
 
-  <template v-if="tab==='review'">
-    <section class="sp-card">
-      <header class="sp-bar v2-plan-record-head"><h2>屏蔽记录</h2><span class="pc-badge">屏蔽中 {{ activeCount }}</span>
+  <div v-if="tab==='review' && !loading" class="sp-review">
+    <section class="sp-card sp-record-panel" aria-label="屏蔽记录">
+      <header class="sp-title v2-plan-record-head">
+        <h2>屏蔽记录 <small>{{ filteredBlocks.length }}</small></h2>
+        <div class="sp-tools">
+          <span class="sp-badge" data-tone="good">屏蔽中 {{ activeCount }}</span>
+          <button data-v2-refresh :disabled="listLoading || loading" @click="v2RefreshBlocks($event)"><RefreshCw :size="14" aria-hidden="true"/>刷新记录</button>
+        </div>
+      </header>
+      <div class="sp-filters">
         <input v-model="search" type="search" placeholder="名称或屏蔽 ID" aria-label="搜索屏蔽记录"/>
         <select id="pc-block-status" v-model="status" aria-label="屏蔽状态"><option>全部状态</option><option>屏蔽中</option><option>已关闭</option></select>
-        <button data-v2-refresh :disabled="listLoading || loading" @click="v2RefreshBlocks($event)"><RefreshCw :size="14"/>刷新记录</button>
-        <form class="sp-tools" @submit.prevent="chooseBlock(queryId)"><input v-model="queryId" aria-label="查询屏蔽 ID" placeholder="按 ID 直查" required/><button class="sp-primary" :disabled="!queryId.trim() || detailLoading">查询</button></form>
-      </header>
-      <div class="sp-grid"><button v-for="row in blockPageRows" :key="blockId(row)" class="sp-record pc-record" :aria-pressed="selectedId===blockId(row)" :class="{selected:selectedId===blockId(row)}" @click="chooseBlock(blockId(row))">
-        <strong>{{ row.blockName || blockId(row) }}</strong><small>#{{ blockId(row) }} · {{ String(row.status)==='1'?'屏蔽中':'已关闭' }}<template v-if="row.userName"> · {{ row.userName }}</template></small></button>
       </div>
-      <div class="sp-tools sp-pagefoot"><span>{{ filteredBlocks.length }} 条 · 最近读取 {{ timeText(loadedAt) }}</span>
-        <template v-if="blockPages>1"><button :disabled="blockPage<=1" @click="blockPage--">上一页</button>{{ blockPage }} / {{ blockPages }}<button :disabled="blockPage>=blockPages" @click="blockPage++">下一页</button></template></div>
-      <p v-if="!loading && !listLoading && !filteredBlocks.length">当前范围没有屏蔽记录</p>
+      <small v-if="listLoading" role="status">正在读取屏蔽记录…</small>
+      <div v-if="blockPageRows.length" class="sp-record-list">
+        <button v-for="row in blockPageRows" :key="blockId(row)" class="sp-record pc-record"
+          :aria-pressed="selectedId===blockId(row)" :class="{selected:selectedId===blockId(row)}" @click="chooseBlock(blockId(row))">
+          <strong>{{ row.blockName || '未命名屏蔽' }}</strong>
+          <small class="sp-record-meta">
+            <span>#{{ blockId(row) }}</span>
+            <span v-if="row.startTime || row.creatTime">{{ row.startTime || row.creatTime }}</span>
+          </small>
+          <span class="sp-badge" :data-tone="String(row.status)==='1'?'good':'neutral'">
+            {{ row.status == null ? '状态未提供' : String(row.status)==='1' ? '屏蔽中' : '已关闭' }}
+          </span>
+        </button>
+      </div>
+      <p v-else-if="!listLoading" class="sp-empty">{{ blocks.length ? '没有匹配的屏蔽记录' : '暂无屏蔽记录' }}</p>
+      <footer class="sp-tools sp-pagefoot">
+        <small v-if="loadedAt">更新于 {{ timeText(loadedAt) }}</small>
+        <template v-if="blockPages>1"><button :disabled="blockPage<=1" @click="blockPage--">上一页</button>{{ blockPage }} / {{ blockPages }}<button :disabled="blockPage>=blockPages" @click="blockPage++">下一页</button></template>
+      </footer>
     </section>
 
-    <p v-if="detailLoading" role="status">正在读取记录明细…</p>
-    <template v-if="detail">
-      <section class="sp-card">
-        <header class="sp-bar"><h2>{{ detail.blockName || selectedId }}</h2><small>#{{ selectedId }} · {{ detailRows.length }} 条明细</small>
-          <button @click="showFields(detail,'屏蔽记录字段')">查看记录字段</button></header>
-        <div class="sp-detail-list">
-          <article v-for="(row,i) in detailPageRows" :key="row.blockDetailId || i" class="sp-detail" :class="{'pc-focused-detail':focusedDetails.has(row)}">
-            <div><strong>{{ row.classifyModel || '全部类型' }} · {{ row.spaceModel || '全部资源' }}</strong><p>{{ row.instances || '全部设备' }} · {{ row.relateConfig || '全部规则' }}</p></div>
-            <div class="sp-tools">
-              <button aria-label="查看实例快照" @click="drill(row,'snapshots')"><Camera :size="14"/>快照</button>
-              <button @click="drill(row,'rule-view')">规则视图</button><button @click="showPoints(row)">设备测点</button><button @click="showFields(row,'屏蔽明细字段')">全部字段</button>
-            </div>
-          </article>
-        </div>
-        <p v-if="!detailRows.length">这条记录没有屏蔽明细。</p>
-        <div v-if="detailPages>1" class="sp-tools sp-pagefoot"><button :disabled="detailPage===1" @click="detailPage--">上一页明细</button>{{ detailPage }} / {{ detailPages }}<button :disabled="detailPage===detailPages" @click="detailPage++">下一页明细</button></div>
+    <div class="sp-review-main">
+      <section class="sp-card" aria-label="屏蔽详情" :aria-busy="detailLoading">
+        <header class="sp-title sp-detail-tools">
+          <h2>屏蔽详情</h2>
+          <form class="sp-tools sp-detail-query" role="search" @submit.prevent="chooseBlock(queryId)">
+            <label for="sp-block-id">屏蔽 ID</label>
+            <input id="sp-block-id" v-model="queryId" inputmode="numeric" aria-label="查询屏蔽 ID" placeholder="按 ID 直查" required/>
+            <button class="sp-primary" :disabled="!queryId.trim() || detailLoading">查询</button>
+          </form>
+        </header>
+        <p v-if="detailLoading" class="sp-empty" role="status">正在读取记录明细…</p>
+        <p v-else-if="!detail" class="sp-empty">选择屏蔽记录或按 ID 查询</p>
+        <template v-else>
+          <header class="sp-title sp-detail-tools">
+            <div class="sp-title"><h3>{{ detail.blockName || selectedId }}</h3><span class="sp-badge">{{ detailRows.length }} 条明细</span></div>
+            <button @click="showFields(detail,'屏蔽记录字段')">查看记录字段</button>
+          </header>
+          <dl class="sp-block-meta">
+            <div><dt>屏蔽 ID</dt><dd>{{ selectedId }}</dd></div>
+            <div><dt>创建人</dt><dd>{{ detail.userName || '—' }}</dd></div>
+            <div><dt>开始时间</dt><dd>{{ detail.startTime || '—' }}</dd></div>
+            <div><dt>结束时间</dt><dd>{{ detail.endTime || '—' }}</dd></div>
+          </dl>
+          <div class="sp-detail-list">
+            <article v-for="(row,i) in detailPageRows" :key="row.blockDetailId || i" class="sp-detail" :class="{'pc-focused-detail':focusedDetails.has(row)}">
+              <div>
+                <strong>{{ row.classifyModel || '全部类型' }} · {{ row.spaceModel || '全部资源' }}</strong>
+                <p>{{ row.instances || '全部设备' }} · {{ row.relateConfig || '全部规则' }}</p>
+              </div>
+              <div class="sp-tools sp-detail-actions">
+                <button aria-label="查看实例快照" @click="drill(row,'snapshots')"><Camera :size="14" aria-hidden="true"/>快照</button>
+                <button @click="drill(row,'rule-view')">规则视图</button>
+                <button @click="showPoints(row)">设备测点</button>
+                <button @click="showFields(row,'屏蔽明细字段')">全部字段</button>
+              </div>
+            </article>
+          </div>
+          <p v-if="!detailRows.length" class="sp-empty">这条记录没有屏蔽明细。</p>
+          <div v-if="detailPages>1" class="sp-tools sp-pagefoot"><button :disabled="detailPage===1" @click="detailPage--">上一页明细</button>{{ detailPage }} / {{ detailPages }}<button :disabled="detailPage===detailPages" @click="detailPage++">下一页明细</button></div>
+        </template>
       </section>
-    </template>
-    <div class="sp-checks">
+      <div class="sp-checks">
       <section class="sp-card">
         <header class="sp-bar"><h2>规则集核对</h2><select v-model="setId" aria-label="选择规则集"><option value="">选择规则集</option><option v-for="r in ruleSets" :key="r.id" :value="String(r.id)">{{ ruleSetLabel(r) }}</option></select>
           <button data-v2-refresh @click="v2RefreshMatchSets($event)">刷新规则集</button><button class="sp-primary" :disabled="!detail || !setId || matchLoading" @click="matchRules">{{ matchLoading?'核对中…':'核对规则集' }}</button></header>
@@ -64,38 +108,68 @@
           <div v-for="(gap,i) in excelResult.missing_data_list" :key="i"><b>{{ gap.scenario_name }}</b> · 第 {{ gap.row_numbers?.join('、') }} 行 · {{ gap.message }}</div>
           <button @click="downloadGaps"><Download :size="14"/>导出补配清单</button><button @click="showFields(excelResult,'场景核对完整结果')">完整结果</button><small>{{ excelResult.checked_at }}</small></div>
       </section>
+      </div>
     </div>
-  </template>
+  </div>
 
   <PlanConvergenceRules v-if="tab==='rules'" ref="rulesRef" :is-admin="boot.is_admin===true"/>
-  <section v-if="tab==='maintenance' || tab==='change'" class="sp-card" :key="auditKind">
-    <header class="sp-bar"><h2>{{ currentAudit.label }}核对</h2><input v-model="currentAudit.search" class="sp-audit-search" type="search" :aria-label="'搜索'+currentAudit.label+'记录'" placeholder="通告、设备、楼栋或位置"/>
-      <button data-v2-refresh :disabled="currentAudit.checking || currentAudit.loading" @click="v2RefreshNotices($event)">刷新{{ currentAudit.label }}记录</button>
-      <button class="sp-primary" :disabled="currentAudit.checking || currentAudit.loading" @click="checkNoticeAudit()">{{ currentAudit.checking?'核对中…':'核对全部' }}</button></header>
-    <p v-if="currentAudit.error" role="alert">{{ currentAudit.error }} <button @click="retryNoticeAudit">重试</button></p>
-    <p v-if="currentAudit.loading" role="status">正在读取{{ currentAudit.label }}记录…</p>
-    <p v-if="currentAudit.stats">匹配 {{ currentAudit.stats.matched_records }} 条 · 屏蔽记录 {{ currentAudit.stats.blocks }} 条 · 未关联屏蔽 {{ currentAudit.stats.orphan_blocks }} 条</p>
-    <div class="sp-grid sp-audit"><article v-for="row in auditPageRows" :key="row.record_id" class="sp-item">
-      <h3>{{ row.name || row.record_id }}</h3><small>{{ [row.building,row.status,row.device,row.location,row.start_time].filter(Boolean).join(' · ') }}</small>
-      <p v-if="row.fault">{{ row.fault }}</p>
-      <div v-if="(row.check_status || row.auto_check_status)==='skipped'">跳过核对<span v-if="row.skip_reason"> · {{ row.skip_reason }}</span></div>
-      <p v-else-if="(row.check_status || row.auto_check_status)==='stale'">通告内容已变化，请重新核对</p>
-      <div v-else-if="Array.isArray(row.hits) && (!row.check_status || row.check_status==='ready') && (row.check_status==='ready' || !row.auto_check_status || row.auto_check_status==='ready')">
-        <strong>{{ row.hits.length?'找到 '+row.hits.length+' 条候选屏蔽':'未找到匹配屏蔽' }}</strong>
-        <button v-for="hit in row.hits" :key="hit.blockId" :title="hit.reason" @click="locateNoticeBlock(hit,row)">{{ hit.blockName || hit.blockId }} · {{ hit.reason }}</button>
+  <section v-if="isAuditTab(tab)" class="sp-audit-panel" :key="auditKind" :aria-label="currentAudit.label+'核对'"
+    :aria-busy="currentAudit.loading || currentAudit.checking">
+    <header class="sp-card sp-audit-toolbar">
+      <h2>{{ currentAudit.label }}核对</h2>
+      <input v-model="currentAudit.search" class="sp-audit-search" type="search" :aria-label="'搜索'+currentAudit.label+'记录'" :placeholder="auditKind==='maintenance-notices' ? '通告、设备编号或楼栋' : '通告、设备、楼栋或位置'"/>
+      <div class="sp-tools">
+        <button data-v2-refresh :disabled="currentAudit.checking || currentAudit.loading" @click="v2RefreshNotices($event)"><RefreshCw :size="14" aria-hidden="true"/>刷新{{ currentAudit.label }}记录</button>
+        <button class="sp-primary" :disabled="currentAudit.checking || currentAudit.loading" @click="checkNoticeAudit()">{{ currentAudit.checking?'核对中…':'核对全部' }}</button>
       </div>
-      <p v-else>{{ auditResultText(row) }}</p>
-      <div class="sp-tools"><small v-if="row.checked_at || row.auto_checked_at"><template v-if="(row.check_status || row.auto_check_status)==='stale'">上次</template>{{ row.check_source==='manual'?'手动核对':'自动核对' }} · {{ timeText(row.checked_at || row.auto_checked_at) }}</small>
-        <button v-if="(row.check_status || row.auto_check_status)!=='skipped'" :disabled="currentAudit.checking || currentAudit.loading" @click="checkNoticeAudit(row.record_id)">核对本条</button>
-        <button @click="showFields(row,currentAudit.label+'通告字段')">详情</button></div>
-    </article></div>
-    <p v-if="!currentAudit.loading && !currentAudit.error && !auditFiltered.length">没有符合条件的{{ currentAudit.label }}记录</p>
+    </header>
+    <small v-if="auditKind==='maintenance-notices'">按楼栋、时段和设备编号核对。缺少编号时，可按作业名称定位推荐屏蔽，再确认范围。</small>
+    <p v-if="currentAudit.error" class="sp-alert" role="alert">{{ currentAudit.error }} <button @click="retryNoticeAudit">重试</button></p>
+    <p v-if="currentAudit.loading" class="sp-empty" role="status">正在读取{{ currentAudit.label }}记录…</p>
+    <dl v-if="currentAudit.stats || currentAudit.rows.length" class="sp-metrics" aria-label="核对统计">
+      <div v-for="tile in auditTileData" :key="tile.label" class="sp-card sp-metric" :data-tone="tile.tone">
+        <dt>{{ tile.label }}</dt><dd>{{ tile.value }}</dd>
+      </div>
+    </dl>
+    <div v-if="auditPageRows.length" class="sp-card sp-audit" aria-label="核对结果">
+      <article v-for="row in auditPageRows" :key="row.record_id" class="sp-audit-row">
+        <div class="sp-audit-info">
+          <h3>{{ row.name || row.record_id }}</h3>
+          <div class="sp-tools"><span v-if="row.building" class="sp-badge">{{ row.building }}</span><span v-if="row.status" class="sp-badge">{{ row.status }}</span></div>
+          <small>{{ [row.device,row.location,auditKind==='maintenance-notices' ? auditWindowText(row) : row.start_time].filter(Boolean).join(' · ') }}</small>
+          <p v-if="row.fault">{{ row.fault }}</p>
+        </div>
+        <div class="sp-audit-result">
+          <div v-if="(row.check_status || row.auto_check_status)==='skipped'">跳过核对<span v-if="row.check_error || row.skip_reason"> · {{ row.check_error || row.skip_reason }}</span></div>
+          <span v-else-if="(row.check_status || row.auto_check_status)==='stale'" class="sp-badge" data-tone="warn">通告内容已变化，请重新核对</span>
+          <template v-else-if="row.check_status==='needs_review'">
+            <strong class="sp-badge" data-tone="warn">待人工核对</strong><small>{{ row.check_error }}</small>
+            <button v-for="hit in row.review_candidates" :key="hit.blockId" class="sp-candidate" @click="locateNoticeBlock(hit,row)">
+              <span><strong v-if="hit.recommended">推荐 · </strong>{{ hit.blockName || hit.blockId }} · {{ hit.reason }}</span><ChevronRight :size="14" aria-hidden="true"/>
+            </button>
+          </template>
+          <template v-else-if="Array.isArray(row.hits) && (!row.check_status || row.check_status==='ready') && (row.check_status==='ready' || !row.auto_check_status || row.auto_check_status==='ready')">
+            <strong class="sp-badge" :data-tone="row.hits.length?'good':'warn'">{{ row.hits.length ? (auditKind==='maintenance-notices' ? '设备编号已匹配' : '找到 '+row.hits.length+' 条候选屏蔽') : '未找到匹配屏蔽' }}</strong>
+            <button v-for="hit in row.hits" :key="hit.blockId" class="sp-candidate" :title="hit.reason" @click="locateNoticeBlock(hit,row)">
+              <span>{{ hit.blockName || hit.blockId }} · {{ hit.reason }}</span><ChevronRight :size="14" aria-hidden="true"/>
+            </button>
+          </template>
+          <span v-else class="sp-badge" :data-tone="(row.check_status || row.auto_check_status)==='failed'?'error':'neutral'">{{ auditResultText(row) }}</span>
+          <small v-if="row.checked_at || row.auto_checked_at"><template v-if="(row.check_status || row.auto_check_status)==='stale'">上次</template>{{ row.check_source==='manual'?'手动核对':'自动核对' }} · {{ timeText(row.checked_at || row.auto_checked_at) }}</small>
+        </div>
+        <div class="sp-tools sp-audit-actions">
+          <button v-if="(row.check_status || row.auto_check_status)!=='skipped'" :disabled="currentAudit.checking || currentAudit.loading" @click="checkNoticeAudit(row.record_id)">核对本条</button>
+          <button @click="showFields(row,currentAudit.label+'通告字段')">详情</button>
+        </div>
+      </article>
+    </div>
+    <p v-else-if="!currentAudit.loading && !currentAudit.error" class="sp-empty">没有符合条件的{{ currentAudit.label }}记录</p>
     <div v-if="auditPages>1" class="sp-tools sp-pagefoot"><button :disabled="currentAudit.page===1" @click="currentAudit.page--">上一页</button>{{ currentAudit.page }} / {{ auditPages }}<button :disabled="currentAudit.page===auditPages" @click="currentAudit.page++">下一页</button></div>
   </section>
 
   <Teleport to="body"><div v-if="dialog.open" class="sp-modal-backdrop" @mousedown.self="closeDialog">
-    <section ref="dialogElement" class="sp-modal" role="dialog" aria-modal="true" aria-labelledby="sp-dialog-title" tabindex="-1" data-v2-inline-feedback>
-      <header class="sp-bar"><button v-if="dialog.previous" @click="restoreDialog(); dialogElement?.focus()">返回上层</button><h2 id="sp-dialog-title">{{ dialog.title }}</h2><button aria-label="关闭弹窗" :disabled="settingsBusy" @click="closeDialog"><X :size="17"/></button></header>
+    <section ref="dialogElement" class="sp-modal sp-plan-modal" role="dialog" aria-modal="true" aria-labelledby="sp-dialog-title" tabindex="-1" data-v2-inline-feedback>
+      <header class="sp-title"><button v-if="dialog.previous" @click="restoreDialog(); dialogElement?.focus()">返回上层</button><h2 id="sp-dialog-title">{{ dialog.title }}</h2><button aria-label="关闭弹窗" :disabled="settingsBusy" @click="closeDialog"><X :size="17" aria-hidden="true"/></button></header>
       <div class="sp-modal-body"><p v-if="dialog.error" role="alert">{{ dialog.error }}</p><p v-if="dialog.loading" role="status">正在读取…</p>
         <template v-else-if="dialog.kind==='settings' && boot.is_admin">
           <p>{{ settings.has_token?(settings.expired?'登录已过期':'已连接智航'):'尚未连接智航' }} · {{ authAccount || '账号未提供' }} · 到期 {{ expiresText(settings.expires_at) }}</p>

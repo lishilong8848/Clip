@@ -84,6 +84,7 @@
   </NConfigProvider>
 </template>
 <script setup lang="ts">
+import { warnBeforeUnload } from '../pageResources';
 import { useUsagePage } from '../usageNavigation';
 
 import {computed,h,nextTick,onBeforeUnmount,onMounted,reactive,ref,watch} from 'vue';
@@ -283,7 +284,7 @@ async function publishNow(){
 }
 async function uploadFiles(item:Dict,field:string,files:File[]){if(busy.value||!editable(item))return;error.value='';const invalid=files.find(file=>!file.size||file.size>20*1024*1024||! /\.(pdf|docx?|xlsx?|xlsm|md|txt|csv|jpe?g|png|webp)$/i.test(file.name));if(invalid){error.value=invalid.name+'：请选择20MB以内的非空照片、办公文件或文本文件。';return;}if(((drafts.value[item.id]||item.values)[field]||[]).length+files.length>20){error.value='每个附件字段最多保留20个文件，请先移除不需要的附件。';return;}beginWrite();try{for(const file of files){const q=new URLSearchParams({name:file.name,item_id:item.id,field_id:field});const saved=await requestJson(`${root}/${detail.value!.id}/files?${q}`,{method:'POST',body:file,headers:{'Content-Type':'application/octet-stream'},timeoutMs:120000});item.files.push(saved);const current=drafts.value[item.id]||item.values;drafts.value[item.id]={...current,[field]:[...(current[field]||[]),saved.id]};}}catch(e:any){error.value=e.message;}finally{busy.value=false;}}
 async function retry(){if(busy.value||!detail.value)return;beginWrite();error.value='';try{applyDetail(await requestJson(root+'/'+detail.value.id+'/retry',{method:'POST',body:'{}'}));confirmation.value=null;message.value='已安排重试，原操作人和反馈内容保持不变。';}catch(e:any){error.value=e.message;}finally{busy.value=false;}}
-function leaving(e:BeforeUnloadEvent){if(unsaved.value||busy.value){e.preventDefault();e.returnValue='';}}
+function leaving(e:BeforeUnloadEvent){if(unsaved.value||busy.value){warnBeforeUnload(e);}}
 const unregister=registerNavigationGuard((_target,proceed)=>leaveAllowed(proceed));
 onMounted(async()=>{await reload();if(disposed)return;const id=props.releaseId||new URLSearchParams(window.location.search).get('id');if(id)await openTask(id,true);if(disposed)return;window.addEventListener('beforeunload',leaving);timer=window.setInterval(()=>{const editing=document.activeElement?.closest('.risk-page input,.risk-page textarea,.risk-feedback input,.risk-feedback textarea,[role="listbox"]');if(!disposed&&!document.hidden&&!busy.value&&!dirty.value&&!editor.value&&!confirmation.value&&!fieldEditor.value&&!editing)void reload();},15000);});
 onBeforeUnmount(()=>{disposed=true;cancelTaskListRead();read?.abort();unregister();window.clearInterval(timer);window.removeEventListener('beforeunload',leaving);});

@@ -1,5 +1,5 @@
-<Teleport to="body">
-  <div v-if="open" class="serenity-scrim" @click.self="emit('resolve',false)">
+<Teleport :to="target || 'body'">
+  <div v-if="open" class="serenity-scrim" style="pointer-events:auto" @click.self="emit('resolve',false)">
     <section ref="dialog" tabindex="-1" role="dialog" aria-modal="true" :aria-labelledby="titleId" :aria-describedby="titleId+'-message'"
       class="serenity-decision" :data-tone="tone">
       <header><span v-if="kicker && kicker!=='操作确认'">{{ kicker }}</span>

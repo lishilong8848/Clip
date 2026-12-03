@@ -29,6 +29,7 @@ let actor = actors.admin;
 let policyLevel = 'L0';
 let failSave = false;
 let passwordPosts = 0, permissionPosts = 0, legacyReads = 0;
+const revocations = [];
 const savePosts = [];
 const adminReads = [];
 const apiCalls = [];
@@ -60,6 +61,7 @@ async function newPage() {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   page.setDefaultTimeout(30000);
   page.on('pageerror', error => errors.push(error.message));
+  page.on('dialog', dialog => { errors.push(dialog.message()); void dialog.dismiss(); });
   await page.route(url => isApiRequest(url), async route => {
     const req = route.request();
     const url = new URL(req.url());
@@ -102,6 +104,10 @@ async function newPage() {
       passwordPosts++;
       assert.deepEqual(req.postDataJSON(), { new_password: 'FixtureNew123!', confirm_password: 'FixtureNew123!' });
       return ok({ password_changed: true });
+    }
+    if (method === 'DELETE' && url.pathname === '/api/auth/accounts/recTest0') {
+      revocations.push(req.postDataJSON());
+      return ok({ revoked: true });
     }
     if (url.pathname === '/api/auth/accounts/audit') return ok({ items: auditFixture });
     if (url.pathname === '/api/auth/permissions') return ok({ users: baseItems().filter(x => x.authorized), scope_options: scopeOptions });
@@ -225,6 +231,18 @@ try {
   assert.equal(await dialog.getByRole('checkbox', { name: /楼/ }).count(), 0, 'fixed root drawer has no scope checkboxes');
   await dialog.getByText(/当前账号仅可查看此人员信息/).waitFor();
   await page.keyboard.press('Escape');
+
+  await accounts.getByRole('searchbox', { name: '搜索账号' }).fill('TEST-0');
+  const revoke = accounts.getByRole('button', { name: '撤销测试人员0的登录权限', exact: true });
+  const revokeConfirmation = page.getByRole('dialog', { name: '撤销「测试人员0」的登录权限？' });
+  await revoke.click();
+  await revokeConfirmation.getByRole('button', { name: '取消', exact: true }).click();
+  await revokeConfirmation.waitFor({ state: 'hidden' });
+  assert.equal(revocations.length, 0);
+  await revoke.click();
+  await revokeConfirmation.getByRole('button', { name: '确认撤销', exact: true }).click();
+  await accounts.getByText('已撤销测试人员0的登录权限（历史记录保留）', { exact: true }).waitFor();
+  assert.deepEqual(revocations, [{ revision: 'v0' }]);
 
   // ---------- Audit tab ----------
   start = apiCalls.length;

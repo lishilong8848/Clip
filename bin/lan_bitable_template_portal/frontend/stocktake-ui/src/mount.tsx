@@ -100,6 +100,7 @@ function Workspace({options,session}:{options:StocktakeHostOptions;session:Sessi
   const [drafts]=useState(()=>new StocktakeDraftJournal(session.principal,session.principal.stocktakeReadOnly?null:undefined));
   useEffect(()=>{
     function warn(event:BeforeUnloadEvent) {
+      if (document.documentElement.dataset.clipflowApprovedUnload === '1') return;
       if([...drafts.values()].some(d=>d.dirty)){event.preventDefault();event.returnValue=''}
     }
     window.addEventListener('beforeunload',warn);

@@ -128,6 +128,7 @@
   </section>
 </template>
 <script setup lang="ts">
+import { warnBeforeUnload } from '../pageResources';
 import {computed,onBeforeUnmount,onMounted,ref} from 'vue';
 import {NAlert,NButton,NCheckbox,NEmpty,NForm,NFormItem,NInput,NInputNumber,NSelect,NSpin,useDialog,useMessage} from 'naive-ui';
 import {PencilLine,Plus,Save,Trash2,Upload,X} from 'lucide-vue-next';
@@ -212,7 +213,7 @@ async function upload(event:Event){
 function deleteFile(file:Dict){if(!editing.value||busy.value)return;dialog.warning({title:'删除此附件？',content:file.file_name||file.name,positiveText:'确认删除',negativeText:'取消',onPositiveClick:async()=>{busy.value=true;try{select(await requestJson(attachmentPath(file)+'?expected_version='+draft.value!.version,{method:'DELETE'}),true);emit('changed');}catch(e){error.value=(e as Error).message;return false;}finally{busy.value=false;}}});}
 function remove(){if(!editing.value||busy.value||!props.canDelete)return;const d=draft.value!;dialog.error({title:'删除SOP',content:d.name,positiveText:'确认删除',negativeText:'取消',onPositiveClick:async()=>{busy.value=true;try{await requestJson('/api/polling-sops/'+encodeURIComponent(d.sop_id)+'?expected_version='+d.version,{method:'DELETE'});draft.value=null;editing.value=false;cache.clear();emit('changed');busy.value=false;void load();}catch(e){error.value=(e as Error).message;return false;}finally{busy.value=false;}}});}
 const stop=registerNavigationGuard((_url,proceed)=>{if(busy.value){message.warning('正在保存SOP，请等待结果');return false;}if(dirty.value){leave(proceed);return false;}return true;});
-function unload(event:BeforeUnloadEvent){if(busy.value||dirty.value){event.preventDefault();event.returnValue='';}}
+function unload(event:BeforeUnloadEvent){if(busy.value||dirty.value){warnBeforeUnload(event);}}
 onMounted(()=>{void load();window.addEventListener('beforeunload',unload);});onBeforeUnmount(()=>{read?.abort();stop();window.removeEventListener('beforeunload',unload);});
 </script>
 <style scoped>

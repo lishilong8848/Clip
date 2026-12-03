@@ -1,11 +1,13 @@
 import { Activity, BookOpen, Bot, CircleAlert, ClipboardList, Droplets, FolderOpen, Library, Link, ScanLine, Server, Settings, ShieldCheck, Signature, Wrench } from 'lucide-vue-next';
 import { canReadStocktake } from '../api/modulePermissions';
+import { NOTICE_IDS } from './noticeListQuery';
+export { NOTICE_IDS } from './noticeListQuery';
 
 export type ModuleEntry = { id: string; label: string; group: string; path: string; icon: string; permission?: string };
 export const moduleIcons = { event: CircleAlert, notice: ClipboardList, wrench: Wrench, shield: ShieldCheck, task: ClipboardList, server: Server, water: Droplets, scan: ScanLine, activity: Activity, book: BookOpen, library: Library, documents: FolderOpen, link: Link, signature: Signature, assistant: Bot, settings: Settings };
-export const NOTICE_IDS = ['maintenance', 'change', 'repair', 'polling', 'adjust', 'power'];
 export const SOP_IDS = ['maintenance', 'polling', 'adjust'];
 export const zhihangDataModule: ModuleEntry = { id: 'zhihang_data', label: '智航数据拉取', group: '系统管理', path: '/zhihang-data', icon: 'server', permission: 'zhihang_data' };
+export const usageStatisticsModule: ModuleEntry = { id: 'usage_statistics', label: '使用统计', group: '平台运维', path: '/?view=usage_statistics', icon: 'activity' };
 export function canManageZhihangData(user: {role?: string; modules?: string[]; impersonation?: unknown}): boolean {
   return user.role === 'admin' && Array.isArray(user.modules) && user.modules.includes('zhihang_data') && !user.impersonation;
 }
@@ -25,7 +27,7 @@ export const modules: ModuleEntry[] = [
   { id: 'eop_scenarios', label: 'EOP 场景维护', group: '专项功能', path: '/eop-scenarios', icon: 'book' },
   { id: 'daily', label: '每日任务', group: '待下架功能', path: '/daily-tasks', icon: 'task' },
   { id: 'daily_inspection', label: '日常巡检', group: '运行管理', path: '/daily-inspection', icon: 'activity' },
-  { id: 'inventory_stocktake', label: '盘点与预警', group: '库存管理', path: '/stocktake', icon: 'task' },
+  { id: 'inventory_stocktake', label: '盘点与核盘', group: '库存管理', path: '/stocktake', icon: 'task' },
   { id: 'cabinet', label: '机柜管理', group: '设备与资源', path: '/cabinet-power', icon: 'server' },
   { id: 'water', label: '水耗管理', group: '设备与资源', path: '/water-management', icon: 'water' },
   { id: 'plan_convergence', label: '计划收敛审查', group: '待下架功能', path: '/plan-convergence', icon: 'scan' },
@@ -61,7 +63,7 @@ export function moduleForRoute(url: URL): string {
   if (url.pathname === '/workbench-lite') return url.searchParams.get('work_type') || 'maintenance';
   if (url.pathname === '/') {
     if (url.searchParams.get('mode') === 'events') return 'event';
-    if (['handover', 'assistant', 'sops'].includes(url.searchParams.get('view') || '')) return url.searchParams.get('view')!;
+    if (['handover', 'assistant', 'sops', usageStatisticsModule.id].includes(url.searchParams.get('view') || '')) return url.searchParams.get('view')!;
     if (!url.searchParams.get('mode') && (url.searchParams.get('view') || 'home') === 'home' &&
       (url.searchParams.get('entry') === 'pre_shift' || url.searchParams.get('pre_shift') === '1')) return 'pre_shift';
     return '';
@@ -75,7 +77,7 @@ export function moduleForRoute(url: URL): string {
 }
 export function moduleUrl(module: ModuleEntry, scope: string): string {
   const url = new URL(module.path, window.location.origin);
-  if (!['accounts', 'assistant', 'knowledge', 'documents', 'links', 'life_guide', 'signatures', 'work_handover', 'learning', 'eop_scenarios', 'dingtalk_sync', 'inventory_stocktake', zhihangDataModule.id].includes(module.id) && scope) url.searchParams.set('scope', scope);
+  if (!['accounts', 'assistant', 'knowledge', 'documents', 'links', 'life_guide', 'signatures', 'work_handover', 'learning', 'eop_scenarios', 'dingtalk_sync', 'inventory_stocktake', zhihangDataModule.id, usageStatisticsModule.id].includes(module.id) && scope) url.searchParams.set('scope', scope);
   return url.pathname + url.search;
 }
 export function beijingDate(): string {

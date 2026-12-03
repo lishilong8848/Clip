@@ -21,6 +21,7 @@
 </template>
 
 <script setup lang="ts">
+import { warnBeforeUnload } from '../../pageResources';
 import {computed,onBeforeUnmount,onMounted,ref} from 'vue';
 import {NAlert,NButton,NInput,NModal,NRadioButton,NRadioGroup,NSkeleton,useDialog,useMessage} from 'naive-ui';
 import {Save} from 'lucide-vue-next';
@@ -80,7 +81,7 @@ const removeGuard=(props.registerGuard||registerNavigationGuard)((_target,procee
   if(!dirty.value&&!saving.value&&!uploading.value&&!loading.value)return true;
   leave(()=>{emit('close');proceed();});return false;
 });
-function beforeUnload(event:BeforeUnloadEvent){if(dirty.value||saving.value||uploading.value){event.preventDefault();event.returnValue='';}}
+function beforeUnload(event:BeforeUnloadEvent){if(dirty.value||saving.value||uploading.value){warnBeforeUnload(event);}}
 onMounted(()=>{void load();window.addEventListener('beforeunload',beforeUnload);});
 onBeforeUnmount(()=>{disposed=true;controller?.abort();removeGuard();window.removeEventListener('beforeunload',beforeUnload);});
 </script>

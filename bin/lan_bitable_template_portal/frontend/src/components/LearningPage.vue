@@ -455,6 +455,7 @@ summary { cursor: pointer; color: #2357a0; padding: 8px 0; }.issue-snapshot { ba
 <style scoped src="../learningMobile.css"></style>
 
 <script setup lang="ts">
+import { warnBeforeUnload } from '../pageResources';
 import { useUsagePage } from '../usageNavigation';
 
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
@@ -1549,7 +1550,7 @@ watch(error, (value) => { if (value && modalKind.value) void scrollModalError();
 watch(pageNumber, (value) => { jumpPage.value = value; });
 function beforeUnload(event: BeforeUnloadEvent): void {
   saveDraft();
-  if (busy.value || leaveBlockReason() || (storageWarning.value && noteDirty.value)) { event.preventDefault(); event.returnValue = ""; }
+  if (busy.value || leaveBlockReason() || (storageWarning.value && noteDirty.value)) { warnBeforeUnload(event); }
 }
 onMounted(() => {
   releaseGuard = registerNavigationGuard((_target, proceed) => {

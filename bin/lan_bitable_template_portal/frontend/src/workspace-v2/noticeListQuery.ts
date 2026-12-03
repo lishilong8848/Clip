@@ -1,0 +1,39 @@
+import type { Dict } from './client';
+import { defaultProfessionView } from './professionScope';
+
+export const NOTICE_IDS = ['maintenance', 'change', 'repair', 'polling', 'adjust', 'power'];
+export const noticePageNumber = (value: string | null) => Math.max(1, Math.trunc(Number(value) || 1));
+export const noticeCurrentMonth = () => (new Date(Date.now()+8*3600_000).getUTCMonth()+1)+'月';
+const pageSize = '20';
+
+export function noticeListFilters(params: URLSearchParams, user: Dict) {
+  return {
+    workType: params.get('work_type') || 'all',
+    month: params.get('month') || noticeCurrentMonth(),
+    search: params.get('search') || '',
+    specialty: params.get('profession_view') ?? params.get('specialty') ?? (defaultProfessionView(user) || 'all'),
+  };
+}
+
+export function noticeListPages(params: URLSearchParams) {
+  return {
+    planned: noticePageNumber(params.get('records_page') || params.get('pending_page')),
+    ongoing: noticePageNumber(params.get('ongoing_page')),
+  };
+}
+
+export function noticeListQuery(scope: string, filters: ReturnType<typeof noticeListFilters>, pages: Record<string, number>) {
+  return new URLSearchParams({
+    scope, work_type: filters.workType, month: filters.month, search: filters.search,
+    profession_view: filters.specialty || 'all', sections: 'records,ongoing',
+    records_page: String(pages.planned), records_page_size: pageSize,
+    ongoing_page: String(pages.ongoing), ongoing_page_size: pageSize,
+  });
+}
+
+export function noticeListPath(query: URLSearchParams) {
+  query.set('view', 'notice-list');
+  return '/api/workbench?' + query;
+}
+
+export const NOTICE_LIST_TIMEOUT_MS = 16_000;

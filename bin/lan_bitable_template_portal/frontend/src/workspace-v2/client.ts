@@ -3,7 +3,7 @@ import { trackButtonRequest } from './actionMotion';
 import { cachedRead,saveRead,readCacheGeneration,readCacheKey,hasCachedRead,invalidateReadKey,readIdentityVersion } from '../api/readCache';
 export * from '../api/client';
 type Read = { start: () => void; background: boolean; interactive: boolean };
-type WorkspaceRequestOptions = ApiRequestOptions & { background?: boolean; queueTimeoutMs?: number };
+type WorkspaceRequestOptions = ApiRequestOptions & { background?: boolean; queueTimeoutMs?: number; initialRead?: Promise<Dict|null> };
 const queue: Read[] = [];
 let running = 0;
 let lastDenied=0;
@@ -22,6 +22,8 @@ window.addEventListener('clipflow-read-cache-reset', () => {
 function opensRecord(path: string): boolean {
   const url = new URL(path, location.origin);
   if (url.origin !== location.origin) return false;
+  if (url.pathname === '/api/personal-calendar' && url.searchParams.get('view') === 'seals') return true;
+  if (url.pathname === '/api/workbench' && url.searchParams.get('view') === 'notice-list') return true;
   return RECORD_READS.some(pattern => pattern.test(url.pathname));
 }
 
@@ -102,7 +104,7 @@ function consume(flight:Flight,signal?:AbortSignal|null):Promise<Dict>{
     signal?.addEventListener('abort',cancel,{once:true});flight.promise.then(value=>finish(null,value),error=>finish(error));
   });
 }
-export function requestJson(path: string, {background = false, queueTimeoutMs, ...options}: WorkspaceRequestOptions = {}, hooks: ApiClientHooks = {}): Promise<Dict> {
+export function requestJson(path: string, {background = false, queueTimeoutMs, initialRead, ...options}: WorkspaceRequestOptions = {}, hooks: ApiClientHooks = {}): Promise<Dict> {
   if (options.method && !['GET', 'HEAD'].includes(options.method.toUpperCase()) || path.startsWith('/api/assistant/') || path.startsWith('/api/auth/')) return trackButtonRequest(checkedRequest(path, options, hooks),options.method||'GET');
   if(options.signal?.aborted)return Promise.reject(new DOMException('请求已取消。','AbortError'));
   const send=(request:ApiRequestOptions)=>queued(path,request,hooks,background,queueTimeoutMs);
@@ -129,7 +131,9 @@ export function requestJson(path: string, {background = false, queueTimeoutMs, .
   let flight=flights.get(flightKey);
   if(!flight||flight.controller.signal.aborted){
     const controller=new AbortController();
-    flight={controller,users:0,promise:send({...options,signal:controller.signal}).then(value=>{
+    const read=()=>send({...options,signal:controller.signal});
+    const load=initialRead ? initialRead.then(value=>value&&!controller.signal.aborted?value:read()) : read();
+    flight={controller,users:0,promise:load.then(value=>{
       if(quick&&!controller.signal.aborted)saveRead(quick,value,stamp);
       return value;
     }).finally(()=>{if(flights.get(flightKey)?.controller===controller)flights.delete(flightKey);})};

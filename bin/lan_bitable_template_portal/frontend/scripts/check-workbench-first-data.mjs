@@ -63,7 +63,7 @@ try {
       if(ep==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'fixture'}});
       if(ep==='/api/usage/events')return ok({accepted:true});
       assert.equal(route.request().method(),'GET');
-      const tag=owner+'-'+scope, snapshot=version;
+      const tag=owner+'-'+scope, snapshot=version, rejectWater=waterUnavailable;
       calls.push([ep,q.toString(),tag,snapshot]);
       await delay(180);
       if(slowPrimary&&ep==='/api/workbench'&&q.get('sections')==='ongoing'&&owner==='fixture-one')await delay(1500);
@@ -101,8 +101,9 @@ try {
         return ok({scope,total:records.length,records});
       }
       if(ep==='/api/capacity/water/records'){
-        if(waterUnavailable){
-          waterFailures.set(scope,(waterFailures.get(scope)||0)+1);
+        if(rejectWater){
+          const partition=url.search;
+          waterFailures.set(partition,(waterFailures.get(partition)||0)+1);
           return route.fulfill({status:503,json:{ok:false,error:'隔离水耗暂不可读'}});
         }
         return ok({records:[],total:0,snapshot:{exists:true}});
@@ -151,15 +152,16 @@ try {
       await page.waitForFunction(()=>document.querySelector('[data-metric=repairs] strong')?.textContent==='1'
         && !document.querySelector('.metric-read-note')?.textContent.includes('统计中'));
       const period=page.getByRole('region',{name:'工作状态'});
-      const totals={today:11,late:1,soon:1,running:11,repairs:1};
+      const totals={today:12,late:1,soon:1,running:11,repairs:1};
       for(const [key,count] of Object.entries(totals)){
         const metric=page.locator('[data-metric="'+key+'"]');
         assert.equal(Number(await metric.locator('strong').innerText()),count,key+' · '+await period.innerText());
         await metric.click();
-        assert.equal(await period.locator('[data-filter="'+key+'"][aria-pressed=true] b').innerText(),String(count));
+        assert.equal(await metric.getAttribute('aria-pressed'),'true');
         if(count>8)await period.locator('.record-more').click();
         assert.equal(await period.locator('.desk-record').count(),count,key+' detail');
         if(key==='today'){
+          await period.getByText('今日开始但尚未临期',{exact:true}).waitFor();
           await period.getByText('历史未闭环维修',{exact:true}).waitFor();
           await period.getByText('待办-fixture-two-A2',{exact:true}).waitFor();
           const longName=period.locator('.record-title > span').filter({hasText:'足够长的事项名称'});
@@ -167,7 +169,7 @@ try {
           assert.match(await longName.locator('xpath=ancestor::button').getAttribute('title'),/足够长的事项名称/);
         }
         if(key==='soon'){
-          assert(await period.getByRole('button',{name:'今日截止 1',exact:true}).isVisible());
+          assert(await metric.isVisible());
           assert.equal(await period.locator('.desk-record').filter({hasText:'待办-fixture-two-A2'}).count(),0,'tomorrow is not due today');
         }
       }
@@ -187,8 +189,8 @@ try {
       }).then(response=>response.finished());
       const confirmedA=Promise.all([refreshedCalendar(null),refreshedCalendar('roster')]);
       await page.evaluate(()=>window.dispatchEvent(new Event('clipflow-business-changed')));
-      await page.waitForFunction(()=>document.querySelector('[data-metric=today] strong')?.textContent==='10');
-      assert.equal(await period.locator('[data-filter=today] b').innerText(),'10');
+      await page.waitForFunction(()=>document.querySelector('[data-metric=today] strong')?.textContent==='11');
+      assert.equal(await period.getByRole('group',{name:'工作状态筛选'}).count(),0);
       assert.equal(await page.locator('[data-metric=late] strong').innerText(),'0');
       // The business change invalidated all snapshots. Wait for A's confirmed refresh
       // before testing reuse; an aborted or still-pending A read is not reusable.
@@ -203,7 +205,7 @@ try {
       hold=new Promise(resolve=>release=resolve);
       await select.selectOption('A');
       await Promise.race([started,delay(4000).then(()=>{throw new Error('A 楼读取未启动');})]);
-      assert.equal(await page.locator('[data-metric=today] strong').innerText(),'10','restore verified A rows before response');
+      assert.equal(await page.locator('[data-metric=today] strong').innerText(),'11','restore verified A rows before response');
       await page.getByText('日程-fixture-two-A-2',{exact:true}).first().waitFor();
       await page.getByText('当班-fixture-two-A-2',{exact:true}).first().waitFor();
       await select.selectOption('B');release();hold=undefined;
@@ -232,7 +234,7 @@ try {
       const failedWater=page.locator('button[aria-label="重试水耗待补"]');
       await failedWater.waitFor({state:'attached'});
       assert(waterFailures.size>0&&[...waterFailures.values()].every(count=>count===2),
-        'each requested water partition retries once and exposes the remaining failure');
+        'each requested water partition retries once: '+JSON.stringify([...waterFailures]));
       assert.match(await page.locator('.metric-read-note').innerText(),/部分数据待更新/);
       await page.getByText('日程-fixture-three-B-3',{exact:true}).first().waitFor();
       await page.getByText('当班-fixture-three-B-3',{exact:true}).first().waitFor();

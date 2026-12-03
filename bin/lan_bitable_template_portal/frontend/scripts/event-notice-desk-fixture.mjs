@@ -43,6 +43,8 @@ export async function fixture(assets,frontend,canDelete=false){
       if(p==='/api/auth/status')return ok({logged_in:true,user:{open_id:options.user_id,name:'隔离验收',role:canDelete?'admin':'building',level:canDelete?'L0':'L4',category:canDelete?'operator':'duty',home_scope:'A',can_delete_business:canDelete,modules:['event']},scope_options:[{value:'A',label:'A楼'}]});
       if(p==='/api/pre-shift-checks')return ok({scope:'A',roster_ready:true,server_time:new Date().toISOString(),tasks:[],definition:{items:[]},scopes:['A']});
       if(p==='/api/health')return json(200,{ok:true,service:'clipflow_backend',instance_id:'event-offline'});
+      if(p==='/api/personal-calendar'&&u.searchParams.get('view')==='seals')
+        return ok({day:stamp,seal_status:'ready',seal_windows:[]});
       if(p==='/api/workbench-events/options')return ok(options);
       if(p==='/api/workbench-events')return ok({...options,items:publicRows()});
       if(p.startsWith('/api/workbench-events/') && req.method==='POST'){

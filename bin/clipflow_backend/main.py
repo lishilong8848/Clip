@@ -28,6 +28,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from upload_event_module.services.process_lifetime import lower_current_thread_priority
 from contextlib import suppress
+from contextvars import copy_context
 from collections import deque
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -35,7 +36,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
-from clipflow_backend.http_compression import PortalGZipMiddleware
+from clipflow_backend.http_compression import PortalGZipMiddleware, encoding_qualities
 from lan_bitable_template_portal.polling_work_orders import (
     PollingWorkOrderService,
     POLLING_SOP_MAX_FILE_BYTES,
@@ -424,6 +425,13 @@ class FastAPIPortalController:
             max_workers=1,
             thread_name_prefix="ClipFlowDrill",
             initializer=lower_current_thread_priority,
+        )
+        self._frontend_entry_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ClipFlowFrontendEntry")
+
+    async def _read_frontend_entry(self, read, *args):
+        # Keep lightweight startup reads available while cloud-backed work uses the default executor.
+        return await asyncio.get_running_loop().run_in_executor(
+            self._frontend_entry_executor, copy_context().run, read, *args,
         )
 
     def _submit_background(self, name: str, fn, *args) -> bool:
@@ -1378,6 +1386,12 @@ class FastAPIPortalController:
                     paste_text=paste_text,
                     notice_undos=notice_undos if isinstance(notice_undos, list) else [],
                 )
+                if "application/json" in request.headers.get("accept", ""):
+                    fragments = await asyncio.to_thread(extract_workbench_lite_fragments, html_body)
+                    detail = str(fragments.get("detail") or "")
+                    if not detail:
+                        return JSONResponse({"ok": False, "error": "通告解析后未取得填写字段。"}, status_code=500)
+                    return self._json_ok(request, session, {"fragments": {"detail": detail}})
                 if request.headers.get("sec-fetch-dest") != "iframe":
                     from lan_bitable_template_portal.lighthouse_widget import inject_lighthouse_widget
                     html_body = await asyncio.to_thread(inject_lighthouse_widget, html_body, session, portal_index_file())
@@ -1458,6 +1472,8 @@ class FastAPIPortalController:
         @app.get("/assets/{asset_path:path}")
         async def assets(asset_path: str, request: Request):
             relative = Path(*str(asset_path or "").split("/"))
+            if relative.parts in {("workspace-v2", "index.html"), ("workspace-v2", "entry.json")}:
+                return await self._read_frontend_entry(self._static_file_response, request, portal_asset_file(relative))
             return await asyncio.to_thread(self._static_file_response, request, portal_asset_file(relative))
 
         @app.get("/favicon.ico", include_in_schema=False)
@@ -2090,7 +2106,7 @@ class FastAPIPortalController:
                     add_status_access(PortalRuntime, session, data['user'])
                 return session, data
 
-            session, data = await asyncio.to_thread(read_status)
+            session, data = await self._read_frontend_entry(read_status)
             response = self._json_response(request, session, {"ok": True, "data": data})
             response.headers["Cache-Control"] = "no-store"
             return response
@@ -2634,6 +2650,8 @@ class FastAPIPortalController:
                 if payload_key == "records":
                     work_type = ""
                     sections = ()
+                notice_list = (payload_key == "workbench" and request.query_params.get("view") == "notice-list"
+                               and bool(sections) and set(sections) <= {"records", "ongoing"})
                 if sections != ("ongoing",):
                     await asyncio.to_thread(self._ensure_source_snapshot_background)
                 payload = await asyncio.to_thread(
@@ -2653,6 +2671,7 @@ class FastAPIPortalController:
                         records_page_size,
                         ongoing_page,
                         ongoing_page_size,
+                        notice_list,
                         PortalRuntime._ongoing_items_marker(ongoing),
                     ),
                     lambda: PortalRuntime.service.query_records(
@@ -2668,6 +2687,7 @@ class FastAPIPortalController:
                         ongoing_page=ongoing_page,
                         ongoing_page_size=ongoing_page_size,
                         ongoing_items_authoritative=True,
+                        **({"notice_list": True} if notice_list else {}),
                         **({"allowed_work_types": granted_work_types} if granted_work_types != NOTICE_MODULES else {}),
                         **professional_scope,
                     ),
@@ -4091,6 +4111,32 @@ class FastAPIPortalController:
                     request, session, {"items": items, "scope": scope}
                 )
             except Exception as exc:
+                return self._drill_error_response(exc, default_status=403)
+
+        @app.get("/api/drills/workbench")
+        async def drills_workbench(request: Request):
+            from lan_bitable_template_portal.personnel_source import TZ, daily_roster
+            from lan_bitable_template_portal.workbench_drills import DrillSourceUnavailable, drill_audience, pending_drills
+
+            session = await asyncio.to_thread(self._current_session, request)
+            if session is None:
+                return self._auth_required_response()
+            auth = PortalRuntime.auth_manager
+
+            def read():
+                scope, professions, member = drill_audience(auth, session, request.query_params.get("scope", ""))
+                service = PortalRuntime.service
+                return pending_drills(
+                    service._state_store, lambda day: daily_roster(service, day), scope, dt.datetime.now(TZ),
+                    professions=professions, member=member,
+                )
+
+            try:
+                data = await asyncio.to_thread(read)
+                return self._drill_json_ok(request, session, data)
+            except DrillSourceUnavailable as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
+            except PortalError as exc:
                 return self._drill_error_response(exc, default_status=403)
 
         @app.post("/api/drills")
@@ -7107,7 +7153,8 @@ class FastAPIPortalController:
                     or _current_month_label()
                 ).strip()
                 ongoing = await asyncio.to_thread(self._get_ongoing, scope)
-                if request.query_params.get("binding_match") == "1":
+                manual_plan_options = request.query_params.get("manual_plan_options") == "1"
+                if request.query_params.get("binding_match") == "1" or manual_plan_options:
                     from lan_bitable_template_portal.notice_plan_binding import binding_match
                     params = request.query_params
                     buildings = [code for code in params.get('building_codes', '').split(',') if code]
@@ -7116,7 +7163,8 @@ class FastAPIPortalController:
                     data = await asyncio.to_thread(binding_match, PortalRuntime.service, {
                         'scope': scope, 'work_type': work_type, 'building_codes': buildings,
                         **{key: params.get(key, '') for key in ('title', 'specialty', 'maintenance_cycle', 'notice_type')},
-                    }, ongoing_items=ongoing, **profession_query(PortalRuntime.auth_manager, session))
+                    }, ongoing_items=ongoing, manual_search=search if manual_plan_options else None,
+                        **profession_query(PortalRuntime.auth_manager, session))
                     return self._json_ok(request, session, data)
                 if request.query_params.get("planned_match") == "1":
                     from lan_bitable_template_portal.planned_notices import candidate_page
@@ -10344,7 +10392,7 @@ class FastAPIPortalController:
         method = str(request.method or "GET").upper()
         if path.endswith("/stream"):
             return "stream"
-        if path == "/api/usage/events" and method == "POST":
+        if (path, method) in {("/api/usage/events", "POST"), ("/api/usage/summary", "GET")}:
             return "usage"
         if method not in {"GET", "HEAD"}:
             return "mutation"
@@ -10817,7 +10865,7 @@ class FastAPIPortalController:
             }
             if len(content) <= self._static_cache_max_entry_bytes:
                 if immutable and len(content) >= 1024:
-                    entry["gzip_lock"] = threading.Lock()
+                    entry["compression_lock"] = threading.Lock()
                 with self._static_cache_lock:
                     current = self._static_cache.get(cache_key)
                     if current is cached:
@@ -10835,18 +10883,41 @@ class FastAPIPortalController:
                              else "public, max-age=86400",
         }
         content = entry["content"]
-        gzip_lock = entry.get("gzip_lock")
-        if gzip_lock is not None:
+        encoding = ""
+        compression_lock = entry.get("compression_lock")
+        if compression_lock is not None:
             headers["Vary"] = "Accept-Encoding"
-            # Cache the common browser representation. Other encodings retain
-            # the middleware's usual negotiation and response path.
-            if "gzip" in {part.strip().lower() for part in request.headers.get("accept-encoding", "").split(",")}:
-                headers["ETag"] = headers["ETag"][:-1] + '-gzip"'
-                headers["Content-Encoding"] = "gzip"
+            preferences = encoding_qualities(request.headers.get("accept-encoding", ""))
+            gzip_quality = preferences.get("gzip", 0)
+            br_quality = preferences.get("br", 0)
+            if br_quality > 0 and br_quality >= gzip_quality and resolved.parent.name == "workspace-v2":
+                if "br" not in entry:
+                    with compression_lock:
+                        if "br" not in entry:
+                            sidecar = resolved.with_name(resolved.name + ".br")
+                            packed = b""
+                            try:
+                                if (sidecar.resolve().parent == resolved.parent
+                                        and sidecar.stat().st_mtime_ns >= entry["mtime_ns"]):
+                                    packed = sidecar.read_bytes()
+                            except OSError:
+                                pass  # An older portable package may only include the original asset.
+                            with self._static_cache_lock:
+                                entry["br"] = packed
+                                self._prune_static_cache_locked()
+                if entry["br"]:
+                    encoding = "br"
+            if not encoding and gzip_quality > 0:
+                encoding = "gzip"
+            if encoding:
+                headers["ETag"] = headers["ETag"][:-1] + f'-{encoding}"'
+                headers["Content-Encoding"] = encoding
         if str(request.headers.get("if-none-match") or "").strip() == headers["ETag"]:
             return Response(status_code=304, headers=headers)
-        if "Content-Encoding" in headers:
-            with gzip_lock:
+        if encoding == "br":
+            content = entry["br"]
+        elif encoding == "gzip":
+            with compression_lock:
                 if "gzip" not in entry:
                     compressed = gzip.compress(content, compresslevel=5, mtime=0)
                     with self._static_cache_lock:
@@ -10863,7 +10934,7 @@ class FastAPIPortalController:
         )
         def total_bytes() -> int:
             return sum(
-                entry["size"] + len(entry.get("gzip", b""))
+                entry["size"] + len(entry.get("gzip", b"")) + len(entry.get("br", b""))
                 for entry in self._static_cache.values()
             )
 
@@ -10879,7 +10950,7 @@ class FastAPIPortalController:
     def _static_cache_stats(self) -> dict:
         with self._static_cache_lock:
             bytes_used = sum(
-                entry["size"] + len(entry.get("gzip", b""))
+                entry["size"] + len(entry.get("gzip", b"")) + len(entry.get("br", b""))
                 for entry in self._static_cache.values()
             )
             return {
@@ -14786,6 +14857,8 @@ class FastAPIPortalController:
         PortalRuntime.maintenance_action_callback = None
         with suppress(Exception):
             self._drill_executor.shutdown(wait=False, cancel_futures=True)
+        with suppress(Exception):
+            self._frontend_entry_executor.shutdown(wait=False, cancel_futures=True)
         with suppress(Exception):
             self._background_executor.shutdown(wait=False, cancel_futures=True)
         try:

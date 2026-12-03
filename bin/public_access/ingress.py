@@ -29,8 +29,11 @@ API_ROOTS |= frozenset(prefix.split('/')[2] for prefix, _ in PREFIXES
 API_ROOTS |= {'alarm-scan'}
 WORKBENCH_READS = {('GET', '/api/personal-calendar'), ('GET', '/api/personal-calendar/weather')}
 USAGE_VISIT = ('POST', '/api/usage/events')
+USAGE_SUMMARY = ('GET', '/api/usage/summary')
+EXACT_API_ROUTES = WORKBENCH_READS | {USAGE_VISIT, USAGE_SUMMARY}
 RESOURCE_SLOTS = 24
 RESOURCE_WAITERS = 64
+ENTRY_SLOTS = 6
 READ_QUEUE_TIMEOUT = 1.0
 PROBE_SLOTS = 4
 PROBE_TIMEOUT = 4
@@ -115,7 +118,7 @@ class PublicGuard:
         if not any(regex.fullmatch(path) and method in methods for regex, methods in self.routes):
             return await reject(scope, receive, send, 404, '公网入口不存在。')
         if (path.startswith('/api/') and path.split('/')[2] not in API_ROOTS
-                and (method, path) not in WORKBENCH_READS and (method, path) != USAGE_VISIT):
+                and (method, path) not in EXACT_API_ROUTES):
             return await reject(scope, receive, send, 403, '此模块尚未开放公网访问。')
         if method not in {'GET', 'HEAD', 'OPTIONS'}:
             source = headers.get(b'origin') or headers.get(b'referer') or b''
@@ -164,13 +167,14 @@ class StreamingIngress:
     def __init__(self, upstream, token, settings, client=None):
         self.upstream, self.token, self.settings = upstream, token, settings
         self.client, self.active, self.uploads = client, 0, 0
+        self.entries = asyncio.Semaphore(ENTRY_SLOTS)
         self.resources = asyncio.Semaphore(RESOURCE_SLOTS)
         self.business = asyncio.Semaphore(settings.max_requests)
         self.read_waiters = 0
         self.max_read_waiters = 2 * settings.max_requests
-        self.resource_waiters = self.probes = 0
-        self.upstream_limit = settings.max_requests + RESOURCE_SLOTS + PROBE_SLOTS
-        self.connection_limit = self.upstream_limit + RESOURCE_WAITERS + self.max_read_waiters + 8
+        self.entry_waiters = self.resource_waiters = self.probes = 0
+        self.upstream_limit = settings.max_requests + RESOURCE_SLOTS + ENTRY_SLOTS + PROBE_SLOTS
+        self.connection_limit = self.upstream_limit + RESOURCE_WAITERS + ENTRY_SLOTS * 2 + self.max_read_waiters + 8
 
     async def __call__(self, scope, receive, send):
         import httpx
@@ -194,13 +198,25 @@ class StreamingIngress:
         reading = (scope['method'] in {'GET', 'HEAD'} and not length and not upload
                    and b'transfer-encoding' not in values)
         probe = reading and path == '/api/health'
-        resource = reading and (path.startswith('/assets/') or path == '/api/auth/status'
-                                or not path.startswith('/api/') and b'text/html' in values.get(b'accept', b''))
+        entry = reading and (path in {'/api/auth/status', '/assets/workspace-v2/index.html', '/assets/workspace-v2/entry.json'}
+                             or not path.startswith(('/api/', '/assets/')) and b'text/html' in values.get(b'accept', b''))
+        resource = reading and path.startswith('/assets/') and not entry
         busy_message = '公网访问繁忙，请稍后继续原任务。'
         if probe:
             if self.probes >= PROBE_SLOTS:
                 return await reject(scope, receive, send, 503, busy_message)
             self.probes += 1
+        elif entry:
+            # Login and the page shell must still respond while eager module chunks occupy the asset lane.
+            if self.entry_waiters >= ENTRY_SLOTS * 2:
+                return await reject(scope, receive, send, 503, busy_message)
+            self.entry_waiters += 1
+            try:
+                await asyncio.wait_for(self.entries.acquire(), timeout=4)
+            except TimeoutError:
+                return await reject(scope, receive, send, 503, busy_message)
+            finally:
+                self.entry_waiters -= 1
         elif resource:
             # A burst of page assets shares a bounded wait, separate from business calls.
             if self.resource_waiters >= RESOURCE_WAITERS:
@@ -250,7 +266,7 @@ class StreamingIngress:
             forwarded = clean_headers(headers) + [(MARKER, self.token.encode())]
             # Do not use build_request: a shared client's cookie jar must never mix users.
             asset = reading and path.startswith('/assets/')
-            request = httpx.Request(scope['method'], url, headers=forwarded, content=None if asset else body())
+            request = httpx.Request(scope['method'], url, headers=forwarded, content=None if reading else body())
             if probe:
                 # Keep a stalled backend from holding every probe slot through the upload timeout.
                 async with asyncio.timeout(PROBE_TIMEOUT):
@@ -292,6 +308,8 @@ class StreamingIngress:
             finally:
                 if probe:
                     self.probes -= 1
+                elif entry:
+                    self.entries.release()
                 elif resource:
                     self.resources.release()
                 else:

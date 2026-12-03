@@ -74,6 +74,11 @@ class WorkbenchCalendarTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(future['staff'], [{'scope': 'A', 'shift': '白', 'names': ['甲']}])
         self.assertEqual([(item['kind'], item['title']) for item in future['items']],
                          [('封网', '封网窗口'), ('冲突', 'A楼窗口')])
+        window, change = future['items']
+        self.assertEqual(change['seal_notes'], [{
+            'title': window['title'], 'start': window['start'], 'end': window['end'],
+            'conflict': True, 'text': '与封网 封网窗口 冲突',
+        }])
         self.assertEqual(projected(dt.date(2026, 11, 18))['items'][-1]['kind'], '提醒')
 
     def test_roster_fallback_reuses_only_verified_same_day_records(self):
@@ -248,6 +253,43 @@ class WorkbenchCalendarTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body['days'][today]['staff'], [{'scope':'A','shift':'白','names':['甲']}])
             self.assertEqual(body['unavailable'], [])
             seals.assert_not_called()
+            changes.assert_not_called()
+        await app.router.shutdown()
+
+    async def test_seals_view_reads_only_current_day_and_authorized_buildings(self):
+        today = dt.datetime.now(TZ).date()
+        yesterday = today - dt.timedelta(days=1)
+        tomorrow = today + dt.timedelta(days=1)
+        auth = SimpleNamespace(session_scopes=lambda _: ['A', 'B'],
+                               account_profile=lambda _: {'level':'L3', 'home_scope':'A'})
+        app = FastAPI()
+        controller = SimpleNamespace(_current_session=lambda _: {'user':{'open_id':'isolated'}})
+        install_workbench_calendar(app, controller, SimpleNamespace(auth_manager=auth, service=object()))
+        rows = [
+            {'sealingName': title, 'startDate': f'{day}T{start}:00+08:00',
+             'endDate': f'{last}T08:00:00+08:00', 'buildings': buildings}
+            for title, day, start, last, buildings in (
+                ('跨夜封网', yesterday, '22:00', today, ['A']),
+                ('其他楼封网', yesterday, '22:00', today, ['B']),
+                ('园区封网', today, '00:00', today, []),
+                ('明日封网', tomorrow, '00:00', tomorrow, ['A']),
+            )
+        ]
+        with patch('lan_bitable_template_portal.workbench_calendar.read_seals', return_value=rows), \
+             patch('lan_bitable_template_portal.workbench_calendar.read_roster') as roster, \
+             patch('lan_bitable_template_portal.workbench_calendar.read_changes') as changes, \
+             patch('lan_bitable_template_portal.workbench_calendar.allowed_modules', return_value={'maintenance'}), \
+             patch.dict(os.environ, {'CLIPFLOW_CALENDAR_SEALING_APP_TOKEN':'fixture', 'CLIPFLOW_CALENDAR_SEALING_TABLE_ID':'tblSource'}):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+                path = f'/api/personal-calendar?month={str(today)[:7]}&view=seals'
+                response = await client.get(path + '&scope=ALL')
+                self.assertEqual((await client.get(path + '&scope=B')).status_code, 403)
+            self.assertEqual(response.status_code, 200)
+            result = response.json()['data']
+            self.assertEqual(result['day'], str(today))
+            self.assertEqual(result['seal_status'], 'ready')
+            self.assertEqual([row['title'] for row in result['seal_windows']], ['跨夜封网', '园区封网'])
+            roster.assert_not_called()
             changes.assert_not_called()
         await app.router.shutdown()
 

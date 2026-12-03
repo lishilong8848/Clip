@@ -68,6 +68,7 @@
 </template>
 
 <script setup lang="ts">
+import { warnBeforeUnload } from '../pageResources';
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { NAlert, NButton, NModal } from 'naive-ui';
 import { ArrowLeft } from 'lucide-vue-next';
@@ -505,7 +506,7 @@ const unregister=registerNavigationGuard((_target,proceed)=>{
 });
 function beforeUnload(event:BeforeUnloadEvent) {
   if (hasDrafts.value) persistDrafts();
-  if ((busy.value && busy.value!=='load') || (storageError.value && hasDrafts.value)) event.preventDefault();
+  if ((busy.value && busy.value!=='load') || (storageError.value && hasDrafts.value)) warnBeforeUnload(event);
 }
 onMounted(()=>{
   window.addEventListener('pagehide',persistDrafts);

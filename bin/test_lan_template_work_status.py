@@ -19522,7 +19522,7 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
                     True,
                 )
 
-    def test_110_station_notice_titles_use_aliyun_zhongtian_prefix(self):
+    def test_110_station_notice_title_uses_fixed_prefix_without_adding_scope(self):
         with tempfile.TemporaryDirectory() as tmp:
             service = self._new_temp_service(Path(tmp))
             current_month = MaintenancePortalService._current_month_label()
@@ -19556,12 +19556,22 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
 
             self.assertEqual(
                 prepared["title"],
-                "EA118-110KV阿里中天变电池内阻刷新维护通告",
+                "EA118_C01机房电池内阻刷新维护通告",
             )
             self.assertIn(
-                "【名称】EA118-110KV阿里中天变电池内阻刷新维护通告",
+                "【名称】EA118_C01机房电池内阻刷新维护通告",
                 prepared["text"],
             )
+
+    def test_notice_title_suffix_does_not_override_selected_building(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = self._new_temp_service(Path(tmp))
+            label, codes = service._resolve_notice_submit_building(
+                scope="A",
+                request_payload={"building_codes": ["A"], "building": "A楼"},
+                title="EA118_C01机房110站及H楼联调",
+            )
+            self.assertEqual((label, codes), ("A楼", ["A"]))
 
     def test_source_maintenance_start_keeps_edited_notice_title(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -28388,6 +28398,7 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
         )
 
     def test_all_manual_notice_commands_expand_before_queueing(self):
+        self.enterContext(patch('lan_bitable_template_portal.dingtalk_notices.DingTalkNotices.snapshot', return_value=[]))
         cases = [
             (
                 "maintenance",
@@ -28430,7 +28441,7 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
                 "repair",
                 "设备检修",
                 {
-                    "title": "EA118_C01机房E楼测试故障检修",
+                    "title": "EA118_C01机房110站控制器异常",
                     "specialty": "暖通",
                     "fault_time": "2026-06-25T09:00",
                     "expected_time": "2026-06-25T18:30",
@@ -28520,6 +28531,9 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
                                 "manual_id": manual_id,
                                 "record_id": manual_id,
                                 "source_record_id": manual_id,
+                                "building_codes": ["E"],
+                                "building": "E楼",
+                                "dingtalk_robot_ids": ["fixture-only"],
                                 **patch_payload,
                             },
                         }
@@ -28531,10 +28545,11 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
                     self.assertEqual(request.get("record_id"), manual_id)
                     self.assertNotIn("source_record_id", request)
                     self.assertNotEqual(request.get("command_format"), "notice_command")
+                    expected_title = patch_payload["title"].replace("EA118机房", "EA118_C01机房", 1)
                     for field_name, field_value in patch_payload.items():
                         self.assertEqual(
                             request.get(field_name),
-                            field_value,
+                            expected_title if field_name == "title" else field_value,
                             f"{work_type} command expansion lost {field_name}",
                         )
                     prepared = service.prepare_action_job(job_id)
@@ -28543,10 +28558,11 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
                     self.assertFalse(prepared.get("source_app_token"))
                     self.assertFalse(prepared.get("source_table_id"))
                     self.assertIn(expected_header, prepared["text"])
-                    self.assertIn(str(patch_payload["title"]), prepared["text"])
+                    self.assertIn(expected_title, prepared["text"])
                     self.assertIn("18:30", prepared["text"])
                     self.assertNotIn("18:00", prepared["text"])
                     if work_type == "repair":
+                        self.assertEqual(prepared["building_codes"], ["E"])
                         self.assertIn("【备件更换情况】无", prepared["text"])
 
     def test_workbench_lite_parse_iso_datetime_range_keeps_both_times(self):
@@ -40783,6 +40799,47 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
             )
             self.assertNotIn("ended_at", status[source_record_id])
 
+    def test_current_maintenance_refresh_queries_feishu_by_month_and_preserves_other_months(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = self._new_temp_service(Path(tmp))
+            current, previous = service._recent_month_labels()
+            field = "计划维护月份"
+            meta = FieldMeta("fld-month", field, "SingleSelect", 3, False, {}, [current, previous], False)
+            service._records = [_build_record("rec-old-current", "A楼", "本月旧计划", current),
+                                _build_record("rec-previous", "A楼", "上月计划", previous)]
+            service._save_source_scope_snapshots(["maintenance"])
+
+            def page(record_id, *, more=False):
+                return {"code": 0, "data": {"items": [{"record_id": record_id, "fields": {field: current, "楼栋": "A楼"}}],
+                                            "has_more": more, "total": 2, **({"page_token": "next"} if more else {})}}
+
+            def load_fields():
+                service._field_meta_by_name = {field: meta, "楼栋": FieldMeta("fld-building", "楼栋", "Text", 1, False, {}, [], False)}
+                service._field_meta_list = list(service._field_meta_by_name.values())
+
+            with patch.object(service, "_load_fields", side_effect=load_fields), \
+                 patch.object(service, "_auth_headers", return_value={}), \
+                 patch.object(service, "_request_payload", side_effect=[page("rec-one", more=True), page("rec-two")]) as search, \
+                 patch.object(service, "_load_records", side_effect=AssertionError("Full list must not run")), \
+                 patch.object(service, "_refresh_notice_target_replica") as targets:
+                result = service.refresh_maintenance_source(month=current)
+                self.assertEqual(result["maintenance_month_count"], 2)
+                self.assertEqual(result["maintenance_refresh_month"], current)
+                self.assertEqual(search.call_count, 2)
+                for call in search.call_args_list:
+                    self.assertEqual(call.args[0], "POST")
+                    self.assertTrue(call.args[1].endswith("/records/search"))
+                    self.assertEqual(call.kwargs["json_payload"]["filter"]["conditions"],
+                                     [{"field_name": field, "operator": "is", "value": [current]}])
+                self.assertEqual(search.call_args.kwargs["params"]["page_token"], "next")
+                targets.assert_not_called()
+                retained_ids = {row["record_id"] for row in service._state_store.get_source_scope_snapshot("ALL")["records"]}
+                self.assertEqual(retained_ids, {"rec-one", "rec-two", "rec-previous"})
+                search.side_effect = [page("rec-one", more=True), page("rec-one")]
+                with self.assertRaisesRegex(PortalError, "重复记录"):
+                    service.refresh_maintenance_source(month=current)
+                self.assertEqual({row["record_id"] for row in service._records}, retained_ids)
+
     def test_maintenance_source_refresh_request_is_background_singleflight(self):
         class _SlowMaintenanceRefreshService:
             _load_warnings: list[str] = []
@@ -40792,8 +40849,9 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
                 self.entered = threading.Event()
                 self.release = threading.Event()
 
-            def refresh_maintenance_source(self):
+            def refresh_maintenance_source(self, *, month):
                 self.calls += 1
+                self.month = month
                 self.entered.set()
                 self.release.wait(timeout=5)
                 return {
@@ -40831,6 +40889,8 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
             completed = PortalRuntime.source_refresh_status("maintenance")
             self.assertEqual(completed["status"], "success")
             self.assertEqual(completed["maintenance_count"], 8)
+            self.assertEqual(service.month, MaintenancePortalService._current_month_label())
+            self.assertEqual(completed["maintenance_refresh_month"], service.month)
             self.assertEqual(service.calls, 1)
         finally:
             service.release.set()
@@ -44092,37 +44152,11 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
             "未开始",
         )
 
-    def test_repair_notice_title_rule_and_default_spare_parts(self):
-        MaintenancePortalService._validate_repair_notice_title(
-            "EA118_C01机房C楼冷凝器传感器失效检修",
-            scope="C",
-        )
-        with self.assertRaisesRegex(PortalError, "故障现象无需输入括号"):
-            MaintenancePortalService._validate_repair_notice_title(
-                "C楼冷凝器传感器检修",
-                scope="C",
-            )
-        with self.assertRaisesRegex(PortalError, "EA118_C01机房C楼"):
-            MaintenancePortalService._validate_repair_notice_title(
-                "EA118_C01机房D楼冷凝器传感器失效检修",
-                scope="C",
-            )
-        for relaxed_scope in ("CAMPUS", "110", "ALL"):
-            MaintenancePortalService._validate_repair_notice_title(
-                "EA118_C01机房园区冷站传感器失效检修",
-                scope=relaxed_scope,
-            )
-        with self.assertRaisesRegex(PortalError, r"EA118_C01机房\+故障现象"):
-            MaintenancePortalService._validate_repair_notice_title(
-                "EA118_C01机房检修",
-                scope="ALL",
-            )
+    def test_repair_form_fixed_prefix_hint_and_default_spare_parts(self):
         building_html = workbench_lite_module._form_fields("repair", {}, scope="C")
         relaxed_html = workbench_lite_module._form_fields("repair", {}, scope="110")
-        self.assertIn("EA118_C01机房C楼+故障现象+检修", building_html)
-        self.assertIn("EA118_C01机房+故障现象+检修", relaxed_html)
-        self.assertNotIn("[故障现象]", building_html + relaxed_html)
-        self.assertNotIn("【故障现象】", building_html + relaxed_html)
+        self.assertIn("通告名称以 EA118_C01机房 开头。", building_html)
+        self.assertIn("通告名称以 EA118_C01机房 开头。", relaxed_html)
         self.assertIn('<select name="level" required', building_html)
         self.assertNotIn('value="超低"', building_html)
         for level in ("低", "中", "高"):

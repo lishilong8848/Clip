@@ -1,6 +1,8 @@
 import { inject } from 'vue';
 import { pageContext } from './pageLayout';
 import type { Dict } from './client';
+import { isProfessionEngineer } from './professionScope';
+export { isProfessionEngineer, defaultProfessionView } from './professionScope';
 
 const shared = new Set(['','-','—','无','未填写','未分类','未设置','不限','通用','全部','全部专业']);
 const aliases: Record<string,string> = {'强电':'电气','供配电':'电气','空调':'暖通','暖通空调':'暖通'};
@@ -10,9 +12,6 @@ export function professionCodes(value: unknown): string[] {
   return value.split(/[,，、;；/／|＋+&\n]+/).map(part=>part.trim()).filter(part=>!shared.has(part))
     .map(part=>part.replace(/专业$/,'').trim()).map(part=>aliases[part]||part).filter(part=>!shared.has(part));
 }
-export const isProfessionEngineer = (user?: Dict) => !!user && user.role!=='admin' && !['L0','L1'].includes(user.level)
-  && (user.category==='engineer'||!user.category&&user.level==='L2');
-export const defaultProfessionView = (user?: Dict) => isProfessionEngineer(user)?'own':'';
 export function professionMatches(view: string, value: unknown, user?: Dict): boolean {
   if (!view||view==='all') return true;
   if (view==='未填写') return !professionCodes(value).length;

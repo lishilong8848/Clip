@@ -12,10 +12,12 @@ const props = defineProps<{handover?:Handover; message:string; canRetry:boolean;
 defineEmits<{retry:[]}>();
 const view=ref<'cards'|'table'>('table');
 const showAll=ref(false), heading=useId();
+const hoverRoster=typeof window!=='undefined'&&window.matchMedia('(hover: hover)').matches;
+const openBuilding=ref('');
 const order=['H','A','B','C','D','E','110'];
 const isIntern=(person:RosterPerson)=>[person.position,person.system_position].some(value=>value?.includes('实习'));
-const showPerson=(person:RosterPerson)=>props.expanded||!isIntern(person);
-const isLongDayIntern=(person:RosterPerson)=>isIntern(person)&&(person.duty_kind==='长白'||person.group==='长白');
+const isLongDayIntern=(person:RosterPerson)=>isIntern(person)&&person.duty_kind==='长白';
+const showPerson=(person:RosterPerson)=>props.expanded||!isLongDayIntern(person);
 function rosterPosition(person:RosterPerson){
   return person.system_position?.trim()||person.position?.trim()||'';
 }
@@ -69,7 +71,28 @@ function chatLink(person:RosterPerson) {
         </span>
       </div>
       <div v-for="row in rows" :key="row.scope" class="roster-row" :role="view==='table'?'row':undefined">
-        <b class="building-label" :title="label(row.scope)" :aria-label="label(row.scope)" :role="view==='table'?'rowheader':undefined">{{ label(row.scope) }}</b>
+        <div class="building-cell" :aria-label="label(row.scope)" :role="view==='table'?'rowheader':undefined">
+          <NPopover :trigger="hoverRoster?'hover':'click'" placement="left" keep-alive-on-hover :duration="200" raw
+            :show="openBuilding===row.scope" @update:show="openBuilding=$event?row.scope:openBuilding===row.scope?'':openBuilding"
+            @clickoutside="openBuilding===row.scope&&(openBuilding='')">
+            <template #trigger>
+              <button type="button" class="building-label" :aria-label="label(row.scope)+'当班名单'"
+                :aria-expanded="openBuilding===row.scope" aria-haspopup="dialog"
+                @click="hoverRoster&&$event.detail===0&&(openBuilding=openBuilding===row.scope?'':row.scope)"
+                @keydown.esc="openBuilding=''">{{ label(row.scope) }}</button>
+            </template>
+            <section class="roster-person roster-building-list" role="dialog" :aria-label="label(row.scope)+'当班名单'">
+              <strong>{{ label(row.scope) }}当班 <small>{{ row.current.length }} 人</small></strong>
+              <ul v-if="row.current.length">
+                <li v-for="(person,index) in row.current" :key="person.name">
+                  <span>{{ person.name }}</span>
+                  <small :class="{'roster-intern':isIntern(person)}">{{ isIntern(person)&&!isLongDayIntern(person)?'实习生':shiftRole(person,index) }}</small>
+                </li>
+              </ul>
+              <p v-else>{{ handover.current?.verified?'暂无当班排班':'当班名单待同步' }}</p>
+            </section>
+          </NPopover>
+        </div>
         <div v-for="column in columns" :key="column.id" class="roster-shift" :class="{'current-shift':column.id==='current'}"
           :role="view==='table'?'cell':undefined">
           <ArrowRight v-if="!expanded && column.id==='current' && row.current.some(showPerson) && row.incoming.some(showPerson)"
@@ -89,7 +112,7 @@ function chatLink(person:RosterPerson) {
                   :title="shiftRole(person,index)"
                   :aria-label="'查看'+person.name+'的基本信息 · '+shiftRole(person,index)" aria-haspopup="dialog">
                   <ShieldCheck v-if="isLeader(person,index)" class="leader-mark" :size="12" aria-hidden="true" />
-                  <span>{{ person.name }}</span>
+                  <span class="person-name" :class="{'two-character-name': /^\p{Script=Han}{2}$/u.test(person.name)}">{{ person.name }}</span>
                 </button>
               </template>
               <section class="roster-person" role="dialog" :aria-label="person.name+'的基本信息'">
@@ -141,10 +164,12 @@ function chatLink(person:RosterPerson) {
 .roster-names{display:flex;align-items:center;justify-content:flex-start;flex-wrap:wrap;gap:1px 2px;min-width:0}
 .shift-line[data-shift=白] .roster-names{color:color-mix(in srgb,#b45c15 70%,var(--desk-ink))}
 .shift-line[data-shift=夜] .roster-names{color:var(--v2-blue)}
-.building-label{display:grid;place-items:center;min-height:22px;background:#087d66;color:white;font-size:var(--cf-font-meta);white-space:nowrap}
+.building-label{display:grid;place-items:center;min-height:22px;width:100%;border:0;background:#087d66;color:white;font:inherit;font-size:var(--cf-font-meta);font-weight:650;white-space:nowrap;cursor:pointer}
+.building-label:is(:hover,:focus-visible,[aria-expanded=true]){outline:1px solid var(--v2-palette-accent-text);outline-offset:1px}
 .person-key{display:inline-flex;align-items:center;justify-content:center;gap:2px;max-width:100%;min-height:24px;
   border:0;border-radius:4px;padding:1px 2px;background:transparent;color:inherit;font:inherit;font-size:.78rem;cursor:pointer;text-align:center;white-space:nowrap}
-.person-key span{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.person-name{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.person-name.two-character-name{inline-size:3em;text-align-last:justify}
 .person-key.is-leader{font-weight:700}
 .leader-mark{flex:none;color:var(--v2-blue)}
 .person-key:is(:hover,:focus-visible){text-decoration:underline;background:var(--desk-paper)}
@@ -152,7 +177,8 @@ function chatLink(person:RosterPerson) {
 .roster-names>small,.roster-feedback{color:var(--desk-muted);font-size:.72rem}
 .roster-grid[data-view=cards]{gap:6px}
 .roster-grid[data-view=cards] .roster-row{grid-template-columns:repeat(2,minmax(0,1fr));padding:6px;border:1px solid var(--desk-line);border-radius:8px}
-.roster-grid[data-view=cards] .building-label{grid-column:1/-1;justify-self:start;padding:2px 7px}
+.roster-grid[data-view=cards] .building-cell{grid-column:1/-1;justify-self:start}
+.roster-grid[data-view=cards] .building-label{padding:2px 7px}
 .roster-grid[data-view=cards] .roster-shift{align-content:start}
 .roster-feedback{display:flex;align-items:center;justify-content:space-between;gap:5px;padding:5px 9px}
 .roster-feedback button{border:1px solid var(--desk-line);background:var(--desk-well);border-radius:5px;color:var(--desk-green);min-height:34px}
@@ -161,23 +187,33 @@ function chatLink(person:RosterPerson) {
 .roster-person dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 9px;margin:8px 0}
 .roster-person dt,.roster-person small{color:var(--v2-muted)}
 .roster-person dd{margin:0}.roster-person a{display:inline-flex;align-items:center;gap:5px;min-height:36px;color:var(--v2-palette-accent-text)}
-@media(pointer:coarse){.person-key,.roster-person a,.roster-feedback button,.roster-all{min-height:44px}}
+.roster-building-list{max-height:min(55dvh,300px);overflow:auto;overscroll-behavior:contain}
+.roster-building-list :is(strong,li){display:flex;justify-content:space-between;gap:8px;align-items:center}
+.roster-building-list ul{list-style:none;padding:0;margin:7px 0 0}
+.roster-building-list li{padding:5px 0;border-top:1px solid var(--v2-border)}
+.roster-building-list small{flex:none}
+.roster-building-list .roster-intern{color:color-mix(in srgb,#895bb9 64%,var(--v2-ink))}
+.roster-building-list p{margin:6px 0 0;color:var(--v2-muted)}
+@media(pointer:coarse){.person-key,.roster-person a,.roster-feedback button,.roster-all,.roster-row .building-cell .building-label{min-height:44px}}
 .roster-compact .roster-head{padding:0 0 6px}
 .roster-compact .roster-head svg{color:var(--desk-blue)}
 .roster-compact .roster-head h3{margin-inline-end:auto;font-size:16px}
 .roster-compact .roster-all{border:0;background:transparent;padding-inline:0}
 .roster-compact .roster-grid{padding:0;gap:0}
 .roster-compact .roster-row{grid-template-columns:52px repeat(2,minmax(0,1fr));min-height:32px;gap:0 16px;border-bottom:1px solid var(--desk-line)}
-.roster-compact .roster-columns{font-weight:650}
+.roster-compact .roster-columns{min-height:29px;border-radius:5px;background:var(--desk-well);color:var(--desk-muted);font-weight:600}
 .roster-compact .roster-shift{position:relative;align-self:stretch}
 .roster-compact .roster-arrow{position:absolute;inset-inline-end:-15px;top:50%;transform:translateY(-50%);color:var(--desk-muted);pointer-events:none}
-.roster-compact .roster-row:not(.roster-columns) .current-shift{background:color-mix(in srgb,var(--desk-blue-wash) 45%,transparent);color:var(--desk-ink)}
+.roster-compact .roster-row:not(.roster-columns) .current-shift{color:var(--desk-ink)}
+.roster-compact .roster-row:not(.roster-columns) .roster-shift:last-child{color:var(--desk-muted)}
 .roster-compact .roster-columns .current-shift{background:transparent;color:inherit}
-.roster-compact .building-label{justify-self:start;min-width:42px;min-height:22px;padding:1px 5px}
+.roster-compact .building-cell{justify-self:start}
+.roster-compact .building-label{min-width:42px;min-height:22px;padding:1px 5px;background:var(--desk-well);color:var(--desk-muted)}
 .roster-compact .shift-line{display:block}
-.roster-compact .roster-names{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,4.35rem),1fr));gap:2px}
+.roster-compact .shift-line .roster-names{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,4.35rem),1fr));gap:2px;color:inherit}
 .roster-compact .roster-names>small{grid-column:1/-1;text-align:center}
 .roster-compact .person-key{position:relative;min-width:0;font-size:.85rem;line-height:1.25;padding-inline:8px}
+.roster-compact .person-key.is-leader{color:var(--desk-ink)}
 .roster-compact .leader-mark{position:absolute;inset-inline-start:0;width:9px}
 @media(max-width:520px){
   .roster-compact .roster-row{grid-template-columns:42px repeat(2,minmax(0,1fr));gap:0 12px}

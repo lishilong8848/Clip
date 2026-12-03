@@ -11,10 +11,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from lan_bitable_template_portal import usage_metrics as usage
 from lan_bitable_template_portal.usage_routes import install_usage_routes
+from public_access.config import Settings
+from public_access.ingress import MARKER, PublicGuard
 
 
 class CatalogTests(unittest.TestCase):
@@ -34,7 +37,9 @@ class UsageTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         catalog = {"test": {"label": "测试功能", "pages": {"list": "清单", "public": "公开入口"},
+                            "requests": {"query": {"label": "查询接口", "paths": ["/api/test"]}},
                             "public_pages": ["public"]}}
+        catalog["portal"] = usage._catalog(False)["portal"]
         mapping = patch.object(usage, "_catalog", return_value=catalog)
         mapping.start()
         self.addCleanup(mapping.stop)
@@ -143,3 +148,100 @@ class UsageTests(unittest.TestCase):
         self.assertEqual([c.args[0]["page"] for c in sink.upsert.call_args_list],["list","public"])
         usage.sync_usage(self.root,sink,limit=1)
         self.assertEqual(sink.upsert.call_args.args[0]["count"],2)
+
+    def test_activity_is_deduplicated_and_stays_local(self):
+        click = self.event(kind="click", action="button", detail="refresh")
+        request = self.event(kind="request", page="query", duration_ms=120)
+        for _ in range(2):
+            usage.record_usage_events(self.root, [click, request])
+        usage.record_usage_events(self.root, [self.event(kind="request", page="query", duration_ms=40), self.event()])
+        summary = usage.read_usage_summary(self.root, 1)
+        rows = {row["kind"]: row for row in summary["rows"]}
+        self.assertEqual(rows["click"]["count"], 1)
+        self.assertEqual(rows["click"]["action_label"], "按钮")
+        self.assertEqual(rows["click"]["detail_label"], "刷新")
+        self.assertEqual((rows["request"]["count"], rows["request"]["total_ms"], rows["request"]["max_ms"]), (2, 160, 120))
+        self.assertNotIn(request["event_id"], str(summary))
+        sink = Mock()
+        sink.upsert.return_value = "fixture"
+        self.assertEqual(usage.sync_usage(self.root, sink), 1)
+        self.assertEqual(sink.upsert.call_args.args[0]["count"], 1)
+
+    def test_activity_requires_catalog_codes_and_valid_duration(self):
+        for changes in ({"kind": "click", "action": "private text"}, {"kind": "visit"},
+                        {"kind": "click", "action": "button", "detail": "/secret?x=1"},
+                        {"kind": "click", "action": "link", "detail": "nav:constructor"},
+                        {"kind": "click", "action": "button", "detail": "刷新"},
+                        {"kind": "request", "page": "query", "duration_ms": True},
+                        {"kind": "request", "page": "query", "duration_ms": 10, "detail": "refresh"},
+                        {"kind": "request", "page": "query", "duration_ms": 600_001},
+                        {"kind": "request", "page": "list", "duration_ms": 50},
+                        {"kind": "request", "page": "query", "duration_ms": 50, "url": "/private"},
+                        {"kind": "click", "action": "link", "occurred_at": 1}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                usage.record_usage_events(self.root, [self.event(), self.event(**changes)])
+        for access in ("public_only", "guest"):
+            with self.assertRaises(PermissionError):
+                usage.record_usage_events(self.root, [self.event(page="public", kind="click", action="link")],
+                                          **{access: True})
+        self.assertFalse((self.root / "page_usage.sqlite3").exists())
+
+    def test_admin_summary_read_only_supports_an_existing_visit_database(self):
+        class Controller:
+            session = {}
+            def _require_admin_response(self, _request):
+                role = self.session.get("role")
+                return (None if role == "admin" else JSONResponse({}, status_code=403 if role else 401),
+                        self.session)
+
+        controller = Controller()
+        app = FastAPI()
+        install_usage_routes(app, controller, SimpleNamespace(state_store=SimpleNamespace(db_path=self.root/"portal.db")))
+        with TestClient(app) as client:
+            url = "/api/usage/summary"
+            self.assertEqual(client.get(url).status_code, 401)
+            controller.session = {"role": "user"}
+            self.assertEqual(client.get(url).status_code, 403)
+            controller.session = {"role": "admin", "impersonation": {"id": "fixture"}}
+            self.assertEqual(client.get(url).status_code, 403)
+            controller.session = {"role": "admin"}
+            response = client.get(url)
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            self.assertEqual(response.json()["data"]["rows"], [])
+            self.assertFalse((self.root / "page_usage.sqlite3").exists())
+            self.assertEqual(client.get(url, params={"days": "365"}).status_code, 400)
+            self.assertEqual(client.post(url).status_code, 405)
+            usage.record_usage_events(self.root, [self.event()])
+            db = self.root / "page_usage.sqlite3"
+            before = db.read_bytes()
+            self.assertEqual(client.get(url).json()["data"]["rows"][0]["kind"], "visit")
+            self.assertEqual(db.read_bytes(), before)
+
+    def test_public_guard_forwards_only_exact_usage_summary_to_admin_route(self):
+        class Controller:
+            session = None
+            def _current_session(self, _request):
+                return self.session
+            def _require_admin_response(self, request):
+                session = self._current_session(request) or {}
+                return (None if session.get("role") == "admin" else JSONResponse({}, status_code=403),
+                        session)
+
+        controller = Controller()
+        app = FastAPI()
+        install_usage_routes(app, controller, SimpleNamespace(state_store=SimpleNamespace(db_path=self.root/"portal.db")))
+        app.add_api_route("/api/usage/other", lambda: {"ok": True})
+        origin = "https://usage.example.test"
+        settings = Settings(public_url=origin)
+        guarded = PublicGuard(app, "test-guard", settings, controller._current_session)
+        with TestClient(guarded, base_url=origin, client=("127.0.0.1", 1234),
+                        headers={MARKER.decode(): "test-guard"}) as client:
+            url = "/api/usage/summary"
+            self.assertEqual(client.get(url).status_code, 401)
+            for role in ("guest", "user"):
+                controller.session = {"role": role}
+                self.assertEqual(client.get(url).status_code, 403)
+            controller.session = {"role": "admin"}
+            self.assertEqual(client.get(url).json()["data"]["rows"], [])
+            self.assertEqual(client.get("/api/usage/other").status_code, 403)
+            self.assertEqual(client.post(url, headers={"Origin": origin}).status_code, 404)

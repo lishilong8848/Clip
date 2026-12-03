@@ -3,6 +3,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -75,6 +76,129 @@ class NoticeUndoTests(unittest.TestCase):
                 self.assertNotIn("ended_at", local)
                 self.assertFalse(local.get("source_record_id"))
                 self.assertEqual(local["progress"], "")
+            finally:
+                store.shutdown_write_worker(timeout=1.0)
+
+    def test_renamed_bound_notice_updates_ends_and_undoes_in_place(self):
+        from lan_bitable_template_portal import portal_service, server
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            service = self._service(tmpdir)
+            store = service._state_store
+            source_id, target_id, active_id = "rec-fixture-plan", "rec-fixture-notice", "localid-fixture-notice"
+            old_title, title = "EA118机房B楼隔离风冷空调维护", "EA118_C01机房B楼隔离风冷空调维护"
+            start = (datetime.now() - timedelta(hours=2)).replace(second=0, microsecond=0)
+            end = start + timedelta(hours=2)
+            start_ms = int(start.timestamp() * 1000)
+            source_fields = {"维护总项": title, "楼栋": "B楼", "计划维护月份": f"{start.month}月",
+                             "维护周期": "每月", "维护实施状态": "进行中", "实际开始时间": start_ms}
+            target_fields = {"名称": title, "楼栋": "B楼", "维保状态": "开始", "实际开始时间": start_ms,
+                             "进度": "开始前核验", "现场图片": [{"file_token": "fixture-photo"}]}
+            identity = {"scope": "B", "work_type": WORK_TYPE_MAINTENANCE, "notice_type": NOTICE_TYPE_MAINTENANCE,
+                        "record_id": target_id, "target_record_id": target_id, "source_record_id": source_id,
+                        "source_work_type": WORK_TYPE_MAINTENANCE, "plan_month": source_fields["计划维护月份"],
+                        "maintenance_cycle": source_fields["维护周期"],
+                        "active_item_id": active_id, "title": old_title, "building": "B楼", "building_codes": ["B"]}
+            store.upsert_notice_identity(identity, origin="isolated fixture")
+            store.upsert_qt_active_item(identity, section="other", origin="isolated fixture")
+            service._records = [{"record_id": source_id, "display_fields": dict(source_fields)}]
+            meta = {
+                "维护实施状态": portal_service.FieldMeta("state", "维护实施状态", "SingleSelect", 3, False, {},
+                                                       ["进行中", "已结束"], False),
+                "实际开始时间": portal_service.FieldMeta("start", "实际开始时间", "DateTime", 5, False, {}, [], False),
+                "实际结束时间": portal_service.FieldMeta("end", "实际结束时间", "DateTime", 5, False, {}, [], False),
+            }
+
+            def read_source(endpoint, **_kwargs):
+                self.assertEqual(endpoint, f"records/{source_id}")
+                return {"code": 0, "data": {"record": {"record_id": source_id, "fields": dict(source_fields)}}}
+
+            def write_source(*, record_id, fields, **_kwargs):
+                self.assertEqual(record_id, source_id)
+                source_fields.update(fields)
+                return {"code": 0}
+
+            def read_target(record_id, _notice_type):
+                self.assertEqual(record_id, target_id)
+                return True, {"record_id": target_id, "fields": dict(target_fields)}
+
+            def write_target_fields(record_id, _notice_type, fields):
+                self.assertEqual(record_id, target_id)
+                target_fields.update(fields)
+                return True, record_id
+
+            def write_target_payload(record_id, notice_type, payload):
+                fields = server.get_notice_handler(notice_type).build_update_fields(payload)
+                payload._clipflow_written_fields = dict(fields)
+                return write_target_fields(record_id, notice_type, fields)
+
+            def request(action, state, progress, at, screenshot):
+                return {"action_type": action, "operation_id": f"qt_notice:renamed-fixture-{action}",
+                        "response_time": at.strftime("%Y-%m-%d %H:%M"), "screenshot_upload_id": screenshot,
+                        "data_dict": {**identity, "title": title,
+                                      "text": f"【维保通告】状态：{state}\n【名称】{title}\n【位置】B楼\n【进度】{progress}"}}
+
+            guard = {"mock_external": False, "real_write_allowed": True}
+            try:
+                with patch("requests.sessions.Session.request", side_effect=AssertionError("isolated test attempted network")), (
+                    patch.multiple(PortalRuntime, service=service, state_store=store, local_upload_locks={},
+                                   local_upload_created_targets={})
+                ), patch.object(server, "external_real_write_guard", return_value=guard), patch.object(
+                    portal_service, "external_real_write_guard", return_value=guard
+                ), patch.object(service, "_request_json", side_effect=read_source), patch.object(
+                    service, "_load_table_fields", return_value=(list(meta.values()), meta)
+                ), patch.object(service, "_patch_record_fields", side_effect=write_source) as source_write, patch.object(
+                    service, "_has_existing_site_photo_for_notice", return_value=True
+                ), patch.object(server, "query_record_by_id", side_effect=read_target), patch.object(
+                    server, "update_bitable_record_by_payload", side_effect=write_target_payload
+                ) as update, patch.object(
+                    server, "update_bitable_record_fields", side_effect=write_target_fields
+                ) as undo_write, patch.object(
+                    server, "create_bitable_record_by_payload", side_effect=AssertionError("created a second notice")
+                ) as create, patch.object(
+                    server, "upload_media_to_feishu", return_value=(True, "fixture-screenshot")
+                ), patch.object(server, "send_robot_message_by_payload", return_value={"robot_sent": True}), patch.object(
+                    PortalRuntime, "polling_work_orders"
+                ) as polling:
+                    polling.return_value.get_group.return_value = None
+                    screenshot = store.put_notice_upload_attachment(open_id="qt-local", file_name="isolated.png",
+                        mime_type="image/png", content=b"isolated")["upload_id"]
+                    self.assertTrue(service._source_candidate_title_matches(old_title, title, WORK_TYPE_MAINTENANCE))
+                    self.assertEqual(service._target_record_id_from_identity_map(work_type=WORK_TYPE_MAINTENANCE,
+                        source_record_id=source_id, active_item_id=active_id), target_id)
+                    updated = PortalRuntime.execute_local_notice_upload(request("update", "更新", "执行中", start, screenshot))
+                    self.assertTrue(updated["ok"], updated)
+                    self.assertEqual(updated["real_record_id"], target_id)
+                    self.assertEqual(target_fields["进度"], "执行中")
+                    self.assertFalse(source_fields.get("实际结束时间"))
+                    ending = request("end", "结束", "已完成", end, screenshot)
+                    ended = PortalRuntime.execute_local_notice_upload(ending)
+                    self.assertTrue(ended["ok"], ended)
+                    self.assertEqual(ended["real_record_id"], target_id)
+                    PortalRuntime.process_source_end_sync()
+                    recovery = store.list_documents("notice_source_recovery")
+                    self.assertEqual(source_fields.get("实际结束时间"), int(end.timestamp() * 1000),
+                        [(row["payload"].get("state"), row["payload"].get("reason")) for row in recovery])
+                    self.assertEqual(source_fields["维护实施状态"], "已结束")
+                    self.assertTrue(PortalRuntime.execute_local_notice_upload(ending)["ok"])
+                    undo = next(row for row in store.list_notice_undo_actions(scope="B") if row["action_type"] == "end")
+                    self.assertTrue(PortalRuntime.execute_notice_undo(undo["undo_id"])["ok"])
+                    with self.assertRaisesRegex(PortalError, "已处理"):
+                        PortalRuntime.execute_notice_undo(undo["undo_id"])
+                    self.assertEqual(target_fields["进度"], "执行中")
+                    self.assertFalse(target_fields["实际结束时间"])
+                    self.assertFalse(source_fields["实际结束时间"])
+                    self.assertEqual(source_fields["维护实施状态"], "进行中")
+                    self.assertEqual(source_fields["实际开始时间"], start_ms)
+                    self.assertEqual(target_fields["名称"], title)
+                    self.assertEqual(source_fields["维护总项"], title)
+                    self.assertEqual(store.resolve_notice_identity(work_type=WORK_TYPE_MAINTENANCE,
+                        source_record_id=source_id)["target_record_id"], target_id)
+                    self.assertEqual(len(store.list_qt_active_items()), 1)
+                    self.assertEqual(update.call_count, 2)
+                    self.assertEqual(source_write.call_count, 2)
+                    undo_write.assert_called_once()
+                    create.assert_not_called()
             finally:
                 store.shutdown_write_worker(timeout=1.0)
 

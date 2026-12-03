@@ -233,19 +233,33 @@ class NoticeUploadReliabilityTests(unittest.TestCase):
              patch.object(controller, "_authorized_scope_or_error", return_value="A"), \
              patch.object(controller, "_get_ongoing", return_value=[{"record_id": "rec-existing"}]) as ongoing:
             client = TestClient(controller._build_app())
-            for action, choice, active, expected_reads in (("start", "unbound", "", 0), ("start", "bind", "", 1),
-                                                          ("start", "unbound", "active-existing", 1), ("update", "unbound", "", 1), ("end", "unbound", "", 1)):
-                ongoing.reset_mock()
-                response = client.post("/api/workbench-actions", json={"scope": "A", "action": action, "work_type": "maintenance",
-                    "command_format": "notice_command", "manual_binding_choice": choice, "active_item_id": active,
-                    "patch": {"title": "fixture-title"}})
-                self.assertEqual(response.status_code, 202, response.text)
-                self.assertEqual(ongoing.call_count, expected_reads, (action, choice, active))
-                self.assertEqual(native.expand_workbench_action_command.call_args.kwargs["ongoing_items"], [] if not expected_reads else [{"record_id": "rec-existing"}])
-                submitted = native.create_action_job.call_args.args[0]
-                self.assertEqual(submitted["patch"], {"title": "fixture-title"})
-                self.assertEqual(submitted["_auth_open_id"], "fixture")
-                self.assertTrue(submitted["_web_action_request"])
+            cases = (
+                ("start", {"manual_binding_choice": "unbound"}, {}, 0),
+                ("start", {}, {"manual_binding_choice": "unbound", "manual": True}, 0),
+                ("start", {}, {"manual_binding_choice": "bind", "source_record_id": "rec-plan"}, 1),
+                ("start", {}, {"manual_binding_choice": "unbound", "active_item_id": "active-existing"}, 1),
+                ("start", {"manual_binding_choice": "unbound", "active_item_id": "active-existing"}, {}, 1),
+                ("start", {"manual_binding_choice": "unbound", "source_record_id": "rec-plan"}, {}, 1),
+                ("start", {"manual_binding_choice": "unbound", "target_record_id": "rec-existing"}, {}, 1),
+                ("update", {"manual_binding_choice": "unbound"}, {}, 1),
+                ("end", {"manual_binding_choice": "unbound"}, {}, 1),
+            )
+            for action, fields, patch_fields, expected_reads in cases:
+                with self.subTest(action=action, fields=fields, patch=patch_fields):
+                    ongoing.reset_mock()
+                    draft = {"title": "fixture-title", **patch_fields}
+                    response = client.post("/api/workbench-actions", json={
+                        "scope": "A", "action": action, "work_type": "maintenance",
+                        "command_format": "notice_command", **fields, "patch": draft,
+                    })
+                    self.assertEqual(response.status_code, 202, response.text)
+                    self.assertEqual(ongoing.call_count, expected_reads)
+                    expected_ongoing = [{"record_id": "rec-existing"}] if expected_reads else []
+                    self.assertEqual(native.expand_workbench_action_command.call_args.kwargs["ongoing_items"], expected_ongoing)
+                    submitted = native.create_action_job.call_args.args[0]
+                    self.assertEqual(submitted["patch"], draft)
+                    self.assertEqual(submitted["_auth_open_id"], "fixture")
+                    self.assertTrue(submitted["_web_action_request"])
 
     def test_concurrent_update_rejects_stale_read_then_preserves_both_attachments(self):
         field = MAINTENANCE_NOTICE_FIELDS["notice_images"]

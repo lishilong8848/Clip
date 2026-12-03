@@ -24,7 +24,7 @@
     <section v-for="group in sectionPanels" v-show="opened===group.key" :key="group.key" :id="'nav-panel-'+group.key" class="topnav-directory"
       :aria-label="group.label" :style="{'--menu-anchor':anchor+'px','--menu-columns':group.branches?.length}">
       <div v-for="branch in group.branches" :key="branch.key" class="topnav-branch">
-        <p v-if="branch.label && ((group.branches?.length||0)>1 || branch.key==='retiring')" class="topnav-subtitle">{{ branch.label }}</p>
+        <p v-if="branch.label && ((group.branches?.length||0)>1 || ['retiring','stocktake'].includes(branch.key))" class="topnav-subtitle">{{ branch.label }}</p>
         <div class="topnav-links">
           <button v-for="entry in branch.entries" :key="entry.key" type="button" :data-nav-entry="entry.key"
             :aria-current="entry.key===selected?'page':undefined" @click="choose(entry.key)">
@@ -45,7 +45,7 @@ const props=defineProps<{groups:SidebarGroup[];selected:string}>();
 const emit=defineEmits<{select:[key:string]}>();
 const nav=ref<HTMLElement>(), tabs=ref<HTMLElement>(), opened=ref(''), anchor=ref(0),visibleCount=ref(Infinity);
 let observer:ResizeObserver|undefined;
-const sections=computed(()=>props.groups.filter(group=>group.key!=='home'));
+const sections=computed(()=>props.groups.filter(group=>group.key!=='home'&&!group.directoryOnly));
 const sectionPanels=computed(()=>sections.value.filter(group=>group.branches));
 const hasHome=computed(()=>props.groups.some(group=>group.key==='home'));
 const tabLabel=(group:SidebarGroup)=>group.direct?.key==='tool_management'?group.direct.label:group.label;

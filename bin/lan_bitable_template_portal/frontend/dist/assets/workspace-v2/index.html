@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><link rel="modulepreload" href="/assets/workspace-v2/app-v2-CJDtwMDH.js"><link rel="preload" as="style" href="/assets/workspace-v2/res-v2-BfFkhyUh.css"><script>
+<html lang="zh-CN"><head><meta charset="utf-8"><link rel="modulepreload" href="/assets/workspace-v2/app-v2-B9qWFxHm.js"><link rel="modulepreload" href="/assets/workspace-v2/part-v2-CdbFXWzS.js"><link rel="preload" as="style" href="/assets/workspace-v2/res-v2-BwX5MvB9.css"><script>
   const retryUrl = new URL(window.location.href);
   const retryMarker = retryUrl.searchParams.get('__reload');
   const resourceRetries = Number(retryMarker?.match(/^([12])-\d+$/)?.[1] || 0);
@@ -7,6 +7,20 @@
     retryUrl.searchParams.delete('__reload');
     history.replaceState({ ...history.state, workspaceResourceRetries: resourceRetries }, '', retryUrl.href);
   }
+  const initialAuthPath = '/api/auth/status?next=' + encodeURIComponent(location.pathname + location.search);
+  const initialAuthControl = new AbortController();
+  const initialAuthTimeout = setTimeout(() => initialAuthControl.abort(), 15000);
+  const initialAuthResponse = fetch(initialAuthPath, {
+    cache: 'no-store', credentials: 'same-origin', signal: initialAuthControl.signal,
+    headers: {'Content-Type': 'application/json'},
+  }).then(async response => {
+    await response.clone().arrayBuffer();
+    return response;
+  }).catch(() => null).finally(() => clearTimeout(initialAuthTimeout));
+  "use strict";var WorkspaceNoticeStartup=(()=>{var g=Object.defineProperty;var D=Object.getOwnPropertyDescriptor;var v=Object.getOwnPropertyNames;var N=Object.prototype.hasOwnProperty;var A=(e,t)=>{for(var n in t)g(e,n,{get:t[n],enumerable:!0})},I=(e,t,n,i)=>{if(t&&typeof t=="object"||typeof t=="function")for(let o of v(t))!N.call(e,o)&&o!==n&&g(e,o,{get:()=>t[o],enumerable:!(i=D(t,o))||i.enumerable});return e};var R=e=>I(g({},"__esModule",{value:!0}),e);var M={};A(M,{startInitialNoticeRead:()=>C});var E=e=>!!e&&e.role!=="admin"&&!["L0","L1"].includes(e.level)&&(e.category==="engineer"||!e.category&&e.level==="L2"),w=e=>E(e)?"own":"";var d=["maintenance","change","repair","polling","adjust","power"],L=e=>Math.max(1,Math.trunc(Number(e)||1)),U=()=>new Date(Date.now()+8*36e5).getUTCMonth()+1+"\u6708",P="20";function S(e,t){return{workType:e.get("work_type")||"all",month:e.get("month")||U(),search:e.get("search")||"",specialty:e.get("profession_view")??e.get("specialty")??(w(t)||"all")}}function T(e){return{planned:L(e.get("records_page")||e.get("pending_page")),ongoing:L(e.get("ongoing_page"))}}function b(e,t,n){return new URLSearchParams({scope:e,work_type:t.workType,month:t.month,search:t.search,profession_view:t.specialty||"all",sections:"records,ongoing",records_page:String(n.planned),records_page_size:P,ongoing_page:String(n.ongoing),ongoing_page_size:P})}function k(e){return e.set("view","notice-list"),"/api/workbench?"+e}function C(e,t,n){let i=e.searchParams,o=i.get("scope");if((i.get("__page")||e.pathname)!=="/workbench-lite"||!o||document.hidden||["buildings","record_id","active_item_id","change_confirmation"].some(c=>i.has(c)))return;let m=t.then(async c=>{if(!c?.ok||n.aborted)return null;let y=await c.clone().json(),s=y.ok===!0&&y.data,a=s?.user;if(!s?.logged_in||!a?.open_id||a.impersonation||a.role==="guest"||!Array.isArray(a.modules)||!Array.isArray(s.scope_options)||!s.scope_options.some(r=>r.value===o))return null;let p=S(i,a);if(!(p.workType==="all"?d:d.filter(r=>r===p.workType)).some(r=>a.modules.includes(r)))return null;let h=k(b(o,p,T(i))),_=new AbortController,u=()=>_.abort();n.addEventListener("abort",u,{once:!0});let x=window.setTimeout(u,3500);try{if(n.aborted)return null;let r=await fetch(h,{credentials:"same-origin",cache:"no-store",signal:_.signal});if(!r.ok||r.redirected)return null;let f=await r.json(),l=f.ok===!0&&f.data;return l?.source_snapshot_ready!==!1&&Array.isArray(l?.records)&&Array.isArray(l?.ongoing)?{account:String(a.open_id),path:h,data:l}:null}finally{clearTimeout(x),n.removeEventListener("abort",u)}}).catch(()=>null);return()=>{let c=m;return m=void 0,c}}return R(M);})();
+
+  const takeNotice = typeof WorkspaceNoticeStartup === 'undefined' ? undefined
+    : WorkspaceNoticeStartup.startInitialNoticeRead(new URL(location.href), initialAuthResponse, initialAuthControl.signal);
   function restartWorkspaceDocument(attempt) {
     const url = new URL(window.location.href);
     url.searchParams.set('__reload', `${attempt}-${Date.now()}`);
@@ -19,15 +33,15 @@
   for (const type of ['pageswap', 'pagereveal']) window.addEventListener(type, event => {
     for (const state of ['ready', 'finished', 'updateCallbackDone']) event.viewTransition?.[state]?.catch(() => {});
   });
-</script><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"><title>灯塔 · 个人工作台</title><link rel="icon" href="/assets/clipflow-favicon.svg"><link rel="stylesheet" href="/assets/page-navigation.css"><script src="/assets/connection-guard.js?v=5" defer></script>
+</script><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"><title>灯塔 · 个人工作台</title><link rel="icon" href="/assets/clipflow-favicon.svg"><link rel="stylesheet" href="/assets/page-navigation.css"><script src="/assets/connection-guard.js?v=6" defer></script>
 <style>body{margin:0;background:#f4f5f6;color:#2d3748;font:14px system-ui,sans-serif}.entry-loading{min-height:80vh;display:grid;place-content:center;gap:16px;text-align:center;padding:20px}.entry-loading a{color:#146541}.entry-loading button{justify-self:center;min-height:44px;padding:0 20px;border:0;border-radius:8px;background:#146541;color:#fff;font:inherit;cursor:pointer}.entry-loading button[hidden]{display:none}.entry-loading strong{max-width:32em;line-height:1.7}.entry-spinner{width:24px;height:24px;border:3px solid #e5e5ea;border-top-color:#146541;border-radius:50%;animation:spin 1s linear infinite;margin:auto}@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.entry-spinner{animation:none}}</style></head>
 <body><div id="app"><div class="entry-loading" role="status" aria-live="polite"><span class="entry-spinner"></span><strong id="entry-status">正在打开新版工作台</strong><button id="entry-retry" type="button" hidden>重新加载新版</button><a href="/?frontend=legacy">返回旧版</a></div></div>
 
 <script type="module">
   const base = '/assets/workspace-v2/';
-  let manifest = {"entry":"app-v2-CJDtwMDH.js","css":["res-v2-BfFkhyUh.css"]};
+  let manifest = {"entry":"app-v2-B9qWFxHm.js","imports":["part-v2-CdbFXWzS.js"],"css":["res-v2-BwX5MvB9.css"],"noticeImports":["part-v2-BA_oBwmw.js","part-v2-WfylyFlV.js","part-v2-DmAWlzcd.js","part-v2-DR7_CCqG.js","part-v2-BMGjxo-J.js","part-v2-Bmzmzpsu.js","part-v2-DqVQpKUC.js","part-v2-BiqjeT1r.js"],"noticeCss":["res-v2-BweL42Sc.css","res-v2-hnUJifOp.css"]};
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
+  const timeout = setTimeout(() => controller.abort(), location.protocol === 'https:' ? 16000 : 8000);
   try {
     if (retryMarker !== null || !manifest) {
       const response = await fetch(base + 'entry.json', { cache: 'no-store', credentials: 'same-origin', signal: controller.signal });
@@ -36,11 +50,31 @@
     }
     const safe = name => typeof name === 'string' && /^[a-zA-Z0-9_-]+\.(js|css)$/.test(name);
     if (!safe(manifest.entry) || !manifest.entry.endsWith('.js') || !Array.isArray(manifest.css) || !manifest.css.every(name => safe(name) && name.endsWith('.css'))) throw new Error('manifest');
-    if (!document.querySelector(`link[rel="modulepreload"][href="${base + manifest.entry}"]`)) {
+    const imports = manifest.imports ?? [];
+    if (!Array.isArray(imports) || !imports.every(name => safe(name) && name.endsWith('.js'))) throw new Error('manifest');
+    const params = new URLSearchParams(location.search);
+    const noticeList = (params.get('__page') || location.pathname) === '/workbench-lite' && params.get('work_type') !== 'event';
+    const noticeImports = noticeList && Array.isArray(manifest.noticeImports)
+      ? manifest.noticeImports.filter(name => safe(name) && name.endsWith('.js')) : [];
+    for (const name of [manifest.entry, ...imports, ...noticeImports]) {
+      if (document.querySelector(`link[rel="modulepreload"][href="${base + name}"]`)) continue;
       const script = document.createElement('link');
       script.rel = 'modulepreload';
-      script.href = base + manifest.entry;
+      script.crossOrigin = 'anonymous';
+      if (noticeImports.includes(name)) script.fetchPriority = 'low';
+      script.href = base + name;
       document.head.append(script);
+    }
+    if (noticeList && Array.isArray(manifest.noticeCss)) {
+      for (const name of manifest.noticeCss) {
+        if (!safe(name) || !name.endsWith('.css')) continue;
+        const style = document.createElement('link');
+        style.rel = 'preload';
+        style.as = 'style';
+        style.fetchPriority = 'low';
+        style.href = base + name;
+        document.head.append(style);
+      }
     }
     const styles = manifest.css.map(name => new Promise((resolve, reject) => {
       const link = document.createElement('link');
@@ -51,11 +85,16 @@
       document.head.append(link);
     }));
     if (controller.signal.aborted) throw new Error('timeout');
-    // Mount only after the shell styles are available.
-    await Promise.race([Promise.all(styles).then(() => import(base + manifest.entry)),
+    // Load the module alongside the CSS, including in WebViews without modulepreload.
+    await Promise.race([Promise.all([import(base + manifest.entry), ...styles]).then(([workspace]) => {
+        if (!controller.signal.aborted && typeof workspace.mountWorkspace === 'function') {
+          workspace.mountWorkspace({path: initialAuthPath, response: initialAuthResponse, takeNotice});
+        }
+      }),
       new Promise((_, reject) => controller.signal.addEventListener('abort', () => reject(new Error('resource timeout')), {once:true}))]);
     if (document.getElementById('entry-status')) throw new Error('workspace did not mount');
   } catch (error) {
+    initialAuthControl.abort();
     console.error('Workspace resources did not load', error);
     const status = document.getElementById('entry-status');
     const retry = document.getElementById('entry-retry');

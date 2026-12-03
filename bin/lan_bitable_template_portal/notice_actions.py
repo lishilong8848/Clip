@@ -231,11 +231,12 @@ async def prepare_notice_submission(controller, runtime, session, payload):
     payload["_web_action_request"] = True
     admission = workbench_draft_admission(runtime, session, payload)
     if str(payload.get("command_format") or "") == "notice_command":
+        patch = payload.get("patch") if isinstance(payload.get("patch"), dict) else {}
         standalone_start = (
             payload.get("action") == "start"
-            and payload.get("manual_binding_choice") == "unbound"
-            and not payload.get("active_item_id")
-            and not payload.get("target_record_id")
+            and (payload.get("manual_binding_choice") or patch.get("manual_binding_choice")) == "unbound"
+            and not any(payload.get(key) or patch.get(key)
+                        for key in ("active_item_id", "source_record_id", "target_record_id"))
         )
         identified_update = (payload.get('action') in {'update', 'end'}
                              and bool(payload.get('active_item_id') or payload.get('target_record_id')))

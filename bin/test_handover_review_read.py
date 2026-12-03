@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from starlette.responses import JSONResponse
 
 from lan_bitable_template_portal import handover_review_read as review
+from lan_bitable_template_portal import handover_review_frame as frame
 from public_access.ingress import MARKER, PublicGuard
 
 
@@ -143,6 +144,44 @@ def test_public_route_authorizes_before_upstream_and_never_writes(auth, monkeypa
     assert get("H").json()["data"] == {"scope": "H", "status": "unavailable"}
     assert get("110").status_code == 403
     assert calls == ["A", "H", "110"]
+
+
+def test_embedded_review_keeps_public_and_local_building_permissions(auth, monkeypatch):
+    requests = []
+    session = {"user": {"open_id": "fixture"}, "modules": ["handover"], "scopes": ["A"]}
+
+    def upstream(scope):
+        requests.append(scope)
+        return {"scope": scope, "status": "ready", "title": "交接记录",
+                "batch": {"date": "2026-12-03", "shift": "day"},
+                "tables": [{"title": "工作交接", "columns": ["备注"], "rows": [["</script>本楼内容"]]}]}
+
+    monkeypatch.setattr(review, "read_upstream", upstream)
+    monkeypatch.setattr(review, "source_version", lambda _: "20261203091500")
+    monkeypatch.setattr(frame, "_versioned_asset", lambda *args: b"export const fixture = true;")
+    app = FastAPI()
+    controller = SimpleNamespace(_current_session=lambda request: session if request.cookies.get("session") else None)
+    service = SimpleNamespace(get_handover_links=lambda: {"links": {"A": REGISTERED, "B": REGISTERED}})
+    review.install_handover_review(app, controller, SimpleNamespace(auth_manager=auth, service=service))
+    guard = PublicGuard(app, "fixture", SimpleNamespace(origin="https://portal.test"), controller._current_session)
+
+    for headers in ({}, {MARKER.decode(): "fixture"}):
+        client = TestClient(guard, base_url="https://portal.test", client=("127.0.0.1", 12345), headers=headers)
+        assert client.get("/handover/review/a").status_code == 401
+        cookie = {"Cookie": "session=fixture"}
+        assert client.get("/handover/review/b", headers=cookie).status_code == 403
+        assert client.post("/handover/review/a", headers=cookie).status_code in (404, 405)
+        result = client.get("/handover/review/a?scope=B&duty_date=2020-01-01", headers=cookie)
+        assert result.status_code == 200
+        assert result.headers["cache-control"] == "private, no-store"
+        csp = result.headers["content-security-policy"]
+        assert "sandbox allow-scripts" in csp and "allow-same-origin" not in csp and "connect-src 'none'" in csp
+        assert r"\u003c/script>本楼内容" in result.text and "</script>本楼内容" not in result.text
+        assert "2026-12-03" in result.text and "2020-01-01" not in result.text
+        asset_base = "/assets/handover-review-embed/20261203091500/"
+        assert client.get(asset_base + "handover_review_app.js").headers["access-control-allow-origin"] == "null"
+        assert client.get(asset_base + "app.js").status_code == 404
+    assert requests == ["A", "A"]
 
 
 def test_fixed_transport_does_not_follow_redirect(monkeypatch):

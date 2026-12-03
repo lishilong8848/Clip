@@ -248,16 +248,25 @@ class PlanConvergenceService:
         if internal:
             records = list_method(record_id)
         checked_at = time.time()
-        result = self._check_records(records, stat_key='maintenance' if kind == 'repair' else kind)
+        stat_key = {'repair': 'maintenance', 'maintenance': 'maintenance_notices'}.get(kind, kind)
+        result = self._check_records(records, stat_key=stat_key)
         if internal:
             self._persist_manual_checks(kind, result['records'], checked_at)
             for row in result['records']:
-                row['check_status'] = 'skipped' if maintenance.excluded_buildings(row) else 'ready'
+                row.setdefault('check_status', 'skipped' if maintenance.excluded_buildings(row) else 'ready')
                 row['check_source'] = 'manual'
                 row['checked_at'] = checked_at
         return result
 
     def _check_records(self, records, stat_key, *, seconds=QUERY_SECONDS, refresh=True):
+        maintenance_notice = stat_key == 'maintenance_notices'
+        if maintenance_notice and not any(
+            maintenance.maintenance_scope_and_window(row)
+            for row in records if not maintenance.excluded_buildings(row)
+        ):
+            result, _ = maintenance.match_maintenance_notices(records, [], {})
+            return {'records': result, 'orphan_block_ids': [],
+                    'stats': {stat_key: len(records), 'blocks': 0, 'matched_records': 0, 'orphan_blocks': 0}}
         if records and all(maintenance.excluded_buildings(row) for row in records):
             return {'records': [dict(r, hits=[], check_status='skipped', check_error='D/E楼不参与计划收敛匹配') for r in records],
                     'orphan_block_ids': [], 'stats': {stat_key: len(records), 'blocks': 0, 'matched_records': 0, 'orphan_blocks': 0}}
@@ -295,6 +304,11 @@ class PlanConvergenceService:
         finally:
             for future in pending:
                 future.cancel()
+        if maintenance_notice:
+            result, checked = maintenance.match_maintenance_notices(records, blocks, details)
+            return {'records': result, 'orphan_block_ids': [],
+                    'stats': {stat_key: len(records), 'blocks': checked,
+                              'matched_records': sum(bool(row['hits']) for row in result), 'orphan_blocks': 0}}
         result, orphans = maintenance.match_records(records, blocks, details)
         return {'records': result, 'orphan_block_ids': orphans,
                 'stats': {stat_key: len(records), 'blocks': len(blocks),
@@ -312,15 +326,19 @@ class PlanConvergenceService:
                 # overwritten by this slower, older result.
                 if existing and (existing.get('checked_at') or 0) >= checked_at:
                     continue
+                requires_review = row.get('check_status') == 'needs_review'
                 payloads[key] = {
                     'work_type': kind,
                     'source': 'manual',
                     'check_source': 'manual',
-                    'check_status': 'ready',
+                    'check_status': 'needs_review' if requires_review else 'ready',
                     'checked_at': checked_at,
                     'hits': row.get('hits', []),
                     'fingerprint': maintenance.business_fingerprint(row),
                 }
+                if requires_review:
+                    payloads[key].update(check_error=row.get('check_error', ''),
+                                         review_candidates=row.get('review_candidates', []))
             if payloads:
                 # One atomic commit for the whole result batch: no partial write
                 # even when the batch contains multiple records.
@@ -341,6 +359,10 @@ class PlanConvergenceService:
             fingerprint_ok = cached.get('fingerprint') is not None and \
                 cached['fingerprint'] == maintenance.business_fingerprint(record)
             hits = cached.get('hits')
+            if fingerprint_ok and cached.get('check_status') == 'needs_review' and kind == 'maintenance':
+                record.update(check_status='needs_review', check_source='manual', checked_at=cached.get('checked_at'),
+                              check_error=cached.get('check_error', ''), review_candidates=cached.get('review_candidates', []))
+                return
             if fingerprint_ok:
                 # A valid empty hits list is still a complete ready result; a
                 # missing/malformed hits list marks the payload failed/incomplete.
@@ -398,31 +420,27 @@ class PlanConvergenceService:
         if selected['check_status'] == 'ready':
             record['hits'] = selected['hits']
 
-    def maintenance_records(self, record_id=None, *, allowed_scopes=None):
+    def _notice_records(self, kind, record_id, allowed_scopes):
         if self._ongoing_provider is None:
             raise ValueError('本地未结束通告读取入口未接入')
-        records = maintenance.ongoing_records(self._ongoing_provider('ALL'), work_type='repair')
+        records = maintenance.ongoing_records(self._ongoing_provider('ALL'), work_type=kind)
         records = self._visible_notice_records(records, allowed_scopes)
         for record in records:
-            self._overlay_check_results(record, 'repair')
+            self._overlay_check_results(record, kind)
         if record_id is not None:
             records = [row for row in records if row['record_id'] == str(record_id)]
             if not records:
-                raise FileNotFoundError('该检修通告已结束、删除或不在当前未结束列表中，请刷新列表')
+                raise FileNotFoundError(f'该{maintenance.NOTICE_LABELS[kind]}已结束、删除或不在当前未结束列表中，请刷新列表')
         return records
 
+    def maintenance_records(self, record_id=None, *, allowed_scopes=None):
+        return self._notice_records('repair', record_id, allowed_scopes)
+
     def change_records(self, record_id=None, *, allowed_scopes=None):
-        if self._ongoing_provider is None:
-            raise ValueError('本地未结束通告读取入口未接入')
-        records = maintenance.ongoing_records(self._ongoing_provider('ALL'), work_type='change')
-        records = self._visible_notice_records(records, allowed_scopes)
-        for record in records:
-            self._overlay_check_results(record, 'change')
-        if record_id is not None:
-            records = [row for row in records if row['record_id'] == str(record_id)]
-            if not records:
-                raise FileNotFoundError('该变更通告已结束、删除或不在当前未结束列表中，请刷新列表')
-        return records
+        return self._notice_records('change', record_id, allowed_scopes)
+
+    def maintenance_notice_records(self, record_id=None, *, allowed_scopes=None):
+        return self._notice_records('maintenance', record_id, allowed_scopes)
 
     @staticmethod
     def _visible_notice_records(records, allowed_scopes):
@@ -442,6 +460,10 @@ class PlanConvergenceService:
     def change_check(self, record_id=None, *, records=None, allowed_scopes=None):
         return self._manual_check('change', record_id, records=records,
                                   list_method=self.change_records if allowed_scopes is None else lambda rid: self.change_records(rid, allowed_scopes=allowed_scopes))
+
+    def maintenance_notice_check(self, record_id=None, *, allowed_scopes=None):
+        return self._manual_check('maintenance', record_id,
+                                  list_method=lambda rid: self.maintenance_notice_records(rid, allowed_scopes=allowed_scopes))
 
     def notice_points(self, kind, record_id, block_id, *, allowed_scopes=None):
         rows = self.change_records(record_id, allowed_scopes=allowed_scopes) if kind == 'change' else self.maintenance_records(record_id, allowed_scopes=allowed_scopes)

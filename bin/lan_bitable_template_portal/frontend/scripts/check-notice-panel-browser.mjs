@@ -6,9 +6,9 @@ import { chromium } from 'playwright';
 import { preview } from 'vite';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const output = path.resolve(root, '../../..', 'output/playwright/notice-panel');
+const output = path.resolve(root, process.env.NOTICE_PANEL_RESULTS || '../../../output/playwright/notice-panel');
 await mkdir(output, { recursive: true });
-const server = await preview({ root, logLevel: 'error', preview: { host: '127.0.0.1', port: 0, strictPort: false } });
+const server = await preview({ root, logLevel: 'error', build: { outDir: process.env.NOTICE_PANEL_DIST || 'dist' }, preview: { host: '127.0.0.1', port: 0, strictPort: false } });
 const browser = await chromium.launch({ headless: true });
 const page = await browser.newPage({ viewport: { width: 1366, height: 900 }, timezoneId: 'UTC' });
 page.setDefaultTimeout(12000);
@@ -16,6 +16,7 @@ const errors = [], requests = [], docs = new Map();
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=', 'base64');
 const photoReceipt = { upload_id: 'a'.repeat(32), file_name: '现场.png', mime_type: 'image/png', size: png.length, expires_at: Date.now() / 1000 + 3600, preview_url: '/api/notice-images/' + 'b'.repeat(32) };
 let edition = 'morning', day = '2026-10-09', confirmed = 0, conflict = false, polls = 0, sopReads = 0, sopVersion = 3, sopFail = false;
+let requireConvergence = false, confirmedUnmatched = 0;
 const base = '/api/assistant/notice-panel';
 const field = (key, label, extra = {}) => ({ key, label, kind: 'text', options: [], required: true, readonly: false, ...extra });
 function rows() {
@@ -33,7 +34,7 @@ function rows() {
   return rows;
 }
 page.on('pageerror', e => errors.push(e.message));
-page.on('dialog', dialog => dialog.accept());
+page.on('dialog', dialog => { errors.push(dialog.message()); void dialog.dismiss(); });
 await page.route('**/assistant.html*', async route => {
   const response = await route.fetch();
   await route.fulfill({ response, body: (await response.text()).replace('id="clipflow-lighthouse-widget"', 'id="clipflow-lighthouse-widget" data-user-id="notice-fixture" data-user-name="隔离测试"') });
@@ -82,7 +83,21 @@ await page.route('**/api/**', async route => {
     assert.equal(body.revision, run.revision);
     for (const change of body.changes || []) { const row = run.items.find(row => row.key === change.key); if (!row.brief_fields.length) row.brief_fields = row.fields.filter(f => f.key === 'notice_action' || !row.draft[f.key]).map(f => f.key); Object.assign(row.draft, change.draft); row.selected = change.selected; row.edit_all = change.edit_all; }
     if (body.action === 'preview') { run.state = 'confirm'; for (const row of run.items.filter(row => row.selected)) row.preview = `【${row.work_type === 'adjust' ? '设备调整' : '维保通告'}】${row.draft.notice_action}\n${row.title}\n${row.draft.progress}\n${row.draft.content}`; }
-    else if (body.action === 'confirm') { assert.equal(run.state, 'confirm'); confirmed++; run.state = 'running'; }
+    else if (body.action === 'confirm') {
+      assert.equal(run.state, 'confirm'); confirmed++;
+      if (requireConvergence) {
+        run.state = 'done';
+        for (const row of run.items.filter(row => row.selected)) {
+          row.phase = 'failed';
+          row.convergence_confirmation_required = true;
+        }
+      } else run.state = 'running';
+    }
+    else if (body.action === 'confirm_unmatched') {
+      assert.equal(run.state, 'done'); confirmedUnmatched++;
+      for (const row of run.items) row.convergence_confirmation_required = false;
+      run.state = 'running';
+    }
     else if (body.action === 'edit') run.state = 'edit';
     else if (body.action === 'refresh') { run.items = rows(); run.state = 'edit'; }
     run.revision++;
@@ -161,7 +176,7 @@ try {
   assert.equal(saved.start_time, '2026-10-09 11:00');
   assert.equal(saved.end_time, '2026-10-09 19:00');
   assert.equal(saved.extra_images[0].upload_id, photoReceipt.upload_id);
-  assert.deepEqual(saved.notice_sop, { exempt: false, scope: 'E', sop_id: 'sop-one', sop_version: 3, operator_record_id: 'operator', reviewer_record_id: 'reviewer', runs: [] });
+  assert.deepEqual(saved.notice_sop, { exempt: false, scope: 'E', sop_id: 'sop-one', sop_version: 3, operator_record_id: 'operator', operator_record_ids: ['operator'], reviewer_record_id: 'reviewer', runs: [] });
   await page.locator('.row-heading input[type=checkbox]').first().check();
   assert.equal(await page.getByLabel('本次进度', { exact: false }).inputValue(), '工程师已到场，准备维保');
   assert.equal(await sop.inputValue(), 'sop-one');
@@ -216,6 +231,12 @@ try {
   conflict = true;
   await page.getByRole('button', { name: '保存草稿', exact: true }).click();
   await page.getByRole('button', { name: '读取最新草稿', exact: true }).click();
+  const latestConfirmation = page.getByRole('dialog', { name: '读取最新草稿？' });
+  await latestConfirmation.getByRole('button', { name: '取消', exact: true }).click();
+  await latestConfirmation.waitFor({ state: 'hidden' });
+  assert.equal(await page.getByLabel('本次进度', { exact: false }).inputValue(), '尚未提交的上午草稿');
+  await page.getByRole('button', { name: '读取最新草稿', exact: true }).click();
+  await latestConfirmation.getByRole('button', { name: '读取最新', exact: true }).click();
   await page.getByRole('button', { name: '读取最新草稿', exact: true }).waitFor({ state: 'hidden' });
   await page.locator('.row-heading input[type=checkbox]').first().check();
   await page.getByLabel('本次进度', { exact: false }).fill('冲突后重新填写');
@@ -326,6 +347,29 @@ try {
   const reloadRow = page.locator('.notice-row').filter({ hasText: 'E楼回风机组月度维保' });
   await reloadRow.getByLabel('本次进度', { exact: false }).waitFor();
   assert.equal(await reloadRow.getByLabel('本次进度', { exact: false }).inputValue(), '客户验收通过', 'reload keeps the custom progress visible without edit_all');
+
+  await page.getByRole('button', { name: '重新读取待办', exact: true }).click();
+  const reread = page.getByRole('dialog', { name: '重新读取待办？' });
+  await reread.getByRole('button', { name: '取消', exact: true }).click();
+  await reread.waitFor({ state: 'hidden' });
+  assert.equal(await reloadRow.getByLabel('本次进度', { exact: false }).inputValue(), '客户验收通过');
+  requireConvergence = true;
+  await page.getByRole('button', { name: '预览所选 1 条', exact: true }).click();
+  await page.getByRole('button', { name: '确认发送 1 条', exact: true }).click();
+  const continueUnmatched = page.getByRole('button', { name: '确认未匹配项并继续发送', exact: true });
+  const unmatchedDialog = page.getByRole('dialog', { name: '发送未匹配通告？' });
+  await continueUnmatched.click();
+  await unmatchedDialog.getByText('E楼回风机组月度维保', { exact: true }).waitFor();
+  await unmatchedDialog.getByRole('button', { name: '取消', exact: true }).click();
+  await unmatchedDialog.waitFor({ state: 'hidden' });
+  assert.equal(confirmedUnmatched, 0);
+  await continueUnmatched.click();
+  const sentUnmatched = page.waitForResponse(response => response.request().method() === 'POST'
+    && response.url().includes(base) && response.request().postDataJSON()?.action === 'confirm_unmatched');
+  await unmatchedDialog.getByRole('button', { name: '继续发送', exact: true }).click();
+  await sentUnmatched;
+  await continueUnmatched.waitFor({ state: 'hidden' });
+  assert.equal(confirmedUnmatched, 1);
 
   assert.deepEqual(errors, []);
   assert.ok(polls < 30, 'bounded polling');

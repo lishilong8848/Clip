@@ -43,12 +43,14 @@ try{
    const data=req.postDataJSON();assert.equal(data.token,'fixture_token');assert.equal(data.expected_version,state.version);state.version++;
    if(url.pathname.endsWith('/activate')){state.current_run_index=1;state.can_release_selection=true;state.steps=[step()];return ok(state);}
    if(url.pathname.endsWith('/confirm')){assert.equal(data.step_key,'step_fixture');assert.equal(state.steps[0].photos.length,1);state.steps[0].operator_confirmed=true;state.can_release_selection=false;return ok({session:state});}
+   if(url.pathname.endsWith('/rollback')){assert.equal(data.step_key,'step_fixture');state.can_rollback_previous=false;state.steps=[step()];return ok(state);}
    if(url.pathname.endsWith('/release')){state.current_run_index=0;state.steps=[];return ok(state);}
    throw new Error('Unexpected write '+url.pathname);
   }
   return ok({});
  });
  const page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));
+ page.on('dialog',dialog=>{errors.push(dialog.message());void dialog.dismiss();});
  await page.goto(origin+'/assets/workspace-v2/index.html?__page=/polling-work-order&token=fixture_token');
  await page.getByRole('button',{name:'进入步骤',exact:true}).click();
  await page.getByText('核对设备状态',{exact:true}).waitFor();assert.equal(await page.locator('iframe').count(),0);
@@ -77,6 +79,22 @@ try{
    await page.screenshot({path:path.join(output,'confirm-rollback-mobile.png')});
    await confirm.getByRole('button',{name:'取消',exact:true}).click();
    assert.equal(writes.some(path=>path.endsWith('/rollback')),false);
+  }else{
+   const rollback=page.getByRole('button',{name:'回退上一步',exact:true});
+   const confirm=page.getByRole('dialog',{name:'回退至上一步？'});
+   await rollback.click();
+   await confirm.getByText(/清空上一步和当前步骤/).waitFor();
+   await page.screenshot({path:path.join(output,'legacy-confirm-rollback-mobile.png')});
+   await page.keyboard.press('Escape');
+   await confirm.waitFor({state:'hidden'});
+   await rollback.click();
+   await confirm.getByRole('button',{name:'取消',exact:true}).click();
+   await confirm.waitFor({state:'hidden'});
+   assert.equal(writes.filter(path=>path.endsWith('/rollback')).length,0);
+   await rollback.click();
+   await confirm.getByRole('button',{name:'确认回退',exact:true}).click();
+   await page.getByText(/已回退至上一步/).waitFor();
+   assert.equal(writes.filter(path=>path.endsWith('/rollback')).length,1);
   }
  }
  assert.equal(writes.filter(p=>p.endsWith('/photo')).length,3);

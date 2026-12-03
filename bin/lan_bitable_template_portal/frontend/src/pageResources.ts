@@ -18,6 +18,30 @@ export function hasEditedInputs() {
   return Array.from(document.querySelectorAll(inputSelector)).some(input => editedInputs.has(input));
 }
 
+export function warnBeforeUnload(event: BeforeUnloadEvent): void {
+  // A parent workspace may have confirmed reloading its embedded editor.
+  // Cross-origin ancestors cannot give this page approval.
+  let owner: Window = window;
+  try {
+    for (;;) {
+      if (owner.document.documentElement.dataset.clipflowApprovedUnload === '1') return;
+      if (owner.parent === owner) break;
+      owner = owner.parent;
+    }
+  } catch { /* Keep the browser safeguard for a cross-origin frame. */ }
+  event.preventDefault();
+  event.returnValue = '';
+}
+
+// A page-level confirmation already handled the decision. Keep unload
+// listeners active so draft snapshots and other cleanup still run.
+export function navigateAfterConfirmation(navigate: () => void): void {
+  const root = document.documentElement;
+  root.dataset.clipflowApprovedUnload = '1';
+  window.setTimeout(() => { delete root.dataset.clipflowApprovedUnload; }, 1200);
+  navigate();
+}
+
 export function freshResourceUrl(target = window.location.href, attempt = 0) {
   const url = new URL(target, window.location.href);
   url.searchParams.set('__reload', `${attempt}-${Date.now()}`);
@@ -76,7 +100,7 @@ export async function loadResource<T>(load: () => Promise<T>, canLeave = () => f
   const timeout = new Error('Page resource timed out');
   try {
     return await Promise.race([load(), new Promise<never>((_, reject) => {
-      timer = window.setTimeout(() => reject(timeout), 6000);
+      timer = window.setTimeout(() => reject(timeout), location.protocol === 'https:' ? 12000 : 6000);
     })]);
   } catch (error) {
     const recoverable = error === timeout || (error instanceof Error &&

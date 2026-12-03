@@ -416,8 +416,14 @@ class NoticeSourceCycleRegressionTests(unittest.TestCase):
             return {'record_id':record_id,'display_fields':{'名称':'EA118机房B楼'+title,
                 '楼栋':'B楼','维保周期':cycle,'维保状态':state,
                 '计划开始时间':date+' 09:30','计划结束时间':date+' 18:30'}}
-        service.target_records['maintenance']=[target('rec-old','2026-09-17','结束'),
-            target('rec-new','2026-10-15','开始'),target('rec-quarterly','2026-10-15','开始','每季')]
+        renamed=target('rec-new','2026-10-15','开始')
+        renamed['display_fields']['名称']='EA118_C01机房B楼'+title
+        unscoped=target('rec-unscoped','2026-10-15','开始')
+        unscoped['display_fields']['楼栋']=''
+        other_building=target('rec-other-building','2026-10-15','开始')
+        other_building['display_fields']['楼栋']='A楼'
+        service.target_records['maintenance']=[target('rec-old','2026-09-17','结束'),renamed,
+            target('rec-quarterly','2026-10-15','开始','每季'),unscoped,other_building]
         result=service._resolve_target_record_reference(work_type='maintenance',notice_type='维保通告',
             source_record=source,include_finished=True)
         self.assertEqual(result,'rec-new')

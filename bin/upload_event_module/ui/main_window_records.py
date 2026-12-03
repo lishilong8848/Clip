@@ -20,6 +20,7 @@ from ..config import get_field_config
 from ..logger import LOG_FILE, log_error, log_info, log_warning
 from ..utils import WHITESPACE_TRANSLATOR
 from ..core.parser import extract_event_info
+from ..core.notice_titles import canonical_notice_title
 from ..event_delivery_receipt import qt_event_delivery_reply
 from ..time_parser import parse_time_range
 from ..building_normalizer import (
@@ -1498,9 +1499,10 @@ class MainWindowRecordsMixin:
         resolved_notice_type = str(
             notice_type or info.get("notice_type") or ""
         ).strip()
-        resolved_title = self._normalize_match_text(
-            title or info.get("title") or ""
-        )
+        raw_title = title or info.get("title") or ""
+        if resolved_notice_type and not self._is_event_notice(resolved_notice_type):
+            raw_title = canonical_notice_title(raw_title)
+        resolved_title = self._normalize_match_text(raw_title)
         resolved_time = self._normalize_match_text(
             time_str or info.get("time_str") or ""
         )

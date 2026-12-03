@@ -60,11 +60,13 @@ try{
   feishu:'飞书智能体',dingtalk:'钉钉推送',development:'开发问题与更新记录',pressure:'高级诊断'
  };
  const entries=await settingsPanel.getByRole('button').evaluateAll(nodes=>nodes.map(el=>el.dataset.navEntry));
- assert.deepEqual(entries.sort(),[...Object.keys(settings).filter(key=>key!=='handover').map(key=>'settings:'+key),'signatures','zhihang_data'].sort(),
+ assert.deepEqual(entries.sort(),[...Object.keys(settings).filter(key=>!['handover','status','pressure'].includes(key)).map(key=>'settings:'+key),'signatures','zhihang_data'].sort(),
   'first open shows every granted administration entry and excludes ungranted history');
  assert.deepEqual(await main.boundingBox(),initial,'opening the menu does not displace content');
  await page.keyboard.press('Escape');assert(await group.evaluate(el=>el===document.activeElement));
- await selectWorkspaceSetting(page,'后台状态');await page.getByRole('heading',{name:'运行监测',exact:true}).waitFor();
+ await rail.getByRole('button',{name:'全部应用',exact:true}).click();
+ await page.getByRole('dialog',{name:'全部应用'}).getByRole('button',{name:'后台状态',exact:true}).click();
+ await page.getByRole('heading',{name:'运行监测',exact:true}).waitFor();
  assert.equal(await page.getByRole('combobox',{name:'设置分类'}).count(),0);
  assert.equal(await page.getByRole('button',{name:'返回个人页面'}).count(),0);
  const history=page.getByRole('button',{name:'打开历史记忆',exact:true});

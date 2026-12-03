@@ -4004,7 +4004,7 @@ class PortalRuntime:
 
     @classmethod
     def start_maintenance_source_refresh(cls) -> dict:
-        """Start maintenance-only source refresh in the background."""
+        """Start a background refresh of this month's maintenance plans."""
         if os.environ.get("CLIPFLOW_BACKEND_MOCK_EXTERNAL") == "1":
             return {
                 "maintenance_refresh_started": False,
@@ -4013,9 +4013,17 @@ class PortalRuntime:
                 "mock_external": True,
             }
         now = time.monotonic()
+        month = MaintenancePortalService._current_month_label()
         with cls.maintenance_refresh_lock:
+            if cls.maintenance_refresh_inflight:
+                return {
+                    "maintenance_refresh_started": False,
+                    "maintenance_refresh_inflight": True,
+                    "maintenance_refresh_reused": True,
+                }
             if (
                 cls.maintenance_refresh_last_result
+                and cls.maintenance_refresh_last_result.get("maintenance_refresh_month") == month
                 and now - float(cls.maintenance_refresh_last_finished or 0)
                 <= float(cls.maintenance_refresh_reuse_window_s)
             ):
@@ -4028,22 +4036,17 @@ class PortalRuntime:
                     }
                 )
                 return result
-            if cls.maintenance_refresh_inflight:
-                return {
-                    "maintenance_refresh_started": False,
-                    "maintenance_refresh_inflight": True,
-                    "maintenance_refresh_reused": True,
-                }
             event = threading.Event()
             cls.maintenance_refresh_event = event
             cls.maintenance_refresh_inflight = True
+            cls.maintenance_refresh_last_result = {}
             cls.maintenance_refresh_last_error = ""
             cls.maintenance_refresh_started_at = time.time()
             cls.maintenance_refresh_completed_at = 0.0
 
         def _worker() -> None:
             try:
-                result = cls.service.refresh_maintenance_source()
+                result = cls.service.refresh_maintenance_source(month=month)
                 if not isinstance(result, dict):
                     result = {}
                 result = copy.deepcopy(result)
@@ -4052,6 +4055,7 @@ class PortalRuntime:
                         "maintenance_refresh_started": True,
                         "maintenance_refresh_inflight": False,
                         "maintenance_refresh_reused": False,
+                        "maintenance_refresh_month": month,
                     }
                 )
                 cls.clear_payload_cache()
@@ -4089,6 +4093,7 @@ class PortalRuntime:
             "maintenance_refresh_started": True,
             "maintenance_refresh_inflight": True,
             "maintenance_refresh_reused": False,
+            "maintenance_refresh_month": month,
         }
 
     @classmethod

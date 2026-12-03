@@ -22,6 +22,7 @@ const ongoing = rows.map((row, i) => ({ ...row, active_item_id: 'active-' + i, t
   start_time: '2026-10-15T09:30', updated_at: '2026-10-15T10:45', site_photo_count: 1 }));
 ongoing[4].display_fields = { '专业': '暖通' };
 const errors = [], writes = [], queries = [];
+let incompleteStartup=false;
 let user = { open_id: 'fixture-list', name: '测试值班员', role: 'building', level: 'L4', category: 'operator', modules: ['maintenance'] };
 let scopeOptions = [{ value: 'E', label: 'E楼' }], defaultScope = 'E';
 
@@ -37,11 +38,21 @@ try {
     if (url.origin !== origin) return route.abort();
     if (url.pathname === '/assets/vnet-logo.png') return route.fulfill({ path: path.resolve('public/assets/vnet-logo.png'), contentType: 'image/png' });
     if (!url.pathname.startsWith('/api/')) return route.continue();
+    if (url.pathname === '/api/usage/events') return route.fulfill({ json: { ok: true, data: {} } });
     if (req.method() !== 'GET') { writes.push(url.pathname); return route.fulfill({ status: 400, json: { ok: false, error: 'No business writes in this test' } }); }
     const ok = data => route.fulfill({ json: { ok: true, data } });
     if (url.pathname === '/api/auth/status') return ok({ logged_in: true, user, scope_options: scopeOptions, default_scope: defaultScope });
     if (url.pathname === '/api/health') return route.fulfill({ json: { ok: true, service: 'clipflow_backend', instance_id: 'notice-list-test' } });
-    if (url.pathname === '/api/workbench') { queries.push(url.searchParams.get('scope')); return ok({ records: rows, ongoing, records_pagination: { total: 5 }, ongoing_pagination: { total: 5 } }); }
+    if (url.pathname.startsWith('/api/workspace-layouts/')) return ok({revision:0,value:null});
+    if (url.pathname === '/api/workbench') {
+      queries.push(url.searchParams.get('scope'));
+      if(incompleteStartup){
+        incompleteStartup=false;
+        assert.equal(req.headers()['content-type'],undefined,'the document starts the speculative GET before the workspace client');
+        return ok({source_snapshot_ready:false,records:[]});
+      }
+      return ok({ records: rows, ongoing, records_pagination: { total: 5 }, ongoing_pagination: { total: 5 } });
+    }
     return ok({ items: [], records: [], options: [], settings: {}, available: false });
   });
   const page = await context.newPage();
@@ -142,7 +153,8 @@ try {
   user = { ...user, role: 'admin', level: 'L1' };
   scopeOptions = [{ value: 'ALL', label: '全部' }, ...['110', ...'ABCDEH'].map(value => ({ value, label: value === '110' ? '110站' : value + '楼' }))];
   await page.goto(entry + '?view=my&scope=E');
-  await page.getByRole('navigation', { name: '功能导航' }).getByRole('button', { name: '通告中心', exact: true }).click();
+  await page.getByRole('navigation',{name:'功能导航'})
+    .getByRole('button',{name:'运行值守',exact:true}).click();
   await page.locator('.desk-record').first().waitFor();
   assert.equal(queries.at(-1), 'ALL', 'all-building access defaults to ALL rather than the previous module scope');
   assert.match(await page.getByLabel('通告楼栋', { exact: true }).innerText(), /全部授权楼栋/);
@@ -184,6 +196,12 @@ try {
   await page.goto(entry + '?__page=/workbench-lite&work_type=maintenance');
   await page.locator('.desk-record').first().waitFor();
   assert.equal(queries.at(-1), 'A', 'invalid/stale server default never expands permissions');
+
+  const beforeFallback=queries.length;
+  incompleteStartup=true;
+  await page.goto(entry+'?__page=/workbench-lite&scope=E&work_type=maintenance');
+  await page.locator('.desk-record').first().waitFor();
+  assert.deepEqual(queries.slice(beforeFallback),['E','E'],'incomplete startup reuses the ordinary authorized list read');
 
   assert.deepEqual(errors, []);
   assert.deepEqual(writes, []);

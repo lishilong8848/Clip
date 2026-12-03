@@ -26,16 +26,21 @@ try {
       await context.route('**/*',route=>{
         const req=route.request(), u=new URL(req.url());
         if(u.origin!==origin)return route.abort();
-        if(req.resourceType()==='document')return route.fulfill({contentType:'text/html',body:
-          `<div id="app"></div><div id="clipflow-lighthouse-widget" data-user-id="fixture"></div><script type="module" src="${base}src/${u.pathname==='/assistant-fixture'?'lighthouseWidget.ts':v2?'workspace-v2/main.ts':'main.ts'}"></script>`});
+        if(req.resourceType()==='document'){
+          const script = v2
+            ? `<script type="module">import {mountWorkspace} from "${base}src/workspace-v2/main.ts"; mountWorkspace();</script>`
+            : `<script type="module" src="${base}src/${u.pathname==='/assistant-fixture'?'lighthouseWidget.ts':'main.ts'}"></script>`;
+          return route.fulfill({contentType:'text/html',body:
+            `<div id="app"></div><div id="clipflow-lighthouse-widget" data-user-id="fixture"></div>${script}`});
+        }
         if(u.pathname==='/api/usage/events'){
-          const {events}=req.postDataJSON();visits.push(...events);
+          const {events}=req.postDataJSON();visits.push(...events.filter(event => !event.kind));
           return route.fulfill({json:{ok:true,data:{accepted:events.length}}});
         }
         if(u.pathname.startsWith('/api/')){
           const item={id:'test-handover',title:'隔离交接单',status:'accepted',items:[],owner:{name:'测试'},version:1,total:0,remaining:0};
           const day=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date());
-          const calendar={month:u.searchParams.get('month'),days:{[day]:{staff:[],items:[1,2,3].map(i=>({kind:'变更',title:'测试日程'+i,start:day+'T11:00:00+08:00'}))}},unavailable:[]};
+          const calendar={month:u.searchParams.get('month'),days:{[day]:{staff:[],items:Array.from({length:7},(_,i)=>({kind:'变更',title:'测试日程'+i,start:day+'T11:00:00+08:00'}))}},unavailable:[]};
           const payload=u.pathname==='/api/personal-calendar'?calendar:u.pathname.endsWith('/test-handover')?item:
             u.pathname.endsWith('/work-handovers')?{items:[item],total:1}:
             u.pathname==='/api/auth/status'?{logged_in:authenticated,user:authenticated?session:{},scope_options:authenticated?[{value:'D',label:'D楼'}]:[]}:
@@ -78,7 +83,7 @@ try {
         await observed('work_handover','received');
         await page.goto(origin+base+'index.html?__page=/&scope=D');
         await observed('portal','home');
-        await page.getByRole('button',{name:/展开全部 .* 项日程/}).click();
+        await page.getByRole('button',{name:/查看全部 .* 项/}).click();
         await page.getByRole('dialog',{name:'当天全部日程'}).waitFor();
         await observed('portal','agenda');
         assert.equal(visits.filter(e=>e.page==='agenda').length,1);

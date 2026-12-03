@@ -12,6 +12,7 @@ from urllib.parse import quote
 from requests.exceptions import ConnectionError as RequestsConnectionError, Timeout as RequestsTimeout
 
 from ..config import CHANGE_NOTICE_FIELDS, SPECIALTY_FIRE, STATUS_END, config
+from ..core.notice_titles import canonical_notice_text
 from ..logger import log_error, log_info, log_warning
 from .feishu_token_manager import (
     TOKEN_ERROR_CODES,
@@ -752,6 +753,7 @@ def send_robot_message_by_payload(
     """Send a deferred notice message and expose its durable result."""
 
     handler = get_notice_handler(notice_type)
+    payload.text = canonical_notice_text(payload.text, notice_type)
     setattr(payload, "_clipflow_defer_robot_message", False)
     setattr(payload, "_clipflow_robot_message_uuid", str(message_uuid or "").strip())
     _send_robot_message(handler, payload)
@@ -813,9 +815,8 @@ def create_bitable_record_by_payload(notice_type: str, payload: NoticePayload, *
     if err:
         return False, err
 
-    fields = _filter_missing_optional_fields(
-        notice_type, handler.build_create_fields(payload)
-    )
+    payload.text = canonical_notice_text(payload.text, notice_type)
+    fields = _filter_missing_optional_fields(notice_type, handler.build_create_fields(payload))
     confirmation_error = _change_end_confirmation_error(target_record_id, notice_type, fields)
     if confirmation_error:
         return False, confirmation_error
@@ -925,6 +926,8 @@ def batch_create_bitable_records_by_payload(notice_type: str, payloads: list[Not
     if err:
         return [(False, err) for _ in payloads]
 
+    for payload in payloads:
+        payload.text = canonical_notice_text(payload.text, notice_type)
     fields_list = [
         _filter_missing_optional_fields(
             notice_type, handler.build_create_fields(payload)
@@ -1164,9 +1167,8 @@ def update_bitable_record_by_payload(record_id: str, notice_type: str, payload: 
     if err:
         return False, err
 
-    fields = _filter_missing_optional_fields(
-        notice_type, handler.build_update_fields(payload)
-    )
+    payload.text = canonical_notice_text(payload.text, notice_type)
+    fields = _filter_missing_optional_fields(notice_type, handler.build_update_fields(payload))
     confirmation_error = _change_end_confirmation_error(record_id, notice_type, fields)
     if confirmation_error:
         return False, confirmation_error
@@ -1217,6 +1219,8 @@ def batch_update_bitable_records_by_payload(notice_type: str, updates: list[tupl
     if err:
         return [(False, err) for _ in normalized]
 
+    for _, payload in normalized:
+        payload.text = canonical_notice_text(payload.text, notice_type)
     fields_list = [
         _filter_missing_optional_fields(
             notice_type, handler.build_update_fields(payload)
