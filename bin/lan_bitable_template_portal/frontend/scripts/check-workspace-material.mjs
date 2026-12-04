@@ -39,7 +39,7 @@ async function scan([profile,width,height]){
         if(id==='morning-print')await page.getByRole('table',{name:'EA118 H楼晨会'}).waitFor();
         if(id==='drill-print')await page.locator('.print-sheet').waitFor();
         await page.waitForFunction(()=>[...document.querySelectorAll('.v2-main > *')].some(el=>
-          !el.matches('.v2-breadcrumb,.v2-loading,.v2-alert,.v2-duty-tabs,.guest-session,.v2-workbench-return,.async-page-state') &&
+          !el.matches('.v2-breadcrumb,.portal-loading-lines,.v2-alert,.v2-duty-tabs,.guest-session,.v2-workbench-return,.async-page-state') &&
           el.getBoundingClientRect().height>0 && (el.innerText?.trim().length>3 || el.querySelector('iframe,canvas'))));
         await page.waitForTimeout(180);
         const result=await page.evaluate(()=>{

@@ -20,7 +20,7 @@ import './workbench.css';
 type AgendaEntry = {key:string; item:WorkItem; type:'plan'|'change'|'due'; label:string; time:string; stamp:number};
 type SealWindow={title:string;start?:string;end?:string};
 type SealNote=SealWindow&{text:string;conflict:boolean};
-export type CalendarItem=SealWindow&{kind:string;scopes?:string[];notes?:string[];seal_notes?:SealNote[];source_id?:string;source?:string};
+export type CalendarItem=SealWindow&{kind:string;scopes?:string[];notes?:string[];seal_notes?:SealNote[];source_id?:string;source?:string;finished?:boolean};
 export type SealStatus='ready'|'stale'|'failed';
 type CalendarDay={items:CalendarItem[];staff:{scope:string;shift:string;names:string[]}[]};
 type CalendarResponse={month:string;days:Record<string,CalendarDay>;unavailable:string[];roster_dates?:string[];
@@ -78,7 +78,9 @@ const autoWeeks=ref(1);
 const compactRail=ref(false), guardExpanded=ref(false);
 const agendaPreviewLimit=ref(2);
 const agendaView=ref<'cards'|'table'>('table');
-const finishedAgendaStatus = /^(完成|已完成|结束|已结束|正常结束|延期结束|延迟结束|已归档|已关闭|已闭环|已结案|已解决|审核通过|检修完成|维修完成|排查完成|演练完成|巡检完成|COMPLETED|CLOSED|FINISHED|ENDED|RESOLVED)$/i;
+const finishedAgendaStatus = /^(完成|已完成|正常完成|结束|已结束|正常结束|延期结束|延迟结束|已归档|已关闭|已闭环|已结案|已解决|审核通过|检修完成|维修完成|排查完成|演练完成|巡检完成|COMPLETED|CLOSED|FINISHED|ENDED|RESOLVED)$/i;
+const calendarItemFinished=(item:CalendarItem)=>item.finished??
+  (item.source==='智航'&&finishedAgendaStatus.test(item.notes?.[0]?.trim()||''));
 const visibleDates=computed(()=>{
   if(monthExpanded.value)return monthCells.value;
   const count=autoWeeks.value*7;
@@ -163,7 +165,7 @@ const sealKey=({title,start,end}:SealWindow)=>JSON.stringify([title,start,end]);
 const activeSealKeys=computed(()=>new Set(activeSeals.value.map(sealKey)));
 const visibleCalendarItems=(day:string)=>(calendarDays.value[day]?.items||[])
   .filter(item=>item.kind!=='封网'||activeSealKeys.value.has(sealKey(item)))
-  .filter(item=>item.source!=='智航'||!finishedAgendaStatus.test(item.notes?.[0]?.trim()||''));
+  .filter(item=>item.kind!=='变更'||!calendarItemFinished(item));
 let sealTimer:ReturnType<typeof setTimeout>|undefined;
 function updateSealClock(){
   clearTimeout(sealTimer);
@@ -507,12 +509,13 @@ const itinerary=computed(()=>{
       notes=[...new Set([...activeNotes.map(note=>note.text),...notes.filter(note=>!sealTexts.has(note))])];
       label=activeNotes.some(note=>note.conflict)?'冲突':notes.length?'提醒':'变更';
     }
-    return {key:'schedule:'+index,stamp,time:scheduleTime(record.start),range,label,title:record.title,
+    const finished=calendarItemFinished(record);
+    return {key:'schedule:'+index,stamp,time:scheduleTime(record.start),range,label,title:record.title,finished,
       meta:[record.source,...(record.scopes||[]),...notes,due?'截止 '+due:''].filter(Boolean).join(' · '),task};
   });
   const entries=separateTasks(selected.value).map(entry=>({key:entry.key,stamp:entry.stamp,time:entry.time,label:entry.label,title:entry.item.title,
-    meta:[entry.item.scope,entry.due?'截止 '+entry.due:''].filter(Boolean).join(' · '),task:entry.item}));
-  return [...records,...entries].sort((a,b)=>(a.stamp??Infinity)-(b.stamp??Infinity));
+    meta:[entry.item.scope,entry.due?'截止 '+entry.due:''].filter(Boolean).join(' · '),task:entry.item,finished:false}));
+  return [...records,...entries].sort((a,b)=>Number(a.finished)-Number(b.finished)||(a.stamp??Infinity)-(b.stamp??Infinity));
 });
 function openAgendaTask(item:WorkItem) {
   pendingAgendaTask.value=item;

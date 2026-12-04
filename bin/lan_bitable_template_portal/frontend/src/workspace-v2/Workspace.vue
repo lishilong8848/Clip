@@ -9,7 +9,7 @@
           </a>
           <div class="v2-header-actions">
             <NavThemePicker v-if="!publicLink" :user-id="String(user.open_id||'')" />
-            <NButton v-if="loggedIn || !checking && !publicLink" data-v2-navigation size="small" secondary :disabled="versionBusy" :title="versionBusy?'正在提交，请等待结果':undefined" :style="!loggedIn ? {minHeight:'44px'} : undefined" @click="requestVersion(switchLegacy)">切换旧版</NButton>
+            <NButton v-if="loggedIn || !checking && !authError && !publicLink" data-v2-navigation size="small" secondary :disabled="versionBusy" :title="versionBusy?'正在提交，请等待结果':undefined" :style="!loggedIn ? {minHeight:'44px'} : undefined" @click="requestVersion(switchLegacy)">切换旧版</NButton>
             <NDropdown v-if="loggedIn && user.role !== 'guest'" trigger="click" placement="bottom-end" :options="accountOptions" :node-props="accountNodeProps" @select="selectAccountAction">
               <NButton data-v2-navigation quaternary class="v2-person" :aria-label="'账户菜单：'+user.name" title="账户菜单" :disabled="logoutBusy"><UserRound :size="17" /><span>{{ user.name }}</span><ChevronDown :size="14" /></NButton>
             </NDropdown>
@@ -56,7 +56,7 @@
             style="min-height:44px" @click="navigate(workbenchReturn)"><ArrowLeft :size="16" />返回工作台</NButton>
           <NAlert v-if="authError" type="error" :bordered="false" class="v2-alert">{{ authError }} <NButton text type="primary" @click="loadAuth">重新读取</NButton></NAlert>
           <NAlert v-if="operationError" type="error" :bordered="false" closable role="alert" class="v2-alert" @close="operationError=''">{{ operationError }}</NAlert>
-          <div v-if="checking" class="v2-loading"><NSpin size="medium" /><span>正在检查登录状态</span></div>
+          <AsyncPageState v-if="checking" />
           <NResult v-else-if="denied" status="403" title="没有该功能权限" description="当前账号未获授此功能，请申请权限或联系管理员。"><template #footer><NButton type="primary" @click="navigate('/?view=permission')">申请权限</NButton></template></NResult>
           <NResult v-else-if="loggedIn && unsupportedScope" status="info" :title="scopeLabel + '尚未接入此业务'" description="原业务目前仅支持 A–E 楼，未使用其他楼栋的数据代替。"><template #footer><NButton v-if="user.role === 'admin' && ['drills','critical_guard'].includes(activeModule)" type="primary" @click="navigate(route.pathname+'?mode=admin')"><Settings :size="16" />管理员入口</NButton></template></NResult>
           <AccessRequest v-else-if="loggedIn && permissionPage" :key="String(user.open_id)" :user="user" @back="navigate('/?view=my')" @changed="loadAuth" />
@@ -121,7 +121,7 @@ import { provideUsage } from '../usageNavigation';
 import { usageRoute } from '../usageRoutes';
 
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, watch } from 'vue';
-import { NAlert, NAvatar, NButton, NConfigProvider, NDialogProvider, NDropdown, NEmpty, NMenu, NMessageProvider, NModal, NPopover, NResult, NSelect, NSpin, NTag, darkTheme, dateZhCN, zhCN } from 'naive-ui';
+import { NAlert, NAvatar, NButton, NConfigProvider, NDialogProvider, NDropdown, NEmpty, NMenu, NMessageProvider, NModal, NPopover, NResult, NSelect, NTag, darkTheme, dateZhCN, zhCN } from 'naive-ui';
 import { Activity, ArrowLeft, Building2, ChevronDown, ChevronRight, ClipboardList, Droplets, Grid2X2, House, KeyRound, LogOut, Menu, MessageCircle, Settings, ShieldCheck, UserRound, Ellipsis } from 'lucide-vue-next';
 import { AUTH_EXPIRED_EVENT, ApiError, requestJson, setReadCacheIdentity, setImpersonationContext, invalidateReadCache, waitWithSignal, type Dict } from './client';
 import { NOTICE_LIST_TIMEOUT_MS, noticeListFilters, noticeListPages, noticeListPath, noticeListQuery } from './noticeListQuery';

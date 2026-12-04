@@ -11,6 +11,7 @@
       :modules="userModules"
       :header-subtitle="headerSubtitle"
       :auth="auth"
+      :version-available="!authChecking && !homeReadIssues['/api/auth/status']"
       :is-engineer-mop-page="isEngineerMopPage"
       :is-event-page="isEventPage"
       :visible-scope-options="normalizedVisibleScopeOptions"
@@ -38,13 +39,6 @@
       :connection-notice="signatureLinkMode ? null : connectionNotice"
       :page-status-text="pageStatusText"
     />
-
-    <div v-if="!impersonationBlocked && workbenchOpening" class="workbench-opening-mask" role="status" aria-live="polite">
-      <div class="workbench-opening-card">
-        <span class="spinner" aria-hidden="true"></span>
-        <strong>{{ workbenchOpeningText }}</strong>
-      </div>
-    </div>
 
     <div v-if="!impersonationBlocked" ref="pageContent" class="page-content">
     <section v-if="pageAccessDenied" class="module-denied" role="alert">
@@ -399,7 +393,6 @@ const refreshMenuOpen = ref(false);
 const eventRefreshing = ref(false);
 const eventRefreshNonce = ref(0);
 const workbenchOpening = ref(false);
-const workbenchOpeningText = ref("正在进入维护管理");
 const scopeHomeDashboardVisible = ref(true);
 const syncText = ref("准备中");
 const homeReadLabels: Record<string, string> = {
@@ -1087,15 +1080,6 @@ function enterScope(scope: string, workType = "maintenance"): void {
   const url = new URL("/workbench-lite", window.location.origin);
   url.searchParams.set("scope", normalizedScope);
   url.searchParams.set("work_type", normalizedWorkType);
-  const labelMap: Record<string, string> = {
-    maintenance: "维护管理",
-    change: "变更管理",
-    repair: "检修通告管理",
-    power: "上/下电通告",
-    polling: "轮巡管理",
-    adjust: "调整管理",
-  };
-  workbenchOpeningText.value = `正在进入${labelMap[normalizedWorkType] || "通告管理"}`;
   workbenchOpening.value = true;
   navigate(url);
 }
@@ -1431,32 +1415,6 @@ p {
   border-top-color: #2563eb;
   border-radius: 50%;
   animation: spin 0.9s linear infinite;
-}
-
-.workbench-opening-mask {
-  position: fixed;
-  inset: 0;
-  z-index: 5000;
-  display: grid;
-  place-items: center;
-  padding: 24px;
-  background: rgba(238, 243, 248, 0.88);
-  backdrop-filter: blur(4px);
-}
-
-.workbench-opening-card {
-  min-width: 220px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  padding: 18px 22px;
-  border: 1px solid #cbdcf4;
-  border-radius: 12px;
-  background: #ffffff;
-  box-shadow: 0 16px 44px rgba(15, 73, 153, 0.16);
-  color: #0c3f93;
-  font-size: 15px;
 }
 
 @keyframes spin {

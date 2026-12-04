@@ -11,8 +11,47 @@ const load = name => require(join(runtime, 'dist/server/modules/inventory-manage
 const { InventoryStocktakeService } = load('inventory-stocktake.service');
 const { InventoryStocktakeStore } = load('inventory-stocktake.store');
 const { InventoryStocktakeResultsSync } = load('inventory-stocktake-results.sync');
+const { InventoryStocktakeResultsGateway } = load('inventory-stocktake-results.gateway');
+const { InventoryWorkflowGateway } = load('inventory-workflow.gateway');
 const { InventoryStocktakeReminderService } = load('inventory-stocktake-reminder.service');
-const { queueStocktakeResult } = load('inventory-stocktake-results.model');
+const { queueStocktakeResult, STOCKTAKE_RESULT_FIELDS } = load('inventory-stocktake-results.model');
+
+async function testMonthField() {
+  let fieldReads = 0, creates = 0, probes = 0;
+  const fields = Object.entries(STOCKTAKE_RESULT_FIELDS).map(([field_name, type]) => ({
+    field_name, type, field_id: 'fixture-' + field_name,
+  }));
+  const http = { axiosRef: {
+    get: async url => {
+      if (url.endsWith('/fields')) {
+        fieldReads++;
+        return { data: { code: 0, data: { items: fields, has_more: false } } };
+      }
+      assert(url.endsWith('/records'));
+      probes++;
+      return { data: { code: 0 } };
+    },
+    post: async (url, body) => {
+      assert(url.endsWith('/fields'));
+      creates++;
+      fields.push({ ...body, field_id: 'fixture-month' });
+      return { data: { code: 0 } };
+    },
+  } };
+  const inventory = new InventoryWorkflowGateway(http);
+  inventory.getTenantAccessToken = async () => 'fixture-token';
+  const results = new InventoryStocktakeResultsGateway(http, inventory);
+  await results.ensureSchema(['2026-12', '2026-12']);
+  const before = fieldReads;
+  await results.ensureSchema(['2026-12']);
+  assert.equal(fieldReads, before);
+  assert.equal(creates, 1);
+  assert.equal(probes, 0, 'result sync writes by record ID and must not probe month-column filters');
+  const {base, table} = results.target;
+  await inventory.ensureTextField(base, table, '2026年12月', '库存盘点记录');
+  assert.equal(creates, 1);
+  assert.equal(probes, 1, 'callers that filter a newly created field still verify readiness');
+}
 
 async function testDelivery(folder) {
   const ledger = join(folder, 'fixture.json');
@@ -74,6 +113,7 @@ async function testDelivery(folder) {
 }
 
 const folder = mkdtempSync(join(tmpdir(), 'lighthouse-delivery-'));
-testDelivery(folder).then(() => console.log('PASS both result scopes, uncertain creation, restart and reminder deduplication'))
+testMonthField().then(() => testDelivery(folder))
+  .then(() => console.log('PASS result schema without filter probe, both scopes, uncertain creation, restart and reminder deduplication'))
   .catch(error => { console.error(error); process.exitCode = 1; })
   .finally(() => rmSync(folder, { recursive: true, force: true }));

@@ -3,6 +3,79 @@
 @media (prefers-reduced-motion: reduce) {
   ::view-transition-old(root), ::view-transition-new(root) { animation-duration: 0.01ms !important; }
 }
+.portal-entry {
+  min-height: 100vh;
+  background: #f4f6f9;
+  color: #142137;
+  font: 14px/1.5 system-ui, sans-serif;
+}
+body:has(#app > .portal-entry) { margin: 0; }
+.portal-entry-header {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  padding: 0 clamp(16px, 2.4vw, 36px);
+  height: 56px;
+  background: #fff;
+  border-bottom: 1px solid #dce3ed;
+}
+.portal-entry-header i, .portal-loading-lines i {
+  display: block;
+  height: 12px;
+  border-radius: 6px;
+  background: var(--portal-loading-fill, #e7edf5);
+}
+.portal-entry-header i:first-child { width: min(28vw, 200px); background: #dbe7f9; }
+.portal-entry-header i:nth-child(2) { width: min(26vw, 300px); }
+.portal-entry-header i:last-child { width: 64px; margin-inline-start: auto; }
+.portal-entry-content {
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(0, 3fr);
+  gap: 16px;
+  padding: clamp(12px, 2vw, 28px);
+}
+.portal-loading-lines {
+  display: grid;
+  align-content: start;
+  gap: 18px;
+  min-height: 92px;
+  padding: clamp(14px, 2vw, 24px);
+  border: 1px solid var(--v2-border, #dce3ed);
+  border-radius: 12px;
+  background: var(--v2-surface, #fff);
+  box-sizing: border-box;
+}
+.portal-loading-lines i:first-child { width: min(35%, 135px); }
+.portal-loading-lines i:last-child { width: 72%; }
+.portal-entry-error {
+  width: min(460px, calc(100% - 32px));
+  margin: clamp(24px, 8vh, 80px) auto 0;
+  box-sizing: border-box;
+  display: grid;
+  justify-items: start;
+  gap: 14px;
+  padding: 20px;
+  border: 1px solid #dce3ed;
+  border-radius: 12px;
+  background: #fff;
+}
+.portal-entry [hidden] { display: none; }
+.portal-entry-error button {
+  min-height: 44px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 8px;
+  background: #2458bf;
+  color: #fff;
+  font: 600 14px system-ui, sans-serif;
+  cursor: pointer;
+}
+@media (max-width: 720px) {
+  .portal-entry-header { height: 46px; }
+  .portal-entry-header i:first-child { width: 40vw; }
+  .portal-entry-header i:nth-child(2) { display: none; }
+  .portal-entry-content { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+}
 #page-navigation.topbar { position: relative; z-index: var(--cf-z-topbar, 40); }
 #page-navigation:is(.app-topbar, .topbar) { border-bottom-color: transparent; box-shadow: none; }
 #page-navigation.topbar { --cf-header-surface: #eaf3ff; }

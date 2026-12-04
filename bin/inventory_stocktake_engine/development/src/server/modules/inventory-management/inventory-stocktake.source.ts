@@ -305,7 +305,6 @@ export class InventoryStocktakeSource {
     previous: InventoryManagementItem,
     principal?: AccessPrincipal,
   ): Promise<InventoryManagementItem> {
-    if (isProfessionalBusinessPrincipal(principal)) return (await this.currentMany([previous], principal))[0];
     const { appToken } = await this.config();
     const tableId = readEnv('FEISHU_WAREHOUSE_INVENTORY_TABLE_ID');
     const record = await this.gateway.getRecord(
@@ -314,7 +313,10 @@ export class InventoryStocktakeSource {
       previous.recordId,
       '库存台账',
     );
-    return this.currentRecord(previous, record, projectInventoryItems([record])[0]);
+    const current = this.currentRecord(previous, record, projectInventoryItems([record])[0]);
+    if (isProfessionalBusinessPrincipal(principal))
+      assertProfessionalRecordScope(principal, current.specialty, current.building);
+    return current;
   }
   async currentMany(
     previous: InventoryManagementItem[],
@@ -357,7 +359,7 @@ export class InventoryStocktakeSource {
   ): InventoryManagementItem {
     const quantity = extractNumberValue(pickField(record.fields || {}, ['剩余库存']));
     if (
-      !Number.isFinite(quantity) ||
+      !Number.isFinite(quantity) || quantity === null ||
       !current || current.recordId !== previous.recordId ||
       current.building !== previous.building || current.sku !== previous.sku
     )

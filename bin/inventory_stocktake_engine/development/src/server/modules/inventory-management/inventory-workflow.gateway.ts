@@ -627,6 +627,7 @@ export class InventoryWorkflowGateway {
     tableId: string,
     fieldName: string,
     tableName: string,
+    { filterRequired = true } = {},
   ): Promise<void> {
     assertTableConfig(tableName, appToken, tableId);
     const normalizedFieldName = fieldName.trim();
@@ -634,7 +635,11 @@ export class InventoryWorkflowGateway {
     const cacheKey = `${appToken}:${tableId}:${normalizedFieldName}`;
     if (this.ensuredTextFields.has(cacheKey)) return;
     const active = this.ensuringTextFields.get(cacheKey);
-    if (active) return active;
+    if (active) {
+      await active;
+      if (!filterRequired || this.ensuredTextFields.has(cacheKey)) return;
+      return this.ensureTextField(appToken, tableId, fieldName, tableName);
+    }
 
     const operation = (async () => {
       const token = await this.getTenantAccessToken();
@@ -649,6 +654,7 @@ export class InventoryWorkflowGateway {
           );
         }
         if (this.fieldsPendingFilterReadiness.has(cacheKey)) {
+          if (!filterRequired) return;
           await this.waitForTextFieldFilterAvailability(
             appToken,
             tableId,
@@ -673,6 +679,7 @@ export class InventoryWorkflowGateway {
       assertFeishuSuccess(response.data, `新增${tableName}字段失败`);
       invalidateBitableRecordCache({ appToken, tableId, deletePersisted: true });
       this.fieldsPendingFilterReadiness.add(cacheKey);
+      if (!filterRequired) return;
       await this.waitForTextFieldFilterAvailability(
         appToken,
         tableId,

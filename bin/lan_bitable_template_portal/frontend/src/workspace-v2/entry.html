@@ -33,8 +33,22 @@
     for (const state of ['ready', 'finished', 'updateCallbackDone']) event.viewTransition?.[state]?.catch(() => {});
   });
 </script><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"><title>灯塔 · 个人工作台</title><link rel="icon" href="/assets/clipflow-favicon.svg"><link rel="stylesheet" href="/assets/page-navigation.css"><script src="/assets/connection-guard.js?v=6" defer></script>
-<style>body{margin:0;background:#f4f5f6;color:#2d3748;font:14px system-ui,sans-serif}.entry-loading{min-height:80vh;display:grid;place-content:center;gap:16px;text-align:center;padding:20px}.entry-loading a{color:#146541}.entry-loading button{justify-self:center;min-height:44px;padding:0 20px;border:0;border-radius:8px;background:#146541;color:#fff;font:inherit;cursor:pointer}.entry-loading button[hidden]{display:none}.entry-loading strong{max-width:32em;line-height:1.7}.entry-spinner{width:24px;height:24px;border:3px solid #e5e5ea;border-top-color:#146541;border-radius:50%;animation:spin 1s linear infinite;margin:auto}@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.entry-spinner{animation:none}}</style></head>
-<body><div id="app"><div class="entry-loading" role="status" aria-live="polite"><span class="entry-spinner"></span><strong id="entry-status">正在打开新版工作台</strong><button id="entry-retry" type="button" hidden>重新加载新版</button><a href="/?frontend=legacy">返回旧版</a></div></div>
+</head>
+<body><div id="app">
+  <div class="portal-entry" role="status">
+    <div class="portal-entry-preview" aria-label="页面加载中">
+      <div class="portal-entry-header" aria-hidden="true"><i></i><i></i><i></i></div>
+      <div class="portal-entry-content" aria-hidden="true">
+        <div class="portal-loading-lines"><i></i><i></i><i></i></div>
+        <div class="portal-loading-lines"><i></i><i></i><i></i></div>
+      </div>
+    </div>
+    <section class="portal-entry-error" hidden>
+      <strong id="entry-status"></strong>
+      <button id="entry-retry" type="button">重新加载</button>
+    </section>
+  </div>
+</div>
 
 <script type="module">
   const base = '/assets/workspace-v2/';
@@ -111,10 +125,10 @@
     };
     const offerRetry = () => {
       if (!status?.isConnected) return;
-      status.textContent = navigator.onLine ? '新版页面未能完整加载。请重新加载，或返回旧版继续办理。' : '当前设备已断网，请联网后继续。';
-      document.querySelector('.entry-spinner')?.remove();
+      status.textContent = navigator.onLine ? '页面暂时无法打开，请重新加载。' : '当前设备已断网，请连接网络后重试。';
+      document.querySelector('.portal-entry-preview').hidden = true;
+      status.parentElement.hidden = false;
       if (retry) {
-        retry.hidden = false;
         retry.onclick = () => { clearTimeout(pending); pending = 0; restart(2); };
       }
     };
@@ -122,7 +136,6 @@
       if (!status?.isConnected) { cleanup(); return; }
       if (pending || requested || resourceRetries >= 2) return;
       if (!navigator.onLine) { offerRetry(); return; }
-      status.textContent = '正在重新连接灯塔…';
       pending = setTimeout(() => {
         pending = 0;
         if (navigator.onLine) restart(resourceRetries + 1);

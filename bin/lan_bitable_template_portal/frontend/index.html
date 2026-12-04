@@ -27,10 +27,21 @@
     <script src="/assets/connection-guard.js?v=6" defer></script>
   </head>
   <body>
-    <div id="app"><main style="margin:3rem auto;text-align:center">
-      <p id="portal-entry-status" role="status">正在打开灯塔…</p>
-      <button id="portal-entry-retry" type="button" hidden>重新加载</button>
-    </main></div>
+    <div id="app">
+      <div class="portal-entry" role="status">
+        <div class="portal-entry-preview" aria-label="页面加载中">
+          <div class="portal-entry-header" aria-hidden="true"><i></i><i></i><i></i></div>
+          <div class="portal-entry-content" aria-hidden="true">
+            <div class="portal-loading-lines"><i></i><i></i><i></i></div>
+            <div class="portal-loading-lines"><i></i><i></i><i></i></div>
+          </div>
+        </div>
+        <section class="portal-entry-error" hidden>
+          <strong id="portal-entry-status"></strong>
+          <button id="portal-entry-retry" type="button">重新加载</button>
+        </section>
+      </div>
+    </div>
     <script>
       (() => {
         const status = document.getElementById('portal-entry-status');
@@ -58,14 +69,14 @@
         }
         function offerRetry() {
           if (!status.isConnected) return;
-          status.textContent = navigator.onLine ? '页面暂时无法打开。' : '当前设备已断网，请联网后继续。';
-          retry.hidden = false;
+          status.textContent = navigator.onLine ? '页面暂时无法打开，请重新加载。' : '当前设备已断网，请连接网络后重试。';
+          document.querySelector('.portal-entry-preview').hidden = true;
+          status.parentElement.hidden = false;
           retry.onclick = () => { clearTimeout(pending); pending = 0; restart(2); };
         }
         function reconnect() {
           if (!failed || !status.isConnected || pending || requested || resourceRetries >= 2) return;
           if (!navigator.onLine) { offerRetry(); return; }
-          status.textContent = '正在重新连接灯塔…';
           pending = setTimeout(() => {
             pending = 0;
             if (navigator.onLine) restart(resourceRetries + 1);

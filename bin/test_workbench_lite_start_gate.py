@@ -131,20 +131,30 @@ class LegacyNoticeStartTests(unittest.TestCase):
         expect(self.form.locator('[name="manual_binding_choice"]')).to_have_value("")
         self.assertEqual(self.queries("/api/personal-calendar")[-1]["scope"], ["C"])
 
-    def test_unverified_calendar_and_retry(self):
+    def test_unverified_calendar_without_windows_is_advisory(self):
+        for status, response_code in [('stale', 200), ('failed', 200), ('ready', 403)]:
+            with self.subTest(status=status, response_code=response_code):
+                self.seals['seal_status'] = status
+                self.seal_code = response_code
+                self.open()
+                warning = self.form.locator('.start-gate-status[data-seal-unverified]')
+                expect(warning).to_have_text("封网信息暂未核实，请人工核对后办理。")
+                expect(warning).to_be_visible()
+                expect(self.dialog).to_be_hidden()
+                self.choice.click()
+                expect(self.title).to_be_visible()
+
+    def test_unverified_window_can_be_rechecked(self):
         self.seals["seal_status"] = "stale"
+        self.seals["seal_windows"] = [dict(title="上次核验窗口", start="2026-12-01T09:00:00+08:00",
+                                           end="2026-12-01T12:00:00+08:00", scopes=["C"])]
         self.open()
-        expect(self.dialog).to_contain_text("尚未核实")
-        self.seal_code = 403
-        self.dialog.get_by_role("button", name="重新核对").click()
-        expect(self.dialog).to_contain_text("无权")
-        expect(self.dialog.locator("[data-seal-continue]")).to_be_visible()
-        self.seal_code = 200
-        self.seals["seal_status"] = "failed"
-        self.dialog.get_by_role("button", name="重新核对").click()
-        expect(self.dialog).to_contain_text("未能核实")
+        expect(self.dialog).to_contain_text("最近一次核验")
+        expect(self.dialog).to_contain_text("上次核验窗口")
         self.seals["seal_status"] = "ready"
+        self.seals["seal_windows"] = []
         self.dialog.get_by_role("button", name="重新核对").click()
+        expect(self.dialog).to_be_hidden()
         expect(self.choice).to_be_visible()
         expect(self.title).to_be_hidden()
         self.assertEqual(self.queries("/api/personal-calendar")[-1]["retry"], ["seal"])

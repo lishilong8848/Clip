@@ -3,16 +3,16 @@ import { ChevronRight } from 'lucide-vue-next';
 import type { WorkItem } from './sources';
 import { statusTone, taskStatus } from './taskTiles';
 
-defineProps<{ entries: {key:string;time:string;range?:string;label:string;title:string;meta:string;task?:WorkItem}[];view?:'cards'|'table';compact?:boolean }>();
+defineProps<{ entries: {key:string;time:string;range?:string;label:string;title:string;meta:string;finished?:boolean;task?:WorkItem}[];view?:'cards'|'table';compact?:boolean }>();
 defineEmits<{ task:[item:WorkItem] }>();
 </script>
 
 <template>
   <ol class="timeline" :data-view="view" :data-compact="compact">
-    <li v-for="entry in entries" :key="entry.key" :data-window="!!entry.range">
+    <li v-for="entry in entries" :key="entry.key" :data-window="!!entry.range" :data-finished="entry.finished || undefined">
       <time v-if="!entry.range">{{ entry.time }}</time>
       <div>
-        <small>{{ entry.label }}</small>
+        <small>{{ entry.label }}<template v-if="entry.finished"> · 已完成</template></small>
         <button v-if="entry.task" type="button" class="agenda-task" :title="entry.title" @click="$emit('task',entry.task)"><span>{{ entry.title }}</span><ChevronRight :size="14" aria-hidden="true" /></button>
         <details v-else-if="entry.meta">
           <summary class="agenda-task" :title="entry.title">{{ entry.title }} <ChevronRight :size="14" aria-hidden="true" /></summary>
@@ -48,6 +48,8 @@ details[open] summary svg{transform:rotate(90deg)}
 .timeline[data-compact=true] li{min-height:36px;grid-template-columns:48px minmax(0,1fr);align-items:center;gap:8px}
 .timeline[data-compact=true] time{display:flex;align-items:center;gap:6px;padding:0}
 .timeline[data-compact=true] time::before{content:"";width:6px;height:6px;flex:none;border-radius:50%;background:var(--desk-primary)}
+.timeline li[data-finished=true] time::before,.timeline li[data-finished=true]>div::before{background:var(--desk-muted)}
+.timeline li[data-finished=true] :is(time,.agenda-task){color:var(--desk-muted)}
 .timeline[data-compact=true] li>div{grid-template-columns:minmax(0,1fr) auto;align-items:center;column-gap:7px;padding:0}
 .timeline[data-compact=true] li>div>small{grid-column:2;grid-row:1;white-space:nowrap}
 .timeline[data-compact=true] .agenda-task{min-height:36px;width:100%;grid-column:1;grid-row:1;justify-content:space-between;color:var(--desk-ink);font-weight:500}

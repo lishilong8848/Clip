@@ -23,7 +23,7 @@ TZ = dt.timezone(dt.timedelta(hours=8))
 BUILDINGS = frozenset((*'ABCDEH', '110'))
 LOG = logging.getLogger(__name__)
 FINISHED_SCHEDULE_STATUSES = frozenset({
-    '完成', '已完成', '结束', '已结束', '正常结束', '延期结束', '延迟结束',
+    '完成', '已完成', '正常完成', '结束', '已结束', '正常结束', '延期结束', '延迟结束',
     '已归档', '已关闭', '已闭环', '已结案', '已解决', '审核通过',
     '检修完成', '维修完成', '排查完成', '演练完成', '巡检完成',
     'COMPLETED', 'CLOSED', 'FINISHED', 'ENDED', 'RESOLVED',
@@ -498,10 +498,12 @@ def read_zhihang_schedule(service, month, scopes, modules, native_numbers, *, pr
             title = str(fields.get(title_field) or '').strip()
             if title and authorized:
                 status = str(fields.get(status_field) or '').strip()
-                if status.upper() in FINISHED_SCHEDULE_STATUSES:
+                finished = status.upper() in FINISHED_SCHEDULE_STATUSES
+                if finished and kind == 'change':
                     continue
                 item = {'kind':label,'title':title[:240],'scopes':authorized,
-                        'start':stamp.isoformat(),'source':'智航','notes':[status[:60]] if status else []}
+                        'start':stamp.isoformat(),'source':'智航','finished':finished,
+                        'notes':[status[:60]] if status else []}
                 if native_numbers is None and isinstance(order_number, str) and order_number:
                     item['_native_number'] = order_number
                 days[stamp.date().isoformat()].append(item)

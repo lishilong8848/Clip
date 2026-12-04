@@ -129,7 +129,16 @@ const server=createServer(async(req,res)=>{
     if(ep==='/api/auth/status')return ok({logged_in:true,user,scope_options:scopeOptions});
     if(ep==='/api/health')return json({ok:true,service:'clipflow_backend',instance_id:'work-status-fixture'});
     if(ep.startsWith('/api/workspace-layouts/'))return ok({value:null,revision:0});
-    if(ep==='/api/personal-calendar')return ok({month:q.get('month'),days:{},unavailable:[],seal_status:'ready',seal_windows:[]});
+    if(ep==='/api/personal-calendar'){
+      const days=agendaOnly&&q.get('view')!=='roster'?{'2026-11-18':{staff:[],items:[
+        {kind:'巡检',title:'隔离巡检已完成',start:'2026-11-18T02:30:00+08:00',source:'智航',notes:['正常完成'],finished:true},
+        {kind:'巡检',title:'隔离巡检待完成',start:'2026-11-18T23:30:00+08:00',source:'智航',notes:['未完成'],finished:false},
+        ...Array.from({length:6},(_,index)=>({
+          kind:'巡检',title:'隔离待完成事项 '+index,start:'2026-11-18T23:50:00+08:00',source:'智航',finished:false,
+        })),
+      ]}}:{};
+      return ok({month:q.get('month'),days,unavailable:[],seal_status:'ready',seal_windows:[]});
+    }
     if(ep==='/api/workbench'){
       const rows=notices.filter(scoped);
       const ongoing=rows.filter(row=>!row.ended).map(row=>({...noticeRow(row),active_item_id:row.id,status:'开始',start_time:start}));
@@ -345,6 +354,12 @@ try{
     const hover=page.getByRole('region',{name:'2026-11-18 通告预览'});
     const [finished,remaining]=notices;
     await itinerary.getByText(finished.title,{exact:true}).waitFor();
+    await itinerary.getByRole('button',{name:/查看全部/}).click();
+    const fullAgenda=page.getByRole('dialog',{name:'当天全部日程'});
+    await fullAgenda.getByText('隔离巡检待完成',{exact:true}).waitFor();
+    assert.match(await fullAgenda.locator('.timeline li').last().innerText(), /隔离巡检已完成/);
+    await fullAgenda.press('Escape');
+    await fullAgenda.waitFor({state:'hidden'});
     await day.hover();
     await hover.getByText(finished.title,{exact:true}).waitFor();
     await hover.getByText(remaining.title,{exact:true}).waitFor();

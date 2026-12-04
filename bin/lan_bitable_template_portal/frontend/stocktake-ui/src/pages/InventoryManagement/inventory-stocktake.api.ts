@@ -184,7 +184,7 @@ export async function writeStocktakeLine(
   } catch (error) {
     const failure = error as { code?: string; name?: string; response?: { status?: number } } | null;
     if (!['ECONNABORTED', 'ETIMEDOUT', 'ERR_NETWORK'].includes(failure?.code || '') &&
-        failure?.name !== 'TimeoutError' && ![502, 504].includes(failure?.response?.status || 0)) throw error;
+        failure?.name !== 'TimeoutError' && ![502, 503, 504].includes(failure?.response?.status || 0)) throw error;
     // A lost HTTP response does not undo the committed write. Check its
     // mutation ID before treating a line as saved, and never resubmit here.
     const sheet = await getStocktakeSheet(request.month, request.building, request.scope).catch(() => null);

@@ -4,6 +4,7 @@ import base64
 import hashlib
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -49,7 +50,7 @@ def check_grants(browser, origin, mode, building, report, output):
             page.goto(origin+("/?frontend=legacy&entry=special" if legacy else "/?view=functions"))
             menu=page.locator(".home-shell" if legacy else ".v2-functions")
             expect(menu).to_be_visible()
-            entry=menu.get_by_role("button", name="选择盘点与预警" if legacy else "盘点与预警", exact=True)
+            entry=menu.get_by_role("button", name="选择盘点与预警" if legacy else "盘点与核盘", exact=True)
             expect(entry).to_have_count(int(bool(actions)))
             link=origin+"/stocktake?"+urlencode({"month":MONTH,"building":building,"scope":"focus","filter":"pending"})
             page.goto(link+("&frontend=legacy" if legacy else ""))
@@ -161,9 +162,21 @@ def run(browser, origin, output, mode, report, auth, engine):
         page.reload()
         expect(amount).to_have_value("7")
         row.get_by_role("textbox",name=re.compile("差异说明$")).fill("隔离盘点差异")
-        with page.expect_response(lambda r: r.request.method=="POST" and r.url.endswith(API+"draft") and r.ok):
+        preceding_version = sheet("sample")["lines"][0]["version"]
+
+        def interrupt_saved_reply(route):
+            saved_reply = route.fetch()
+            assert saved_reply.ok, saved_reply.text()
+            route.fulfill(status=503, json={"message": "隔离测试：保存回执中断"})
+
+        page.route("**"+API+"draft", interrupt_saved_reply, times=1)
+        with page.expect_response(lambda r: r.request.method=="POST" and r.url.endswith(API+"draft") and r.status==503):
             row.get_by_role("button",name="暂存",exact=True).click()
-        assert sheet("sample")["lines"][0]["actualQuantity"] == 7
+        expect(row.get_by_text("草稿已保存", exact=True)).to_be_visible()
+        saved_line = sheet("sample")["lines"][0]
+        assert saved_line["actualQuantity"] == 7 and saved_line["version"] == preceding_version + 1
+        assert sum(method == "POST" and path == "draft" for method, path, _ in responses) == 1
+        report["lost_draft_receipt_reconciled"] = True
 
         colleague=browser.new_context()
         try:
@@ -337,7 +350,7 @@ if __name__ == "__main__":
     try:
         auth=FixtureAuth()
         with fixture(args.site,auth=auth) as (origin,engine),sync_playwright() as driver:
-            browser=driver.chromium.launch(channel="msedge",headless=True)
+            browser=driver.chromium.launch(channel=os.environ.get("PLAYWRIGHT_CHANNEL", "msedge"),headless=True)
             for mode in ("v2","legacy"):
                 result[mode]={}
                 run(browser,origin,args.output,mode,result[mode],auth,engine)

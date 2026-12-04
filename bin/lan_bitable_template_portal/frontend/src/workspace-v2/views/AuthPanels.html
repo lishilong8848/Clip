@@ -1,5 +1,5 @@
 <section class="serenity-desk entry-desk" :class="{'session-entry':!checking&&!loggedIn}" aria-label="账号办理">
-  <p v-if="checking" role="status">正在检查登录状态…</p>
+  <AsyncPageState v-if="checking" />
   <template v-else-if="!loggedIn">
     <div class="entry-signin" data-v2-inline-feedback>
       <header class="entry-heading">

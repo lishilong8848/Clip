@@ -1,16 +1,18 @@
 <template>
-  <section class="async-page-state" :class="{ failed: Boolean(error) }" role="status">
-    <span v-if="error" class="state-mark" aria-hidden="true"></span>
-    <LoadingIndicator v-else />
+  <section v-if="error" class="async-page-state failed" role="status">
+    <span class="state-mark" aria-hidden="true"></span>
     <div class="state-copy">
-      <strong>{{ error ? (inline ? "这部分未能打开" : "页面加载失败") : (inline ? "正在加载" : "正在打开页面") }}</strong>
-      <p v-if="error">{{ inline ? "可在新标签页恢复，当前填写会保留。" : "页面资源未加载完整，请重新加载。" }}</p>
+      <strong>{{ inline ? "这部分未能打开" : "页面加载失败" }}</strong>
+      <p>{{ inline ? "可在新标签页恢复，当前填写会保留。" : "页面资源未加载完整，请重新加载。" }}</p>
     </div>
-    <a v-if="error && inline" class="btn blue" :href="retryUrl()" target="_blank" rel="noopener" @click="refreshLink">在新标签页打开</a>
-    <button type="button" v-else-if="error" class="btn blue" @click="reload">
+    <a v-if="inline" class="btn blue" :href="retryUrl()" target="_blank" rel="noopener" @click="refreshLink">在新标签页打开</a>
+    <button v-else type="button" class="btn blue" @click="reload">
       重新加载
     </button>
     <ReloadPageConfirmation ref="confirmation" />
+  </section>
+  <section v-else class="portal-loading-lines" role="status" aria-label="页面加载中" aria-busy="true">
+    <i aria-hidden="true"></i><i aria-hidden="true"></i><i aria-hidden="true"></i>
   </section>
 </template>
 

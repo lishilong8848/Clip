@@ -341,6 +341,7 @@ class WorkbenchCalendarTests(unittest.IsolatedAsyncioTestCase):
             'run:failed':{'id':'failed','kind':'risk','status':'failed','created_at':'2026-11-20'},
             'run:change':{'id':'change','kind':'change','status':'success','created_at':'2026-11-20'},
             'run:event':{'id':'event','kind':'event','status':'success','created_at':'2026-11-20'},
+            'run:inspection':{'id':'inspection','kind':'inspection','status':'success','created_at':'2026-11-20'},
             'rows:success':{code:{'楼栋':code+'楼','排查时间':'2026-11-18 14:00:00','检查项目':code+'楼排查'} for code in 'AB'},
             'rows:change':{
                 'same':{'工单号':'copy','标题':'A楼本地已有','计划开始时间':'2026-11-18 21:00:00'},
@@ -349,12 +350,17 @@ class WorkbenchCalendarTests(unittest.IsolatedAsyncioTestCase):
                 'completed':{'标题':'A楼已结束变更','计划开始时间':'2026-11-18 19:00:00','状态':'已结束'},
             },
             'rows:event':{'a':{'事件标题':'没有该模块','专业域编码':'5.1','发生时间':'2026-11-18 12:00:00'}},
+            'rows:inspection':{
+                'done':{'楼栋':'A楼','工单名称':'电气巡检','计划区间':'2026-11-18 02:30:00','工单状态':'正常完成'},
+                'open':{'楼栋':'A楼','工单名称':'暖通巡检','计划区间':'2026-11-18 10:30:00','工单状态':'未完成'},
+            },
         }
         store = SimpleNamespace(
             list_documents=lambda _namespace, key_prefix: [{'payload':row} for key,row in documents.items() if key.startswith(key_prefix)],
             get_document=lambda _namespace,key: documents[key])
-        result = read_zhihang_schedule(SimpleNamespace(_state_store=store),'2026-11',{'A'},{'change','risk_inspection'},{'copy'})
-        self.assertEqual({row['title'] for row in result['2026-11-18']},{'A楼夜间变更','A楼排查'})
+        result = read_zhihang_schedule(SimpleNamespace(_state_store=store),'2026-11',{'A'},{'change','risk_inspection','daily'},{'copy'})
+        self.assertEqual({row['title']:row['finished'] for row in result['2026-11-18']},
+                         {'A楼夜间变更':False,'A楼排查':False,'电气巡检':True,'暖通巡检':False})
         self.assertTrue(all(row['source']=='智航' for row in result['2026-11-18']))
 
     async def test_guard_reads_the_last_verified_state_without_fetching_forecast(self):

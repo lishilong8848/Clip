@@ -1,8 +1,5 @@
 <template>
-  <section v-if="checking" class="center-state">
-    <div class="spinner"></div>
-    <strong>正在确认登录状态</strong>
-  </section>
+  <AsyncPageState v-if="checking" />
 
   <section v-else-if="!loggedIn" class="center-state login-panel">
     <div class="login-head">
@@ -154,6 +151,7 @@ import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { NSelect } from "naive-ui";
 import { QrCode, UserRound, Eye, ShieldCheck } from "lucide-vue-next";
 import VnetBackButton from "./VnetBackButton.vue";
+import AsyncPageState from "./AsyncPageState.vue";
 import PersonnelPasswordLogin from "./PersonnelPasswordLogin.vue";
 import feishuLogo from "../assets/feishu-logo.svg?inline";
 import { rememberLoginMethod, requestJson, requestPeople } from "../api/client";

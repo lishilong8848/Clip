@@ -23,6 +23,7 @@ export interface StocktakeRemoteRecord {
 export class InventoryStocktakeResultsGateway {
   private token: { value: string; expiresAt: number } | null = null;
   private ready = false;
+  private readonly ensuredMonths = new Set<string>();
   constructor(
     private readonly http: HttpService,
     private readonly inventory: InventoryWorkflowGateway,
@@ -94,13 +95,18 @@ export class InventoryStocktakeResultsGateway {
           throw new Error(`盘点同步：字段“${name}”缺失或类型不符`);
       this.ready = true;
     }
-    for (const month of [...new Set(months)])
+    for (const month of new Set(months)) {
+      if (this.ensuredMonths.has(month)) continue;
+      // Result rows are indexed by 库存条目ID and verified by record_id.
       await this.inventory.ensureTextField(
         base,
         table,
         stocktakeMonthField(month),
         '库存盘点记录',
+        { filterRequired: false },
       );
+      this.ensuredMonths.add(month);
+    }
   }
   async index(): Promise<Map<string, string>> {
     const result = new Map<string, string>();

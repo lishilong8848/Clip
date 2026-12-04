@@ -88,7 +88,7 @@ async function fixture(page,{dailyCard=false,allTabs=false}={}){
 }
 const mounted=page=>page.waitForFunction(()=>{
  const main=document.querySelector('main.v2-main');
- return main&&!main.querySelector('.v2-loading,.async-page-state')&&
+ return main&&!main.querySelector('.portal-loading-lines,.async-page-state')&&
    Array.from(main.children).some(element=>!element.matches('.v2-breadcrumb,.v2-alert,.v2-workbench-return,.v2-duty-tabs'));
 },undefined,{timeout:15000});
 try {
@@ -133,7 +133,7 @@ try {
  const stopped=await fixture(failed);
  await failed.route('**'+digestPath,route=>route.fulfill({status:503}));
  await failed.goto(entry());
- await failed.getByRole('button',{name:'重新加载新版'}).waitFor();
+ await failed.getByRole('button',{name:'重新加载',exact:true}).waitFor();
  assert.equal(stopped.length,3,'持续失败最多自动重开两次');
  await failed.close();
 
@@ -168,7 +168,7 @@ try {
  let broken=true;
  await inUse.route('**/'+eop,async route=>{
   if(!broken)return route.continue();
-  await inUse.locator('main .async-page-state').waitFor();
+  await inUse.locator('main .portal-loading-lines').waitFor();
   await inUse.evaluate(()=>window.dispatchEvent(new Event('pointerdown')));
   return route.fulfill({status:502});
  });

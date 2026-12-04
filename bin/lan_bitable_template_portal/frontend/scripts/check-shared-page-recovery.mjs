@@ -58,7 +58,7 @@ try {
   const start = performance.now();
   await stale.goto(target,{waitUntil:'commit'});
   if (baseline) {
-    await stale.getByRole('button',{name:'重新加载新版'}).waitFor({timeout:7000});
+    await stale.getByRole('button',{name:'重新加载',exact:true}).waitFor({timeout:7000});
     assert.equal(manifestReads,0);
     assert.equal(documents,3);
   } else {
@@ -83,7 +83,7 @@ try {
     await blocked.route('**/'+manifest.entry,route=>entryHealthy ? route.continue() : route.fulfill({status:502}));
     const started=performance.now();
     await blocked.goto(target,{waitUntil:'commit'});
-    const retry=blocked.getByRole('button',{name:'重新加载新版'});
+    const retry=blocked.getByRole('button',{name:'重新加载',exact:true});
     await retry.waitFor({timeout:4500});
     assert(interrupted);
     result.interruptedReload={manualRetryMs:Math.round(performance.now()-started)};

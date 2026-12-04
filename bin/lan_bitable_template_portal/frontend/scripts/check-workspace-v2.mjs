@@ -141,7 +141,7 @@ try {
       const url=new URL(target,origin),params=new URLSearchParams(url.search);params.set('__page',url.pathname);
       await page.setViewportSize({width:1366,height:960});
       await page.goto(origin+entry+'?'+params,{waitUntil:'domcontentloaded'});
-      await page.locator('.v2-main > :not(.v2-breadcrumb,.v2-loading,.async-page-state,.v2-alert)').first().waitFor();
+      await page.locator('.v2-main > :not(.v2-breadcrumb,.portal-loading-lines,.async-page-state,.v2-alert)').first().waitFor();
       for(const width of [1366,390]){
         await page.setViewportSize({width,height:width<700?844:960});
         await page.locator(width<700?'.v2-mobile-nav,.v2-shell.is-inspection-immersive':'.v2-topnav').first().waitFor();

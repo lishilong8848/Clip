@@ -84,7 +84,7 @@ try {
   await cold.unroute('**/assets/workspace-v2/*.css');
   await cold.route('**/assets/workspace-v2/*.css',route=>route.abort());
   await cold.reload({waitUntil:'domcontentloaded'});
-  await cold.getByRole('button',{name:'重新加载新版'}).waitFor();
+  await cold.getByRole('button',{name:'重新加载',exact:true}).waitFor();
   assert.equal(await cold.locator('.v2-shell').count(),0,'a failed style resource must offer recovery');
   assert.deepEqual(errors,[]);
   console.log('PASS: change confirmation, checklist draft, modal exit and cold-start style recovery.');
