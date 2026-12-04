@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 
 import httpx
+from upload_event_module.core.notice_titles import canonical_notice_title
 
 from . import plan_convergence_auth as auth
 from .cabinet_power import CabinetFeishu, _stable_uuid4_client_token, equivalent, text_value
@@ -304,8 +305,12 @@ class ZhihangSync:
             raise FileNotFoundError("执行记录不存在。")
         rows = list(self.read("rows:" + run_id).values())
         start = (page - 1) * 50
+        visible = rows[start:start + 50]
+        if run.get("kind") == "change":
+            visible = [row | {"标题": canonical_notice_title(text_value(row["标题"]), row.get("变更楼栋") or row.get("楼栋") or ())}
+                       if "标题" in row else row for row in visible]
         return dict(self.public(run), stage=run.get("stage"), checks=run.get("checks", {}),
-                    rows=rows[start:start + 50], total=len(rows), page=page, page_size=50)
+                    rows=visible, total=len(rows), page=page, page_size=50)
 
     @staticmethod
     def slots(cfg, now):

@@ -3,13 +3,14 @@ import { ChevronRight } from 'lucide-vue-next';
 import type { WorkItem } from './sources';
 import { statusTone, taskStatus } from './taskTiles';
 
-defineProps<{ entries: {key:string;time:string;range?:string;label:string;title:string;meta:string;finished?:boolean;task?:WorkItem}[];view?:'cards'|'table';compact?:boolean }>();
+type AgendaTone='event'|'routine'|'default';
+defineProps<{ entries: {key:string;time:string;range?:string;label:string;title:string;meta:string;finished?:boolean;tone?:AgendaTone;task?:WorkItem}[];view?:'cards'|'table';compact?:boolean }>();
 defineEmits<{ task:[item:WorkItem] }>();
 </script>
 
 <template>
   <ol class="timeline" :data-view="view" :data-compact="compact">
-    <li v-for="entry in entries" :key="entry.key" :data-window="!!entry.range" :data-finished="entry.finished || undefined">
+    <li v-for="entry in entries" :key="entry.key" :data-window="!!entry.range" :data-finished="entry.finished || undefined" :data-tone="entry.tone || undefined">
       <time v-if="!entry.range">{{ entry.time }}</time>
       <div>
         <small>{{ entry.label }}<template v-if="entry.finished"> · 已完成</template></small>
@@ -27,7 +28,9 @@ defineEmits<{ task:[item:WorkItem] }>();
 </template>
 
 <style scoped>
-.timeline { list-style:none; min-width:0; max-inline-size:100%; padding:0; margin:8px 0 0 }
+.timeline { list-style:none; min-width:0; max-inline-size:100%; padding:0; margin:8px 0 0;
+  --agenda-event:var(--desk-event,#b3261e); --agenda-event-wash:var(--desk-event-wash,#fdecea); --agenda-routine:var(--desk-routine,var(--v2-muted,#5b6f73)) }
+:global([data-v2-theme="dark"]) .timeline { --agenda-event:#ff938a; --agenda-event-wash:#43211f; --agenda-routine:#a3b3b6 }
 .timeline li { display:grid; grid-template-columns:42px minmax(0,1fr); gap:8px; font-size:13px }
 .timeline time { padding-top:8px; color:var(--desk-blue); font-size:12px; font-variant-numeric:tabular-nums }
 .timeline li>div { position:relative; display:grid; gap:2px; border-left:1px solid var(--desk-line); padding:5px 0 8px 11px; overflow-wrap:anywhere }
@@ -58,5 +61,18 @@ details[open] summary svg{transform:rotate(90deg)}
 .timeline li[data-window=true]{grid-template-columns:minmax(0,1fr)}
 .timeline[data-compact=true] li[data-window=true]>div{padding:4px 0 6px}
 .agenda-range{grid-column:1/-1;color:var(--desk-blue);font-size:12px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+/* Tone comes from the structured kind, carried on the row as data-tone. */
+.timeline li[data-tone=event] time,.timeline li[data-tone=event] small{color:var(--agenda-event)}
+.timeline li[data-tone=event]>div::before{background:var(--agenda-event)}
+.timeline[data-compact=true] li[data-tone=event] time::before{background:var(--agenda-event)}
+.timeline li[data-tone=event] :is(.agenda-task,b){color:var(--agenda-event);font-weight:700}
+.timeline li[data-tone=event]{--desk-blue:var(--agenda-event)}
+.timeline li[data-tone=routine] time,.timeline li[data-tone=routine] :is(.agenda-task,b){color:var(--agenda-routine);font-weight:400}
+.timeline li[data-tone=routine]>div::before{background:var(--agenda-routine)}
+.timeline[data-compact=true] li[data-tone=routine] time::before{background:var(--agenda-routine)}
+.timeline li[data-tone=routine] .agenda-range{color:var(--agenda-routine)}
+.timeline li[data-tone=default] .agenda-task:hover,.timeline li[data-tone=default] .agenda-task:focus-visible{color:var(--desk-blue)}
+.timeline[data-view=cards] li[data-tone=event]{border-color:var(--agenda-event);background:var(--agenda-event-wash)}
+.timeline[data-view=cards] li[data-tone=routine]{background:transparent}
 @media(pointer:coarse){.timeline[data-view=table] li>div{overflow-wrap:anywhere}}
 </style>

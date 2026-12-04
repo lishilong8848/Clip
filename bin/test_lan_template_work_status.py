@@ -15476,7 +15476,7 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
         self.assertEqual(
             result["candidates"][0]["form_fields"],
             {
-                "title": "EA118机房A楼过滤网维护",
+                "title": "EA118_C01机房A楼过滤网维护",
                 "building": "A楼",
                 "specialty": "暖通",
                 "maintenance_cycle": "每月",
@@ -15532,7 +15532,7 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
             },
         )
 
-        self.assertEqual(mapped["title"], "A楼UPS检修")
+        self.assertEqual(mapped["title"], "EA118_C01机房A楼UPS检修")
         self.assertEqual(mapped["level"], "低")
         self.assertEqual(mapped["start_time"], "2026-07-22T18:45")
         self.assertEqual(mapped["end_time"], "2026-07-22T08:15")
@@ -19599,8 +19599,8 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
                 job_id="job-source-maint-edited-title",
             )
 
-            self.assertEqual(prepared["title"], edited_title)
-            self.assertIn(f"【名称】{edited_title}", prepared["text"])
+            self.assertEqual(prepared["title"], "EA118_C01机房E楼测试测试用户编辑维保标题")
+            self.assertIn(f"【名称】{prepared['title']}", prepared["text"])
             self.assertEqual(prepared["source_record_id"], "m-edited-title")
             self.assertEqual(prepared["target_record_id"], "")
 
@@ -19640,8 +19640,8 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
                 job_id="job-source-change-edited-title",
             )
 
-            self.assertEqual(prepared["title"], edited_title)
-            self.assertIn(f"【名称】{edited_title}", prepared["text"])
+            self.assertEqual(prepared["title"], "EA118_C01机房E楼测试测试用户编辑变更标题")
+            self.assertIn(f"【名称】{prepared['title']}", prepared["text"])
             self.assertEqual(prepared["source_record_id"], "c-edited-title")
             self.assertEqual(prepared["target_record_id"], "")
 
@@ -28431,7 +28431,7 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
                 "repair",
                 "设备检修",
                 {
-                    "title": "EA118_C01机房110站控制器异常",
+                    "title": "EA118_C01机房控制器异常",
                     "specialty": "暖通",
                     "fault_time": "2026-06-25T09:00",
                     "expected_time": "2026-06-25T18:30",
@@ -28536,6 +28536,8 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
                     self.assertNotIn("source_record_id", request)
                     self.assertNotEqual(request.get("command_format"), "notice_command")
                     expected_title = patch_payload["title"].replace("EA118机房", "EA118_C01机房", 1)
+                    if work_type == "repair":
+                        expected_title = "EA118_C01机房E楼控制器异常"
                     for field_name, field_value in patch_payload.items():
                         self.assertEqual(
                             request.get(field_name),

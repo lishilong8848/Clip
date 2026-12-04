@@ -40,7 +40,10 @@ from upload_event_module.config import (
     get_field_config,
 )
 from upload_event_module.building_normalizer import extract_building_codes
-from upload_event_module.core.notice_titles import canonical_notice_text, canonical_notice_title, split_notice_title
+from upload_event_module.core.notice_titles import (
+    NOTICE_BUILDING_FIELDS, canonical_notice_text, canonical_notice_title, record_notice_buildings,
+    notice_title_prefix, split_notice_title, validated_notice_title,
+)
 from upload_event_module.services.service_registry import (
     ensure_feishu_token,
     feishu_auth_error,
@@ -1145,6 +1148,7 @@ SOURCE_CACHE_TTL_SECONDS = 30 * 60
 TARGET_SNAPSHOT_MISSING_GRACE_SECONDS = 60
 RECENT_MONTH_FILTER_LABEL = "本月+上月"
 STATE_NS_MEMORY = "notice_memory"
+_MemoryIndex = dict[tuple[str, bool, str, str], tuple[str, dict[str, Any]]]
 STATE_NS_DAILY_SUMMARY = "notice_daily_summary"
 STATE_NS_WORK_STATUS = "notice_work_status"
 STATE_NS_HIDDEN_ONGOING = "notice_hidden_ongoing"
@@ -1264,6 +1268,13 @@ BUILDING_SCOPE_CODES = ("110", "A", "B", "C", "D", "E", "H")
 
 class PortalError(RuntimeError):
     pass
+
+
+def _submit_notice_title(title, buildings):
+    try:
+        return validated_notice_title(title, buildings)
+    except ValueError as exc:
+        raise PortalError(str(exc)) from exc
 
 
 def _feishu_write_auth(auth_headers):
@@ -23215,11 +23226,11 @@ class MaintenancePortalService(RepairOperationsMixin):
         return ''
 
     def _change_record_building_codes(self, record: dict[str, Any]) -> list[str]:
-        fields = record.get("display_fields") or {}
+        fields = record.get("display_fields") or record.get("raw_fields") or {}
         raw_building = (
             fields.get("变更楼栋")
             or fields.get("楼栋")
-            or record.get("building_codes")
+            or record_notice_buildings(record)
             or ""
         )
         return self._building_codes_from_value(raw_building)
@@ -23520,7 +23531,8 @@ class MaintenancePortalService(RepairOperationsMixin):
         return ""
 
     def _zhihang_change_title(self, record: dict[str, Any]) -> str:
-        fields = record.get("display_fields") or {}
+        """Original source label, also used for binding older notices by name."""
+        fields = record.get("display_fields") or record.get("raw_fields") or {}
         for name in (
             "标题",
             "名称",
@@ -23528,19 +23540,30 @@ class MaintenancePortalService(RepairOperationsMixin):
             "变更标题",
             "变更简述",
             "工作内容",
-            self._zhihang_change_primary_field_name(),
         ):
-            value = str(fields.get(name) or "").strip()
+            value = notice_field_text(fields.get(name)).strip()
             if value:
                 return value
-        return str(record.get("record_id") or "").strip()
+        return (notice_field_text(record.get("zhihang_title") or record.get("title")
+                or fields.get(self._zhihang_change_primary_field_name())).strip()
+                or str(record.get("record_id") or "").strip())
 
     def _zhihang_change_progress(self, record: dict[str, Any]) -> str:
         fields = record.get("display_fields") or {}
         return str(fields.get("进度") or fields.get("进展") or "").strip()
 
     def _zhihang_change_building_codes(self, record: dict[str, Any]) -> list[str]:
+        fields = record.get("display_fields") or record.get("raw_fields") or {}
+        selection = fields.get("变更楼栋") or fields.get("楼栋") or record_notice_buildings(record)
+        if selection:
+            codes = self._building_codes_from_value(selection)
+            if codes:
+                return codes
+            if str(selection).strip().upper() in {"园区", "全园区", "CAMPUS"}:
+                return list("ABCDE")
         title = self._zhihang_change_title(record).upper()
+        if title in {str(record.get("record_id") or "").upper(), notice_field_text(fields.get("工单号")).upper()}:
+            return []
         if not title:
             return []
         codes: list[str] = []
@@ -23759,6 +23782,8 @@ class MaintenancePortalService(RepairOperationsMixin):
             items = payload.get("items")
             if not isinstance(items, dict):
                 payload["items"] = {}
+            from .notice_memory_titles import normalize_notice_memory_titles
+            normalize_notice_memory_titles(payload, building)
             self._state_store.put_document(STATE_NS_MEMORY, key, payload)
             return payload
         except Exception:
@@ -29775,7 +29800,7 @@ class MaintenancePortalService(RepairOperationsMixin):
     def _get_record_memory(
         self,
         record: dict[str, Any],
-        building_memory_cache: dict[str, dict[str, Any]] | None = None,
+        building_memory_cache: dict[str, _MemoryIndex] | None = None,
     ) -> dict[str, str]:
         work_type = str(record.get("work_type") or WORK_TYPE_MAINTENANCE)
         source_work_type = self._record_source_work_type(record)
@@ -29788,21 +29813,9 @@ class MaintenancePortalService(RepairOperationsMixin):
             work_type == WORK_TYPE_CHANGE
             and source_work_type == WORK_TYPE_MAINTENANCE
         )
-        lookup_keys: list[str] = []
         if converted_maintenance:
             building = str(fields.get("楼栋") or "").strip()
             memory_name = str(fields.get("维护总项") or "").strip()
-            lookup_keys.append(
-                self._converted_change_memory_key(
-                    memory_name,
-                    maintenance_cycle,
-                )
-            )
-            # Records saved before converted-change aliases were introduced may
-            # still have a normal change-memory entry under the generated title.
-            lookup_keys.append(
-                self._memory_item_key(WORK_TYPE_CHANGE, self._change_title(record))
-            )
         elif work_type == WORK_TYPE_CHANGE:
             building = self._building_label_from_codes(
                 self._change_record_building_codes(record)
@@ -29814,83 +29827,27 @@ class MaintenancePortalService(RepairOperationsMixin):
             )
             memory_name = self._repair_title(record)
         elif work_type in {WORK_TYPE_POWER, WORK_TYPE_POLLING, WORK_TYPE_ADJUST}:
-            building = str(fields.get("楼栋") or "").strip()
+            building = str(fields.get("楼栋") or "").strip() or self._building_label_from_codes(
+                self._building_codes_from_value(record_notice_buildings(record)))
             memory_name = str(record.get("title") or fields.get("名称") or fields.get("标题") or fields.get("维护总项") or "").strip()
         else:
             building = str(fields.get("楼栋") or "").strip()
             memory_name = str(fields.get("维护总项") or "").strip()
         if not building or not memory_name:
             return {}
-        if not lookup_keys:
-            lookup_keys.append(
-                self._memory_item_key(
-                    work_type,
-                    memory_name,
-                    maintenance_cycle,
-                )
-            )
         with self._memory_lock:
-            payload = (
-                building_memory_cache.get(building)
-                if building_memory_cache is not None
-                else None
-            )
-            if payload is None:
+            index = building_memory_cache.get(building) if building_memory_cache is not None else None
+            if index is None:
                 payload = self._load_building_memory_locked(building)
+                index = self._notice_memory_index(payload, building)
                 if building_memory_cache is not None:
-                    building_memory_cache[building] = payload
-            items = payload.get("items") or {}
-            item: dict[str, Any] = {}
-            for key in lookup_keys:
-                candidate = items.get(key)
-                expected_name = self._change_title(record) if converted_maintenance and key == lookup_keys[-1] and len(lookup_keys) > 1 else memory_name
-                if (isinstance(candidate, dict)
-                    and str(candidate.get("work_type") or WORK_TYPE_MAINTENANCE) == work_type
-                    and self._canonical_history_notice_title(candidate.get("memory_name") or candidate.get("maintenance_total") or expected_name, work_type)
-                        == self._canonical_history_notice_title(expected_name, work_type)
-                    and (not candidate.get("building") or set(self._building_codes_from_value(candidate["building"])) == set(self._building_codes_from_value(building)))
-                    and self._normalize_memory_cycle(candidate.get("maintenance_cycle")) == self._normalize_memory_cycle(maintenance_cycle)):
-                    item = candidate
-                    break
-            if not item and (work_type == WORK_TYPE_MAINTENANCE or maintenance_cycle):
-                canonical_name = self._canonical_history_notice_title(
-                    memory_name,
-                    work_type,
-                )
-                canonical_cycle = self._normalize_memory_cycle(maintenance_cycle)
-                matches: list[dict[str, Any]] = []
-                for candidate_key, candidate in items.items():
-                    if not isinstance(candidate, dict):
-                        continue
-                    if str(candidate.get("work_type") or WORK_TYPE_MAINTENANCE) != work_type:
-                        continue
-                    if candidate.get("building") and set(self._building_codes_from_value(candidate["building"])) != set(self._building_codes_from_value(building)):
-                        continue
-                    candidate_name = str(
-                        candidate.get("memory_name")
-                        or candidate.get("maintenance_total")
-                        or str(candidate_key).split("|cycle:", 1)[0]
-                    ).strip()
-                    if (
-                        self._canonical_history_notice_title(
-                            candidate_name,
-                            work_type,
-                        )
-                        != canonical_name
-                    ):
-                        continue
-                    if self._normalize_memory_cycle(
-                        candidate.get("maintenance_cycle")
-                    ) != canonical_cycle:
-                        continue
-                    matches.append(candidate)
-                if matches:
-                    item = max(
-                        matches,
-                        key=lambda candidate: str(candidate.get("updated_at") or ""),
-                    )
-        if not isinstance(item, dict):
-            return {}
+                    building_memory_cache[building] = index
+        identity = self._scoped_memory_identity(work_type, building, memory_name, maintenance_cycle, converted_maintenance)
+        entry = index.get(identity)
+        if converted_maintenance and not entry:
+            identity = self._scoped_memory_identity(work_type, building, self._change_title(record), maintenance_cycle)
+            entry = index.get(identity)
+        item = entry[1] if entry else {}
         return {
             "location": str(item.get("location") or ""),
             "content": str(item.get("content") or ""),
@@ -29916,12 +29873,90 @@ class MaintenancePortalService(RepairOperationsMixin):
             "updated_at": str(item.get("updated_at") or ""),
         }
 
+    def _scoped_memory_identity(self, work_type, building, name, cycle, converted=False):
+        if not name:
+            return None
+        try:
+            title = validated_notice_title(name, building)
+        except ValueError:
+            return None
+        # Only site and floor spellings are interchangeable. Equipment numbers,
+        # punctuation, notice type and the frequency remain part of the identity.
+        title = re.sub(r"(?:通告)+$", "", title)
+        return (work_type, converted, self._normalize_memory_cycle(cycle), self._normalize_memory_key(title))
+
+    def _notice_memory_index(self, payload: dict, building: str) -> _MemoryIndex:
+        """Resolve old dictionary keys without removing or merging historical entries."""
+        from .planned_notices import TYPES
+        result = {}
+        building_codes = set(self._building_codes_from_value(building))
+        def same_scope(value):
+            if not value or value == building:
+                return True
+            return bool(building_codes) and set(self._building_codes_from_value(value)) == building_codes
+
+        if not same_scope(payload.get("building")):
+            return result
+        for key, item in (payload.get("items") or {}).items():
+            if not isinstance(item, dict):
+                continue
+            if not same_scope(item.get("building")):
+                continue
+            physical_name, sep, key_cycle = key.partition("|cycle:")
+            raw_family, colon, remainder = physical_name.partition(":")
+            converted = bool(colon and raw_family == "change-from-maintenance")
+            key_work = WORK_TYPE_CHANGE if converted else raw_family if colon and raw_family in TYPES else ""
+            notice_work = WORK_TYPE_BY_NOTICE_TYPE.get(str(item.get("notice_type") or ""))
+            work = item.get("work_type") or key_work or notice_work or WORK_TYPE_MAINTENANCE
+            if (work not in TYPES or (key_work and work != key_work)
+                    or (not key_work and work != WORK_TYPE_MAINTENANCE and work != notice_work)
+                    or (notice_work and work != notice_work) or (colon and raw_family == WORK_TYPE_EVENT)):
+                continue
+            if key_work:
+                physical_name = remainder
+            cycle = item.get("maintenance_cycle") or ""
+            if sep and self._normalize_memory_cycle(key_cycle) != self._normalize_memory_cycle(cycle):
+                continue
+            name = item.get("memory_name") or item.get("maintenance_total") or physical_name
+            identity = self._scoped_memory_identity(work, building, name, cycle, converted)
+            if not identity:
+                continue
+            if identity != self._scoped_memory_identity(work, building, physical_name, cycle, converted):
+                # Older maintenance keys omitted a leading station or several floors as well.
+                old_key = (self._converted_change_memory_key(name, cycle) if converted
+                           else self._memory_item_key(work, name, cycle))
+                if old_key != key:
+                    continue
+            # Two generations may already have remembered the same notice. Select
+            # the latest successful entry and keep the other entry intact on disk.
+            previous = result.get(identity)
+            if previous and self._memory_entry_rank(previous[1]) >= self._memory_entry_rank(item):
+                continue
+            result[identity] = (key, item)
+        return result
+
+    @staticmethod
+    def _memory_entry_rank(item):
+        try:
+            order = float(item.get("success_order") or 0)
+        except (TypeError, ValueError):
+            order = 0
+        if not order:
+            try:
+                order = dt.datetime.fromisoformat(str(item.get("updated_at") or "")).timestamp()
+            except (ValueError, OverflowError, OSError):
+                pass
+        return order
+
     def _memory_item_key(
-        self, work_type: str, item_name: str, maintenance_cycle: str = ""
+        self, work_type: str, item_name: str, maintenance_cycle: str = "", *, building: str = ""
     ) -> str:
         work_type = str(work_type or WORK_TYPE_MAINTENANCE).strip() or WORK_TYPE_MAINTENANCE
         if work_type == WORK_TYPE_MAINTENANCE and str(item_name or "").startswith("EA118_C01机房"):
-            item_name, _ = split_notice_title(item_name)
+            if building:
+                item_name = item_name.removeprefix(notice_title_prefix(building))
+            else:
+                item_name, _ = split_notice_title(item_name)
         normalized = self._normalize_memory_key(item_name)
         name = normalized if work_type == WORK_TYPE_MAINTENANCE else f"{work_type}:{normalized}"
         cycle = self._normalize_memory_cycle(maintenance_cycle)
@@ -29965,8 +30000,13 @@ class MaintenancePortalService(RepairOperationsMixin):
         maintenance_cycle = str(maintenance_cycle or "").strip()
         if not building or not memory_name:
             return
+        try:
+            memory_name = validated_notice_title(memory_name, building)
+        except ValueError:
+            return
+        maintenance_total = canonical_notice_title(maintenance_total, building)
         key = str(key_override or "").strip() or self._memory_item_key(
-            work_type, memory_name, maintenance_cycle
+            work_type, memory_name, maintenance_cycle, building=building
         )
         now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         remembered = {
@@ -29990,7 +30030,12 @@ class MaintenancePortalService(RepairOperationsMixin):
             payload["building"] = building
             payload["updated_at"] = now
             items = payload.setdefault("items", {})
-            if success_order and float((items.get(key) or {}).get("success_order") or 0) > success_order:
+            identity = self._scoped_memory_identity(work_type, building, memory_name, maintenance_cycle,
+                                                    key.startswith("change-from-maintenance:"))
+            existing = self._notice_memory_index(payload, building).get(identity)
+            if existing:
+                key = existing[0]
+            if success_order and self._memory_entry_rank(items.get(key) or {}) > success_order:
                 return
             remembered["success_order"] = success_order or time.time()
             items[key] = remembered
@@ -30107,6 +30152,8 @@ class MaintenancePortalService(RepairOperationsMixin):
             pass
         candidates.extend(self._zhihang_change_records)
         seen: set[str] = set()
+        order_matches = []
+        name_matches = []
         for record in candidates:
             if not isinstance(record, dict):
                 continue
@@ -30115,10 +30162,20 @@ class MaintenancePortalService(RepairOperationsMixin):
                 continue
             if record_id:
                 seen.add(record_id)
-            title_text = str(record.get("title") or "").strip() or self._zhihang_change_title(record)
-            if self._match_text(title_text) == target:
-                return record
-        return None
+            fields = record.get("display_fields") or record.get("raw_fields") or {}
+            order_number = notice_field_text(fields.get("工单号") or fields.get("智航工单编号")).strip()
+            if order_number and order_number == str(title).strip():
+                order_matches.append(record)
+            codes = self._zhihang_change_building_codes(record)
+            try:
+                wanted = self._match_text(validated_notice_title(title, codes))
+            except ValueError:
+                continue
+            labels = [self._zhihang_change_title(record), record.get("title"), record.get("zhihang_title")]
+            if any(label and self._match_text(canonical_notice_title(notice_field_text(label), codes)) == wanted for label in labels):
+                name_matches.append(record)
+        matches = order_matches or name_matches
+        return matches[0] if len(matches) == 1 else None
 
     def _historical_notice_memory_item(
         self, block: str, *, scope: str
@@ -30131,7 +30188,8 @@ class MaintenancePortalService(RepairOperationsMixin):
             sections,
             ["楼栋", "变更楼栋", "所属楼栋", "所属数据中心/楼栋-使用"],
         )
-        codes = self._building_codes_from_notice_text(building_text, title, location, block)
+        codes = (self._building_codes_from_value(building_text)
+                 or self._building_codes_from_notice_text(title, location, block))
         if not codes:
             return None, "无法识别楼栋"
         if not self._scope_matches_buildings(scope, codes):
@@ -30278,6 +30336,11 @@ class MaintenancePortalService(RepairOperationsMixin):
             if not item:
                 skipped.append({"index": index, "reason": reason or "无法解析"})
                 continue
+            try:
+                item["memory_name"] = validated_notice_title(item["memory_name"], item["building"])
+            except ValueError as exc:
+                skipped.append({"index": index, "reason": str(exc)})
+                continue
             item_codes = self._building_codes_from_value(item.get("building"))
             item_scope = "CAMPUS" if len(item_codes) >= 2 else (item_codes[0] if item_codes else "")
             if not is_admin and "ALL" not in allowed and item_scope not in allowed:
@@ -30311,7 +30374,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                     "index": index,
                     "work_type": item.get("work_type") or "",
                     "building": item.get("building") or "",
-                    "title": item.get("memory_name") or "",
+                    "title": canonical_notice_title(item.get("memory_name"), item.get("building")),
                     "maintenance_cycle": item.get("maintenance_cycle") or "",
                 }
             )
@@ -30467,7 +30530,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         parsed = self._history_datetime_from_values(*raw_values)
         return parsed, parsed.strftime("%Y-%m-%d %H:%M") if parsed else ""
 
-    def _canonical_history_notice_title(self, value: Any, work_type: str) -> str:
+    def _canonical_history_notice_title(self, value: Any, work_type: str, *, exact: bool = False) -> str:
         text = str(value or "").strip()
         text = re.sub(r"【[^】]+】\s*状态[：:]\s*\S+", "", text)
         if work_type == WORK_TYPE_MAINTENANCE:
@@ -30477,6 +30540,9 @@ class MaintenancePortalService(RepairOperationsMixin):
         text = re.sub(r"^(?:南通基地|南通)?", "", text).strip()
         text, _ = split_notice_title(text)
         text = re.sub(r"(?:通告)+$", "", text).strip()
+        if exact:
+            # Automatic memory selection must distinguish e.g. "UPS-1" and "UPS1".
+            return re.sub(r"\s+", "", text).lower()
         text = re.sub(r"[\s,，;；:：。.【】（）()《》<>\"'“”‘’\-－_/\\]+", "", text)
         return text.lower()
 
@@ -30517,15 +30583,15 @@ class MaintenancePortalService(RepairOperationsMixin):
     ) -> tuple[dict[str, Any] | None, str]:
         fields = record.get("display_fields") or {}
         if work_type == WORK_TYPE_CHANGE:
-            title = str(fields.get("名称") or record.get("record_id") or "").strip()
+            title = str(fields.get("名称") or "").strip()
             building_codes = self._building_codes_from_value(fields.get("楼栋") or title)
             maintenance_cycle = ""
         elif work_type == WORK_TYPE_REPAIR:
-            title = str(fields.get("名称（标题）") or fields.get("名称") or record.get("record_id") or "").strip()
+            title = str(fields.get("名称（标题）") or fields.get("名称") or "").strip()
             building_codes = self._building_codes_from_value(fields.get("楼栋") or title)
             maintenance_cycle = ""
         else:
-            title = str(fields.get("名称") or record.get("record_id") or "").strip()
+            title = str(fields.get("名称") or "").strip()
             building_codes = self._building_codes_from_value(fields.get("楼栋") or title)
             maintenance_cycle = str(fields.get("维保周期") or "").strip()
         if not title:
@@ -30539,7 +30605,12 @@ class MaintenancePortalService(RepairOperationsMixin):
             memory_name = re.sub(r"(?:通告)+$", "", title).strip() or title
         else:
             memory_name = self._strip_notice_title_suffix(title, work_type) or title
-        canonical = self._canonical_history_notice_title(memory_name, work_type)
+        try:
+            title = validated_notice_title(title, building_codes)
+            memory_name = validated_notice_title(memory_name, building_codes)
+        except ValueError as exc:
+            return None, str(exc)
+        canonical = self._canonical_history_notice_title(memory_name, work_type, exact=True)
         if not canonical:
             return None, "标题标准化后为空"
         memory_fields = self._history_target_memory_fields(record, work_type)
@@ -30586,7 +30657,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             return {
                 "location": str(fields.get("位置") or fields.get("变更楼栋") or "").strip(),
                 "execution_party": str(fields.get("执行方") or "").strip(),
-                "content": self._change_title(record),
+                "content": self._change_source_title(record),
                 "reason": str(fields.get("变更原因") or fields.get("原因") or "").strip(),
                 "impact": str(fields.get("影响") or fields.get("影响范围") or "").strip(),
                 "progress": str(fields.get("进度") or fields.get("变更进度") or "").strip(),
@@ -30610,12 +30681,12 @@ class MaintenancePortalService(RepairOperationsMixin):
             "maintenance_cycle": str(fields.get("维护周期") or "").strip(),
         }
 
-    def _history_source_item_from_record(self, record: dict[str, Any]) -> dict[str, Any] | None:
+    def _history_source_item_from_record(self, record: dict[str, Any], building_memory_cache=None) -> dict[str, Any] | None:
         work_type = self._record_work_type(record)
         fields = record.get("display_fields") or {}
         if work_type == WORK_TYPE_CHANGE:
             title = self._change_title(record)
-            memory_name = title
+            memory_name = self._change_source_title(record)
             building_codes = self._change_record_building_codes(record)
             maintenance_cycle = ""
             specialty = self._change_specialty(record)
@@ -30635,7 +30706,12 @@ class MaintenancePortalService(RepairOperationsMixin):
             specialty = str(fields.get("专业类别") or "").strip()
         if not memory_name:
             return None
-        canonical = self._canonical_history_notice_title(memory_name, work_type)
+        title = canonical_notice_title(title, building_codes)
+        memory_name = canonical_notice_title(memory_name, building_codes)
+        try:
+            canonical = self._canonical_history_notice_title(validated_notice_title(memory_name, building_codes), work_type, exact=True)
+        except ValueError:
+            canonical = ""
         source_id = f"{work_type}:{record.get('record_id') or uuid.uuid4().hex}"
         if work_type == WORK_TYPE_CHANGE:
             source_status = self._change_progress_value(record)
@@ -30656,7 +30732,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             "maintenance_cycle": maintenance_cycle,
             "specialty": specialty,
             "source_status": source_status,
-            "memory": self._get_record_memory(record),
+            "memory": self._get_record_memory(record, building_memory_cache),
             "current_fields": self._history_source_current_fields(record),
             "display_fields": fields,
         }
@@ -30665,13 +30741,14 @@ class MaintenancePortalService(RepairOperationsMixin):
         records = self._source_snapshot_records("ALL") or []
         current_month = self._current_month_label()
         items: list[dict[str, Any]] = []
+        building_memory_cache = {}
         for record in records:
             work_type = self._record_work_type(record)
             if work_type not in work_types:
                 continue
             if not self._source_record_matches_month_window(record, current_month):
                 continue
-            item = self._history_source_item_from_record(record)
+            item = self._history_source_item_from_record(record, building_memory_cache)
             if item:
                 items.append(item)
         return items
@@ -30741,8 +30818,9 @@ class MaintenancePortalService(RepairOperationsMixin):
             )
         items: list[dict[str, Any]] = []
         seen: set[str] = set()
+        building_memory_cache = {}
         for record in records:
-            item = self._history_source_item_from_record(record)
+            item = self._history_source_item_from_record(record, building_memory_cache)
             if not item:
                 continue
             key = str(item.get("id") or "")
@@ -30857,7 +30935,9 @@ class MaintenancePortalService(RepairOperationsMixin):
                     best_reason = reason
             if not best:
                 continue
-            selected = best_score >= 80
+            selected = (best_score >= 80 and source.get("canonical_title") == best.get("canonical_title")
+                        and bool(source.get("building_codes"))
+                        and set(source["building_codes"]) == set(best.get("building_codes") or []))
             matches.append(
                 {
                     "source_id": source.get("id") or "",
@@ -30979,10 +31059,15 @@ class MaintenancePortalService(RepairOperationsMixin):
             if not building or not memory_name:
                 skipped.append({"index": index, "reason": "缺少楼栋或记忆名称"})
                 continue
-            key = self._memory_item_key(work_type, memory_name, maintenance_cycle)
+            try:
+                memory_name = validated_notice_title(memory_name, building)
+            except ValueError as exc:
+                skipped.append({"index": index, "reason": str(exc)})
+                continue
+            identity = self._scoped_memory_identity(work_type, building, memory_name, maintenance_cycle)
             with self._memory_lock:
                 payload = self._load_building_memory_locked(building)
-                existed = key in (payload.get("items") or {})
+                existed = identity in self._notice_memory_index(payload, building)
             if existed:
                 overwritten_count += 1
             extra_fields = {
@@ -31042,7 +31127,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         self,
         record: dict[str, Any],
         summary_by_record: dict[str, dict[str, Any]] | None = None,
-        building_memory_cache: dict[str, dict[str, Any]] | None = None,
+        building_memory_cache: dict[str, _MemoryIndex] | None = None,
         *,
         include_memory: bool = True,
     ) -> dict[str, Any]:
@@ -31134,12 +31219,14 @@ class MaintenancePortalService(RepairOperationsMixin):
         fields = record.get("display_fields") or {}
         codes = self._zhihang_change_building_codes(record)
         scope_all = not codes
+        original_title = self._zhihang_change_title(record)
         return {
             "record_id": str(record.get("record_id") or ""),
             "source_record_id": str(record.get("record_id") or ""),
             "source_app_token": ZHIHANG_CHANGE_APP_TOKEN,
             "source_table_id": ZHIHANG_CHANGE_TABLE_ID,
-            "title": self._zhihang_change_title(record),
+            "title": canonical_notice_title(original_title, codes),
+            "zhihang_title": original_title,
             "progress": self._zhihang_change_progress(record),
             "building": str(fields.get("楼栋") or ""),
             "building_codes": codes,
@@ -31177,7 +31264,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         fields = record.get("display_fields") or {}
         maintenance_total = str(fields.get("维护总项") or "").strip()
         title = maintenance_total or str(record.get("title") or record.get("record_id") or "").strip()
-        return canonical_notice_title(title)
+        return canonical_notice_title(title, record_notice_buildings(record) or fields.get("楼栋"))
 
     def _apply_source_work_type_rules(
         self, records: list[dict[str, Any]]
@@ -31203,14 +31290,21 @@ class MaintenancePortalService(RepairOperationsMixin):
             )
         )
 
-    def _change_title(self, record: dict[str, Any]) -> str:
-        fields = record.get("display_fields") or {}
+    @staticmethod
+    def _change_source_title(record: dict[str, Any]) -> str:
+        """Read the business description verbatim, without adding a notice prefix."""
+        fields = record.get("display_fields") or record.get("raw_fields") or {}
         return notice_field_text(
             fields.get("变更简述")
+            or fields.get("名称")
+            or fields.get("标题")
             or record.get("title")
-            or record.get("record_id")
             or ""
         ).strip()
+
+    def _change_title(self, record: dict[str, Any]) -> str:
+        title = self._change_source_title(record) or record.get("record_id")
+        return canonical_notice_title(title, self._change_record_building_codes(record))
 
     def _change_time_range(self, record: dict[str, Any]) -> tuple[str, str, str]:
         fields = record.get("display_fields") or {}
@@ -32305,7 +32399,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             items.append(
                 {
                     **self._public_undo_fields(enriched_undo),
-                    "title": str(enriched_undo.get("title") or ""),
+                    "title": canonical_notice_title(enriched_undo.get("title"), record_notice_buildings(enriched_undo)),
                     "scope": str(enriched_undo.get("scope") or ""),
                     "work_type": str(enriched_undo.get("work_type") or ""),
                     "notice_type": str(enriched_undo.get("notice_type") or ""),
@@ -33352,12 +33446,8 @@ class MaintenancePortalService(RepairOperationsMixin):
         notice_type = str(
             notice_type or self._notice_type_for_work_type(work_type)
         ).strip()
-        fields = (
-            target_record.get("display_fields")
-            if isinstance(target_record, dict)
-            and isinstance(target_record.get("display_fields"), dict)
-            else {}
-        )
+        record = target_record or {}
+        fields = record.get("display_fields") or record.get("raw_fields") or {}
         field_config = get_field_config(notice_type)
 
         def field_value(
@@ -33393,8 +33483,8 @@ class MaintenancePortalService(RepairOperationsMixin):
                 ),
             ),
             "building": field_value(
-                "building",
-                fallback_names=("楼栋", "机楼"),
+                "building", "building_codes",
+                fallback_names=NOTICE_BUILDING_FIELDS,
             ),
             "specialty": field_value(
                 "specialty",
@@ -33515,6 +33605,16 @@ class MaintenancePortalService(RepairOperationsMixin):
         form_fields["end_time"] = self._target_form_datetime_value(end_value)
         if work_type == WORK_TYPE_EVENT:
             form_fields["time_str"] = form_fields["start_time"]
+        else:
+            codes = set()
+            for source in (record.get("raw_fields") or {}, fields):
+                for key in (field_config.get("building"), field_config.get("building_codes"), *NOTICE_BUILDING_FIELDS):
+                    if source.get(key):
+                        codes.update(self._building_codes_from_value(source[key]))
+            buildings = codes or record_notice_buildings(record)
+            form_fields["title"] = canonical_notice_title(form_fields["title"], (buildings or ()) if work_type == WORK_TYPE_CHANGE else buildings)
+            if buildings and not form_fields["building"]:
+                form_fields["building"] = self._building_label_from_codes(self._building_codes_from_value(buildings))
 
         if work_type == WORK_TYPE_POWER:
             title = form_fields.get("title", "")
@@ -33651,9 +33751,10 @@ class MaintenancePortalService(RepairOperationsMixin):
 
         if zhihang:
             work_type = WORK_TYPE_CHANGE
-            title = self._zhihang_change_title(record)
+            original_title = self._zhihang_change_title(record)
             source_progress = self._zhihang_change_progress(record)
             building_codes = self._zhihang_change_building_codes(record)
+            title = canonical_notice_title(original_title, building_codes)
             start_time = first("计划开始时间", "开始时间", "计划开始")
             end_time = first("计划结束时间", "结束时间", "计划结束")
             specialty = first("专业", "所属专业")
@@ -33663,8 +33764,9 @@ class MaintenancePortalService(RepairOperationsMixin):
             source_progress = self._source_record_progress(record)
             active_item_id = f"source-{work_type}-{source_record_id}"
             if work_type == WORK_TYPE_CHANGE:
-                title = self._change_title(record)
+                original_title = self._change_source_title(record)
                 building_codes = self._change_record_building_codes(record)
+                title = canonical_notice_title(original_title or source_record_id, building_codes)
                 start_time, end_time, _ = self._change_time_range(record)
                 specialty = self._change_specialty(record)
             elif work_type == WORK_TYPE_REPAIR:
@@ -33720,11 +33822,13 @@ class MaintenancePortalService(RepairOperationsMixin):
             "_is_placeholder_record": True,
             "display_fields": fields,
         }
+        if work_type == WORK_TYPE_CHANGE:
+            payload["content"] = first("变更内容", "工作内容", "内容") or (original_title if original_title != source_record_id else "")
         if zhihang:
             payload.update(
                 {
                     "zhihang_record_id": source_record_id,
-                    "zhihang_title": title,
+                    "zhihang_title": original_title,
                     "zhihang_progress": source_progress,
                     "zhihang_source_app_token": ZHIHANG_CHANGE_APP_TOKEN,
                     "zhihang_source_table_id": ZHIHANG_CHANGE_TABLE_ID,
@@ -35380,7 +35484,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                 "target_record_id": target_record_id,
                 "work_type": work_type,
                 "notice_type": notice_type,
-                "title": title or target_record_id,
+                "title": (title if work_type == WORK_TYPE_EVENT else canonical_notice_title(title, building_codes)) or target_record_id,
                 "building": self._building_label_from_codes(building_codes),
                 "building_codes": building_codes,
                 "status": str(
@@ -35650,7 +35754,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                 {
                     "record_id": record_id,
                     "target_record_id": record_id,
-                    "title": target_title or title,
+                    "title": canonical_notice_title(target_title or title, building_codes),
                     "building": self._building_label_from_codes(building_codes),
                     "building_codes": building_codes,
                     "status": status,
@@ -35901,7 +36005,8 @@ class MaintenancePortalService(RepairOperationsMixin):
                     "target_record_id": record_id,
                     "work_type": work_type,
                     "notice_type": notice_type,
-                    "title": target_title or title,
+                    "title": ((target_title or title) if work_type == WORK_TYPE_EVENT
+                              else canonical_notice_title(target_title or title, building_codes)),
                     "building": self._building_label_from_codes(building_codes),
                     "building_codes": building_codes,
                     "status": status,
@@ -36592,9 +36697,20 @@ class MaintenancePortalService(RepairOperationsMixin):
             projected.append(copied)
         merged = self._merge_ongoing_items(scope, projected)
         for row in merged:
+            if row['work_type'] == WORK_TYPE_CHANGE:
+                buildings = record_notice_buildings(row) or self._change_record_building_codes(row)
+                title = (notice_field_text(row.get("title") or row.get("name")).strip()
+                         or self._manual_payload_title_text({"text": row.get("text")}) or self._change_title(row))
+                row['title'] = canonical_notice_title(title, buildings)
+                if row.get("text"):
+                    try:
+                        row["text"] = canonical_notice_text(row["text"], NOTICE_TYPE_CHANGE, buildings)
+                    except ValueError:
+                        pass  # Leave the original text available for correction in the editor.
+                continue
             if row['work_type'] == WORK_TYPE_EVENT or not row.get('title'):
                 continue
-            row['title'] = canonical_notice_title(row['title'])
+            row['title'] = canonical_notice_title(row['title'], record_notice_buildings(row))
         return merged
 
     def _ongoing_identity_conflicts(
@@ -37325,7 +37441,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             ongoing_by_source.setdefault(key, []).append(item)
 
         serialized_records: list[dict[str, Any]] = []
-        building_memory_cache: dict[str, dict[str, Any]] = {}
+        building_memory_cache: dict[str, _MemoryIndex] = {}
         if include_records:
             for record in visible_records:
                 serialized = self._serialize_record(
@@ -37431,7 +37547,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         }
         query = str(search or "").strip()
         items: list[dict[str, Any]] = []
-        building_memory_cache: dict[str, dict[str, Any]] = {}
+        building_memory_cache: dict[str, _MemoryIndex] = {}
         for record in records:
             if strict_month:
                 from .planned_notices import matches_month
@@ -43798,6 +43914,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             record = self._find_record_by_id(record_id)
             fields = record["display_fields"]
             building = str(fields.get("楼栋") or "").strip()
+            title = _submit_notice_title(self._maintenance_title(record), building)
             maintenance_total = str(fields.get("维护总项") or "").strip()
             maintenance_cycle = str(fields.get("维护周期") or "").strip()
             start_time = self._format_input_datetime(draft.get("start_time"))
@@ -43820,7 +43937,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             text = (
                 self.build_notice_text(
                     status="开始",
-                    title=self._maintenance_title(record),
+                    title=title,
                     start_time=start_time,
                     end_time=end_time,
                     location=location,
@@ -43836,7 +43953,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             generated.append(
                 {
                     "record_id": record_id,
-                    "title": self._maintenance_title(record),
+                    "title": title,
                     "building": building,
                     "target_building": (
                         f"{self._building_code_from_value(building)}楼"
@@ -44647,10 +44764,10 @@ class MaintenancePortalService(RepairOperationsMixin):
         """Recover a published notice only from an unambiguous, full occurrence match."""
         if work_type not in BINDABLE_NOTICE_TARGET_WORK_TYPES:
             return None
-        title = self._ongoing_business_text_key(canonical_notice_title(draft.get("title")))
         buildings = self._building_codes_from_request_payload(draft)
         if not buildings and scope in BUILDING_SCOPE_CODES:
             buildings = [scope]
+        title = self._ongoing_business_text_key(canonical_notice_title(draft.get("title"), buildings))
         time_fields = ("start_time", "end_time")
 
         def occurrence(item):
@@ -44669,7 +44786,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             if (not target or self._item_work_type(item) != work_type
                     or notice_type and item.get("notice_type") != notice_type
                     or self._target_status_is_finished(item.get("status"))
-                    or self._ongoing_business_text_key(canonical_notice_title(item.get("title"))) != title
+                    or self._ongoing_business_text_key(canonical_notice_title(item.get("title"), buildings)) != title
                     or self._building_codes_from_request_payload(item) != buildings
                     or occurrence(item) != times):
                 continue
@@ -45119,7 +45236,9 @@ class MaintenancePortalService(RepairOperationsMixin):
         if request_work_type == WORK_TYPE_EVENT and not request_payload.get('start_time'):
             request_payload['start_time'] = request_payload.get('time_str') or request_payload.get('occurrence_date') or ''
         if request_work_type != WORK_TYPE_EVENT and request_payload.get("title"):
-            request_payload["title"] = canonical_notice_title(request_payload["title"])
+            request_payload["title"] = _submit_notice_title(
+                request_payload["title"], self._building_codes_from_request_payload(request_payload)
+            )
         if is_workbench_command and request_work_type in {
             WORK_TYPE_MAINTENANCE,
             WORK_TYPE_CHANGE,
@@ -46069,6 +46188,11 @@ class MaintenancePortalService(RepairOperationsMixin):
             for _, key in NOTICE_TEXT_TEMPLATES[WORK_TYPE_CHANGE]["fields"]:
                 if key in prepared:
                     prepared[key] = notice_field_text(prepared[key]).strip()
+            prepared["title"] = canonical_notice_title(prepared.get("title"), record_notice_buildings(prepared) or ())
+        elif work_type != WORK_TYPE_EVENT and prepared.get("title"):
+            prepared["title"] = canonical_notice_title(
+                prepared["title"], prepared.get("building_codes") or prepared.get("buildings") or prepared.get("building")
+            )
         expected = ""
         if work_type == WORK_TYPE_MAINTENANCE:
             expected = cls.build_notice_text(
@@ -46337,7 +46461,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             work_type_label=f"{self._history_work_type_label(work_type)}通告",
             allow_scope_fallback=manual,
         )
-        title = canonical_notice_title(title)
+        title = _submit_notice_title(title, building_codes)
         text = self.build_simple_notice_text(
             work_type=work_type,
             status=status,
@@ -46563,7 +46687,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             work_type_label="维保通告",
             allow_scope_fallback=manual,
         )
-        title = canonical_notice_title(title)
+        title = _submit_notice_title(title, building_codes)
         from upload_event_module.services.notice_cycle_warnings import maintenance_cycle_warnings
         cycle_issues = maintenance_cycle_warnings(NOTICE_TYPE_MAINTENANCE, maintenance_cycle, content, reason)
         if cycle_issues:
@@ -46671,12 +46795,15 @@ class MaintenancePortalService(RepairOperationsMixin):
         reason: str,
         impact: str,
         progress: str,
+        buildings=None,
     ) -> str:
+        title_text = notice_field_text(title)
         return MaintenancePortalService._render_notice_text(
             work_type=WORK_TYPE_CHANGE,
             status=status,
             values={
-                "title": title,
+                "title": (_submit_notice_title(title_text, buildings) if buildings is not None
+                          else canonical_notice_title(title_text, ())),
                 "level": level,
                 "time_range": MaintenancePortalService._format_notice_time_range(
                     start_time, end_time
@@ -46741,9 +46868,8 @@ class MaintenancePortalService(RepairOperationsMixin):
         ).strip()
         if action == "start" and not paired_actual_start:
             paired_actual_start = response_time
-        title = canonical_notice_title(original_title or request_payload.get("paired_maintenance_original_title") or "")
-        if not title:
-            title = canonical_notice_title(request_payload.get("title") or "")
+        title = _submit_notice_title(original_title or request_payload.get("paired_maintenance_original_title")
+                                     or request_payload.get("title"), building_codes)
         text = self.build_notice_text(
             status=status,
             title=title,
@@ -47144,9 +47270,12 @@ class MaintenancePortalService(RepairOperationsMixin):
             raise PortalError("该变更当前源进度已结束，不能更新/结束。")
         if action != "start" and not target_record_id:
             raise PortalError("该变更缺少目标变更通告表 record_id，不能更新/结束。")
-        title = canonical_notice_title(title)
+        default_content = (self._clean_source_text(fields.get("变更内容") or fields.get("工作内容") or fields.get("内容"))
+                           or self._change_source_title({"display_fields": fields})
+                           or self._clean_source_text(fields.get("维护总项")) or title)
+        title = _submit_notice_title(title, building_codes)
         if source_work_type == WORK_TYPE_MAINTENANCE:
-            paired_maintenance_original_title = canonical_notice_title(paired_maintenance_original_title or title)
+            paired_maintenance_original_title = _submit_notice_title(paired_maintenance_original_title or title, building_codes)
         level = self._default_change_level(level)
         zhihang_involved = self._truthy_flag(request_payload.get("zhihang_involved"))
         zhihang_record_id = str(request_payload.get("zhihang_record_id") or "").strip()
@@ -47183,7 +47312,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             work_type=WORK_TYPE_CHANGE,
         )
         location = str(request_payload.get("location") or "").strip()
-        content = str(request_payload.get("content") or "").strip() or title
+        content = str(request_payload.get("content") or "").strip() or default_content
         reason = str(request_payload.get("reason") or "").strip()
         impact = str(request_payload.get("impact") or "").strip() or DEFAULT_IMPACT_TEXT
         progress = (
@@ -47283,6 +47412,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         text = self.build_change_notice_text(
             status=status,
             title=title,
+            buildings=building_codes,
             level=level,
             start_time=start_time,
             end_time=end_time,
@@ -47837,7 +47967,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             content = ""
         if content and title.endswith(content) and not request_text("title"):
             title = title[: -len(content)].strip() or title
-        title = canonical_notice_title(title)
+        title = _submit_notice_title(title, building_codes)
         reason = request_text(
             "reason", self._repair_first_field(fields, "故障原因", "故障维修原因")
         )
@@ -48209,7 +48339,11 @@ class MaintenancePortalService(RepairOperationsMixin):
         actual_name = self._manual_payload_title_text({"text": text})
         if not actual_name:
             return None, record_id, building, "", "缺少通告名称。"
-        return record, record_id, building, canonical_notice_title(actual_name), ""
+        try:
+            title = validated_notice_title(actual_name, building)
+        except ValueError as exc:
+            return None, record_id, building, "", str(exc)
+        return record, record_id, building, title, ""
 
     def send_generated_templates(
         self,
@@ -48246,7 +48380,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                     base_result["error"] = error
                     results.append(base_result)
                     continue
-                base_result["text"] = canonical_notice_text(base_result["text"], NOTICE_TYPE_MAINTENANCE)
+                base_result["text"] = canonical_notice_text(base_result["text"], NOTICE_TYPE_MAINTENANCE, building)
 
                 building_code, recipients, recipient_error = self._recipients_for_building(
                     building

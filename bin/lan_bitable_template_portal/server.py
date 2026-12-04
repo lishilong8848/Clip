@@ -106,6 +106,7 @@ from upload_event_module.services.service_registry import (
 )
 from upload_event_module.services.feishu_service import BitableWriteUncertainError
 from upload_event_module.core.parser import extract_event_info, extract_notice_info, is_notice_confirmed_ended
+from upload_event_module.core.notice_titles import canonical_notice_text, canonical_notice_title, record_notice_buildings
 from upload_event_module.logger import log_warning
 from upload_event_module.time_parser import parse_time_range
 
@@ -669,6 +670,8 @@ class PortalRuntime:
     @classmethod
     def _with_change_confirmation_local_images(cls, task: dict) -> dict:
         result = dict(task or {})
+        if result.get("title"):
+            result["title"] = canonical_notice_title(cls.service._clean_source_text(result["title"]), record_notice_buildings(result) or ())
         target_record_id = str(result.get("target_record_id") or "").strip()
         result["local_screenshot_items"] = cls._local_notice_images_for_target(
             target_record_id,
@@ -1070,12 +1073,12 @@ class PortalRuntime:
                 existing.get("active_item_id")
                 or cls._change_confirmation_active_item_id(target_record_id)
             ).strip(),
-            "title": cls.service._clean_source_text(
+            "title": canonical_notice_title(cls.service._clean_source_text(
                 fields.get("名称")
                 or record.get("title")
                 or existing.get("title")
                 or target_record_id
-            ).strip(),
+            ), building_codes),
             "building": (
                 cls.service._building_label_from_codes(building_codes)
                 or (
@@ -14034,6 +14037,18 @@ class PortalRuntime:
         record_id = str(data.get("record_id") or "").strip()
         if not record_id:
             raise PortalError("Qt 上传请求缺少 record_id。")
+        if notice_type != "事件通告":
+            buildings = data.get("buildings") or data.get("building_codes") or data.get("building")
+            try:
+                data["text"] = canonical_notice_text(data.get("text") or "", notice_type, buildings)
+            except ValueError as exc:
+                raise PortalError(str(exc)) from exc
+            data["title"] = MaintenancePortalService._manual_payload_title_text({"text": data["text"]})
+            # Qt submits the confirmed selection in buildings. An older row can still carry previous codes.
+            if data.get("buildings") and data.get("building_codes"):
+                selected = MaintenancePortalService._building_codes_from_value(data["buildings"])
+                if selected:
+                    data["building_codes"] = selected
         requested_action_type = action_type
         original_record_id = record_id
         coerced_upload_to_update = False

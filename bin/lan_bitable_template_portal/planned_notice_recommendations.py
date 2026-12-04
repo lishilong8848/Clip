@@ -5,6 +5,7 @@ import json
 import re
 import sqlite3
 from typing import Any
+from upload_event_module.core.notice_titles import canonical_notice_title
 
 from .planned_notices import STABLE, TYPES, _error
 
@@ -96,6 +97,8 @@ def _read_building_memory(service, building: str) -> dict[str, Any]:
         items = payload.get("items")
         if not isinstance(items, dict):
             payload["items"] = {}
+        from .notice_memory_titles import normalize_notice_memory_titles
+        normalize_notice_memory_titles(payload, building)
         return payload
     except _READONLY_ERROR_TYPES:
         return {"building": building, "items": {}}
@@ -160,8 +163,6 @@ def _matches_item(
     target_canonical: str,
     target_cycle: str,
 ) -> bool:
-    if str(item.get("work_type") or "").strip() != work_type:
-        return False
     source_canonical = _canonical_memory_name(service, item, work_type)
     if not source_canonical or source_canonical != target_canonical:
         return False
@@ -216,10 +217,10 @@ def _target_filled(service, record, draft, work_type: str, target_label: str) ->
     }
     payload = _read_building_memory(service, target_label)
     target_name = _record_memory_name(service, record, work_type)
-    target_key = service._memory_item_key(
-        work_type, target_name, _record_memory_cycle(service, record, work_type)
-    )
-    item = (payload.get("items") or {}).get(target_key) or {}
+    identity = service._scoped_memory_identity(work_type, target_label, target_name,
+                                               _record_memory_cycle(service, record, work_type))
+    entry = service._notice_memory_index(payload, target_label).get(identity)
+    item = entry[1] if entry else {}
     for key in STABLE.get(work_type, set()):
         if str(item.get(key) or "").strip():
             filled.add(key)
@@ -256,8 +257,8 @@ def build_recommendations(
             continue
         payload = _read_building_memory(service, source_label)
         notice = notice or str(payload.get("_read_error") or "")
-        for item in (payload.get("items") or {}).values():
-            if not _is_valid_success(item):
+        for identity, (_, item) in service._notice_memory_index(payload, source_label).items():
+            if identity[0] != work_type or not _is_valid_success(item):
                 continue
             if not _matches_item(
                 service,
@@ -282,7 +283,7 @@ def build_recommendations(
             candidates.append(
                 {
                     "source_building": source_label,
-                    "source_title": source_name,
+                    "source_title": canonical_notice_title(source_name, source_label),
                     "work_type": work_type,
                     "source_updated_at": str(item.get("updated_at") or ""),
                     "needs_site_confirmation": confirmation,

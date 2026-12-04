@@ -22,7 +22,7 @@ t=PlannedNativeTests();t.setUp()
 cases={}
 try:
     for case in ('optional','exact-title','cycle-only','required','empty'):
-        title='EA118机房C楼HVDC均充维护通告'
+        title='EA118_C01机房C楼HVDC均充维护通告'
         if case!='cycle-only':
             title+='（计划内）' if case=='required' else '（非计划性）'
         cycle='每月' if case in ('required','exact-title') else '非计划性'
@@ -42,7 +42,7 @@ try:
             cases[case]['plannedDetail']=extract_workbench_lite_fragments(planned)['detail']
     today=date.today()
     previous=today.replace(day=1)-timedelta(days=1)
-    title='EA118机房C楼柴发空载测试'
+    title='EA118_C01机房C楼柴发空载测试'
     draft={**VALID_STARTS['change'],'scope':'C','building_codes':['C'],'building':'C楼',
            'title':title,'location':'C楼柴发机房','specialty':'电气'}
     t.records=[{'record_id':record_id,'work_type':'change','display_fields':{
@@ -111,7 +111,7 @@ try {
             return ok(fixture.manual||{items:fixture.match.items});
           }
           if(url.searchParams.get('binding_match')==='1'){
-            assert.equal(url.searchParams.get('title'),legacy?fixture.title:fixture.title.replace('EA118机房','EA118_C01机房'));
+            assert.equal(url.searchParams.get('title'),fixture.title);
             return ok(fixture.match);
           }
           return ok({items:fixture.match.items});
@@ -123,14 +123,9 @@ try {
         const entry=origin+'/workbench-lite?_assistant_frame=1&'+query+'&manual=1';
         await page.goto(entry);
         if(showSeal){
-          const warning=page.locator('#lite-start-seal[open]');
+          const warning=page.locator('#lite-editor-seals');
           await warning.getByText(/隔离封网窗口/).waitFor();
           assert.equal(await warning.getByText(/无关楼栋封网/).count(),0);
-          assert.equal(await page.locator('#lite-notice-form [name=title]').isVisible(),false);
-          await warning.locator('[data-seal-cancel]').click();
-          assert.equal(await page.locator('#lite-notice-detail-overlay.open').count(),0);
-          await page.goto(entry);
-          await warning.locator('[data-seal-continue]').click();
           assert.deepEqual(writes,[]);
         }
         await page.locator('#lite-notice-form[data-start-stage=choice]').waitFor();
@@ -145,23 +140,22 @@ try {
           assert.equal(await page.locator('.editor-sheet:visible').count(),0);
         };
         if(showSeal){
+          const warning=page.locator('.notice-editor-frame .notice-seal-banner');
+          await page.locator('.notice-home-seal').getByText(/隔离封网窗口/).waitFor();
           await openChoice();
           await page.getByRole('button',{name:'作为独立通告'}).click();
-          await page.getByText('隔离封网窗口',{exact:true}).waitFor();
-          assert.equal(await page.getByText('无关楼栋封网',{exact:true}).count(),0);
-          assert.equal(await page.locator('.editor-sheet:visible').count(),0);
-          await page.getByRole('button',{name:'不发送',exact:true}).click();
-          await page.getByText('今日封网提醒',{exact:true}).waitFor({state:'hidden'});
-          assert.equal(await page.locator('.editor-sheet:visible').count(),0);
+          await warning.getByText(/隔离封网窗口/).waitFor();
+          assert.equal(await warning.getByText(/无关楼栋封网/).count(),0);
+          await page.locator('.editor-sheet').waitFor();
           assert.deepEqual(writes,[]);
+          await page.reload();
           await page.getByRole('button',{name:'新建通告'}).click();
           await page.getByText('粘贴原文解析',{exact:true}).click();
           await page.getByRole('textbox',{name:'通告原文',exact:true}).fill(fixture.title);
           await page.getByRole('button',{name:'解析并填写'}).click();
           await page.getByRole('button',{name:'选择计划通告',exact:true}).click();
           await page.locator('.candidate-row').first().click();
-          await page.getByText('隔离封网窗口',{exact:true}).waitFor();
-          await page.getByRole('button',{name:'确认发送',exact:true}).click();
+          await warning.getByText(/隔离封网窗口/).waitFor();
           await page.locator('.editor-sheet').waitFor();
           await page.getByText('已关联计划',{exact:true}).waitFor();
           assert.deepEqual(writes,[],'prefill acknowledgement must not send an actual notice');
@@ -169,8 +163,7 @@ try {
           await openChoice();
           await page.getByRole('button',{name:'选择计划通告',exact:true}).click();
           await page.locator('.candidate-row').first().click();
-          await page.getByText('隔离封网窗口',{exact:true}).waitFor();
-          await page.getByRole('button',{name:'确认发送',exact:true}).click();
+          await warning.getByText(/隔离封网窗口/).waitFor();
           await page.locator('.editor-sheet').waitFor();
           assert.equal(plannedReads,1,'manual planned start opens the selected source record');
           assert.deepEqual(writes,[]);

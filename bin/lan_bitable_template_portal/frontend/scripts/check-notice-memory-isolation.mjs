@@ -36,6 +36,7 @@ try{
  page.on('pageerror',error=>errors.push(error.message));
  await context.route('**/*',route=>{
   const request=route.request(),url=new URL(request.url());if(url.origin!==origin)return route.abort();if(!url.pathname.startsWith('/api/'))return route.continue();
+  if(url.pathname==='/api/usage/events'&&request.method()==='POST')return route.fulfill({json:{ok:true}});
   if(request.method()!=='GET')writes.push(url.pathname);
   const ok=data=>route.fulfill({json:{ok:true,data}});
   if(url.pathname==='/api/auth/status')return ok({logged_in:true,user:{open_id:user,name:'隔离检查',modules:['maintenance']},scope_options:[{value:'C',label:'C楼'}]});
@@ -48,13 +49,17 @@ try{
  });
  const editor=page.locator('.v2-notice-editor');
  const input=label=>editor.locator('.n-form-item').filter({has:page.locator('.n-form-item-label',{hasText:new RegExp('^'+label+'$')})}).locator('input').first();
- const open=async id=>{await page.locator('[data-list=planned]').getByRole('button',{name:names[id],exact:true}).click();await input('内容').waitFor();};
+ const open=async id=>{await page.locator('[data-list=planned]').getByRole('button',{name:'EA118_C01机房C楼'+names[id],exact:true}).click();await input('内容').waitFor();};
  const close=async()=>{await editor.getByRole('button',{name:'关闭',exact:true}).click();const leave=page.getByRole('button',{name:'保留副本并离开',exact:true});if(await leave.isVisible())await leave.click();await editor.waitFor({state:'hidden'});};
  await page.goto(origin+'/assets/workspace-v2/index.html?__page=/workbench-lite&scope=C&work_type=maintenance&month=10月');
  await open('filter');await input('内容').fill('用户手填过滤器内容');await input('原因').fill('');await close();
  locationText='C楼新冷站位置';await open('filter');assert.equal(await input('内容').inputValue(),'用户手填过滤器内容');assert.equal(await input('原因').inputValue(),'');assert.equal(await input('位置').inputValue(),locationText);await close();
  cycle='每季';await open('filter');assert.equal(await input('内容').inputValue(),'过滤器检查','a new cycle cannot restore monthly edits');
- const binding=page.locator('[data-notice-section=binding]');await binding.getByRole('button',{name:'更换关联',exact:true}).click();await binding.locator('.n-select').click();await page.locator('.n-base-select-option').getByText('柴发空载测试 · 每季 · C楼',{exact:true}).click();await binding.getByRole('button',{name:'确认关联',exact:true}).click();
+ const binding=page.locator('[data-notice-section=binding]');
+ await binding.getByRole('button',{name:'更换关联',exact:true}).click();
+ await binding.getByRole('button',{name:'源表计划事项',exact:true}).click();
+ await page.locator('.candidate-row').filter({hasText:'柴发空载测试'}).click();
+ await binding.getByRole('button',{name:'确认关联',exact:true}).click();
  await input('内容').filter({visible:true}).waitFor();await page.waitForFunction(()=>document.querySelector('.v2-notice-editor input')&&[...document.querySelectorAll('.v2-notice-editor input')].some(el=>el.value==='柴发空载测试'));
  assert.equal(await input('内容').inputValue(),'柴发空载测试');assert.equal(await input('位置').inputValue(),'柴发机房');await close();
  user='another-memory-user';await page.reload();await open('filter');assert.equal(await input('内容').inputValue(),'过滤器检查');await close();

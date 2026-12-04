@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from http.cookiejar import DefaultCookiePolicy
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import certifi
 
@@ -53,7 +54,7 @@ def classify_feishu_error(status_code: int = 0, code: int | None = None) -> str:
         return "token"
     if status_code == 403 or code in {99991671, 99991672, 1254002}:
         return "permission"
-    if status_code == 429 or code == 99991400:
+    if status_code == 429 or code in {99991400, 1254290}:
         return "rate_limit"
     if status_code >= 500:
         return "remote"
@@ -181,7 +182,12 @@ class FeishuHttpClient:
                     raise FeishuHTTPError("接口返回不是 JSON 对象", category="business")
                 if isinstance(payload, dict):
                     # Some Feishu endpoints report throttling as HTTP 200/400.
-                    if str(payload.get("code")) == "99991400" and attempt < retry_count:
+                    code = str(payload.get("code"))
+                    retry_bitable_read = code == "1254290" and (
+                        method.upper() in {"GET", "HEAD"}
+                        or (method.upper() == "POST" and urlsplit(url).path.endswith("/records/search"))
+                    )
+                    if attempt < retry_count and (code == "99991400" or retry_bitable_read):
                         time.sleep(self._retry_delay(response, attempt))
                         continue
                     if response.status_code >= 400 and int(payload.get("code") or 0) == 0:

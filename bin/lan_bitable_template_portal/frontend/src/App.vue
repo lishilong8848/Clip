@@ -244,7 +244,6 @@
       @enter="enterScope"
       @prefetch="prefetchWorkbench"
       @event="enterEventManagement"
-      @engineer="enterEngineerMop"
       @repair-management="enterRepairManagement"
       @water="enterWaterManagement"
       @critical-guard="enterCriticalGuard()"
@@ -299,7 +298,7 @@ import AsyncPageState from "./components/AsyncPageState.vue";
 import NoticeHistory from './components/NoticeHistory.vue';
 import { AUTH_EXPIRED_EVENT, ApiError, requestJson, setReadCacheIdentity, setImpersonationContext, preferredLoginUrl, rememberLoginMethod, waitWithSignal } from "./api/client";
 import { canReadStocktake, setModulePermissions } from "./api/modulePermissions";
-import { settingsPermissions } from "./adminToolsUtils";
+import { settingsPermissions, type AdminTabKey } from "./adminToolsUtils";
 import { canReloadPage, navigate, navigateHard, registerNavigationGuard } from "./navigation";
 import { loadResource } from './pageResources';
 import { clearOverview, overviewKey, readOverview, saveOverview } from './homeOverviewCache';
@@ -385,8 +384,7 @@ const impersonationBlocked=computed(()=>impersonationExpired.value||impersonatio
 const loading = ref(false);
 const adminInitialTab = computed(() => {
   const value = routeParams.value.get('tab');
-  return ['status', 'permissions', 'handover', 'mop', 'feishu', 'dingtalk', 'pressure', 'development'].includes(value || '')
-    ? value as 'status' | 'permissions' | 'handover' | 'mop' | 'feishu' | 'dingtalk' | 'pressure' | 'development' : 'permissions';
+  return value && Object.prototype.hasOwnProperty.call(settingsPermissions, value) ? value as AdminTabKey : 'permissions';
 });
 const showPermissionRequestPanel = ref(false);
 const refreshMenuOpen = ref(false);
@@ -523,7 +521,7 @@ function hasModule(moduleId: string): boolean {
   return userModules.value.includes(moduleId);
 }
 const MODULE_LABELS: Record<string, string> = {
-  inventory_stocktake: "盘点与预警",
+  inventory_stocktake: "盘点与预警", alarm_scan_status: "告警扫码中转",
   maintenance: "维护管理", change: "变更管理", repair: "检修通告管理", polling: "设备轮巡",
   adjust: "设备调整", power: "上/下电通告", event: "事件管理", engineer_mop: "维护单管理",
   repair_management: "检修管理", cabinet: "机柜上下电", daily: "每日任务", water: "水耗管理",
@@ -535,7 +533,6 @@ function homeEntryModule(entry: string): string {
   switch (entry) {
     case "event": return "event";
     case "maintenance": return "maintenance";
-    case "maintenance_mop": return "engineer_mop";
     case "change": return "change";
     case "repair_management": return "repair_management";
     case "repair": return "repair";
@@ -1089,12 +1086,6 @@ function enterEventManagement(scope: string, detail = false): void {
   url.searchParams.set("scope", normalizeScopeValue(scope));
   url.searchParams.set("mode", "events");
   if (detail) url.searchParams.set("detail", "1");
-  navigate(url);
-}
-
-function enterEngineerMop(scope: string): void {
-  const url = new URL("/engineer/mop", window.location.origin);
-  url.searchParams.set("scope", normalizeScopeValue(scope));
   navigate(url);
 }
 

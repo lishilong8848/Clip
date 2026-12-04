@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from typing import Any
@@ -49,7 +50,45 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (40, "deletion_audit_outbox"),
     (41, "event_outbox_idempotency"),
     (42, "water_scope_and_series_date_indexes"),
+    (43, "normalize_local_notice_memory_titles"),
 )
+
+
+def _unique_json_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("ambiguous JSON object")
+    return result
+
+
+def _normalize_local_notice_memory(conn):
+    from .notice_memory_titles import _title_updates
+
+    # Legacy generic documents remain original evidence. A dedicated row always wins,
+    # including when the old and new stores disagree.
+    rows = conn.execute("""
+        SELECT key, payload_json, updated_at, 0 FROM notice_memory WHERE json_valid(payload_json)
+        UNION ALL
+        SELECT j.key, j.payload_json, j.updated_at, 1 FROM json_documents j
+        WHERE j.namespace='notice_memory' AND json_valid(j.payload_json)
+          AND NOT EXISTS (SELECT 1 FROM notice_memory n WHERE n.key=j.key)
+    """).fetchall()
+    for key, raw, updated_at, legacy in rows:
+        try:
+            payload = json.loads(raw, object_pairs_hook=_unique_json_object)
+        except (ValueError, TypeError, RecursionError):
+            continue
+        updates = dict(_title_updates(payload, key))
+        if not updates:
+            continue
+        # Merge only changed strings. Re-encoding the entire document through
+        # Python floats could round a decimal in an unrelated receipt.
+        patch = json.dumps({'items': updates}, ensure_ascii=True, separators=(',', ':'))
+        if legacy:
+            conn.execute("INSERT INTO notice_memory(key,payload_json,updated_at) VALUES(?,json_patch(?,?),?)",
+                         (key, raw, patch, updated_at))
+        else:
+            conn.execute("UPDATE notice_memory SET payload_json=json_patch(payload_json,?) WHERE key=?", (patch, key))
 
 
 def run_schema_migrations(conn: sqlite3.Connection, *, target_version: int) -> dict[str, Any]:
@@ -60,6 +99,8 @@ def run_schema_migrations(conn: sqlite3.Connection, *, target_version: int) -> d
     version ledger for future schema changes and startup diagnostics.
     """
 
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -78,6 +119,8 @@ def run_schema_migrations(conn: sqlite3.Connection, *, target_version: int) -> d
             continue
         if version in applied:
             continue
+        if version == 43:
+            _normalize_local_notice_memory(conn)
         conn.execute(
             """
             INSERT OR IGNORE INTO schema_migrations(version, name, applied_at)

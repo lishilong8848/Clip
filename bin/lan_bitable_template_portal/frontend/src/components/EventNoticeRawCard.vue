@@ -1,8 +1,10 @@
 <template>
+  <div class="event-card-wrap">
+    <NoticeSealBanner v-if="creation ? composerOpen : editingAction" :scopes="sealScopes" />
   <article class="raw-event-card" :style="{height:creation&&!composerOpen?'auto':cardHeight+'px'}">
     <header><button type="button" aria-label="缩小事件卡片" :disabled="cardHeight<=360" @click="cardHeight=Math.max(360,cardHeight-120)">−</button><button type="button" aria-label="放大事件卡片" :disabled="cardHeight>=960" @click="cardHeight=Math.min(960,cardHeight+120)">＋</button><div><h3>{{ creation?'新建事件通告':title }}</h3><small>{{ stateLabel }}<span v-if="!creation&&unfilled.length"> · 待补充 {{ unfilled.length }} 项资料</span></small></div><button v-if="!creation&&options.can_delete" class="danger" :disabled="busy" @click="deleteOpen=true">删除</button></header>
     <div v-if="deleteOpen" role="alertdialog" class="feedback"><p>确认删除这条事件？已发群消息不会撤回，后台确认删除成功后才移除卡片。</p><button :disabled="busy" @click="deleteOpen=false">保留</button><button class="danger" :disabled="busy" @click="remove"><span v-if="busy" class="delete-spinner" aria-hidden="true"></span>{{busy?'正在删除…':'确认删除'}}</button></div>
-    <div v-if="creation&&!composerOpen" class="feedback"><button class="primary" :disabled="busy" @click="edit('start')">{{busy?'正在核对封网…':'填写独立事件通告'}}</button></div>
+    <div v-if="creation&&!composerOpen" class="feedback"><button class="primary" :disabled="busy" @click="edit('start')">填写独立事件通告</button></div>
     <div v-else class="raw-event-layout">
       <section class="message-side" aria-label="事件通告原文">
         <template v-if="creation||editingAction">
@@ -38,18 +40,16 @@
       </details>
     </div>
   </article>
+  </div>
 </template>
 <script setup lang="ts">
 import {computed,nextTick,onBeforeUnmount,ref,watch} from 'vue';
-import {useDialog} from 'naive-ui';
 import {ApiError,requestJson,type Dict} from '../workspace-v2/client';
-import {confirmNoticeSeals} from '../workspace-v2/noticeSeal';
-import {beijingDate} from '../workspace-v2/modules';
+import NoticeSealBanner from '../workspace-v2/NoticeSealBanner.vue';
 import {noticeBuildings} from '../workspace-v2/noticeExperience';
 const props=defineProps<{row?:Dict;creation?:boolean;scope:string;options:Dict}>();
 const emit=defineEmits<{changed:[receipt?:Dict];accepted:[receipt:Dict]}>();
-const dialog=useDialog(),composerOpen=ref(false),sealCheck=new AbortController();
-let reviewed:{day:string;scopes:string[]}|undefined;
+const composerOpen=ref(false);
 import {randomHexId as uuid} from '../browserStorage';
 const pointer='event-compose:'+props.options.user_id+':'+props.scope;
 let initial=props.row?.event_id||'';
@@ -85,31 +85,19 @@ function setDate(key:string,event:Event){metadata.value[key]=(event.target as HT
 function scheduleParse(){persist();clearTimeout(parseTimer);const version=++parseVersion,identity=eventId.value,raw=text.value;if(!raw.trim())return;parseTimer=window.setTimeout(async()=>{try{const parsed=await requestJson('/api/workbench-events/parse?work_type=event',{method:'POST',body:JSON.stringify({scope:props.scope,text:raw})});if(disposed||version!==parseVersion||identity!==eventId.value||text.value!==raw)return;let changed=false;const keys=new Set([...Object.keys(parsed),...(props.creation?Object.keys(autoFields.value):[])]);for(const key of keys){if(!(key in metadata.value)||manualFields.value.includes(key))continue;const owned=Object.prototype.hasOwnProperty.call(autoFields.value,key)&&metadata.value[key]===autoFields.value[key];if(!metadata.value[key]||owned){const value=parsed[key]||'';if(metadata.value[key]!==value){metadata.value[key]=value;changed=true;}if(value)autoFields.value[key]=value;else delete autoFields.value[key];}}if(changed)queueSave();}catch{/* Raw text remains sendable if local parsing is unavailable. */}},200);}
 
 async function saveMetadata(){clearTimeout(saveTimer);if(saving.value||removed)return;const changes=patch();if(!Object.keys(changes).length)return;const identity=eventId.value;saving.value=true;saveError.value='';try{const result=await requestJson('/api/workbench-events/metadata?work_type=event',{method:'POST',body:JSON.stringify({scope:props.scope,event_id:identity,patch:changes,base:base.value})});if(!disposed&&!removed&&eventId.value===identity){merge(result);if(current.value.metadata_issues&&Object.keys(current.value.metadata_issues).length)saveError.value='部分资料需核对，填写已保留。';}}catch(e){if(!disposed&&eventId.value===identity)saveError.value=(e as Error).message;}finally{saving.value=false;if(!disposed&&!removed&&Object.keys(patch()).length&&!saveError.value)saveTimer=window.setTimeout(saveMetadata,650);}}
-async function checkSeals(){
-  const day=beijingDate(),buildings=noticeBuildings({building:metadata.value.building,scope:props.scope});
-  const scopes=buildings.length?buildings:Array.isArray(props.options.scopes)?props.options.scopes:[];
-  if(reviewed?.day===day&&(scopes.length?scopes.every((code:string)=>reviewed!.scopes.includes(code)):!reviewed.scopes.length))return true;
-  let uncertain=false;
-  if(!await confirmNoticeSeals(dialog,scopes,day,sealCheck.signal,()=>{
-    uncertain=true;
-    error.value='封网信息暂未核实，请人工核对后办理。';
-  }))return false;
-  if(!uncertain)reviewed={day,scopes};
-  return true;
-}
-async function edit(action:string){
+const sealScopes=computed(()=>{
+  if(metadata.value.building)return noticeBuildings({building:metadata.value.building});
+  if(!['ALL','CAMPUS'].includes(props.scope))return [props.scope];
+  return props.options.scopes?.length===1 ? props.options.scopes : [];
+});
+function edit(action:string){
   if(busy.value)return;
-  busy.value=true;error.value='';reviewed=undefined;
-  try{
-    if(!await checkSeals()||disposed)return;
-    editingAction.value=action;composerOpen.value=true;persist();void nextTick(()=>textBox.value?.focus());
-  }finally{busy.value=false;}
+  error.value='';editingAction.value=action;composerOpen.value=true;persist();void nextTick(()=>textBox.value?.focus());
 }
 async function send(){
   if(busy.value||!text.value.trim())return;
   busy.value=true;error.value='';
   try{
-    if(!frozen.value&&(!await checkSeals()||disposed))return;
     clearTimeout(saveTimer);clearTimeout(parseTimer);parseVersion++;
     if(!frozen.value){
       frozen.value={scope:props.scope,event_id:eventId.value,operation_id:uuid(),action:props.creation?'start':editingAction.value,
@@ -121,7 +109,7 @@ async function send(){
     if(result.event_id!==eventId.value)throw new Error('发送回执未匹配，请核验原发送。');
     merge(result);frozen.value=null;editingAction.value='';text.value='';persist();
     if(props.creation){
-      composerOpen.value=false;reviewed=undefined;
+      composerOpen.value=false;
       eventId.value='web_'+uuid();current.value={};metadata.value=empty();base.value=empty();
       manualFields.value=[];autoFields.value={};saveError.value='';persist();
       emit('accepted',result);
@@ -147,13 +135,13 @@ async function remove(){
   }catch(e){if(!disposed)error.value=(e as Error).message;}finally{busy.value=false;}
 }
 onBeforeUnmount(()=>{
-  sealCheck.abort();
   clearTimeout(saveTimer);clearTimeout(parseTimer);parseVersion++;
   if(!removed){persist();void saveMetadata();}
   disposed=true;
 });
 </script>
 <style scoped>
+.event-card-wrap{min-width:0}.event-card-wrap>.notice-seal-banner{margin-bottom:8px}
 .raw-event-card{box-sizing:border-box;overflow:auto;resize:vertical;min-height:360px;max-height:960px}.raw-event-card>header{position:sticky;top:0;background:var(--cf-surface,#fff);z-index:1;padding-bottom:8px}.delete-spinner{display:inline-block;width:13px;height:13px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:delete-spin .8s linear infinite;margin-right:6px}@keyframes delete-spin{to{transform:rotate(360deg)}}
 
 .raw-event-card{border:1px solid var(--cf-border,#d8e0eb);border-radius:10px;padding:14px;background:var(--cf-surface,#fff);color:var(--cf-text,#243447);min-width:0}.raw-event-card header,.raw-event-card footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:space-between}.raw-event-card h3{font-size:16px;margin:0;overflow-wrap:anywhere}.raw-event-card header>div{flex:1;min-width:0}.raw-event-card header small,.muted{font-size:12px;opacity:.75}.raw-event-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(260px,320px);gap:16px;margin-top:12px}.message-side,.metadata-side{min-width:0}.message-side>label,.metadata-fields label{display:grid;gap:5px;font-size:13px}.message-side textarea{min-height:220px}.raw-event-card textarea,.raw-event-card select,.raw-event-card input:not([type=checkbox]){width:100%;min-width:0;box-sizing:border-box;border:1px solid var(--cf-border,#cbd5e1);border-radius:5px;background:var(--cf-surface,#fff);color:inherit;padding:8px;font:inherit;min-height:38px}.raw-event-card textarea{resize:vertical;line-height:1.6}.raw-event-card button{min-height:38px;padding:7px 12px;border:1px solid var(--cf-border,#cbd5e1);border-radius:6px;background:var(--cf-surface,#fff);color:inherit;font:inherit;cursor:pointer}.raw-event-card button:disabled{opacity:.55;cursor:wait}.raw-event-card .primary{background:var(--cf-primary,#1762cf);color:white;border-color:transparent}.raw-event-card .danger{color:#c22b38}.raw-event-card footer{justify-content:flex-end;margin-top:12px}.raw-event-card pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;line-height:1.7;margin:0}.metadata-side{border-left:1px solid var(--cf-border,#d8e0eb);padding-left:14px}.metadata-side summary{font-weight:600;cursor:pointer;min-height:38px;padding:6px 0;box-sizing:border-box}.metadata-side summary span{font-size:12px;margin-left:8px}.metadata-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.metadata-fields .wide{grid-column:1/-1}.metadata-fields .inline{display:flex;align-items:center;gap:7px}.metadata-status,.delivery-status,.feedback{font-size:13px;overflow-wrap:anywhere}.feedback{padding:9px;background:color-mix(in srgb,var(--cf-primary,#1762cf) 7%,transparent);border-radius:6px}.delivery-status{margin-top:14px}.delivery-status p{display:flex;gap:7px;flex-wrap:wrap;margin:5px 0}.delivery-status small{width:100%;opacity:.8}.delivery-status b{font-weight:500}@media(max-width:850px){.raw-event-layout{grid-template-columns:minmax(0,1fr)}.metadata-side{border-left:0;border-top:1px solid var(--cf-border,#d8e0eb);padding:12px 0 0}.raw-event-card input:not([type=checkbox]),.raw-event-card textarea,.raw-event-card select{font-size:16px}.raw-event-card{padding:12px}}

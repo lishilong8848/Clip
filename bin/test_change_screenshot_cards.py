@@ -100,6 +100,7 @@ class CardTests(unittest.TestCase):
    setattr(runtime,name,getattr(PortalRuntime,name))
   task=PortalRuntime._change_confirmation_task_from_record.__func__(runtime,'recCard',record)
   self.assertEqual(task['started_at'],'2026-11-05 12:30')
+  self.assertEqual(task['title'],'EA118_C01机房D楼柴油发电机组月度测试变更')
 
  def test_loopback_confirmation_returns_a_renderable_raw_card(self):
   from lark_oapi import JSON
@@ -107,7 +108,7 @@ class CardTests(unittest.TestCase):
   from starlette.requests import Request
   from lan_bitable_template_portal.feishu_assistant import FeishuAssistant
 
-  channel=SimpleNamespace(inbox=object(),secret='isolated-bridge',config={'app_id':'cli_test'},
+  channel=SimpleNamespace(inbox=object(),messenger=object(),secret='isolated-bridge',config={'app_id':'cli_test'},
       runtime=self.runtime,_configuration_current=AsyncMock(return_value=True))
   async def receive():
    return {'type':'http.request','body':json.dumps(self.event()).encode(),'more_body':False}

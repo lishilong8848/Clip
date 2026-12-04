@@ -218,13 +218,6 @@
               进入检修单管理
             </button>
             <button type="button"
-              v-else-if="activeMode === 'maintenance_mop'"
-              class="primary"
-              @click="$emit('engineer', scope.value)"
-            >
-              进入维护单管理
-            </button>
-            <button type="button"
               v-else-if="activeMode === 'water'"
               class="primary"
               @click="$emit('water', scope.value)"
@@ -289,8 +282,8 @@ import { ClipboardCheck, FolderOpen, Library, ShieldCheck, Wrench } from 'lucide
 import { requestJson } from "../api/client";
 import { canReadStocktake } from "../api/modulePermissions";
 import { preShiftHomeAccount, preShiftHomeVisible, preShiftScopes, preShiftSummary } from '../preShiftUtils';
-import { mopBuildingOptions } from '../mopSelectionUtils';
 import {
+  isHomeMaintenanceOrder,
   SCOPE_HOME_ENTRY_CONFIGS as entryConfigs,
   SCOPE_HOME_CAPACITY_ENTRIES as capacityEntries,
   SCOPE_HOME_MODULE_CARDS as moduleCards,
@@ -327,7 +320,6 @@ const emit = defineEmits<{
   enter: [scope: string, workType?: string];
   prefetch: [scope: string, workType?: string];
   event: [scope: string];
-  engineer: [scope: string];
   "repair-management": [scope: string];
   water: [scope: string];
   "critical-guard": [];
@@ -401,13 +393,11 @@ const userModules = computed(() => {
   const raw = props.modules;
   return Array.isArray(raw) ? raw : [];
 });
-const hasModule = (moduleId: string): boolean => moduleId==='inventory_stocktake' ? canReadStocktake(userModules.value) : !moduleId || userModules.value.includes(moduleId)
-  && (moduleId!=='engineer_mop'||mopBuildingOptions(props.scopeOptions).length>0);
+const hasModule = (moduleId: string): boolean => moduleId==='inventory_stocktake' ? canReadStocktake(userModules.value) : !moduleId || userModules.value.includes(moduleId);
 function entryModule(entry: string): string {
   switch (entry) {
     case "event": return "event";
     case "maintenance": return "maintenance";
-    case "maintenance_mop": return "engineer_mop";
     case "change": return "change";
     case "repair_management": return "repair_management";
     case "repair": return "repair";
@@ -437,7 +427,7 @@ const toolsModule: Record<string, string> = {
 const capacityModule: Record<string, string> = { water: "water", cabinet_power: "cabinet" };
 const cardModules: Record<string, string[]> = {
   event: ["event"],
-  maintenance: ["maintenance", "engineer_mop"],
+  maintenance: ["maintenance"],
   change: ["change"],
   repair_management: ["repair_management", "repair"],
   risk: ["critical_guard"],
@@ -476,7 +466,6 @@ const riskEntries: ScopeHomeToolEntry[] = [
 const activeMenuEntries = computed(() => activeMode.value === 'risk' ? riskEntries.filter(entry => isEntryAllowed(entry.key)) : activeMode.value === 'special' ? specialEntries.filter(entry => isEntryAllowed(entry.key)) : activeMode.value === "capacity" ? filteredCapacityEntries.value : filteredToolEntries.value);
 const isToolScopeMode = computed(() => ["daily", "power", "polling", "adjust", "handover"].includes(activeMode.value));
 const activeMetricWorkType = computed(() => {
-  if (activeMode.value === "maintenance_mop") return "maintenance";
   if (activeMode.value === "repair_management") return "repair";
   if (activeMode.value === "event") return "event";
   if (activeMode.value === "daily") return "daily";
@@ -484,7 +473,7 @@ const activeMetricWorkType = computed(() => {
   return activeConfig.value.workType || "maintenance";
 });
 const displayScopeOptions = computed(() => {
-  const source = activeMode.value === 'maintenance_mop' ? mopBuildingOptions(props.scopeOptions) : activeMode.value === "water"
+  const source = activeMode.value === "water"
     ? waterBuildings.value
     : activeMode.value === 'risk_inspection' ? props.scopeOptions.filter(option => ['110','A','B','C','D','E','H','ALL'].includes(normalizeScopeValue(option.value,''))) : props.scopeOptions;
   return [...source].sort((left, right) => {
@@ -497,8 +486,7 @@ const displayScopeOptions = computed(() => {
 const activeAggregate = computed(() => {
   const allCounts = scopeCounts("ALL");
   const all = props.overview.ALL;
-  if (activeMode.value !== 'maintenance_mop'
-      && (activeMode.value === "event" ? all?.event_total != null : all?.[`${activeMetricWorkType.value}_pending`] != null)) return allCounts;
+  if (activeMode.value === "event" ? all?.event_total != null : all?.[`${activeMetricWorkType.value}_pending`] != null) return allCounts;
   return displayScopeOptions.value.reduce(
     (total, scope) => {
       const code = normalizeScopeValue(scope.value, "");
@@ -613,7 +601,7 @@ const homeBroadcastStats = computed(() => {
       for (const [titleIndex, item] of titleItems.entries()) {
         const workType = String(item?.work_type || "");
         const title = String(item?.title || "").trim();
-        if (!title) continue;
+        if (!title || isHomeMaintenanceOrder(item)) continue;
         const canOpenWorkbench = Boolean(broadcastWorkTypeLabelByKey[workType]);
         titledOngoingItems.push({
           key: `ongoing-title-${scope.value}-${String(item?.key || title)}-${titleIndex}`,
@@ -663,8 +651,10 @@ const homeBroadcastStats = computed(() => {
 
   const allEventStats = props.overview.ALL || {};
   const hasAllEventStats = Object.prototype.hasOwnProperty.call(allEventStats, "event_total");
+  const mixedOrderTitles = Array.isArray(allEventStats.ongoing_titles) && allEventStats.ongoing_titles.some(isHomeMaintenanceOrder);
   return {
-    ongoing: Object.prototype.hasOwnProperty.call(allEventStats, "ongoing_title_count")
+    ongoing: mixedOrderTitles ? broadcastWorkTypes.reduce((sum,type)=>sum+typedScopeCounts("ALL",type.key).ongoing,0)
+      : Object.prototype.hasOwnProperty.call(allEventStats, "ongoing_title_count")
       ? Number(allEventStats.ongoing_title_count || 0) : ongoing,
     pending: Object.prototype.hasOwnProperty.call(allEventStats, "maintenance_pending")
       ? broadcastWorkTypes.reduce((total, type) => total + typedScopeCounts("ALL", type.key).pending, 0) : pending,

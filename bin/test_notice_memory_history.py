@@ -181,6 +181,30 @@ class NoticeMemoryHistoryTests(unittest.TestCase):
         self.assertEqual(memory["progress"], "准备完成")
         self.assertEqual(memory["specialty"], "暖通")
 
+    def test_renamed_change_plan_selects_prior_notice_by_scope_and_equipment(self):
+        now = dt.datetime.now().strftime("%Y-%m-%d 09:30")
+        plan = _source_record("recPlan", WORK_TYPE_CHANGE, {
+            "变更楼栋":"C楼", "变更简述":"EA118_C01机房C楼UPS-1检查",
+            "计划开始日期（阿里）":now, "专业":"电气"})
+        self.service.source_records = [plan]
+        self.service.table_records[WORK_TYPE_CHANGE] = [
+            _target_record(rid, WORK_TYPE_CHANGE, {"名称":title, "楼栋":building,
+                "变更开始时间":now, "内容":rid}) for rid, title, building in [
+                ("recDifferentDevice", "C楼UPS1检查", "C楼"),
+                ("recDifferentFloor", "B楼UPS-1检查", "B楼"),
+                ("recOriginal", "EA118机房C栋UPS-1检查通告", "C楼")]]
+        scan = self.service.scan_historical_notice_memory_candidates(work_types=["change"])
+        source, = scan["source_items"]
+        self.assertEqual(source["id"], "change:recPlan")
+        self.assertEqual(source["title"], "EA118_C01机房C楼UPS-1检查")
+        match, = scan["matches"]
+        self.assertTrue(match["selected"])
+        self.assertEqual(match["candidate_id"], "change:recOriginal")
+        saved = self.service.save_historical_notice_memory_matches(matches=[{
+            **match, "source_item":source, "field_origin":"candidate"}])
+        self.assertEqual(saved["saved_count"], 1)
+        self.assertEqual(self.service._get_record_memory(plan)["content"], "recOriginal")
+
     def test_scan_source_item_carries_existing_memory_and_current_fields(self):
         month_label = self.service._current_month_label()
         self.service.source_records = [
@@ -258,11 +282,11 @@ class NoticeMemoryHistoryTests(unittest.TestCase):
         )
 
         titles = {item["memory_name"] for item in payload["source_items"]}
-        self.assertIn("已结束维保", titles)
-        self.assertIn("A楼已结束变更", titles)
+        self.assertIn("EA118_C01机房A楼已结束维保", titles)
+        self.assertIn("EA118_C01机房A楼已结束变更", titles)
         status_by_title = {item["memory_name"]: item["source_status"] for item in payload["source_items"]}
-        self.assertEqual(status_by_title["已结束维保"], "已结束")
-        self.assertEqual(status_by_title["A楼已结束变更"], "已结束")
+        self.assertEqual(status_by_title["EA118_C01机房A楼已结束维保"], "已结束")
+        self.assertEqual(status_by_title["EA118_C01机房A楼已结束变更"], "已结束")
 
     def test_history_source_items_include_current_month_repair_even_if_ended(self):
         self.service.source_records = [
@@ -286,7 +310,7 @@ class NoticeMemoryHistoryTests(unittest.TestCase):
 
         self.assertEqual(payload["counts"]["source"], 1)
         source = payload["source_items"][0]
-        self.assertEqual(source["memory_name"], "A楼冷机检修")
+        self.assertEqual(source["memory_name"], "EA118_C01机房A楼冷机检修")
         self.assertEqual(source["source_status"], "已结束")
 
     def test_history_source_items_respect_candidate_work_type_filter(self):
@@ -321,8 +345,8 @@ class NoticeMemoryHistoryTests(unittest.TestCase):
         )
 
         titles = {item["memory_name"] for item in payload["source_items"]}
-        self.assertIn("A楼维保", titles)
-        self.assertNotIn("A楼变更", titles)
+        self.assertIn("EA118_C01机房A楼维保", titles)
+        self.assertNotIn("EA118_C01机房A楼变更", titles)
 
     def test_lookup_change_target_candidates_by_name_and_time(self):
         self.service.target_records[WORK_TYPE_CHANGE] = [

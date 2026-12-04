@@ -6,7 +6,7 @@
       <NSelect v-else-if="field.options.length" v-model:value="values[field.key]" :options="field.options" filterable :tag="field.type!=='select-one'" :disabled="locked||field.readonly" :aria-label="field.label" :input-props="inputProps(field)" />
       <NInputNumber v-else-if="field.type==='number'" :value="String(values[field.key]??'').trim()?Number(values[field.key]):null" :min="field.min" :max="field.max" :step="field.step" :disabled="locked||field.readonly" :input-props="inputProps(field)" @update:value="value=>values[field.key]=value===null?'':String(value)" />
       <NInput v-else v-model:value="values[field.key]" :type="field.type==='textarea'?'textarea':'text'" :autosize="compact?false:{minRows:2,maxRows:5}" :rows="compact?2:undefined" :disabled="locked||field.readonly" :input-props="inputProps(field)"
-        :placeholder="field.key==='title'&&titlePrefix?titlePrefix+'…':undefined" @blur="field.key==='title'&&!locked&&!field.readonly&&(values.title=editableNoticeTitle(values))" />
+        :placeholder="field.key==='title'&&titlePrefix?titlePrefix+'…':undefined" @paste.capture="field.key==='title'&&prepareTitlePaste($event)" @blur="field.key==='title'&&!locked&&!field.readonly&&fillNoticeTitle(values)" />
       <span v-if="compact&&!warnings[field.key]&&(invalid(field)||field.hint)" :id="'v2-notice-help-'+field.key" class="v2-notice-field-description">{{ invalid(field)?'请填写'+field.label:field.hint }}</span>
       <template v-if="warnings[field.key]||!compact&&(invalid(field)||field.hint)" #feedback><span :id="'v2-notice-help-'+field.key" :data-cycle-warning="warnings[field.key]?field.key:undefined" role="status">{{ invalid(field)?'请填写'+field.label:warnings[field.key]||field.hint }}</span></template>
     </NFormItem>
@@ -18,11 +18,23 @@ import { computed } from 'vue';
 import { NButton,NDatePicker,NFormItem,NInput,NInputNumber,NPopover,NSelect } from 'naive-ui';
 import { Info } from 'lucide-vue-next';
 import type { Dict } from './client';
-import { editableNoticeTitle,NOTICE_TITLE_PREFIX,type NoticeField } from './noticeForm';
+import { fillNoticeTitle,hasNoticeTitlePrefix,noticeTitlePrefix,noticeTitleIssue,type NoticeField } from './noticeForm';
 import { noticeCycleWarnings, type MaintenanceCycleRule } from '../noticeCycleWarnings';
 const props=defineProps<{fields:NoticeField[];values:Dict;locked:boolean;attempted:boolean;compact?:boolean;cycleRules?:MaintenanceCycleRule[]}>();
-const warnings=computed<Record<string,string|undefined>>(()=>noticeCycleWarnings(props.values,props.cycleRules));
-const titlePrefix=computed(()=>props.values.work_type==='event'?'':NOTICE_TITLE_PREFIX);
+const titlePrefix=computed(()=>noticeTitlePrefix(props.values));
+const warnings=computed<Record<string,string|undefined>>(()=>({
+  ...noticeCycleWarnings(props.values,props.cycleRules),
+  title:props.attempted||props.values.title!==titlePrefix.value?noticeTitleIssue(props.values):'',
+}));
+function prepareTitlePaste(event:ClipboardEvent){
+  const input=event.target as HTMLInputElement;
+  if(!props.values.autoTitlePrefix)return;
+  if(input.value===props.values.autoTitlePrefix)input.select();
+  if(input.selectionStart===props.values.autoTitlePrefix.length&&hasNoticeTitlePrefix(event.clipboardData?.getData('text/plain')||'')){
+    input.setSelectionRange(0,input.selectionEnd);
+  }
+  if((input.selectionStart??0)<props.values.autoTitlePrefix.length)props.values.autoTitlePrefix='';
+}
 const invalid=(field:NoticeField)=>props.attempted&&field.required&&!String(props.values[field.key]??'').trim();
 const inputProps=(field:NoticeField)=>({'aria-label':field.label,'aria-invalid':invalid(field),'aria-describedby':invalid(field)||warnings.value[field.key]||field.hint?'v2-notice-help-'+field.key:undefined});
 </script>

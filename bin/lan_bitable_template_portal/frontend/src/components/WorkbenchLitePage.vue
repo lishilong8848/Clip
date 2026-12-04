@@ -1,6 +1,6 @@
 <template>
   <section class="workbench-frame-page" :class="{'event-mode':eventMode}" :aria-busy="!eventMode&&loading">
-    <template v-if="eventMode"><nav class="event-nav"><strong>事件通告</strong><button type="button" @click="navigate('/workbench-lite?scope='+encodeURIComponent(eventScope)+'&work_type=all')">其他通告</button></nav><EventNoticeBoard :scope="eventScope" :active="active" /></template>
+    <template v-if="eventMode"><nav class="event-nav"><strong>事件通告</strong><NoticeSealBanner v-if="active" :scopes="[eventScope]" /><button type="button" @click="navigate('/workbench-lite?scope='+encodeURIComponent(eventScope)+'&work_type=all')">其他通告</button></nav><EventNoticeBoard :scope="eventScope" :active="active" /></template>
     <iframe v-else ref="frame" :src="frameUrl" title="通告管理" @load="onLoaded" />
     <div v-if="!eventMode&&(loading || error)" class="frame-state" role="status">
       <AsyncPageState :error="error ? new Error(error) : undefined" :retry="reload" />
@@ -18,6 +18,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import AsyncPageState from './AsyncPageState.vue';
 import NoticeHistory from './NoticeHistory.vue';
 import EventNoticeBoard from './EventNoticeBoard.vue';
+import NoticeSealBanner from '../workspace-v2/NoticeSealBanner.vue';
 import { navigate, registerNavigationGuard } from '../navigation';
 
 const props = withDefaults(defineProps<{ search: string; active?: boolean }>(), { active: true });
@@ -151,7 +152,7 @@ useUsagePage('lite_frame', () => !props.active ? '' : historyOpen.value ? 'notic
 
 <style scoped>
 .workbench-frame-page { position: fixed; inset: 0; background: #eef3f8; }
-.workbench-frame-page.event-mode{overflow:auto;padding:16px;box-sizing:border-box;background:var(--cf-surface,#eef3f8);color:var(--cf-text,#173450)}.event-nav{display:flex;align-items:center;gap:16px;margin-bottom:16px}.event-nav button{min-height:40px;padding:6px 14px;border:1px solid var(--cf-border,#cbd5e1);border-radius:8px;background:var(--cf-surface,#fff);color:inherit;cursor:pointer}
+.workbench-frame-page.event-mode{overflow:auto;padding:16px;box-sizing:border-box;background:var(--cf-surface,#eef3f8);color:var(--cf-text,#173450)}.event-nav{display:flex;align-items:center;gap:16px;margin-bottom:16px}.event-nav:has(.notice-seal-banner){display:grid;grid-template-columns:1fr minmax(0,auto) 1fr}.event-nav>button{justify-self:end}@media(max-width:650px){.event-nav:has(.notice-seal-banner){grid-template-columns:1fr auto}.event-nav>.notice-seal-banner{grid-column:1/-1;grid-row:2}}.event-nav button{min-height:40px;padding:6px 14px;border:1px solid var(--cf-border,#cbd5e1);border-radius:8px;background:var(--cf-surface,#fff);color:inherit;cursor:pointer}
 iframe { display: block; width: 100%; height: 100%; border: 0; }
 .frame-state { position: absolute; inset: 0; padding-top: 112px; background: #eef3f8; }
 .navigation-error { position: absolute; bottom: 16px; left: 20px; max-width: 460px; background: #fff4e8; border: 1px solid #ebc99c; color: #805218; padding: 10px 14px; font-size: 13px; pointer-events: none; }

@@ -62,7 +62,7 @@ try{
   if(url.pathname==='/api/workbench/source-options'){
     const plan={source_record_id:'plan-parsed-fixture',title:'本期冷机维保',building:'A楼',maintenance_cycle:'半年',progress:'未开始'};
     if(url.searchParams.get('binding_match')==='1'){
-      const required=url.searchParams.get('title')==='EA118_C01机房'+plan.title;
+      const required=url.searchParams.get('title')==='EA118_C01机房A楼'+plan.title;
       return ok(route,{required,reason:required?'名称匹配本期计划':'',recommended:required?plan:null,items:required?[plan]:[]});
     }
     const term=url.searchParams.get('q')||'';
@@ -90,6 +90,18 @@ try{
   return ok(route,{items:[],records:[],available:false});
  });
  page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));
+ const pumpPage=await context.newPage();
+ const pumpName='B楼1#冷却泵漏水电机异响，C楼5#冷却泵漏水维修变更';
+ const pump={building_codes:['B','C'],work_type:'change',title:'EA118南通机房'+pumpName};
+ await pumpPage.route('**/api/workbench?*',route=>ok(route,{
+   records:[{...pump,record_id:'recBCTestPlan',source_progress:'未开始'}],
+   ongoing:[{...pump,active_item_id:'activeBCTest',title:'EA118_C01机房'+pump.title,status:'开始'}],
+   records_pagination:{total:1},ongoing_pagination:{total:1}}));
+ await pumpPage.goto(origin+entry.replace('scope=A','scope=B')+'change');
+ for(const lane of ['planned','ongoing']){
+   await pumpPage.locator('[data-list="'+lane+'"]').getByRole('button',{name:'EA118_C01机房'+pumpName,exact:true}).waitFor();
+ }
+ await pumpPage.close();
  const goto=async(kind='maintenance')=>{await page.goto(origin+entry+kind,{waitUntil:'domcontentloaded',timeout:60000});await page.getByRole('heading',{name:'通告办理',exact:true}).waitFor();console.log('notice tools:',kind);};
  const more=async(label)=>{await page.getByRole('button',{name:'更多办理',exact:true}).click();await page.getByText(label,{exact:true}).click();};
  let listReads=0;
@@ -101,23 +113,23 @@ try{
    await close.waitFor();
    assert.equal(listReads,before,'deep link loads only the visible panel');
    await close.click();
-   await page.locator('[data-list="planned"]').getByRole('button',{name:'A楼计划',exact:true}).waitFor();
+   await page.locator('[data-list="planned"]').getByRole('button',{name:'EA118_C01机房A楼计划',exact:true}).waitFor();
    assert.equal(listReads,before+1,'returning to the list loads it once');
  }
  await goto();
- await page.locator('[data-list="planned"]').getByRole('button',{name:'A楼计划',exact:true}).waitFor();
+ await page.locator('[data-list="planned"]').getByRole('button',{name:'EA118_C01机房A楼计划',exact:true}).waitFor();
  const refresh=page.getByRole('button',{name:'刷新通告',exact:true});
  await refresh.click();
  await page.getByText('同步本月维保计划',{exact:true}).click();
  await page.getByText('本月维保计划在后台同步，可继续办理',{exact:true}).waitFor();
- assert(await page.locator('[data-list="planned"]').getByRole('button',{name:'A楼计划',exact:true}).isVisible());
+ assert(await page.locator('[data-list="planned"]').getByRole('button',{name:'EA118_C01机房A楼计划',exact:true}).isVisible());
  await refresh.click();
  const refreshedWhileSyncing=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/workbench');
  await page.getByText('刷新本页',{exact:true}).click();
  await refreshedWhileSyncing;
  monthSyncFinished=true;
  await page.getByText('已同步12月维保计划 · 1 条',{exact:true}).waitFor();
- await page.locator('[data-list="planned"]').getByRole('button',{name:'A楼更新后计划',exact:true}).waitFor();
+ await page.locator('[data-list="planned"]').getByRole('button',{name:'EA118_C01机房A楼更新后计划',exact:true}).waitFor();
  assert.equal(monthSyncStarts,1);
  monthSyncFinished=false;
  await page.getByRole('button',{name:'新建通告'}).click();await page.getByText('粘贴原文解析',{exact:true}).click();
@@ -132,16 +144,46 @@ try{
  await original.fill('\n【维保通告】状态：开始\n\t\n【名称】原文识别通告\n\n');
  await page.getByRole('button',{name:'解析并填写',exact:true}).click();
  await page.getByRole('button',{name:'作为独立通告',exact:true}).click();
- await page.getByRole('textbox',{name:'名称',exact:true}).waitFor();assert.equal(await page.getByRole('textbox',{name:'名称',exact:true}).inputValue(),'原文识别通告');assert(!await page.evaluate(()=>window.badLegacyScript));
+ const titleField=page.getByRole('textbox',{name:'名称',exact:true});
+ await titleField.waitFor();assert.equal(await titleField.inputValue(),'EA118_C01机房A楼原文识别通告');assert(!await page.evaluate(()=>window.badLegacyScript));
  assert.match(writes.find(w=>w.path==='/workbench-lite/parse').text.replace(/\r\n/g,'\n'),/name="paste_text"\n\n【维保通告】状态：开始\n【名称】原文识别通告\n--/,'parse normalizes typed blank lines too');
  await initialPlanRead;
  await page.getByLabel('隔离测试群',{exact:true}).check();
  const planBinding=page.locator('[data-notice-section="binding"]');
  await planBinding.getByText('已选择独立通告',{exact:true}).waitFor();
  assert.equal(await planBinding.getByRole('alert').count(),0);assert.equal(await planBinding.getByLabel('源表计划事项',{exact:true}).count(),0);assert.equal(await planBinding.getByRole('button',{name:'确认关联',exact:true}).count(),0);
- await page.getByRole('button',{name:'预览并确认开始',exact:true}).click();await page.getByLabel('发送前确认',{exact:true}).waitFor();assert.equal(await page.locator('.n-modal:visible').count(),1,'preview stays in one modal');assert.match(await page.getByLabel('待发送通告全文',{exact:true}).innerText(),/EA118_C01机房原文识别通告/);assert(!writes.some(w=>w.path==='/api/workbench-actions'));
+ await page.getByRole('button',{name:'预览并确认开始',exact:true}).click();await page.getByLabel('发送前确认',{exact:true}).waitFor();assert.equal(await page.locator('.n-modal:visible').count(),1,'preview stays in one modal');assert.match(await page.getByLabel('待发送通告全文',{exact:true}).innerText(),/EA118_C01机房A楼原文识别通告/);assert(!writes.some(w=>w.path==='/api/workbench-actions'));
  await page.getByRole('button',{name:'返回修改',exact:true}).click();assert.equal(await page.getByRole('textbox',{name:'内容',exact:true}).inputValue(),'原有内容');
- const suffixTitle='EA118_C01机房B楼／110站联调';
+ const buildingPicker=page.locator('[data-notice-section="buildings"]');
+ const aBuilding=buildingPicker.getByRole('checkbox',{name:'A楼'}),bBuilding=buildingPicker.getByRole('checkbox',{name:'B楼'});
+ await bBuilding.click();
+ assert.equal(await titleField.inputValue(),'EA118_C01机房原文识别通告');
+ await aBuilding.click();
+ assert.equal(await titleField.inputValue(),'EA118_C01机房B楼原文识别通告');
+ await aBuilding.click();await bBuilding.click();
+ for(const site of ['EA118-数据中心','EA118_C01-机房','EA118－C01—数据中心','EA118_C01机房EA118南通机房']){
+   await titleField.fill(site+'A栋UPS-01检查');
+   await titleField.blur();
+   assert.equal(await titleField.inputValue(),'EA118_C01机房A楼UPS-01检查');
+ }
+ await titleField.fill('原文识别通告');await titleField.blur();
+ await titleField.evaluate(input=>{
+   input.focus();
+   input.setSelectionRange('EA118_C01机房A楼'.length,input.value.length);
+   const value='EA118_C01机房B楼错楼检修',data=new DataTransfer();
+   data.setData('text/plain',value);
+   input.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));
+   document.execCommand('insertText',false,value);
+ });
+ await page.getByRole('button',{name:'预览并确认开始',exact:true}).click();
+ assert.equal(await titleField.inputValue(),'EA118_C01机房B楼错楼检修');
+ assert.equal(await page.getByLabel('发送前确认',{exact:true}).count(),0);
+ await page.getByText(/通告名称与所选楼栋不符/).first().waitFor();
+ await titleField.fill('EA118_C01机房A楼、B楼联调');
+ await page.getByRole('button',{name:'预览并确认开始',exact:true}).click();
+ await page.getByText(/名称列出了多个楼栋/).first().waitFor();
+ assert.equal(await page.getByLabel('发送前确认',{exact:true}).count(),0);
+ const suffixTitle='EA118_C01机房A楼设备联调（参照110站）';
  const suffixMatch=page.waitForResponse(r=>new URL(r.url()).searchParams.get('title')===suffixTitle);
  await page.getByRole('textbox',{name:'名称',exact:true}).fill(suffixTitle);
  await suffixMatch;

@@ -115,6 +115,7 @@
 
       <FeishuAssistantSettings v-else-if="tab === 'feishu'" />
       <DingTalkNoticeSettings v-else-if="tab === 'dingtalk'" ref="dingTalkSettings" />
+      <AlarmScanStatus v-else-if="tab === 'alarm-scan'" />
       <ReleaseJournalPage v-else-if="tab === 'development'" />
 
       <AdminPressurePane
@@ -156,6 +157,7 @@ import AdminWorkspaceChrome from "./AdminWorkspaceChrome.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import MessageBanner from "./MessageBanner.vue";
 const DingTalkNoticeSettings=asyncResourceComponent(()=>import('./DingTalkNoticeSettings.vue'));
+const AlarmScanStatus = asyncResourceComponent(() => import('./AlarmScanStatus.vue'));
 const ReleaseJournalPage = asyncResourceComponent(() => import('./ReleaseJournalPage.vue'));
 
 type Dict = Record<string, any>;
@@ -302,6 +304,7 @@ const adminTabs = computed(() => {
     },
     { key: "feishu" as AdminTabKey, label: "飞书智能体", description: "", badge: "" },
     { key: "dingtalk" as AdminTabKey, label: "钉钉推送", description: "", badge: "" },
+    { key: "alarm-scan" as AdminTabKey, label: "告警扫码中转", description: "", badge: "" },
     { key: "development" as AdminTabKey, label: "开发问题与更新记录", description: "", badge: "" },
   ];
   if (advancedDiagnosticsVisible.value) {
@@ -312,7 +315,7 @@ const adminTabs = computed(() => {
       badge: "",
     });
   }
-  return props.allowedTabs ? tabs.filter(item=>props.allowedTabs!.includes(item.key)) : tabs;
+  return props.allowedTabs ? tabs.filter(item=>props.allowedTabs!.includes(item.key)) : tabs.filter(item=>item.key!=="alarm-scan");
 });
 const selectedPendingRequestIds = computed(() => (
   Array.from(selectedRequestIds).filter((id) => {
@@ -334,6 +337,7 @@ watch([() => props.open, () => props.initialTab], ([open]) => {
 function selectAdminTab(next: AdminTabKey): void {
   if (props.systemAdmin === false) { tab.value = 'permissions'; return; }
   if (props.allowedTabs && !props.allowedTabs.includes(next)) return;
+  if (next === "alarm-scan" && !props.allowedTabs?.includes(next)) return;
   if (initializedTab && tab.value === next) return;
   const proceed = () => applyAdminTab(next);
   if (dingTalkSettings.value?.canLeave(proceed) !== false) proceed();

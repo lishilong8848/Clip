@@ -73,8 +73,8 @@ try {
   let holdReviewRead, blockedReviewReads=0, secondPendingQuestion=false;
   let fixtureAccount, delegatedCalendar=false, checkRosterChanged=false, answerFixture=false, answerSaved=false;
   let sealFresh=false, warningFresh=false;
-  const learningPaper=()=>({id:'desk-paper',person_id:'self',scope:'A',date:'2026-11-18',shift:'白',mode:'daily',
-    status:answerSaved?'completed':'pending',version:answerSaved?2:1,stats:{answered:Number(answerSaved),total:1},
+  const learningPaper=()=>({id:'desk-paper',person_id:'self',person:{id:'self',name:'隔离学员'},scope:'A',date:'2026-11-18',shift:'白',mode:'daily',
+    started_at:'2026-11-18T10:00:00+08:00',status:answerSaved?'completed':'pending',version:answerSaved?2:1,stats:{answered:Number(answerSaved),total:1},
     questions:[{id:'desk-question',version:'1',stem:'隔离工作台答题',type:'single',bank:'written',options:[{id:'yes',text:'隔离选项'}],
       ...(answerSaved?{attempt:{correct:true,option_ids:['yes'],submitted_at:'2026-11-18T11:00:00+08:00'}}:{})}]});
   const checkItems=[{id:'valves',text:'核查机房阀门编号、位置和现场状态'},{id:'keys',text:'核对值班钥匙'}];
@@ -148,7 +148,7 @@ try {
     if(url.pathname==='/api/personal-calendar'&&url.searchParams.get('retry')==='seal')sealFresh=true;
     if(url.pathname==='/api/personal-calendar'&&url.searchParams.get('view')==='seals')
       return ok({day:'2026-11-18',seal_status:'ready',seal_windows:[]});
-    const sealWindows=referenceOnly&&sealFresh?[{kind:'封网',title:'隔离跨日封网',scopes:['A'],
+    const sealWindows=referenceOnly?[{kind:'封网',title:'隔离跨日封网',scopes:['A'],
       start:'2026-11-17T23:30:00+08:00',end:'2026-11-18T19:15:00+08:00'}]:[];
     if (url.pathname==='/api/personal-calendar') return calendarFailure?route.fulfill({status:503,json:{ok:false,error:'fixture unavailable'}}):
       ok({month:url.searchParams.get('month'),days:{'2026-11-18':{items:[...sealWindows,...(delegatedCalendar?[{
@@ -217,6 +217,8 @@ try {
     if (url.pathname==='/api/risk-inspections') return ok({total:empty?0:riskSize,items:empty?[]:Array.from({length:riskSize},(_,i)=>({id:'risk-'+i,name:'隔离专项排查'+(i?' '+(i+1):''),total:2,approved:1,submitted:1,status:'active'}))});
     if (url.pathname==='/api/critical-guard/tasks') return ok({tasks:[...(liveGuard?[{task_id:'guard-active',title:'现场重保',complete:false,status:'published'}]:[]),{task_id:'guard-done',title:'隔离已完成重保',complete:true,status:'published'}]});
     if (url.pathname==='/api/cabinet-power/batches') return ok({total:1,items:[{batch_id:'cab-done',title:'隔离已完成机柜',is_todo:false}]});
+    if (url.pathname==='/api/drills/workbench') return ok({scope,date:'2026-11-18',month:'2026-11',shift:'白',
+      valid_until:'2026-11-18T18:00:00+08:00',partial:false,items:[]});
     if (url.pathname==='/api/drills') return ok({items:[{drill_id:'drill-done',name:'隔离已完成演练',status:'published',execution:{status:'synced'}}]});
     if (url.pathname==='/api/engineer/mop/bootstrap') return ok({notices:[]});
     if (url.pathname==='/api/capacity/water/records') return ok({total:0,records:[]});
@@ -398,10 +400,9 @@ try {
       const layout=await page.evaluate(()=>{
         const grid=document.querySelector('.overview-first.working-grid');
         const rail=grid.querySelector('.day-planner').getBoundingClientRect();
-        const status=grid.querySelector('.desk-supplement').getBoundingClientRect();
+        const status=grid.querySelector('.period-surface').getBoundingClientRect();
         const shortcuts=grid.querySelector('.desk-shortcuts').getBoundingClientRect();
         const rosterBottom=grid.querySelector('.roster-module').getBoundingClientRect().bottom;
-        const queueBottom=grid.querySelector('.work-queue-drawer').getBoundingClientRect().bottom;
         const metricHeader=grid.querySelector('.period-tools .work-metrics');
         const incoming=Array.from(grid.querySelectorAll('.roster-compact .roster-row:not(.roster-columns) .roster-shift:last-child')).slice(0,3);
         const nameSlots=incoming.map(cell=>Array.from(cell.querySelectorAll('.person-key')).map(button=>{
@@ -418,8 +419,8 @@ try {
         });
         return {ratio:rail.width/(status.width+rail.width),stacked:rail.top>=status.bottom,nameSlots,shortNames,
                 columnsAligned:Math.abs(rail.bottom-status.bottom)<1,shortcutsBelow:shortcuts.top>=Math.max(rail.bottom,status.bottom),
-                rosterFits:rosterBottom<=rail.bottom+1,contentBottomsAligned:Math.abs(rosterBottom-queueBottom)<1,
-                shortcutsGap:shortcuts.top-rosterBottom,inlineMetrics:metricHeader?.children.length,metrics:document.querySelectorAll('.work-metrics').length,
+                rosterFits:rosterBottom<=rail.bottom+1,contentBottomsAligned:Math.abs(rosterBottom-status.bottom)<1,
+                inlineMetrics:metricHeader?.children.length,metrics:document.querySelectorAll('.work-metrics').length,
                 overflow:document.documentElement.scrollWidth>innerWidth+1};
       });
       assert.equal(layout.overflow,false);
@@ -432,7 +433,7 @@ try {
       assert(layout.nameSlots.every(row=>row[0].x===slot.x),JSON.stringify(layout.nameSlots));
       assert(layout.inlineMetrics===5&&layout.metrics===1&&layout.shortcutsBelow&&layout.rosterFits,JSON.stringify(layout));
       if(width===1568)assert(layout.ratio>=.29&&layout.ratio<=.32&&!layout.stacked&&layout.columnsAligned
-        &&layout.contentBottomsAligned&&layout.shortcutsGap<20,JSON.stringify(layout));
+        &&layout.contentBottomsAligned,JSON.stringify(layout));
       else assert(layout.stacked);
       await page.screenshot({path:path.join(output,`workbench-reference-${width}.png`),fullPage:true,animations:'disabled'});
     }
@@ -581,7 +582,7 @@ try {
 
   liveGuard=true;
   await set(actor('group-priority','manager'));
-  await page.getByRole('button',{name:'打开画像学练',exact:true}).waitFor();
+  await page.getByRole('button',{name:'画像学练情况汇总',exact:true}).waitFor();
   assert.deepEqual((await tiles.evaluateAll(items=>items.map(item=>item.dataset.group))).slice(0,4),['events','critical_guard','notices:变更','risk_inspection']);
   const dutyStart=requests.length;
   await set(actor('shared-duty','duty'));
@@ -607,6 +608,7 @@ try {
   await close();
   const authorizedDutyStart=requests.length;
   await set(actor('shared-duty-summary','duty',['learning'],{level:'L1'}));
+  await page.getByRole('button',{name:'本周',exact:true}).click();
   const summaryButton=page.getByRole('button',{name:'画像学练情况汇总',exact:true});
   await summaryButton.click();
   const sharedSummary=page.locator('.learning-detail');
@@ -655,6 +657,7 @@ try {
   }
   checks.push('six role/scope combinations at five widths: one tile grid, no overlaps or horizontal overflow, compact controls');
   await set(actor('learning-detail','manager',['learning'],{testScopes:['A','B']}));
+  await page.getByRole('button',{name:'本周',exact:true}).click();
   const team=page.getByRole('button',{name:'画像学练情况汇总',exact:true});
   await team.click();
   const detail=page.locator('.learning-detail');
@@ -684,6 +687,7 @@ try {
   await page.keyboard.press('Escape');
   await detail.waitFor({state:'hidden'});
   await set(actor('learning-supervisor','supervisor',['learning'],{level:'L3'}));
+  await page.getByRole('button',{name:'本周',exact:true}).click();
   await team.click();
   await detail.getByRole('button',{name:'已完成 26',exact:true}).waitFor();
   assert.equal(await detail.getByText('隔离逾期人员').count(),0);
@@ -859,19 +863,18 @@ try {
   checks.push('existing light/dark theme surface is inherited');
   await page.evaluate(()=>window.setNightMode(false));
 
-  for(const scope of ['A','B','C','D','E','H']){
+  for(const scope of ['A','B','C','D','E','H','110']){
     const mopStart=requests.length;
     await set(actor('mop-'+scope,'duty',['engineer_mop'],{home_scope:scope,testScopes:[scope]}));
-    const shortcut=page.getByRole('button',{name:'维保单办理',exact:true});
-    const enabled=['D','E','H'].includes(scope);
-    if(enabled)await shortcut.waitFor();
-    else assert.equal(await shortcut.count(),0);
-    assert.deepEqual(requests.slice(mopStart).filter(([,url])=>url==='/api/engineer/mop/bootstrap').map(([, , building])=>building),enabled?[scope]:[]);
+    assert.equal(await page.getByRole('button',{name:'维保单办理',exact:true}).count(),0,scope);
+    assert.deepEqual(requests.slice(mopStart).filter(([,url])=>url==='/api/engineer/mop/bootstrap'),[]);
   }
-  checks.push('维保单仅 D、E、H 楼显示并读取本楼数据');
+  checks.push('个人工作台在七个楼栋或站点均不展示维保单入口，也不读取维保单');
 
   checkFixture=true;
   await page.setViewportSize({width:390,height:860});
+  await page.reload();
+  await page.waitForFunction(()=>!!window.setAccount);
   await set(actor('fixture-check-duty','operator',['pre_shift'],{level:'L4'}));
   const personalCard=page.locator('.period-card[data-card=personal]');
   const preShiftRow=page.getByRole('region',{name:'工作状态'}).getByRole('button',{name:/办理 白班班前检查/});
@@ -903,8 +906,9 @@ try {
   answerFixture=true;
   await set(actor('fixture-personal-answer','operator',['learning'],{level:'L4'}));
   const deskUrl=page.url();
-  await personalCard.getByRole('button',{name:'打开画像学练',exact:true}).click();
-  const learningCase=page.getByRole('region',{name:'办理 我的画像学练'});
+  const learningRow=page.locator('button.desk-record').filter({hasText:'每日学练'});
+  await learningRow.click();
+  const learningCase=page.getByRole('region',{name:'办理 每日学练'});
   await learningCase.getByText('隔离工作台答题',{exact:true}).waitFor({timeout:30000}).catch(async error=>{
     await page.screenshot({path:path.join(output,'inline-learning-failure.png')});
     console.error(await page.locator('.task-dialog').innerText({timeout:1000}).catch(()=>'(no dialog)'),errors,requests.slice(-12),unexpected);
@@ -923,7 +927,7 @@ try {
     throw error;
   });
   await learningCase.getByRole('button',{name:'关闭待办办理',exact:true}).click();
-  await personalCard.getByText('1 / 1',{exact:true}).waitFor();
+  await learningRow.waitFor({state:'detached'});
   assert.equal(page.url(),deskUrl);
   assert(answerSaved);
   answerFixture=false;
@@ -932,7 +936,8 @@ try {
   inspectionOnDuty=true;
   const operator=actor('independent-inspection','operator',['daily_inspection'],{level:'L4',home_scope:'D',testScopes:['D']});
   await set(operator);
-  await personalCard.getByRole('button',{name:/D楼白班第 1 轮巡检/}).waitFor();
+  assert.equal(await page.locator('button.desk-record').filter({hasText:'D楼白班第 1 轮巡检'}).count(),0,'待开始的巡检不进入工作状态');
+  await openQueue();await tile('inspection').waitFor();
   assert.equal(await page.locator('.period-card[data-card=building]').getByText(/第 1 轮巡检/).count(),0);
   inspectionOnDuty=false;
   await set({...operator,open_id:'inspection-off-duty'});
@@ -953,7 +958,7 @@ try {
   await set(actor(ownRepair,'operator',['learning','pre_shift','repair_management'],{level:'L4',name:'隔离代登录目标',
     impersonation:{active:true,grant_id:'fixture-delegation'}}));
   await page.getByRole('region',{name:'工作状态'}).locator('.desk-record').getByText('隔离维修待办',{exact:true}).waitFor();
-  await personalCard.getByText(/0\s*\/\s*30/).waitFor();
+  assert.equal(await page.locator('button.desk-record').filter({hasText:'每日学练'}).count(),0);
   await openQueue();
   await todo.getByText('班前检查',{exact:true}).waitFor();
   await page.getByText('隔离代登录维保日程',{exact:true}).waitFor();
@@ -980,15 +985,8 @@ try {
   await overview.getByRole('button',{name:'卡片显示',exact:true}).click();
   await overview.getByRole('button',{name:'本周',exact:true}).click();
   const plannedCard=overview.getByRole('article',{name:'楼栋 · 未开始通告',exact:true});
-  const fold=plannedCard.getByRole('button',{name:/未开始通告/});
-  await fold.waitFor();
-  assert.equal(await fold.getAttribute('aria-expanded'),'false');
-  assert.equal(await overview.getByText(/^隔离维保计划 19/).isVisible(),false);
-  await fold.click();
-  await plannedCard.locator('.period-entry').first().waitFor();
-  await plannedCard.getByRole('button',{name:/展开其余/}).click();
-  for(const index of [20,22]) await plannedCard.getByText('隔离维保计划 '+index,{exact:true}).waitFor();
-  assert.equal(await plannedCard.getByText('隔离维保计划 21',{exact:true}).count(),0);
+  assert.equal(await plannedCard.count(),0);
+  assert.equal(await overview.getByText(/^隔离维保计划 19/).count(),0);
   const campusCard=overview.getByRole('article',{name:'园区 · 事件',exact:true});
   const buildingRepairCard=overview.getByRole('article',{name:'楼栋 · 维修跟进',exact:true});
   await buildingRepairCard.waitFor();
@@ -997,20 +995,14 @@ try {
   assert.equal(await campusCard.evaluate(hue),await tile('events').evaluate(hue),'the larger event module shares the tile color');
   const activeNotice=overview.locator('[data-state=ongoing]');
   await activeNotice.first().locator('.scope-tag').getByText(/进行中/).waitFor();
-  const [campusBox,plannedBox]=await Promise.all([campusCard.boundingBox(),plannedCard.boundingBox()]);
-  assert(campusBox&&plannedBox&&campusBox.height<plannedBox.height-40,'the short module keeps its own height');
-  assert(await plannedCard.locator('.period-entries').evaluate(el=>el.scrollHeight<=el.clientHeight+1),'expanded rows use the page scroll');
-  const longTitle=plannedCard.locator('.period-title').filter({hasText:/^隔离维保计划 19/});
-  assert(await longTitle.evaluate(el=>el.scrollWidth>el.clientWidth&&getComputedStyle(el).whiteSpace==='nowrap'
-    &&getComputedStyle(el).textOverflow==='ellipsis'&&el.closest('button').title.includes(el.textContent)));
   await page.screenshot({path:path.join(output,'period-cards-desktop.png'),animations:'disabled'});
-  checks.push('planned notices start folded, overlap the selected period, and expand to their full height');
+  checks.push('unstarted plans stay out of work status in card view');
   const periodUrl=page.url();
-  await campusCard.getByRole('button',{name:/隔离处理中事件/}).click();
+  await campusCard.locator('button.period-entry').filter({hasText:'隔离处理中事件'}).click();
   await eventPanel.locator('[data-module-widget="event"]').waitFor();
   await eventPanel.getByRole('button',{name:'关闭待办办理',exact:true}).click();
   await eventPanel.waitFor({state:'hidden'});
-  await buildingRepairCard.getByRole('button',{name:/隔离维修待办/}).click();
+  await buildingRepairCard.locator('button.period-entry').filter({hasText:'隔离维修待办'}).click();
   const buildingRepair=page.getByRole('region',{name:'办理 隔离维修待办',exact:true});
   await buildingRepair.getByRole('navigation',{name:'维修办理内容'}).getByText(/跟进记录/).waitFor();
   await buildingRepair.getByRole('button',{name:'关闭待办办理',exact:true}).click();
@@ -1075,7 +1067,7 @@ try {
     await compactRoster.getByRole('rowheader',{name:building,exact:true}).waitFor();
   assert.equal(await compactRoster.locator('.roster-row:not(.roster-columns)').count(),7);
   const columnGeometry=()=>page.evaluate(()=>{
-    const status=document.querySelector('.desk-supplement');
+    const status=document.querySelector('.period-surface');
     return {left:status.getBoundingClientRect().bottom,
       right:document.querySelector('.day-planner').getBoundingClientRect().bottom,
       guardBottom:document.querySelector('.weather-guard').getBoundingClientRect().bottom,
@@ -1102,7 +1094,6 @@ try {
     ['PUT','/api/learning/issues/issue-review-fixture/question'],
     ['PUT','/api/learning/issues/issue-review-fixture/question'],
     ['POST','/api/pre-shift-checks/submit'],
-    ['POST','/api/learning/papers/desk-paper/start'],
     ['POST','/api/learning/papers/desk-paper/answer'],
   ]);
   assert.deepEqual(unexpected,[]); assert.deepEqual(errors,[]);

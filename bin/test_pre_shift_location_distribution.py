@@ -120,6 +120,20 @@ class LocationDistributionTests(unittest.TestCase):
         self.assertEqual(self.publish(), second, 'a new publisher can verify the existing descriptor')
         self.assertEqual(self.mirror.uploads, 2)
 
+    def test_unchanged_descriptor_avoids_publish_but_verifies_live_attachment(self):
+        previous = self.publish()
+        original = self.spec_path.read_bytes()
+        with patch.object(self.mirror, 'publish', side_effect=AssertionError('unexpected mirror mutation')), \
+             patch.object(distribution, 'atomic_json', side_effect=AssertionError('unexpected local rewrite')):
+            self.assertEqual(self.publish(), previous)
+            self.mirror.fail = True
+            with self.assertRaises(OSError):
+                self.publish()
+            self.mirror.fail, self.mirror.corrupt = False, True
+            with self.assertRaisesRegex(ValueError, 'integrity'):
+                self.publish()
+        self.assertEqual(self.spec_path.read_bytes(), original)
+
     def test_new_config_version_rotates_auto_key_but_keeps_manual_override(self):
         self.publish(); self.provision()
         self.source.save({'key': '1'*32, 'revision': self.source.settings()['revision']})
@@ -175,7 +189,7 @@ class LocationDistributionTests(unittest.TestCase):
                 forbidden.assert_not_called()
             self.assertFalse(self.target.path.exists())
         self.spec_path.write_text(json.dumps(spec))
-        with patch.dict('os.environ', {'CLIPFLOW_BACKEND_MOCK_EXTERNAL': '1'}), patch.object(distribution, 'FeishuRuntimeMirror') as forbidden:
+        with patch.object(distribution.os, 'environ', {**distribution.os.environ, 'CLIPFLOW_BACKEND_MOCK_EXTERNAL': '1'}), patch.object(distribution, 'FeishuRuntimeMirror') as forbidden:
             self.assertTrue(distribution.provision_location(self.target, spec_path=self.spec_path))
             with self.assertRaisesRegex(Exception, '禁止发布'):
                 distribution.publish_location_config(self.source.path, spec_path=self.spec_path)
@@ -208,12 +222,15 @@ class LocationDistributionTests(unittest.TestCase):
 
     def test_packager_uploads_before_copy_and_skip_upload_stays_offline(self):
         import package_portable as package
-        with patch.object(package.subprocess, 'run') as run:
+        proxy_env = {**package.os.environ, 'NO_PROXY':'localhost', 'no_proxy':'localhost'}
+        with patch.object(package.os, 'environ', proxy_env), patch.object(package.subprocess, 'run') as run:
             package._ensure_photo_location_distribution('selected-python')
             args = run.call_args.args[0]
             self.assertEqual(args[:2], ['selected-python', '-c'])
             self.assertIn('publish_location_config()', args[2])
             self.assertTrue(run.call_args.kwargs['check'])
+            self.assertEqual(run.call_args.kwargs['env']['NO_PROXY'], 'localhost,open.feishu.cn')
+            self.assertEqual(package.os.environ['NO_PROXY'], 'localhost')
             run.reset_mock()
             package._ensure_photo_location_distribution('selected-python', publish=False)
             run.assert_not_called()

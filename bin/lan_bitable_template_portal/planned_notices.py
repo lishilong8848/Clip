@@ -7,6 +7,8 @@ import datetime as dt
 import hashlib
 import json
 
+from upload_event_module.core.notice_titles import canonical_notice_title
+
 deferred_memory: ContextVar[list | None] = ContextVar("planned_notice_memory", default=None)
 TYPES = ("maintenance", "change", "repair", "polling", "adjust", "power")
 STABLE = {
@@ -129,7 +131,7 @@ def prefill_record(service, record, selected, *, scope, month, work_type, source
             repair_fault=service._repair_first_field(fields, "维修故障", "故障维修原因", "故障发生现象描述", "事件描述"),
             location=service._repair_location_text(fields), level=service._repair_first_field(fields, "紧急程度") or service._repair_level(fields),
             discovery=service._repair_first_field(fields, "故障发现方式", "对应来源", "事件发现来源"))
-    draft["title"] = selected["title"]
+    draft["title"] = canonical_notice_title(selected["title"], draft.get("building_codes"))
     draft["progress"] = ""
     origins = {key: "plan" for key, value in draft.items() if value not in (None, "", [])}
     for key in STABLE[work_type]:

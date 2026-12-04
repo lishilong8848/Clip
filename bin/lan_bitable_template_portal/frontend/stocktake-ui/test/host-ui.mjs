@@ -39,7 +39,7 @@ export function fixture() {
       if(action==='overview')return send(200,{month:q.get('month'),historyStartedAt:at,buildings:state.buildings.map(building=>({
         building,total:1,confirmed:0,differences:0,status:'open',shortfall:0,review:{total:1,confirmed:0,differences:0,status:'open',shortfall:0}}))});
       if(action==='sheet'||action==='export')return state.sheetDenied?send(403,{}):send(200,state.unstarted?null:sheet(q.get('building'),q.get('scope'),q.get('month')));
-      if(action==='sync-status')return send(200,{pending:0,syncing:0,success:1,error:0,message:'测试同步完成'});
+      if(action==='sync-status')return send(200,state.syncSummary||{pending:0,syncing:0,success:1,error:0,message:'测试同步完成'});
       if(action==='people')return send(200,[person]);
       if(action==='photo'){res.writeHead(200,{'Content-Type':'image/png'});return res.end(pixel);}
     } else {
@@ -276,6 +276,42 @@ for(const mode of ['legacy','workspace']){
     state.sheetDenied=false;state.denied=401;
     await page.getByRole('button',{name:'重新读取'}).click();await page.getByText(/请先登录灯塔/).waitFor();
     state.denied=0;await page.getByRole('button',{name:'重新读取'}).click();await page.getByText('B楼测试工具',{exact:true}).waitFor();
+    const storedWrites=state.writes.length;
+    for(const [scope,total] of [['sample',55],['review',488]]) {
+      await page.goto(target(scope,'B楼'));
+      await page.getByText('只读快照 · 查看历史同步回执',{exact:true}).waitFor();
+      const saved=state.sheets.get(['B楼',scope,month].join('/'));
+      const template=saved.lines[0];
+      saved.lines=Array.from({length:total},(_,i)=>({...template, inventory:{...template.inventory,recordId:'seed-'+i},
+        sync:{status:'error',version:template.version,error:`timeout of ${scope==='review'&&i>=388?6:1500}ms exceeded`}}));
+      const syncReads=state.reads.filter(([action])=>action==='sync-status').length;
+      await page.reload();
+      await page.getByText('只读快照 · 查看历史同步回执',{exact:true}).click();
+      await page.getByText(`快照保存时，飞书同步成功 0 项，失败 ${total} 项，其余 0 项待核对。`,{exact:true}).waitFor();
+      assert.equal(await page.getByText(/飞书同步失败|后台同步中/).count(),0);
+      assert.equal(state.reads.filter(([action])=>action==='sync-status').length,syncReads);
+    }
+    state.write=true;
+    state.syncSummary={pending:0,syncing:0,success:0,error:488,message:'隔离同步错误',workerEnabled:true};
+    await page.reload();
+    await page.getByText('飞书同步失败 488 项 · 隔离同步错误',{exact:true}).waitFor();
+    state.syncSummary.workerEnabled=false;
+    await page.getByRole('button',{name:'刷新盘点状态'}).click();
+    await page.getByText('飞书结果同步未启用',{exact:true}).waitFor();
+    assert.equal(await page.getByRole('button',{name:'重试同步'}).count(),0);
+    // A real backlog may take more than two minutes to finish.
+    await page.clock.install();
+    state.syncSummary={workerEnabled:true,pending:488,syncing:0,success:0,error:0,message:''};
+    await page.getByRole('button',{name:'刷新盘点状态'}).click();
+    await page.getByText('飞书同步中 · 已同步 0/488',{exact:true}).waitFor();
+    await page.clock.setSystemTime(new Date(Date.now()+180000));
+    state.syncSummary.pending=1;state.syncSummary.success=487;
+    await page.clock.runFor(5100);
+    await page.getByText('飞书同步中 · 已同步 487/488',{exact:true}).waitFor();
+    state.syncSummary.pending=0;state.syncSummary.success=488;
+    await page.clock.runFor(30100);
+    await page.getByText('飞书已同步',{exact:true}).waitFor();
+    assert.equal(state.writes.length,storedWrites);
     assert.deepEqual(errors,[]);console.log(mode+': deep link, navigation, 3 widths, draft recovery/isolation, attachment preview, people, per-row idempotency, xlsx download and read/denial checks passed');
   }catch(err){console.error({mode,body:(await page.locator('body').innerText()).slice(0,2100),errors,reads:state.reads.slice(-5),writes:state.writes.map(w=>w.action)});throw err}
   finally{await ctx.close();await server.close()}

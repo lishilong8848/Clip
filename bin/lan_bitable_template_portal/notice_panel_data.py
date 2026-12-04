@@ -11,6 +11,8 @@ from openclaw_service.assistant.lighthouse_notice_sop import (
     SELECTION_KEYS, selection_field, selection_payload, update_directory,
 )
 from openclaw_service.assistant.lighthouse_sources import codes
+from upload_event_module.core.notice_titles import record_notice_buildings, validated_notice_title
+from upload_event_module.services.handlers.base import notice_field_text
 
 from .identity_utils import canonical_source_record_id, canonical_target_record_id, is_local_record_id
 from .planned_notices import TYPES, _ready, matches_month, prefill_record
@@ -590,6 +592,12 @@ def ongoing_item(service, scope, work, active):
 
 def submission(service, item, runtime=None):
     body = copy.deepcopy(item["draft"])
+    if body.get("work_type") == "change":
+        body.pop("_auto_title_prefix", None)
+        try:
+            body["title"] = validated_notice_title(notice_field_text(body.get("title")), record_notice_buildings(body) or ())
+        except ValueError as exc:
+            raise PortalError(str(exc)) from exc
     # Validate/bind optional attachment receipt arrays before the native checks.
     _validate_photo_arrays(body, body.get("work_type", ""))
     # Older clients / Feishu may send an end action without 本次进度; default it

@@ -229,6 +229,8 @@ FORCE_PATCH_INCLUDE_FILES = {
     Path("bin/lan_bitable_template_portal/lighthouse_routes.py"),
     Path("bin/lan_bitable_template_portal/lighthouse_icon_weather.py"),
     Path("bin/lan_bitable_template_portal/workbench_calendar.py"),
+    Path("bin/lan_bitable_template_portal/work_item_notes.py"),
+    Path("bin/lan_bitable_template_portal/notice_memory_titles.py"),
     Path("bin/lan_bitable_template_portal/pre_shift_photo.py"),
     Path("bin/lan_bitable_template_portal/pre_shift_location.py"),
     Path("bin/lan_bitable_template_portal/pre_shift_location_distribution.py"),
@@ -2134,6 +2136,8 @@ def _run_packaging_preflight_tests_once() -> None:
     py_targets.extend(sorted((PROJECT_ROOT / "bin/lan_bitable_template_portal").glob("feishu_workpartner*.py")))
     py_targets.append(PROJECT_ROOT / "bin/lan_bitable_template_portal/lighthouse_icon_weather.py")
     py_targets.append(PROJECT_ROOT / "bin/lan_bitable_template_portal/workbench_calendar.py")
+    py_targets.append(PROJECT_ROOT / "bin/lan_bitable_template_portal/work_item_notes.py")
+    py_targets.append(PROJECT_ROOT / "bin/lan_bitable_template_portal/notice_memory_titles.py")
     py_targets.append(PROJECT_ROOT / "packaging_preflight.py")
     py_targets.extend(path for path in _iter_project_files(PROJECT_ROOT, exclude_venv=True) if path.suffix == ".py")
     py_targets.extend(PROJECT_ROOT / (name.replace(".", "/") + ".py")
@@ -3286,10 +3290,17 @@ def _ensure_photo_location_distribution(python_exe, *, publish=True):
     if not publish:
         log('已跳过上传：不发布地点解析配置，保留已有下载清单。')
         return
+    # Match the attachment downloader's direct TLS route for Feishu metadata
+    # and authentication in this packaging child only.
+    env = os.environ.copy()
+    exclusions = [item.strip() for item in (env.get('no_proxy') or env.get('NO_PROXY') or '').split(',') if item.strip()]
+    if '*' not in exclusions and 'open.feishu.cn' not in {item.lower() for item in exclusions}:
+        exclusions.append('open.feishu.cn')
+    env['no_proxy'] = env['NO_PROXY'] = ','.join(exclusions)
     subprocess.run([str(python_exe), '-c',
         "import sys;sys.path.insert(0,'bin');from lan_bitable_template_portal.pre_shift_location_distribution import publish_location_config;publish_location_config()"],
-        cwd=PROJECT_ROOT, check=True)
-    log('地点解析配置已上传飞书并通过下载校验；补丁仅携带下载清单，不包含地图 Key。')
+        cwd=PROJECT_ROOT, env=env, check=True)
+    log('地点解析配置已从飞书回读并校验；补丁仅携带下载清单，不包含地图 Key。')
 
 
 def _ensure_lighthouse_distribution(python_exe):

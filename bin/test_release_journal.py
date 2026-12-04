@@ -244,6 +244,7 @@ class ReleaseJournalTests(unittest.TestCase):
                 patch.object(packaging, "_ensure_feishu_identity_manifest"), \
                 patch.object(packaging, "_ensure_lighthouse_distribution"), \
                 patch.object(packaging, "_ensure_photo_location_distribution"), \
+                patch.object(packaging, "prepare_release_seed", return_value=None), \
                 patch.object(packaging, "_run_packaging_preflight_tests") as preflight, \
                 patch("upload_event_module.services.patch_mirror.publish_patch", return_value={"fixture": "verified"}) as upload, \
                 patch("upload_event_module.services.patch_mirror.publish_manifest") as publish, \

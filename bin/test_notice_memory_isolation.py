@@ -56,6 +56,46 @@ class NoticeMemoryIsolationTests(unittest.TestCase):
             self.service._state_store.put_document(STATE_NS_MEMORY, 'C楼', payload)
             self.assertFalse(self.service._get_record_memory(self.source()).get('content'), wrong)
 
+    def test_pre_prefix_keys_survive_rename_and_save_for_all_notice_types(self):
+        body = 'UPS-1 冷却检查'
+        for work in ('maintenance', 'change', 'repair', 'power', 'polling', 'adjust'):
+            with self.subTest(work=work):
+                key = ('' if work == 'maintenance' else work + ':') + 'ea118机房c栋ups-1 冷却检查'
+                old = {'building':'C楼', 'work_type':work, 'memory_name':'EA118机房C栋' + body,
+                       'content':'原记忆', 'success_order':10, 'source_record_id':'recOriginal'}
+                self.service._state_store.put_document(STATE_NS_MEMORY, 'C楼', {'items':{key:old}})
+                def source(name, floor='C楼'):
+                    return {'work_type':work, 'title':name, 'display_fields':{'楼栋':floor, '变更楼栋':floor,
+                        '所属数据中心/楼栋-使用':floor, '维护总项':name,'变更简述':name,'检修通告名称':name}}
+                new_title = 'EA118_C01机房C楼' + body
+                for spelling in (body, 'EA118_C01机房'+body, new_title):
+                    self.assertEqual(self.service._get_record_memory(source(spelling))['content'], '原记忆')
+                for other in (source('EA118_C01机房H楼' + body), source(body, 'A楼'), source(body.replace('UPS-1','UPS1'))):
+                    self.assertFalse(self.service._get_record_memory(other).get('content'))
+                self.service._remember_draft_fields(building='C楼', work_type=work, maintenance_total=new_title,
+                    location='', content='新记忆', reason='', impact='', success_order=9)
+                self.assertEqual(self.service._get_record_memory(source(body))['content'], '原记忆')
+                self.service._remember_draft_fields(building='C楼', work_type=work, maintenance_total=new_title,
+                    location='', content='新记忆', reason='', impact='', success_order=11)
+                items = self.service._state_store.get_document(STATE_NS_MEMORY,'C楼')['items']
+                self.assertEqual(set(items), {key})
+                self.assertEqual(items[key]['memory_name'], new_title)
+                self.assertEqual(self.service._get_record_memory(source(body))['content'], '新记忆')
+
+    def test_migrated_change_memory_with_original_key_resolves_without_work_type(self):
+        from bin.test_notice_memory_titles_migration import V42
+        path = Path(self.temp.name) / 'before-update.sqlite3'
+        original_key = 'change:ea118-数据中心c栋冷却风机检查'
+        V42(path).put_document(STATE_NS_MEMORY, 'C楼', {'items':{original_key:{
+            'memory_name':'EA118-数据中心C栋冷却风机检查', 'content':'保留原检验步骤', 'success_order':10,
+            'history_candidate_id':'change:recOld'}}})
+        self.service._state_store = LanPortalStateStore(path)
+        row = self.service._state_store.get_document(STATE_NS_MEMORY, 'C楼')['items'][original_key]
+        self.assertEqual(row['memory_name'],'EA118_C01机房C楼冷却风机检查')
+        self.assertEqual(row['history_candidate_id'],'change:recOld')
+        plan = self.source(name=row['memory_name'], cycle='', work='change')
+        self.assertEqual(self.service._get_record_memory(plan)['content'], '保留原检验步骤')
+
     def test_current_and_user_fields_win_for_all_non_event_channels(self):
         for work in ('maintenance', 'change', 'repair', 'polling', 'adjust', 'power'):
             record = {'record_id': 'recFilter', 'work_type': work, 'title': '冷站Y型过滤器检查',

@@ -765,8 +765,9 @@ class FastAPIPortalController:
 
     def _build_app(self) -> FastAPI:
         app = FastAPI(title="ClipFlow LAN Backend")
-        from alarm_scan.routes import install_alarm_scan_routes
+        from alarm_scan.routes import install_alarm_scan_admin_routes, install_alarm_scan_routes
         install_alarm_scan_routes(app)
+        install_alarm_scan_admin_routes(app, self._require_admin_response)
 
         @app.middleware('http')
         async def permission_write_origin(request: Request, call_next):
@@ -816,6 +817,8 @@ class FastAPIPortalController:
         install_document_library_portal(app, self, PortalRuntime)
         from lan_bitable_template_portal.workspace_layout_routes import install_workspace_layout_routes
         install_workspace_layout_routes(app, self, PortalRuntime)
+        from lan_bitable_template_portal.work_item_notes import install_work_item_notes
+        install_work_item_notes(app, self, PortalRuntime)
         from lan_bitable_template_portal.usage_routes import install_usage_routes
         install_usage_routes(app, self, PortalRuntime)
         from public_access.certificate import install_certificate_routes
@@ -1321,10 +1324,12 @@ class FastAPIPortalController:
             try:
                 self._ensure_source_snapshot_background()
                 checked_scope = self._authorized_scope_or_error(session, scope or "ALL")
-                parsed_work_type, parsed_action, parsed_draft = parse_pasted_notice_to_draft(
-                    paste_text,
-                    fallback_work_type=work_type,
-                )
+                try:
+                    parsed_work_type, parsed_action, parsed_draft = parse_pasted_notice_to_draft(
+                        paste_text, fallback_work_type=work_type, selected_scope=checked_scope,
+                    )
+                except ValueError as exc:
+                    raise PortalError(str(exc)) from exc
                 if parsed_work_type not in NOTICE_TYPE_BY_WORK_TYPE:
                     parsed_work_type = str(work_type or "maintenance")
                 if parsed_work_type not in NOTICE_TYPE_BY_WORK_TYPE:
@@ -2609,8 +2614,12 @@ class FastAPIPortalController:
                 scope = self._authorized_scope_or_error(
                     session, request.query_params.get("scope") or "ALL"
                 )
-                ongoing = await asyncio.to_thread(self._get_ongoing, scope)
-                self._reconcile_orphan_started_items(scope, ongoing)
+                note_lookup = request.query_params.get('note_target') == '1'
+                if note_lookup:
+                    ongoing = await asyncio.to_thread(self._get_ongoing, scope, require_available=True)
+                else:
+                    ongoing = await asyncio.to_thread(self._get_ongoing, scope)
+                    self._reconcile_orphan_started_items(scope, ongoing)
                 month = str(request.query_params.get("month") or "")
                 specialty = str(request.query_params.get("specialty") or "")
                 search = str(request.query_params.get("search") or "")
@@ -2652,12 +2661,12 @@ class FastAPIPortalController:
                     sections = ()
                 notice_list = (payload_key == "workbench" and request.query_params.get("view") == "notice-list"
                                and bool(sections) and set(sections) <= {"records", "ongoing"})
-                if sections != ("ongoing",):
+                if sections != ("ongoing",) and not note_lookup:
                     await asyncio.to_thread(self._ensure_source_snapshot_background)
                 payload = await asyncio.to_thread(
                     self._cached_service_payload,
                     (
-                        payload_key,
+                        "workbench-note" if note_lookup else payload_key,
                         open_id,
                         tuple(sorted(granted_work_types)),
                         professional_scope.get('professions'),
@@ -2691,6 +2700,7 @@ class FastAPIPortalController:
                         **({"allowed_work_types": granted_work_types} if granted_work_types != NOTICE_MODULES else {}),
                         **professional_scope,
                     ),
+                    fresh=note_lookup,
                 )
                 if payload_key == "workbench" and prefetch_only:
                     return self._json_ok(request, session, {"prefetched": True})
@@ -4129,6 +4139,7 @@ class FastAPIPortalController:
                 return pending_drills(
                     service._state_store, lambda day: daily_roster(service, day), scope, dt.datetime.now(TZ),
                     professions=professions, member=member,
+                    note_actor=session.get('user') if request.query_params.get('note_permissions') == '1' else None,
                 )
 
             try:

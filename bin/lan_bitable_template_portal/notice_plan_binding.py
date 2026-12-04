@@ -2,7 +2,7 @@
 import re
 import unicodedata
 
-from upload_event_module.core.notice_titles import split_notice_title
+from upload_event_module.core.notice_titles import split_notice_title, validated_notice_title
 
 from .module_access import profession_codes, profession_visible
 from .planned_notices import TYPES, _ready
@@ -17,6 +17,10 @@ _DIESEL_EMPTY_LOAD = re.compile(r'(?:(?P<count>\d+)台)?(?:柴发|柴油发电�
 
 def _title_key(value, buildings):
     title = unicodedata.normalize('NFKC', str(value or ''))
+    try:
+        title = validated_notice_title(title, buildings)
+    except ValueError:
+        return ''
     name, stated_buildings = split_notice_title(title)
     if set(stated_buildings).issubset(buildings):
         title = name

@@ -60,7 +60,14 @@
       "settings:pressure": "诊断工具"
     },
     "requests": {
-      "workbench": {"label": "工作台数据", "paths": ["/api/scope-overview", "/api/pre-shift-checks", "/api/personal-calendar", "/api/workspace-layouts"]}
+      "workbench": {"label": "工作台数据（历史汇总）", "paths": []},
+      "scope_summary": {"label": "楼栋概览", "paths": ["/api/scope-overview"]},
+      "pre_shift": {"label": "班前检查", "paths": ["/api/pre-shift-checks"]},
+      "calendar": {"label": "日程读取", "paths": ["/api/personal-calendar"]},
+      "roster": {"label": "交接班排班", "paths": ["/api/personal-calendar"], "view": "roster"},
+      "seals": {"label": "封网核验", "paths": ["/api/personal-calendar"], "view": "seals"},
+      "weather": {"label": "天气预警与戒备", "paths": ["/api/personal-calendar/weather"]},
+      "layout": {"label": "工作台布局", "paths": ["/api/workspace-layouts"]}
     },
     "label": "工作台",
     "pages": {
@@ -109,6 +116,8 @@
   "notices": {
     "requests": {
       "list": {"label": "通告清单", "paths": ["/api/workbench", "/api/ongoing-items", "/api/workbench-events"]},
+      "notice_detail": {"label": "通告详情", "paths": ["/api/workbench/lite-detail"]},
+      "source_options": {"label": "查找通告与计划", "paths": ["/api/workbench/source-options", "/api/change-target-candidates", "/api/notice-target-candidates"]},
       "process": {"label": "通告办理", "paths": ["/api/workbench-actions", "/api/jobs", "/api/notice-undo", "/api/notice-attachments", "/api/change-confirmations"]}
     },
     "label": "通告办理",

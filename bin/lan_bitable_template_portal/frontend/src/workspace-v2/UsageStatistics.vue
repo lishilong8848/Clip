@@ -31,7 +31,7 @@ async function refresh() {
   summary.value = undefined;
   try {
     const data = await requestJson('/api/usage/summary?days=' + days.value,
-      {signal: current.signal, cache: 'no-store', timeoutMs: 10000, background: true});
+      {signal: current.signal, cache: 'no-store', timeoutMs: 10000});
     if (!current.signal.aborted) summary.value = data as Summary;
   } catch (reason) {
     if (!current.signal.aborted) error.value = reason instanceof Error ? reason.message : '读取失败，请刷新重试。';
@@ -109,7 +109,7 @@ const duration = (ms: number) => ms < 1000 ? number.format(Math.round(ms)) + ' m
             </select>
           </label>
         </div>
-        <p class="usage-note" v-if="kind === 'request'">耗时为浏览器观测的接口响应时间，包含网络传输和自动请求。样本数可用于判断排名参考价值。</p>
+        <p class="usage-note" v-if="kind === 'request'">耗时由浏览器测得，包含网络、服务端处理和响应下载。请结合样本数查看平均耗时和偶发长请求。</p>
         <p class="usage-note" v-else-if="kind === 'click'">按点击所在页面、控件类型及识别到的操作或导航目的地汇总。未识别的操作仍计入对应控件类型。</p>
         <p v-if="!rows.length" role="status">所选范围暂无统计记录。</p>
         <div v-else class="usage-table">

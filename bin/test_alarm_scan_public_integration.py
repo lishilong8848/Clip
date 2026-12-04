@@ -12,13 +12,21 @@ import unittest
 from unittest.mock import patch
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from alarm_scan import configuration, receiver
-from alarm_scan.routes import install_alarm_scan_routes, PUBLIC_PAGE, LEGACY_PAGE
+from alarm_scan.routes import install_alarm_scan_admin_routes, install_alarm_scan_routes, PUBLIC_PAGE, LEGACY_PAGE
+from lan_bitable_template_portal.module_access import module_denial, required_modules
 from public_access.config import Settings as PublicSettings
 from public_access.ingress import MARKER, PublicGuard
+
+
+ADMIN_STATUS_PATH = '/api/admin/alarm-scan/status'
+ADMIN_ORIGIN = 'https://scan.example:18443'
+ADMIN_MARKER = {MARKER.decode(): 'offline-ingress-marker'}
+ADMIN_HEADERS = {**ADMIN_MARKER, 'Origin': ADMIN_ORIGIN, 'x-test-actor': 'authorized'}
 
 
 class AlarmScanPublicTests(unittest.IsolatedAsyncioTestCase):
@@ -147,6 +155,177 @@ class AlarmScanPublicTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get('/api/private-business')).status_code, 403)
         self.assertEqual((await self.client.get('/api/qt/status')).status_code, 403)
         self.assertFalse(self.calls)
+
+    def admin_client(self):
+        module = 'alarm_scan_status'
+        profiles = {
+            'authorized': {'role': 'admin', 'modules': [module]},
+            'regular': {'role': 'building', 'modules': [module]},
+            'no-module': {'role': 'admin', 'modules': ['accounts']},
+        }
+
+        def session(request):
+            actor = request.headers.get('x-test-actor')
+            return {'user': {'open_id': actor}} if actor in profiles else None
+
+        def require_admin(request):
+            current = session(request)
+            if current is None:
+                return JSONResponse({'ok': False}, status_code=401), {}
+            actor = current['user']['open_id']
+            denied = None if profiles[actor]['role'] == 'admin' else JSONResponse({'ok': False}, status_code=403)
+            return denied, current
+
+        runtime = SimpleNamespace(auth_manager=SimpleNamespace(account_profile=profiles.__getitem__))
+        controller = SimpleNamespace(_current_session=session)
+        self.start_guard(patch.dict(sys.modules, {
+            'lan_bitable_template_portal.portal_auth': SimpleNamespace(topic_execution=lambda *_: None),
+        }))
+
+        @self.app.middleware('http')
+        async def check_module(request: Request, call_next):
+            denied = await module_denial(request, controller, runtime)
+            return denied if denied is not None else await call_next(request)
+
+        install_alarm_scan_admin_routes(self.app, require_admin)
+        public_settings = PublicSettings(enabled=True, public_url=ADMIN_ORIGIN,
+                                        server_addr='192.0.2.2', token='fixture-public-token')
+        ingress = PublicGuard(self.app, 'offline-ingress-marker', public_settings, session)
+        self.read_public_settings = self.enterContext(patch.object(PublicSettings, 'read', return_value=public_settings))
+        return httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=ingress, client=('127.0.0.1', 10000)),
+            base_url=ADMIN_ORIGIN,
+        )
+
+    async def test_admin_scan_status_requires_session_role_and_module(self):
+        path = ADMIN_STATUS_PATH
+        self.assertEqual(required_modules('/admin/settings', tab='alarm-scan'), {'alarm_scan_status'})
+        self.assertEqual(required_modules(path, method='PUT'), {'alarm_scan_status'})
+        self.current = ('', '')
+        disable = {'feishu_send_enabled': False}
+        async with self.admin_client() as client:
+            self.assertEqual((await client.get(path)).status_code, 401)
+            self.assertEqual((await client.get(path, headers=ADMIN_MARKER)).status_code, 401)
+            unauthenticated = await client.put(path, headers={**ADMIN_MARKER, 'Origin': ADMIN_ORIGIN}, json=disable)
+            self.assertEqual(unauthenticated.status_code, 401)
+            for actor in ('regular', 'no-module'):
+                with self.subTest(actor=actor):
+                    denied = await client.get(path, headers={'x-test-actor': actor})
+                    self.assertEqual(denied.status_code, 403)
+                    denied = await client.put(path, headers={**ADMIN_HEADERS, 'x-test-actor': actor}, json=disable)
+                    self.assertEqual(denied.status_code, 403)
+            for ingress_headers in (ADMIN_MARKER, {}):
+                cross_origin = await client.put(
+                    path, headers={**ingress_headers, 'Origin': 'https://wrong.example',
+                                   'x-test-actor': 'authorized'}, json=disable,
+                )
+                self.assertEqual(cross_origin.status_code, 403)
+            no_origin = await client.put(path, headers={'x-test-actor': 'authorized'}, json=disable)
+            self.assertEqual(no_origin.status_code, 403)
+            for bad_payload in ({'feishu_send_enabled': 'false'}, {'feishu_send_enabled': 0},
+                                {'feishu_send_enabled': None}, {**disable, 'enabled': False}, {}):
+                with self.subTest(payload=bad_payload):
+                    bad = await client.put(path, headers=ADMIN_HEADERS, json=bad_payload)
+                    self.assertEqual(bad.status_code, 400)
+            self.read_public_settings.assert_not_called()
+            response = await client.get(path, headers=ADMIN_HEADERS)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.headers['cache-control'], 'no-store')
+            self.assertEqual(response.json()['reason_code'], 'qt_credentials_missing')
+            self.assertIs(response.json()['feishu_send_enabled'], True)
+            self.assertEqual(response.json()['public_scan_url'], ADMIN_ORIGIN + '/alarm-scan/scan')
+            self.assertNotIn('fixture-public-token', response.text)
+            self.assertNotIn(self.signing_key, response.text)
+            health = await client.get('/api/alarm-scan/health')
+            self.assertEqual(health.status_code, 503)
+            self.assertNotIn('reason_code', health.json())
+        self.assertFalse(self.calls)
+
+    async def test_disable_persists_and_skips_only_feishu_delivery(self):
+        config_before = self.config_path.read_bytes()
+        async with self.admin_client() as client:
+            health_before = (await self.client.get('/api/alarm-scan/health')).json()
+            disabled = await client.put(ADMIN_STATUS_PATH, headers=ADMIN_HEADERS, json={'feishu_send_enabled': False})
+            self.assertEqual(disabled.status_code, 200, disabled.text)
+            self.assertIs(disabled.json()['feishu_send_enabled'], False)
+            persisted = json.loads(self.config_path.with_name('feishu-send.json').read_text(encoding='utf-8'))
+            self.assertEqual(persisted, {'feishu_send_enabled': False})
+            await self.restart()
+
+            status = await client.get(ADMIN_STATUS_PATH, headers=ADMIN_HEADERS)
+            self.assertIs(status.json()['feishu_send_enabled'], False)
+            self.assertEqual((await self.client.get('/api/alarm-scan/health')).json(), health_before)
+            page = await self.client.get('/alarm-scan/scan', params={'target': PUBLIC_PAGE})
+            self.assertEqual(page.status_code, 200)
+            self.assertIn('data-dingtalk-managed="false"', page.text)
+            bad = self.payload(7)
+            bad['content'] += ' altered'
+            unsigned = await self.client.post('/api/alarm-scan/events', json=bad,
+                                              headers={'Origin': 'https://dt.sjhl.online'})
+            self.assertEqual(unsigned.status_code, 403)
+
+            skipped = await self.scan(7)
+            self.assertEqual(skipped.status_code, 200)
+            self.assertEqual(skipped.json(), {
+                'status': 'accepted', 'feishu': {'status': 'disabled'}, 'dingtalk_managed': False,
+            })
+            self.assertFalse(self.calls)
+            snapshot = (await client.get(ADMIN_STATUS_PATH, headers=ADMIN_HEADERS)).json()
+            self.assertEqual(snapshot['sent_total'], 0)
+            self.assertEqual(snapshot['pending_total'], 0)
+            enabled = await client.put(ADMIN_STATUS_PATH, headers=ADMIN_HEADERS, json={'feishu_send_enabled': True})
+            self.assertEqual(enabled.status_code, 200, enabled.text)
+            self.assertIs(enabled.json()['feishu_send_enabled'], True)
+            self.assertFalse(self.calls)
+            self.assertEqual((await self.scan(7)).json()['feishu']['status'], 'sent')
+            self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.config_path.read_bytes(), config_before)
+
+    async def test_unavailable_switch_storage_does_not_silently_change_delivery(self):
+        async with self.admin_client() as client:
+            with patch.object(configuration, 'write_feishu_send_enabled',
+                              side_effect=PermissionError('fixture private path')):
+                failed = await client.put(ADMIN_STATUS_PATH, headers=ADMIN_HEADERS,
+                                          json={'feishu_send_enabled': False})
+            self.assertEqual(failed.status_code, 503)
+            self.assertNotIn('fixture private path', failed.text)
+            status = await client.get(ADMIN_STATUS_PATH, headers=ADMIN_HEADERS)
+            self.assertIs(status.json()['feishu_send_enabled'], True)
+            self.assertFalse(self.config_path.with_name('feishu-send.json').exists())
+
+            self.config_path.with_name('feishu-send.json').write_text('unreadable JSON', encoding='utf-8')
+            await self.restart()
+            status = await client.get(ADMIN_STATUS_PATH, headers=ADMIN_HEADERS)
+            self.assertIsNone(status.json()['feishu_send_enabled'])
+            response = await self.scan(9)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()['feishu']['status'], 'disabled')
+            self.assertFalse(self.calls)
+
+    async def test_disabling_during_token_request_prevents_message_dispatch(self):
+        fetching, resume = asyncio.Event(), asyncio.Event()
+
+        async def pause_auth():
+            self.auth_hook = None
+            fetching.set()
+            await asyncio.wait_for(resume.wait(), 5)
+
+        async with self.admin_client() as client:
+            self.auth_hook = pause_auth
+            inflight = asyncio.create_task(self.scan(8))
+            try:
+                await asyncio.wait_for(fetching.wait(), 5)
+                off = await client.put(ADMIN_STATUS_PATH, headers=ADMIN_HEADERS, json={'feishu_send_enabled': False})
+                self.assertEqual(off.status_code, 200, off.text)
+            finally:
+                resume.set()
+                skipped = await asyncio.wait_for(inflight, 5)
+            self.assertEqual(skipped.status_code, 200, skipped.text)
+            self.assertEqual(skipped.json()['feishu']['status'], 'disabled')
+            self.assertEqual(self.calls, [receiver.TOKEN_URL])
+            history = (await client.get(ADMIN_STATUS_PATH, headers=ADMIN_HEADERS)).json()
+            self.assertEqual(history['sent_total'], 0)
+            self.assertEqual(history['pending_total'], 0)
 
     async def test_uncertain_send_is_not_reported_success_or_repeated_after_restart(self):
         self.timeout_message = True

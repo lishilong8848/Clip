@@ -15,6 +15,7 @@ from ..config import (
     OPTION_SLASH,
 )
 from ..core.parser import extract_event_info
+from ..core.notice_titles import canonical_notice_title, record_notice_buildings
 from lan_bitable_template_portal.identity_utils import canonical_target_record_id
 
 
@@ -302,6 +303,8 @@ def build_notice_display_snapshot(data_dict: dict | None) -> dict:
     title = re.sub(r"\s+", " ", title).strip()
 
     notice_type = str(info.get("notice_type") or normalized.get("notice_type") or "").strip()
+    if notice_type and notice_type != "事件通告" and canonical_target_record_id(normalized):
+        title = canonical_notice_title(title, record_notice_buildings(normalized))
     source = str(info.get("source") or normalized.get("source") or "").strip()
     time_str = str(info.get("time_str") or normalized.get("time_str") or "").strip()
 

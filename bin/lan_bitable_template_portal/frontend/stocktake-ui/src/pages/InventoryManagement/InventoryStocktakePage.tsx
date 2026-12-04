@@ -99,6 +99,7 @@ export default function InventoryStocktakePage({
   readOnlyReason?: string;
 }) {
   const principal = useAccess();
+  const snapshotOnly = principal.stocktakeReadOnly === true;
   const canCreate = canUseStocktakeAction(principal, 'create');
   const building = initialBuilding && allowedBuildings.includes(initialBuilding) ? initialBuilding : allowedBuildings[0];
   const [overview, setOverview] = useState<StocktakeOverview | null>(null);
@@ -163,6 +164,16 @@ export default function InventoryStocktakePage({
   const syncRetryLock = useRef(false);
   const syncRetryId = useRef<{ key: string; id: string } | null>(null);
   const syncSelection = useRef('');
+  const snapshotReceipts = useMemo(() => {
+    if (!snapshotOnly || !sheet) return null;
+    const counts = { success: 0, error: 0, unconfirmed: 0 };
+    for (const line of sheet.lines) {
+      const state = line.sync?.version === line.version ? line.sync.status : undefined;
+      if (state === 'error' || state === 'success') counts[state]++;
+      else counts.unconfirmed++;
+    }
+    return counts;
+  }, [snapshotOnly, sheet]);
   const cacheKey = `${scope}:${month}:${building}`;
   const sheetIdentity = stocktakeSheetIdentity(sheet);
   syncSelection.current = cacheKey;
@@ -174,7 +185,7 @@ export default function InventoryStocktakePage({
     setSyncStatus(null);
     setSyncError('');
     if (
-      !sheet ||
+      snapshotOnly || !sheet ||
       sheet.month !== month ||
       sheet.building !== building ||
       sheet.scope !== scope ||
@@ -187,11 +198,9 @@ export default function InventoryStocktakePage({
         if (cancelled) return;
         setSyncStatus(value);
         setSyncError('');
-        if (
-          (value.pending + value.syncing > 0 || value.error > 0) &&
-          Date.now() < deadline
-        )
-          timer = setTimeout(() => void poll(), 5000);
+        const initialPoll = Date.now() < deadline;
+        if (value.workerEnabled !== false && (value.pending + value.syncing > 0 || (initialPoll && value.error > 0)))
+          timer = setTimeout(() => void poll(), initialPoll ? 5000 : 30000);
       } catch (caught) {
         if (!cancelled) setSyncError(stocktakeError(caught));
       }
@@ -201,9 +210,9 @@ export default function InventoryStocktakePage({
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [month, building, scope, sheet?.version, syncEpoch]);
+  }, [month, building, scope, sheet?.month, sheet?.building, sheet?.scope, sheet?.version, syncEpoch, snapshotOnly]);
   async function retrySync() {
-    if (!canUpdate || syncRetryLock.current) return;
+    if (snapshotOnly || !canUpdate || syncStatus?.workerEnabled === false || syncRetryLock.current) return;
     syncRetryLock.current = true;
     const selectedKey = cacheKey;
     if (syncRetryId.current?.key !== selectedKey)
@@ -235,7 +244,10 @@ export default function InventoryStocktakePage({
   const refresh = useCallback(
     async (force = false) => {
       const sequence = ++requestSequence.current;
-      if (force) setGenerationPollEpoch((value) => value + 1);
+      if (force) {
+        setGenerationPollEpoch((value) => value + 1);
+        setSyncEpoch((value) => value + 1);
+      }
       setError('');
       const key = `${scope}:${month}:${building}`;
       if (!force && sheets.current.get(key)) {
@@ -829,13 +841,19 @@ export default function InventoryStocktakePage({
                       : '批量确认处理中，草稿已保留'}
                   </div>
                 )}
-                {(syncStatus || syncError) && (
+                {snapshotReceipts && (
+                  <details className="stocktake-generation">
+                    <summary>只读快照 · 查看历史同步回执</summary>
+                    <p>快照保存时，飞书同步成功 {snapshotReceipts.success} 项，失败 {snapshotReceipts.error} 项，其余 {snapshotReceipts.unconfirmed} 项待核对。</p>
+                  </details>
+                )}
+                {!snapshotOnly && (syncStatus || syncError) && (
                   <div
                     className="stocktake-generation"
                     role={syncError || syncStatus?.error ? 'alert' : 'status'}
                   >
                     <span>
-                      {syncError ||
+                      {syncStatus?.workerEnabled === false ? '飞书结果同步未启用' : syncError ||
                         (syncStatus?.error
                           ? `飞书同步失败 ${syncStatus.error} 项 · ${syncStatus.message}`
                           : syncStatus &&
@@ -843,7 +861,7 @@ export default function InventoryStocktakePage({
                             ? `飞书同步中 · 已同步 ${syncStatus.success}/${sheet.lines.length}`
                             : '飞书已同步')}
                     </span>
-                    {canUpdate && (syncError || !!syncStatus?.error) && (
+                    {canUpdate && syncStatus?.workerEnabled !== false && (syncError || !!syncStatus?.error) && (
                       <Button
                         size="sm"
                         variant="outline"
@@ -987,6 +1005,7 @@ export default function InventoryStocktakePage({
                         line={line}
                         scope={scope}
                         month={month}
+                        syncWorkerEnabled={syncStatus?.workerEnabled !== false && !snapshotOnly}
                         readOnly={
                           !editable ||
                           sheet.status === 'completed' ||

@@ -23,6 +23,7 @@ import {
   type StocktakeLedger,
 } from './inventory-stocktake.store';
 import { InventoryStocktakeResultsGateway } from './inventory-stocktake-results.gateway';
+import { stocktakeMonth } from './inventory-stocktake.rules';
 import {
   STOCKTAKE_RESULTS_START,
   queueStocktakeResult,
@@ -45,6 +46,17 @@ function entries(state: StocktakeLedger) {
     );
 }
 type Entry = ReturnType<typeof entries>[number];
+// The retired filter probe used the smaller of 1500 ms and its remaining budget.
+function isLegacyFieldProbeTimeout(message: string) {
+  const match = /^timeout of ([1-9]\d{0,3})ms exceeded$/.exec(message.trim());
+  return match !== null && Number(match[1]) <= 1500;
+}
+
+function needsRecoveredFieldProbe({ month, line }: Entry, currentMonth: string) {
+  return month === currentMonth && line.sync?.version === line.version &&
+    line.sync.status === 'error' && isLegacyFieldProbeTimeout(line.sync.error);
+}
+
 function matches(entry: Entry, selected: Entry) {
   return (
     entry.month === selected.month &&
@@ -125,14 +137,22 @@ export class InventoryStocktakeResultsSync
     return this.summary(month, building, scope);
   }
   async drain() {
+    const currentMonth = stocktakeMonth();
+    const now = Date.now();
     if (
       !entries(this.store.read()).some(
-        ({ line }) =>
+        (entry) => {
+          const { line } = entry;
+          return (
           !line.sync ||
+          line.sync.version !== line.version ||
+          needsRecoveredFieldProbe(entry, currentMonth) ||
           (line.sync.status !== 'success' &&
             line.sync.attempts < 3 &&
             (!line.sync.retryAt ||
-              Date.parse(line.sync.retryAt) <= Date.now())),
+              Date.parse(line.sync.retryAt) <= now))
+          );
+        },
       )
     )
       return;
@@ -147,8 +167,9 @@ export class InventoryStocktakeResultsSync
       )
         return false;
       state.resultSyncOwner = owner;
-      for (const { line } of entries(state)) {
-        if (!line.sync || line.sync.version !== line.version)
+      for (const entry of entries(state)) {
+        const { line } = entry;
+        if (!line.sync || line.sync.version !== line.version || needsRecoveredFieldProbe(entry, currentMonth))
           queueStocktakeResult(line);
         else if (line.sync.status === 'syncing') line.sync.status = 'pending';
       }
@@ -261,7 +282,8 @@ export class InventoryStocktakeResultsSync
         } catch (error) {
           const message =
             error instanceof Error ? error.message : '飞书同步失败';
-          this.finish(selected, message);
+          // Keep a new timeout subject to the normal retry limit across restarts.
+          this.finish(selected, isLegacyFieldProbeTimeout(message) ? `飞书请求超时（${message.trim()}）` : message);
           break;
         }
       }

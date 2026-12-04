@@ -405,7 +405,7 @@ class CrossBuildingRecommendationTests(unittest.TestCase):
         self.assertEqual(result["total"], 1)
         rec = result["recommendations"][0]
         self.assertEqual(rec["source_building"], "A楼")
-        self.assertEqual(rec["source_title"], "A楼冷水机组月度维护")
+        self.assertEqual(rec["source_title"], "EA118_C01机房A楼冷水机组月度维护")
         self.assertNotIn("source_record_id", rec)
         self.assertIn("E楼冷水机组", rec["suggested_values"]["content"])
         self.assertNotIn("A楼", rec["suggested_values"]["content"])

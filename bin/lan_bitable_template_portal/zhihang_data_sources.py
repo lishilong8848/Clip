@@ -17,6 +17,8 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 
+from upload_event_module.core.notice_titles import canonical_notice_title
+
 from . import plan_convergence_auth as auth
 
 
@@ -564,6 +566,10 @@ _CHANGE_PROGRESS = {str(i * 10): label for i, label in enumerate(
 _CHANGE_PROGRESS.update({"61": "交付机房经理审批", "62": "交付高级经理审批", "63": "交付区域负责人审批"})
 
 
+def _change_buildings(row):
+    return _first(row, "楼栋", "变更楼栋", "buildingName", "building_name", "buildingCode", "building_code")
+
+
 def _change_workorder(row):
     fields = _fields(row, {
         "工单号": "orderCode", "标题": "title", "提交人": "applicant", "变更类型": "changeType",
@@ -572,11 +578,12 @@ def _change_workorder(row):
         "实际结束时间": "actualEndTime", "延迟开始时间": "delayedStartTime", "延迟结束时间": "delayedEndTime",
         "延迟原因": "delayedReason",
     })
+    fields["标题"] = canonical_notice_title(fields["标题"], _change_buildings(row))
     return fields | {"状态": _mapped(row, "status", _CHANGE_STATUS),
                      "变更类别": _mapped(row, "changeCategory", _CHANGE_CATEGORY)}
 
 
-def _change_basic(row):
+def _change_basic(row, *, list_buildings=""):
     fields = _fields(row, {
         "工单号": "orderCode order_code", "标题": "title description name", "提交人": "applicant",
         "计划开始时间": "planStartTime plan_start_time", "计划结束时间": "planEndTime plan_end_time",
@@ -586,6 +593,7 @@ def _change_basic(row):
         "计划延时结束时间": "planDelayEndTime plan_delay_end_time delayedEndTime delayed_end_time",
     })
     level = _first(row, "level", "changeLevel", "change_level")
+    fields["标题"] = canonical_notice_title(fields["标题"], _change_buildings(row) or list_buildings)
     level_map = {"1": "I1级", "2": "I1级", "3": "I1级", "4": "I1级", "5": "I2级", "6": "I2级",
                  "7": "I2级", "8": "I3级", "9": "I3级", "10": "I3级", "20": "I2级", "30": "I1级", "40": "E级"}
     match = re.search(r"I[1-4]级", _first(row, "leadTime"))
@@ -631,7 +639,7 @@ def _change(source, _now):
         details = list(executor.map(fetch_detail, order_ids))
     by_key = {}
     for row, detail in zip(rows, details):
-        fields = _change_basic(detail)
+        fields = _change_basic(detail, list_buildings=_change_buildings(row))
         code = _first(row, "orderCode")
         if fields["工单号"] and fields["工单号"] != code:
             raise _incomplete("change", "基础信息与工单编号不一致。")

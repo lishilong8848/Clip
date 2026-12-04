@@ -98,9 +98,11 @@ def sealing_windows(scopes, records):
     return sorted(windows, key=lambda entry: entry['start'])
 
 
-def public_schedule(month, scopes, month_data, seals_data, changes_data, today):
+def public_schedule(month, scopes, month_data, seals_data, changes_data, today, *, include_staff=True):
     days = defaultdict(lambda: {'items': [], 'staff': []})
-    assignments = defaultdict(set)
+    assignments = defaultdict(lambda: defaultdict(set))
+    calendar_dates = list(month_dates(month))
+    first, last = calendar_dates[0], calendar_dates[-1]
     previous_day = (dt.date.fromisoformat(month + '-01') - dt.timedelta(days=1)).isoformat()
     for schedule in month_data or ():
         scope = building(schedule.get('building') or schedule.get('buildingText'))
@@ -111,15 +113,15 @@ def public_schedule(month, scopes, month_data, seals_data, changes_data, today):
         names = strings(schedule.get('dutyStaffActual'))
         if not names and isinstance(schedule.get('personText'), str):
             names = strings(re.split(r'[，,、\s]+', schedule['personText']))
-        if day != previous_day:
+        if include_staff and day != previous_day:
             days[day]['staff'].append({'scope': scope, 'shift': shift, 'names': names})
         shift_code = {'白班':'white','白':'white','white':'white','夜班':'night','夜':'night','night':'night'}.get(shift, '')
         for name in names:
             if shift_code:
-                assignments[(day, shift_code, name)].add(scope)
+                assignments[(day, shift_code)][name].add(scope)
 
     seals = [(item, (timestamp(item['start']), timestamp(item['end']))) for item in sealing_windows(scopes, seals_data)]
-    changes = []
+    changes = defaultdict(list)
     for item in changes_data or ():
         if item.get('finished'):
             continue
@@ -130,9 +132,20 @@ def public_schedule(month, scopes, month_data, seals_data, changes_data, today):
             elevated = bool(re.search(r'中风险|中等风险|中级|较高风险|高风险|重大|严重|高危|MEDIUM|HIGH|CRITICAL|(?:I|L|P)[12](?![A-Z0-9])', risk, re.I)
                             or set(re.split(r'[\s,，、/|;；]+', risk)).intersection({'中','中等','中危','高','高等'}))
             planned, actual = change_periods(item)
-            changes.append((item, title[:240], authorized, elevated, planned, actual))
+            for use_actual, span in ((False, planned), (True, actual)):
+                if span is None:
+                    continue
+                start = max(first, span[0].date())
+                end = min(last, span[1].date())
+                if use_actual:
+                    end = min(end, today)
+                elif actual is not None:
+                    start = max(start, today + dt.timedelta(days=1))
+                for offset in range((end - start).days + 1):
+                    changes[start + dt.timedelta(days=offset)].append(
+                        (item, title[:240], authorized, elevated, span, use_actual))
 
-    for day in month_dates(month):
+    for day in calendar_dates:
         key = day.isoformat()
         midnight = dt.datetime.combine(day, dt.time(), TZ)
         day_window = (midnight, midnight + dt.timedelta(days=1))
@@ -140,15 +153,15 @@ def public_schedule(month, scopes, month_data, seals_data, changes_data, today):
         sealing = [(item, window) for item, window in seals if overlap(window, day_window)]
         days[key]['items'].extend(item for item, _ in sealing)
         windows = []
-        for item, title, authorized, elevated, planned, actual in changes:
-            use_actual = day <= today and actual is not None
-            window = clip_period(actual, day_window) if use_actual else clip_period(planned, work_window)
+        for item, title, authorized, elevated, span, use_actual in changes.get(day, ()):
+            window = clip_period(span, day_window if use_actual else work_window)
             if window:
                 # A past plan alone cannot establish an actual sealing conflict.
                 compare = window if day > today or use_actual else None
-                if use_actual and actual[1] - actual[0] > dt.timedelta(hours=12):
-                    compare = clip_period(actual, work_window)
+                if use_actual and span[1] - span[0] > dt.timedelta(hours=12):
+                    compare = clip_period(span, work_window)
                 windows.append((item, title, authorized, elevated, window, compare))
+        risks = [(index, name, window) for index, (_, name, _, elevated, window, _) in enumerate(windows) if elevated]
         for index, (item, title, authorized, elevated, window, compare) in enumerate(windows):
             seal_notes = []
             for seal, seal_window in sealing:
@@ -161,8 +174,8 @@ def public_schedule(month, scopes, month_data, seals_data, changes_data, today):
                     'text': f'与封网 {name} 冲突' if conflict else f'当日有封网 {name}',
                 })
             seal_notes.sort(key=lambda note: not note['conflict'])
-            related = ([name for other, (_, name, _, other_risk, other_window, _) in enumerate(windows)
-                        if other != index and other_risk and overlap(window, other_window)] if elevated else [])
+            related = ([name for other, name, other_window in risks
+                        if other != index and overlap(window, other_window)] if elevated else [])
             notes = [note['text'] for note in seal_notes]
             notes += [f'与变更 {name} 时段重叠' for name in related]
             entry = {'kind': '冲突' if seal_notes and seal_notes[0]['conflict'] else '提醒' if notes else '变更',
@@ -173,11 +186,9 @@ def public_schedule(month, scopes, month_data, seals_data, changes_data, today):
                 entry['seal_notes'] = seal_notes
             days[key]['items'].append(entry)
         previous = (day - dt.timedelta(days=1)).isoformat()
-        for (duty_day, shift, name), staff_scopes in assignments.items():
-            if duty_day != key or shift != 'white':
-                continue
+        for name, staff_scopes in assignments.get((key, 'white'), {}).items():
             for night, label in ((key, '白班后接夜班'), (previous, '夜班后接白班')):
-                together = assignments.get((night, 'night', name))
+                together = assignments.get((night, 'night'), {}).get(name)
                 if together:
                     days[key]['items'].append({'kind': '冲突', 'title': f'{name} · {label}',
                                                'scopes': sorted(staff_scopes | together)})
@@ -630,7 +641,8 @@ def install_workbench_calendar(app, controller, runtime):
         seals, upstream_fresh = seal_snapshot if seal_snapshot is not None else (None, False)
         seal_status = ('ready' if seal_fresh and upstream_fresh else 'stale') if seals is not None else 'failed'
         missing = [label for label, value in [('封网', seals), ('计划变更', changes)] if value is None]
-        days = public_schedule(month, scopes, roster, seals, changes, today)
+        days = public_schedule(month, scopes, roster, seals, changes, today,
+                               include_staff=request.query_params.get('view') != 'agenda')
         zhihang = zhihang_result[0] if isinstance(zhihang_result, tuple) else None
         if zhihang is None:
             missing.append('智航日程')

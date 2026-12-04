@@ -6,7 +6,7 @@ type ActivityDetail = {kind: 'click'; action: 'button' | 'link' | 'tab' | 'menu'
   {kind: 'request'; duration_ms: number};
 type Activity = Receipt & ActivityDetail;
 const pages: Record<string, {
-  pages: Record<string,string>; public_pages?: string[]; requests?: Record<string, {paths: string[]}>
+  pages: Record<string,string>; public_pages?: string[]; requests?: Record<string, {paths: string[]; view?: string}>
 }> = catalog;
 const own = (object: object, key: string) => Object.prototype.hasOwnProperty.call(object, key);
 const controlDetails = catalog.portal.control_details;
@@ -17,8 +17,8 @@ const memory = new Map<string, Receipt>();
 const activity = new Map<string, Activity>();
 const requestPaths = Object.entries(pages).flatMap(([module, spec]) =>
   Object.entries(spec.requests || {}).flatMap(([page, bucket]) =>
-    bucket.paths.map(path => ({module, page, path}))))
-  .sort((a,b) => b.path.length - a.path.length);
+    bucket.paths.map(path => ({module, page, path, view:bucket.view}))))
+  .sort((a,b) => b.path.length - a.path.length || Number(!!b.view) - Number(!!a.view));
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const clients = new Set(['web_v2', 'web_legacy', 'web_standalone']);
 
@@ -164,8 +164,11 @@ export function observeUsage(client: UsageClient, screen: () => string) {
       for (const entry of list.getEntries() as PerformanceResourceTiming[]) {
         if (!['fetch', 'xmlhttprequest'].includes(entry.initiatorType) || entry.responseEnd <= entry.startTime ||
           !entry.name.startsWith(location.origin + '/api/')) continue;
-        const {pathname} = new URL(entry.name);
-        const bucket = requestPaths.find(({path}) => pathname === path || pathname.startsWith(path + '/'));
+        const {pathname,searchParams} = new URL(entry.name);
+        const view = searchParams.get('view');
+        const bucket = requestPaths.find(bucket => bucket.view
+          ? pathname === bucket.path && view === bucket.view
+          : pathname === bucket.path || pathname.startsWith(bucket.path + '/'));
         if (bucket) enqueue(bucket.module, bucket.page,
           {kind:'request', duration_ms: Math.min(600000, Math.round(entry.duration))});
       }

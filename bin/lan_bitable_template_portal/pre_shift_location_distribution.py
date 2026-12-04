@@ -58,15 +58,19 @@ def publish_location_config(config_path=None, *, spec_path=SPEC, mirror_factory=
     settings = PhotoLocation(config_path)
     config, _ = settings._read()
     content = _content(unprotect_key(config['key_cipher'])) if config.get('key_cipher') else None
-    if content is None:
-        # Another build machine can reuse an already published descriptor, never a fake placeholder.
-        spec = read_spec(spec_path)
-    else:
+    previous = read_spec(spec_path) if Path(spec_path).is_file() else None
+    reuse = previous is not None and (content is None or
+            (previous['size'] == len(content) and previous['sha256'] == hashlib.sha256(content).hexdigest()))
+    if reuse:
+        spec = previous
+    elif content is not None:
         digest = hashlib.sha256(content).hexdigest()
         spec = {'format': 1, 'component': COMPONENT, 'version': digest, 'platform': 'windows_amd64',
                 'base': BASE, 'table': TABLE, 'sha256': digest, 'size': len(content), 'parts': [
                     {'index': 1, 'name': 'clipflow-photo-location.json', 'size': len(content), 'sha256': digest}]}
         validate_spec(spec, published=False, component=COMPONENT)
+    else:
+        raise FileNotFoundError('没有已发布的地点解析下载清单，也未配置本机地点解析密钥。')
     private = config_path.parent / 'location_bootstrap'
     protect_state_directory(private)
     journal = private / 'upload-journal.json'
@@ -74,18 +78,14 @@ def publish_location_config(config_path=None, *, spec_path=SPEC, mirror_factory=
         folder = Path(temp)
         mirror = _mirror(mirror_factory)
         try:
-            if content is not None:
+            if not reuse:
                 (folder / spec['parts'][0]['name']).write_bytes(content)
-                if not journal.exists() and Path(spec_path).is_file():
-                    previous = read_spec(spec_path)
-                    if previous['sha256'] == spec['sha256']:
-                        part = previous['parts'][0]
-                        atomic_json(journal, {spec['sha256'] + ':1': {
-                            'record_id': part['record_id'], 'file_token': part['file_token']}})
                 mirror.publish(spec, folder, journal, component=COMPONENT)
             verified = folder / 'verified.json'
             mirror.download_part(spec['parts'][0], verified)
             _decode(verified.read_bytes(), spec)
+            if reuse:
+                return spec
             candidate = folder / 'descriptor.json'
             atomic_json(candidate, spec)
             read_spec(candidate)

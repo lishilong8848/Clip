@@ -11,15 +11,59 @@ export function noticeCacheKey(values:Dict,userId:string):string {
 }
 export function normalizePastedNotice(value:string):string {return value.replace(/\r\n?/g,'\n').split('\n').filter(line=>line.trim()).join('\n');}
 export const NOTICE_TITLE_PREFIX='EA118_C01机房';
-const legacySitePrefix=/^EA118\s*(?:[_\-－—]?\s*C01\s*)?(?:机房|数据中心)|^EA118(?=[-－—]?110(?:KV|站|楼)|[A-EH]{1,6}(?:楼|栋)|园区)[-－—]?/i;
+const siteToken=String.raw`EA118(?:\s*(?:[_\-－—]?\s*C01\s*)?[_\-－—]?\s*(?:南通机房|机房|数据中心)|[-－—]?(?=110(?:KV|站|楼)|[A-EH]{1,6}(?:楼|栋)|园区))`;
+const legacySitePrefix=new RegExp(`^${siteToken}(?:\\s*${siteToken})*`,'i');
+const scopeJoin=String.raw`\s*(?:以及|[,，、/／+＋&＆和及与至到~～\-－—→])\s*`;
+const scopeToken=`(?:(?:[A-Z]|[A-EH]{2,6}|[A-EH](?:${scopeJoin}[A-EH])+)(?:楼|栋)|110(?:KV|站|楼)|园区)`;
+const statedBuilding=new RegExp(String.raw`^[\s:：\-－—]*(${scopeToken})`,'i');
+const scopeContinuation=new RegExp(`^${scopeJoin}(${scopeToken})`,'i');
+export function hasNoticeTitlePrefix(text:string):boolean {
+  return legacySitePrefix.test(text.trim())||statedBuilding.test(text.trim());
+}
+export function noticeTitlePrefix(values:Dict):string {
+  if(values.work_type==='event'||values.notice_type==='事件通告')return '';
+  const codes=[...new Set<string>(values.building_codes||[])];
+  return NOTICE_TITLE_PREFIX+(codes.length===1&&/^[A-EH]$/.test(codes[0])?codes[0]+'楼':'');
+}
 export function editableNoticeTitle(values:Dict):string {
   const title=String(values.title||'').trim();
-  if(values.work_type==='event'||!title||title.startsWith(NOTICE_TITLE_PREFIX))return title;
-  return NOTICE_TITLE_PREFIX+title.replace(legacySitePrefix,'');
+  const prefix=noticeTitlePrefix(values);
+  if(!prefix)return title;
+  let body=title.replace(legacySitePrefix,'');
+  if(prefix!==NOTICE_TITLE_PREFIX){
+    body=body.trimStart();
+    const stated=body.match(statedBuilding);
+    if(!stated)return prefix+body;
+    if(stated[1].toUpperCase().replace('栋','楼')===prefix.slice(-2))return prefix+body.slice(stated[0].length);
+  }
+  return NOTICE_TITLE_PREFIX+body;
+}
+export function fillNoticeTitle(values:Dict, selectionChanged=false):void {
+  const prefix=noticeTitlePrefix(values);
+  if(!prefix)return;
+  let title=String(values.title||'').trim();
+  if(selectionChanged&&values.autoTitlePrefix&&title.startsWith(values.autoTitlePrefix)){
+    title=title.slice(values.autoTitlePrefix.length);
+  }
+  const body=title.replace(legacySitePrefix,'').trimStart();
+  const automatic=!statedBuilding.test(body);
+  const keep=!selectionChanged&&values.autoTitlePrefix&&title.startsWith(values.autoTitlePrefix);
+  values.title=editableNoticeTitle({...values,title});
+  values.autoTitlePrefix=automatic?prefix:keep?values.autoTitlePrefix:'';
 }
 export function noticeTitleIssue(values:Dict):string {
-  return values.work_type!=='event'&&!String(values.title||'').trim().startsWith(NOTICE_TITLE_PREFIX)
-    ? `通告名称应以「${NOTICE_TITLE_PREFIX}」开头。` : '';
+  const prefix=noticeTitlePrefix(values);
+  if(!prefix)return '';
+  const title=editableNoticeTitle(values);
+  if(title===prefix)return '请在通告名称前缀后填写具体事项。';
+  if(prefix!==NOTICE_TITLE_PREFIX&&title.startsWith(prefix)){
+    let suffix=title.slice(prefix.length),extra;
+    while((extra=suffix.match(scopeContinuation))){
+      if(extra[1].toUpperCase().replace('栋','楼')!==prefix.slice(-2))return `通告名称列出了多个楼栋，当前仅选择「${prefix.slice(-2)}」。`;
+      suffix=suffix.slice(extra[0].length);
+    }
+  }
+  return title.startsWith(prefix)?'':`通告名称与所选楼栋不符，应以「${prefix}」开头。`;
 }
 const patchKeys = new Set(`dingtalk_robot_ids manual manual_id scope source_month action work_type notice_type operation_id manual_binding_choice manual_binding_required active_item_id source_record_id target_record_id record_id repair_management_record_id source_work_type converted_from_work_type converted_to_work_type sync_maintenance_target paired_maintenance_target_record_id paired_maintenance_original_title paired_maintenance_actual_start_time building buildings building_code building_codes title name specialty maintenance_cycle execution_party level start_time end_time actual_action_time response_time location content reason impact progress repair_device repair_fault fault_type repair_mode discovery symptom solution spare_parts fault_time expected_time cabinet quantity device status site_photo_count site_photos extra_images ali_confirmation_images polling_work_order_exempt polling_sop_id polling_sop_version polling_run_count polling_runs polling_operator_record_id polling_operator_record_ids polling_reviewer_record_id mop_status zhihang_record_id lan_zhihang_record_id zhihang_involved`.split(' '));
 
@@ -39,6 +83,7 @@ export function parseNoticeForm(html:string):NoticeForm {
       continue;
     }
     values[key]=control.value;
+    if(key==='title'&&control.dataset.autoPrefix)values.autoTitlePrefix=control.dataset.autoPrefix;
     if(control.type==='hidden'||key==='actual_action_time'||seen.has(key)||['source_record_id','polling_work_order_exempt'].includes(key))continue;
     seen.add(key);
     const label=control.closest('label');

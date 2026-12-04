@@ -49,10 +49,11 @@ def check_lifetime(lifecycle, now=None):
 
 def render(task, token, link, done=False, *, image_keys=()):
     from .eop_scenario_editor import plain
+    from upload_event_module.core.notice_titles import canonical_notice_title, record_notice_buildings
     text=lambda s:{'tag':'plain_text','content':s}
     start = format_start_time(task.get('started_at'))
     details = '\n'.join((
-        '变更名称：' + (plain(task.get('title')) or '未记录'),
+        '变更名称：' + (canonical_notice_title(plain(task.get('title')), record_notice_buildings(task) or ()) or '未记录'),
         '楼栋：' + (plain(task.get('building')) or '未记录'),
         '开始时间：' + (start + '（北京时间）' if start else '未记录'),
     ))

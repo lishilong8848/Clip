@@ -150,6 +150,9 @@ class ZhihangSourcesTests(unittest.TestCase):
 
         rows = self.pull("change", respond)
         order, detail = (rows[key]["order:C-001"] for key in ("change_workorder", "change_basic"))
+        self.assertEqual((order["标题"], detail["标题"]), ("EA118_C01机房工单摘要", "EA118_C01机房工单基础详情"))
+        self.assertEqual(sources._change_basic({"title":"切换", "orderCode":"H-001"}, list_buildings="D楼")["标题"],
+                         "EA118_C01机房D楼切换")
         self.assertEqual((order["状态"], order["变更类别"]), ("实施成功", "预防问题"))
         self.assertEqual((detail["工单号"], detail["变更等级"], detail["当前节点"], detail["状态"]),
                          ("C-001", "I2级", "交付机房经理审批", "草稿"))

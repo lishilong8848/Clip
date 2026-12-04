@@ -1,3 +1,4 @@
+<NoticeSealBanner v-if="creation ? composeExpanded : editingAction" :scopes="sealScopes" class="evt-editor-seal" />
 <component :is="creation?'details':'article'" class="evt-record raw-event-card" :class="{'evt-compose':creation}"
   :open="creation?composeExpanded:undefined" @toggle="event=>{if(creation)composeExpanded=event.target.open}">
   <summary v-if="creation" class="evt-compose-head">

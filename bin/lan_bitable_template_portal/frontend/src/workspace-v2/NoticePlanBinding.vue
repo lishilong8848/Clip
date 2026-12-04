@@ -25,7 +25,7 @@ import {computed,ref} from 'vue';
 import {NButton,NRadio,NRadioGroup,NTag} from 'naive-ui';
 import {ChevronDown} from 'lucide-vue-next';
 import NoticeCandidatePicker from './NoticeCandidatePicker.vue';
-import type {NoticeForm} from './noticeForm';
+import {editableNoticeTitle,noticeTitleIssue,type NoticeForm} from './noticeForm';
 const props=defineProps<{form:NoticeForm;expanded:boolean;choice:string|null;options:{label:string;value:string;title?:string;building?:string;cycle?:string;status?:string}[];loading:boolean;locked:boolean;searchError?:string;match?:Record<string,any>|null;matchError?:string}>();
 defineEmits<{toggle:[];retry:[];recommend:[];mode:[value:string];search:[value:string];'update:choice':[value:string|null];confirm:[]}>();
 const bindingChoice=computed(()=>{
@@ -35,15 +35,18 @@ const bindingChoice=computed(()=>{
 const undecided=computed(()=>!props.form.values.source_record_id&&!['bind','unbound'].includes(bindingChoice.value));
 const pickerOpen=ref(false);
 const chosenPlan=computed(()=>props.options.find(row=>row.value===props.choice));
-function nameKey(value:string){return value.normalize('NFKC').replace(/^EA118(?:[_-]?C01)?(?:数据中心|机房|园区)?/i,'').replace(/[\s、，。:：;；()【】\[\]]/gu,'').replace(/通告$/,'').toLocaleLowerCase('zh-CN');}
+function nameKey(value:string){
+  const values={...props.form.values,title:value.normalize('NFKC')};
+  return noticeTitleIssue(values)?'':editableNoticeTitle(values).replace(/\s+/gu,'').replace(/通告$/,'').toLowerCase();
+}
 const recommendation=computed(()=>{
   const title=nameKey(String(props.form.values.title||''));
   if(!title)return;
-  const buildings=props.form.values.building_codes||[],cycle=nameKey(String(props.form.values.maintenance_cycle||''));
+  const buildings=props.form.values.building_codes||[],cycle=String(props.form.values.maintenance_cycle||'').trim();
   const buildingKey=(value:string)=>value.replace(/楼|站|\s/g,'');
   // Recommend only a unique normalized-name match with no known building or cycle conflict.
   const matches=props.options.filter(option=>option.title&&nameKey(option.title)===title
-    &&(!cycle||!option.cycle||nameKey(option.cycle)===cycle)
+    &&(!cycle||!option.cycle||option.cycle.trim()===cycle)
     &&(!buildings.length||!option.building||buildingKey(option.building)===buildingKey(buildings.map((b:string)=>b==='110'?'110站':b+'楼').join('、'))));
   return matches.length===1?matches[0]:undefined;
 });

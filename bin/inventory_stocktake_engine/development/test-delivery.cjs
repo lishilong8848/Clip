@@ -15,6 +15,7 @@ const { InventoryStocktakeResultsGateway } = load('inventory-stocktake-results.g
 const { InventoryWorkflowGateway } = load('inventory-workflow.gateway');
 const { InventoryStocktakeReminderService } = load('inventory-stocktake-reminder.service');
 const { queueStocktakeResult, STOCKTAKE_RESULT_FIELDS } = load('inventory-stocktake-results.model');
+const { stocktakeMonth } = load('inventory-stocktake.rules');
 
 async function testMonthField() {
   let fieldReads = 0, creates = 0, probes = 0;
@@ -112,8 +113,84 @@ async function testDelivery(folder) {
   assert.equal(writes.length, count);
 }
 
+async function testLegacyTimeoutRecovery(folder) {
+  const ledger = join(folder, 'legacy-timeout.json');
+  const store = new InventoryStocktakeStore(ledger);
+  const building = 'A楼';
+  const month = stocktakeMonth();
+  const previousMonth = stocktakeMonth(new Date(Date.parse(`${month}-01T00:00:00+08:00`) - 1));
+  const sheets = new InventoryStocktakeService(store, source, {});
+  sheets.generateMissing(month, building, await source.snapshot(building));
+  const legacyError = 'timeout of 1500ms exceeded';
+  const pendingIds = new Set();
+  store.update(state => {
+    const [sheet] = state.sheets;
+    const cloneLine = (template, key, error = legacyError) => {
+      const line = structuredClone(template);
+      line.inventory.recordId = key;
+      queueStocktakeResult(line);
+      Object.assign(line.sync, { status: 'error', attempts: 3, error });
+      state.resultRecords[key] = 'fixture-' + key;
+      if (error === legacyError || error === 'timeout of 6ms exceeded') pendingIds.add(key);
+      return line;
+    };
+    state.resultRecords = {};
+    sheet.lines = Array.from({ length: 55 }, (_, i) => cloneLine(sheet.lines[0], `sample-${i}`));
+    sheet.review.lines = Array.from({ length: 488 }, (_, i) =>
+      cloneLine(sheet.review.lines[0], `review-${i}`, i < 388 ? legacyError : 'timeout of 6ms exceeded'));
+    sheet.lines.push(cloneLine(sheet.lines[0], 'unrelated-failure', '目标表没有权限'));
+    sheet.review.lines.push(cloneLine(sheet.review.lines[0], 'longer-timeout', 'timeout of 1501ms exceeded'));
+    const historical = structuredClone(sheet);
+    historical.month = previousMonth;
+    historical.lines = historical.lines.slice(0, 1);
+    historical.review.lines = [];
+    state.sheets.push(historical);
+    return true;
+  });
+  const before = store.read().sheets;
+  const dataWithoutSync = sheet => [...sheet.lines, ...sheet.review.lines].map(({ sync, ...line }) => line);
+  const records = new Set();
+  const gateway = {
+    ensureSchema: async months => assert(months.every(value => value === month)),
+    index: async () => assert.fail('all records already have known Feishu IDs'),
+    create: async () => assert.fail('recovery must not recreate existing records'),
+    update: async batch => {
+      for (const record of batch) {
+        assert(pendingIds.has(record.record_id.slice('fixture-'.length)));
+        assert(!records.has(record.record_id));
+        records.add(record.record_id);
+      }
+    },
+  };
+  const restart = () => new InventoryStocktakeResultsSync(new InventoryStocktakeStore(ledger), gateway);
+  assert.equal(restart().summary(month, building, 'sample').error, 56);
+  assert.equal(restart().summary(month, building, 'review').error, 489);
+  await restart().drain();
+  await restart().drain();
+  await restart().drain();
+  assert.equal(records.size, 543);
+  assert.equal(restart().summary(month, building, 'sample').success, 55);
+  assert.equal(restart().summary(month, building, 'sample').message, '目标表没有权限');
+  assert.equal(restart().summary(month, building, 'review').success, 488);
+  assert.equal(restart().summary(month, building, 'review').message, 'timeout of 1501ms exceeded');
+  assert.deepEqual(store.read().sheets[1], before[1]);
+  assert.deepEqual(dataWithoutSync(store.read().sheets[0]), dataWithoutSync(before[0]));
+
+  // A fresh timeout from the transport still reaches the normal terminal state.
+  let newAttempts = 0;
+  gateway.ensureSchema = async () => { newAttempts++; throw new Error('timeout of 6ms exceeded'); };
+  store.update(state => { queueStocktakeResult(state.sheets[0].lines.at(-1)); return true; });
+  for (let i = 0; i < 3; i++) {
+    await restart().drain();
+    store.update(state => { state.sheets[0].lines.at(-1).sync.retryAt = null; return true; });
+  }
+  await restart().drain();
+  assert.equal(newAttempts, 3);
+}
+
 const folder = mkdtempSync(join(tmpdir(), 'lighthouse-delivery-'));
 testMonthField().then(() => testDelivery(folder))
-  .then(() => console.log('PASS result schema without filter probe, both scopes, uncertain creation, restart and reminder deduplication'))
+  .then(() => testLegacyTimeoutRecovery(folder))
+  .then(() => console.log('PASS result schema, 55+488 old timeouts, bounded retry, both scopes, uncertain creation, restart and reminder deduplication'))
   .catch(error => { console.error(error); process.exitCode = 1; })
   .finally(() => rmSync(folder, { recursive: true, force: true }));

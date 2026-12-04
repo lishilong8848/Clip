@@ -273,7 +273,7 @@ function routes(app, options, services, inflight) {
   get('bulk-status', ['confirm', 'read'], ({ month, building, id }, p) => bulk.status(month, building, id, p));
   get('sync-status', read, ({ month, building, scope = 'sample' }, p) => {
     sheets.get(month, building, p, scope);
-    return sync.summary(month, building, scope, p);
+    return { ...sync.summary(month, building, scope, p), workerEnabled: options.sync };
   });
   post('generate', 'create', (input, p, actor) => {
     const receipt = generation.request(input, p, actor);

@@ -17,6 +17,7 @@ from urllib.parse import urlencode, urlsplit
 
 from openclaw_service.assistant.lighthouse_ai import AssistantError
 from upload_event_module.config import config, get_field_config
+from upload_event_module.core.notice_titles import NOTICE_BUILDING_FIELDS as BUILDING_FIELDS, canonical_notice_title, validated_notice_title
 from upload_event_module.services.handlers.base import notice_field_text
 from .document_library_remote import DocumentLibraryRemote
 from .module_access import allowed_modules, require_module
@@ -25,8 +26,6 @@ from .workbench_lite import NOTICE_TYPE_BY_WORK_TYPE, WORK_TYPE_LABELS
 
 ZONE = dt.timezone(dt.timedelta(hours=8))
 SCOPES = ('110', 'A', 'B', 'C', 'D', 'E', 'H')
-BUILDING_FIELDS = ('楼栋', '机楼', '所属楼栋', '楼栋-L', '机楼-L',
-    '所属数据中心/楼栋-使用', '所属数据中心/楼栋-使用-L', '涉及楼栋', '涉及楼栋-L')
 NAMESPACE = 'notice_history_corrections'
 WRITABLE = {1, 2, 3, 4, 5, 7, 15}
 _schema_reads = ThreadPoolExecutor(max_workers=4, thread_name_prefix='notice-schema')
@@ -334,6 +333,8 @@ class NoticeHistory:
                 if group['key'] != 'target':
                     editable, reason = False, '随本条通告的对应字段同步更新。'
                 value = values.get(name)
+                if group['key'] == 'target' and work in WORK_TYPE_LABELS and name == (mapping.get('title') or mapping.get('name')):
+                    value = canonical_notice_title(notice_field_text(value), self._codes(values, work))
                 display = notice_field_text(value)
                 if kind in {5, 1001, 1002} and type(value) in (int, float):
                     display = dt.datetime.fromtimestamp(value / 1000, ZONE).strftime('%Y-%m-%d %H:%M')
@@ -429,11 +430,18 @@ class NoticeHistory:
                 raise AssistantError('请修改通告自身字段；关联记录由原关系自动同步。')
             by_id = {field['field_id']: field for field in groups[0]['schema']}
             patch = {}
+            mapping = self._work_mapping(work)
+            title_field = mapping.get('title') or mapping.get('name')
             for identity, value in changes['target'].items():
                 field = by_id.get(identity)
                 if not field or not self._editable(field, work)[0]:
                     raise AssistantError('提交包含不存在或只读的字段。')
                 value = self._normalize_edit(field, value)
+                if work in WORK_TYPE_LABELS and field['field_name'] == title_field:
+                    try:
+                        value = validated_notice_title(value, codes)
+                    except ValueError as exc:
+                        raise AssistantError(str(exc)) from exc
                 if comparable(field, value) != comparable(field, groups[0]['raw']['fields'].get(field['field_name'])):
                     patch[field['field_name']] = value
             if not patch:

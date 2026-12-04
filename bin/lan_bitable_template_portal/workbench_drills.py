@@ -55,6 +55,13 @@ def group_code(value):
     return match[1] if match else ''
 
 
+def roster_member(person, user):
+    identity, record_id = user.get('open_id'), user.get('personnel_record_id')
+    return identity and (person.get('open_id') == identity or
+                         (record_id and identity == 'person:' + record_id and
+                          person.get('record_id') == record_id and not person.get('open_id')))
+
+
 def building_codes(record):
     area = zhihang._drill_area(record)
     return {label[0] for label in area.split('、') if label in zhihang._BUILDINGS.values()}
@@ -145,7 +152,7 @@ def read_batch(store, current):
     return ()
 
 
-def pending_drills(store, roster, scope, current, *, professions=None, member=None):
+def pending_drills(store, roster, scope, current, *, professions=None, member=None, note_actor=None):
     (day, shift), _ = handover_shifts(current)
     date = day.isoformat()
     _, end = windows(date, shift)
@@ -182,20 +189,21 @@ def pending_drills(store, roster, scope, current, *, professions=None, member=No
     staff = [p for p in snapshot['people'] if p.get('scope') == scope and p.get('shift') == shift
              and p.get('duty_kind') != '长白']
     if member is not None:
-        identity = member.get('open_id')
-        record_id = member.get('personnel_record_id')
-        staff = [p for p in staff if identity and (p.get('open_id') == identity or
-                 (record_id and identity == 'person:' + record_id and p.get('record_id') == record_id
-                  and not p.get('open_id')))]
+        staff = [p for p in staff if roster_member(p, member)]
         if len(staff) > 1:
             raise DrillSourceUnavailable('本班排班人员身份待核对。')
     groups = {group_code(p.get('group')) for p in staff}
     if '' in groups or (member is None and not groups):
         raise DrillSourceUnavailable('本班排班班组待核对。')
     keys = {f'{scope}:{group}' for group in groups}
+    if note_actor is not None:
+        own = [p for p in staff if roster_member(p, note_actor)]
+        own_group = f"{scope}:{group_code(own[0].get('group'))}" if len(own) == 1 else None
     for plan, unfinished in plans:
         pending = keys.intersection(unfinished)
         if pending:
             result['items'].append({key: plan[key] for key in ('id', 'title', 'specialty', 'start', 'deadline')}
                                    | {'groups': sorted(key[-1] + '班' for key in pending)})
+            if note_actor is not None:
+                result['items'][-1]['can_handle'] = own_group in pending
     return result

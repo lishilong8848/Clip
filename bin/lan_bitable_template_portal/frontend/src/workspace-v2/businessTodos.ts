@@ -56,7 +56,7 @@ export function plannedNoticeTodo(row:Dict, scope:string, month:string):TodoRow|
   const noticeWindow=noticePlanWindow(row);
   const linked=row.linked_ongoing;
   const activeId=linked?.active_item_id;
-  const inProgress=(status:string)=>/进行中|未结束|未完成|^(开始|更新)$/.test(status);
+  const inProgress=(status:string)=>/进行中|未结束|^(开始|更新)$/.test(status);
   const fields=row.display_fields||{};
   // A repair project's start time does not establish that its notice was sent.
   const repairLinked=row.repair_notice_linked ?? Boolean(text(fields['设备检修关联-L']||fields['设备检修关联']).trim());

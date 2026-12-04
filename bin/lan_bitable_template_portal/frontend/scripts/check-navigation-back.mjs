@@ -188,7 +188,7 @@ try {
   await (await surface()).locator('#lite-back-link').click();
   await waitLegacy('/?entry=change');
   const entryPages={
-    maintenance:'选择楼栋进入维护管理', maintenance_mop:'选择楼栋进入 MOP 填写',
+    maintenance:'选择楼栋进入维护管理',
     change:'选择楼栋进入变更管理', repair:'选择楼栋进入检修通告管理',
     repair_management:'选择楼栋进入检修单管理', capacity:'选择容量管理模板', water:'选择楼栋进入水耗管理',
     tools:'选择其它功能入口', special:'专项任务', risk:'选择风险管理业务', risk_inspection:'选择楼栋进入专项排查', daily:'选择楼栋查看每日任务',

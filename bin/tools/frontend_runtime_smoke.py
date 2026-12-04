@@ -1726,7 +1726,7 @@ def _build_playwright_script(url: str, session_id: str) -> str:
             const routes = [
               ['home', '/', '.home-dashboard'],
               ...[
-                'cabinet_power','event','maintenance','maintenance_mop','change','repair','repair_management','water',
+                'cabinet_power','event','maintenance','change','repair','repair_management','water',
                 'critical_guard','drill','tools','daily','power','polling','adjust','handover',
               ].map(entry => [`scope-${{entry.replaceAll('_','-')}}`, `/?entry=${{entry}}`, '.feature-section']),
               ['events', '/?scope=A&mode=events', '.event-page'],

@@ -1,4 +1,5 @@
 // 独立新版工作台的角色展示规则。实际权限仍由原业务接口执行。
+import { isHomeMaintenanceOrder } from '../../scopeHomeUtils';
 import type { Dict } from '../client';
 import type { SourceId, WorkItem } from './sources';
 
@@ -9,13 +10,13 @@ export function deskRole(user:Dict):DeskRole|undefined {
   if (['L0','L1','L2','L3','L4'].includes(user.level)) return user.level as DeskRole;
 }
 
-const common:SourceId[]=['notices','events','engineer_mop','repair_management','critical_guard','risk_inspection','drills','accounts','cabinet','water','tool_management','tool_external'];
+const common:SourceId[]=['notices','events','repair_management','critical_guard','risk_inspection','drills','accounts','cabinet','water','tool_management','tool_external'];
 export const deskSources:Record<DeskRole,SourceId[]> = {
   L0:[...common,'ali_confirmation'], L1:[...common,'ali_confirmation'],
-  L2:['notices','repair_management','events','engineer_mop','water','drills'],
-  L3:['events','critical_guard','risk_inspection','notices','engineer_mop','repair_management','water','drills'],
+  L2:['notices','repair_management','events','water','drills'],
+  L3:['events','critical_guard','risk_inspection','notices','repair_management','water','drills'],
   L4:['notices','events','repair_management','water','inspection','learning','drills'],
-  duty:['ali_confirmation','inspection','notices','event_notices','events','repair_management','critical_guard','drills','engineer_mop','water','learning'],
+  duty:['ali_confirmation','inspection','notices','event_notices','events','repair_management','critical_guard','drills','water','learning'],
 };
 const owned = (user:Dict,item:WorkItem) =>
   [user.open_id,user.union_id].some(id=>typeof id==='string'&&id&&item.actorIds?.includes(id));
@@ -24,6 +25,7 @@ export function inDeskScope(item:WorkItem,scope:string) {
     .some(value=>value.replace(/[楼栋站]/g,'')===scope);
 }
 export function deskTaskVisible(role:DeskRole|undefined,user:Dict,item:WorkItem,ownScope:string) {
+  if (isHomeMaintenanceOrder(item)) return false;
   if ((role==='L3'||role==='L4'||role==='duty')&&(!ownScope||!inDeskScope(item,ownScope))) return false;
   const engineer = role!=='L0'&&role!=='L1'&&role!=='duty'&&(user.category==='engineer'||!user.category&&role==='L2');
   if (engineer && !deskProfessionVisible(user, item.specialty)) return false;

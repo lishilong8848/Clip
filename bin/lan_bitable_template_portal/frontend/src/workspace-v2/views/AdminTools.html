@@ -12,6 +12,7 @@
     @update-link="updateHandoverLink" @update-password="updateHandoverPassword" @refresh="loadHandover" @save="saveHandover"/>
   <AdminMopSettingsPane v-else-if="tab==='mop'" :settings="mopSettings" :busy="busy" @update-field="updateMopSettingField" @refresh="loadMopSettings" @save="saveMopSettings"/>
   <FeishuAssistantSettings v-else-if="tab==='feishu'"/><DingTalkNoticeSettings v-else-if="tab==='dingtalk'" ref="dingTalkSettings"/>
+  <AlarmScanStatus v-else-if="tab==='alarm-scan'"/>
   <ReleaseJournalPage v-else-if="tab==='development'"/><AdminPressurePane v-else-if="tab==='pressure'" :pressure="pressure" :pressure-result="pressureResult" :busy="busy" @update-pressure="updatePressureField" @run="runMockPressure"/>
   <ConfirmDialog :open="confirmDialog.open" :tone="confirmDialog.tone" :title="confirmDialog.title" :kicker="confirmDialog.kicker" :message="confirmDialog.message"
     :details="confirmDialog.details" :confirm-label="confirmDialog.confirmLabel" :cancel-label="confirmDialog.cancelLabel" :confirm-class="confirmDialog.confirmClass" @resolve="resolveConfirm"/>

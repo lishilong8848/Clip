@@ -6,10 +6,9 @@ import { plannedNoticeTodo, todoOptions, todoSources, sortTodos, todoTimestamp, 
 import { NOTICE_IDS } from '../modules';
 import { ApiError, type Dict } from '../client';
 import type { Role, Section } from './recipes';
-import { isMopBuilding, mopNoticeNeedsAction, noticeIsEnded } from '../../mopSelectionUtils';
 
 export type SourceId = TodoRow['kind'] | 'events' | 'event_notices' | 'drills' | 'engineer_mop' | 'cabinet' | 'tool_management' | 'tool_external' | 'accounts' | 'ali_confirmation' | 'inspection' | 'notice_plans' | 'pre_shift';
-export type WorkItem = Omit<TodoRow, 'kind'> & { kind: SourceId; readOnly?:boolean; urgentEvent?:string; planOutcome?:'已完成'|'未完成'|'待核对'; planEvidenceOnly?:boolean; drillShiftExpiry?:number };
+export type WorkItem = Omit<TodoRow, 'kind'> & { kind: SourceId; readOnly?:boolean; urgentEvent?:string; planOutcome?:'已完成'|'未完成'|'待核对'; planEvidenceOnly?:boolean; drillShiftExpiry?:number; sourceStatus?:string };
 export type SourceResult = { rows: WorkItem[]; more?: boolean; delayed?: boolean; restricted?: boolean; note?: string; snapshot?: Dict };
 type Publish = (partial:SourceResult)=>void;
 export type Source = {
@@ -25,16 +24,16 @@ const labels = {
   events: '处理中事件', notices:'通告待办', repair_management:'待跟进维修',
   critical_guard:'待填写重保', risk_inspection:'专项排查待办',
   water:'水耗待补', learning:'个人学练', signatures:'个人签名',
-  event_notices:'事件', drills:'待完成演练', engineer_mop:'待处理维保单', cabinet:'待确认机柜批次',notice_plans:'计划通告',
+  event_notices:'事件', drills:'待完成演练', cabinet:'待确认机柜批次',notice_plans:'计划通告',
   tool_management:'工具自检', tool_external:'工具送检', accounts:'待审权限申请', ali_confirmation:'阿里截图确认', inspection:'日常巡检',pre_shift:'班前检查',
 };
-const sections: Record<SourceId,Source['section']> = {
+const sections: Record<keyof typeof labels,Source['section']> = {
   events:'operations', notices:'business', repair_management:'business',
   critical_guard:'operations', risk_inspection:'business', water:'operations', learning:'people', signatures:'people',
-  event_notices:'business', drills:'operations', engineer_mop:'operations', cabinet:'operations', tool_management:'operations', tool_external:'operations', accounts:'people', ali_confirmation:'business', inspection:'operations',notice_plans:'business',pre_shift:'operations',
+  event_notices:'business', drills:'operations', cabinet:'operations', tool_management:'operations', tool_external:'operations', accounts:'people', ali_confirmation:'business', inspection:'operations',notice_plans:'business',pre_shift:'operations',
 };
 const accessDenied = (error:unknown) => [401,403].includes((error as {status?:number})?.status||0);
-type HomeContext = TodoContext & {role:Role; pending?:SourceId[]; accessLevel?:string; inspectionOnDuty?:boolean;mopMonths?:string[]};
+type HomeContext = TodoContext & {role:Role; pending?:SourceId[]; accessLevel?:string; inspectionOnDuty?:boolean};
 const array = (value: unknown): Dict[] => {
   if (!Array.isArray(value)) throw new Error('待办数据未完整返回。');
   return value;
@@ -203,7 +202,7 @@ export function workbenchSources(ctx: HomeContext, get: TodoRead): Source[] {
     });
   }
 
-  function add(id:SourceId, url:string, scopes:string[], read:(scope:string,signal:AbortSignal,pages:number)=>Promise<SourceResult>) {
+  function add(id:keyof typeof labels, url:string, scopes:string[], read:(scope:string,signal:AbortSignal,pages:number)=>Promise<SourceResult>) {
     if (scopes.length) sources.push({id,label:labels[id],section:sections[id],url,
       load:(signal,pages,publish)=>readParts(scopes.map(scope=>()=>read(scope,signal,pages)),signal,publish)});
   }
@@ -269,27 +268,6 @@ export function workbenchSources(ctx: HomeContext, get: TodoRead): Source[] {
         {detail:`智航演练 · ${data.shift}班 · ${item.groups.join('、')}`,time:item.start||'',specialty:item.specialty,
           scheduledAt:item.start,dueAt:todoTimestamp(item.deadline),drillShiftExpiry:expires})];
     })};
-  });
-  const mopBuildings=buildings.filter(isMopBuilding);
-  if (enabled('engineer_mop')&&mopBuildings.length) sources.push({
-    id:'engineer_mop',label:labels.engineer_mop,section:sections.engineer_mop,url:link('/engineer/mop'),
-    load(signal,_pages,publish) {
-      const months=ctx.mopMonths?.length?ctx.mopMonths:[month];
-      return readParts(mopBuildings.flatMap(scope=>months.map(mopMonth=>async()=>{
-        const data=await get(link('/api/engineer/mop/bootstrap',{scope,month:mopMonth,view:'todos'}),signal);
-        return {delayed:data.snapshot_pending===true,rows:array(data.notices).flatMap(item=>{
-          if (!item.notice_key||noticeIsEnded(item)||!mopNoticeNeedsAction(item)) return [];
-          const start=String(item.start_time||item.plan_start_time||'');
-          const end=String(item.end_time||item.plan_end_time||'');
-          const due=todoTimestamp(end);
-          return [row('engineer_mop',item.notice_key,scope,item.title||item.name||'通告维保单',item.mop_binding?'待上传':'待绑定',
-            link('/engineer/mop',{scope,month:mopMonth,notice_key:item.notice_key}),{
-              noticeWindow:{start,end},specialty:noticeListSpecialty(item),
-              dueAt:due!==undefined&&/^\d{4}-\d{2}-\d{2}$/.test(end)?due+86399999:due,
-            })];
-        })};
-      })),signal,publish);
-    },
   });
   if (enabled('cabinet')) add('cabinet',link('/cabinet-power/batches',{status:'todo'}),operated,async(scope,signal,pages)=>{
     const rows:WorkItem[]=[];

@@ -28,14 +28,14 @@ class LegacyNoticeStartTests(unittest.TestCase):
         self.errors, self.requests = [], []
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
         self.context.route("**/*", self.respond)
-        self.seals = {"month": "2026-12", "seal_status": "ready", "seal_windows": []}
+        self.seals = {"day": "2026-12-01", "month": "2026-12", "seal_status": "ready", "seal_windows": []}
         self.seal_code = 200
         self.rows = [{"source_record_id": "recPlan", "title": "隔离计划", "building": "C楼", "progress": "未开始"}]
         self.required = False
         self.draft = {"exists": False}
         self.form = self.page.locator("#lite-notice-form")
         self.title = self.form.locator('[name="title"]')
-        self.dialog = self.page.locator("#lite-start-seal")
+        self.banner = self.page.locator("#lite-editor-seals")
         self.choice = self.form.locator('[data-manual-binding-mode="unbound"]')
 
     def tearDown(self):
@@ -72,7 +72,7 @@ class LegacyNoticeStartTests(unittest.TestCase):
     def queries(self, path):
         return [parse_qs(urlsplit(url).query) for _, url in self.requests if urlsplit(url).path == path]
 
-    def test_seal_details_before_choice_cancel_never_sends(self):
+    def test_current_seals_above_editor_and_on_home(self):
         self.page.set_viewport_size({"width": 390, "height": 844})
         self.seals = {"day": "2026-12-01", "seal_status": "ready"}
         def window(title, start, end, scopes):
@@ -84,25 +84,23 @@ class LegacyNoticeStartTests(unittest.TestCase):
             window("午夜已结束", "2026-11-30T00:00", "2026-12-01T00:00", ["C"]),
             window("明日窗口", "2026-12-02T00:00", "2026-12-03T00:00", ["C"]),
         ]
+        self.open(manual=False)
+        home = self.page.locator("#lite-home-seals")
+        expect(home.locator("li")).to_have_count(1)
+        expect(home).to_contain_text("跨月窗口 · C楼")
         self.open()
-        expect(self.dialog).to_be_visible()
-        expect(self.title).to_be_hidden()
-        expect(self.choice).to_be_hidden()
-        self.assertEqual(self.queries("/api/personal-calendar"), [{"scope": ["C"], "view": ["seals"], "month": ["2026-12"]}])
-        details = self.dialog.locator("li")
-        expect(details).to_have_count(2)
-        expect(details.first).to_contain_text("跨月窗口 · C楼 · 2026-11-30 19:00")
-        expect(details.last).to_contain_text("全园区晚间 · 全园区")
-        self.assertTrue(self.dialog.evaluate("d => d.scrollWidth <= d.clientWidth && d.getBoundingClientRect().right <= innerWidth"))
-        self.dialog.get_by_role("button", name="不发送，取消").click()
-        expect(self.page.locator("#lite-notice-detail-overlay")).to_be_hidden()
-        self.assertFalse(self.queries("/api/workbench/source-options"))
+        expect(self.choice).to_be_visible()
+        expect(self.banner.locator("li")).to_have_count(1)
+        expect(self.banner).to_contain_text("2026-11-30 19:00")
+        self.assertTrue(self.banner.evaluate("b => b.nextElementSibling.id === 'lite-notice-form' && b.scrollWidth <= b.clientWidth && b.getBoundingClientRect().right <= innerWidth"))
+        expect(self.page.locator("#lite-start-seal")).to_have_count(0)
+        self.choice.click()
+        expect(self.title).to_be_visible()
 
     def test_confirm_then_bind_preserves_id_until_plan_is_no_longer_eligible(self):
         self.seals["seal_windows"] = [dict(title="隔离窗口", start="2026-12-01T09:00:00+08:00",
                                             end="2026-12-01T12:00:00+08:00", scopes=["C"])]
         self.open()
-        self.dialog.get_by_role("button", name="发送，继续填写").click()
         expect(self.choice).to_be_visible()
         expect(self.title).to_be_hidden()
         self.form.get_by_role("button", name="绑定已有计划通告（推荐）").click()
@@ -131,16 +129,39 @@ class LegacyNoticeStartTests(unittest.TestCase):
         expect(self.form.locator('[name="manual_binding_choice"]')).to_have_value("")
         self.assertEqual(self.queries("/api/personal-calendar")[-1]["scope"], ["C"])
 
+    def test_late_editor_response_cannot_restore_previous_building(self):
+        self.seals["seal_windows"] = [
+            dict(title=code + "楼专项封网", start="2026-11-30T22:00:00+08:00",
+                 end="2026-12-01T03:00:00+08:00", scopes=[code]) for code in ["C", "D"]]
+        self.page.add_init_script("""const original = window.fetch;
+          window.fetch = async (...args) => {
+            const response = await original(...args);
+            if (String(args[0]).includes('personal-calendar?scope=C&'))
+              await new Promise(resolve => window.releaseC = resolve);
+            return response;
+          };""")
+        self.open(scope="ALL")
+        pick = lambda code: self.form.locator(f'label:has([name="building_codes"][value="{code}"])')
+        pick("C").click()
+        self.page.wait_for_function("typeof releaseC === 'function'")
+        pick("D").click()
+        pick("C").click()
+        expect(self.banner.locator("li")).to_have_count(1)
+        expect(self.banner).to_contain_text("D楼专项封网")
+        self.page.evaluate("async () => {releaseC(); await new Promise(requestAnimationFrame)}")
+        expect(self.banner).not_to_contain_text("C楼专项封网")
+        self.choice.click()
+        expect(self.title).to_be_visible()
+
     def test_unverified_calendar_without_windows_is_advisory(self):
         for status, response_code in [('stale', 200), ('failed', 200), ('ready', 403)]:
             with self.subTest(status=status, response_code=response_code):
                 self.seals['seal_status'] = status
                 self.seal_code = response_code
                 self.open()
-                warning = self.form.locator('.start-gate-status[data-seal-unverified]')
+                warning = self.banner.locator('span')
                 expect(warning).to_have_text("封网信息暂未核实，请人工核对后办理。")
                 expect(warning).to_be_visible()
-                expect(self.dialog).to_be_hidden()
                 self.choice.click()
                 expect(self.title).to_be_visible()
 
@@ -149,12 +170,12 @@ class LegacyNoticeStartTests(unittest.TestCase):
         self.seals["seal_windows"] = [dict(title="上次核验窗口", start="2026-12-01T09:00:00+08:00",
                                            end="2026-12-01T12:00:00+08:00", scopes=["C"])]
         self.open()
-        expect(self.dialog).to_contain_text("最近一次核验")
-        expect(self.dialog).to_contain_text("上次核验窗口")
+        expect(self.banner).to_contain_text("人工核对")
+        expect(self.banner.locator("li")).to_have_count(0)
         self.seals["seal_status"] = "ready"
         self.seals["seal_windows"] = []
-        self.dialog.get_by_role("button", name="重新核对").click()
-        expect(self.dialog).to_be_hidden()
+        self.banner.get_by_role("button", name="重新核对").click()
+        expect(self.banner).to_be_hidden()
         expect(self.choice).to_be_visible()
         expect(self.title).to_be_hidden()
         self.assertEqual(self.queries("/api/personal-calendar")[-1]["retry"], ["seal"])
@@ -173,30 +194,29 @@ class LegacyNoticeStartTests(unittest.TestCase):
         expect(self.title).to_be_hidden()
         self.page.locator("#lite-notice-drawer-close").click()
         self.page.evaluate("async () => { releaseSealResponse(); await new Promise(requestAnimationFrame); }")
-        expect(self.dialog).to_be_hidden()
+        expect(self.banner).to_be_hidden()
         expect(self.page.locator("#lite-notice-detail-overlay")).to_be_hidden()
 
     def test_selected_plan_row_keeps_its_source_after_the_seal_check(self):
         source = {"record_id": "recPlan", "work_type": "change", "display_fields": {
             "变更简述": "C楼隔离变更", "变更楼栋": "C楼", "变更进度": "未开始"}}
         self.open(manual=False, payload={"records": [source]})
-        self.assertEqual(self.queries("/api/personal-calendar"), [])
+        self.assertEqual(self.queries("/api/personal-calendar")[0]["scope"], ["C"])
         self.page.locator(".notice-row").click()
         expect(self.title).to_be_visible()
         expect(self.form.locator('[name="source_record_id"]')).to_have_value("recPlan")
         expect(self.choice).to_be_hidden()
-        self.assertEqual(len(self.queries("/api/personal-calendar")), 1)
+        self.assertEqual(self.queries("/api/personal-calendar")[-1]["scope"], ["C"])
 
     def test_existing_task_restores_draft_and_original_update_end_actions(self):
-        self.draft = {"exists": True, "draft": {"fields": {"title": "恢复的修改"}, "client_revision": 2, "version": 1}}
+        self.draft = {"exists": True, "draft": {"fields": {"title": "EA118_C01机房C楼恢复的修改"}, "client_revision": 2, "version": 1}}
         self.seals["seal_windows"] = [dict(title="既有任务窗口", start="2026-12-01T00:00:00+08:00",
                                             end="2026-12-02T00:00:00+08:00", scopes=[])]
         ongoing = {"work_type": "change", "target_record_id": "recExisting", "record_id": "recExisting",
                    "active_item_id": "active-existing", "building_codes": ["C"], "title": "既有任务", "status": "更新"}
         self.open(payload={"ongoing": [ongoing]}, manual=False, active_item_id=ongoing["active_item_id"])
-        expect(self.dialog).to_contain_text("既有任务窗口")
-        self.dialog.locator("[data-seal-continue]").click()
-        expect(self.title).to_have_value("恢复的修改")
+        expect(self.banner).to_contain_text("既有任务窗口")
+        expect(self.title).to_have_value("EA118_C01机房C楼恢复的修改")
         expect(self.form.get_by_role("button", name="发送更新")).to_be_visible()
         expect(self.form.get_by_role("button", name="发送结束")).to_be_visible()
         expect(self.choice).to_be_hidden()

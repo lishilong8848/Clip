@@ -2,6 +2,7 @@ import re
 from datetime import datetime, timedelta
 
 from ...core.parser import extract_event_info
+from ...core.notice_titles import canonical_notice_text, validated_notice_title
 from ...config import (
     CHANGE_NOTICE_FIELDS,
     CHANGE_ALI_LEVEL_OPTIONS,
@@ -66,6 +67,7 @@ class ChangeNoticeHandler(BaseNoticeHandler):
 
     def build_robot_message(self, payload: NoticePayload):
         title, content, notice_type, level = super().build_robot_message(payload)
+        content = canonical_notice_text(content, self.notice_type, payload.buildings)
         normalized_level = self._normalize_change_level(payload)
         route_level = LEVEL_I3 if normalized_level == LEVEL_I3 else ""
         return title, content, notice_type, route_level
@@ -82,7 +84,7 @@ class ChangeNoticeHandler(BaseNoticeHandler):
             fields[CHANGE_NOTICE_FIELDS["status"]] = status
 
         if title:
-            fields[CHANGE_NOTICE_FIELDS["title"]] = title
+            fields[CHANGE_NOTICE_FIELDS["title"]] = validated_notice_title(title, payload.buildings or ())
 
         ali_level = self._detect_ali_level(payload.text, info.get("level", ""))
         if ali_level:
@@ -169,7 +171,7 @@ class ChangeNoticeHandler(BaseNoticeHandler):
             fields[CHANGE_NOTICE_FIELDS["status"]] = status
 
         if title:
-            fields[CHANGE_NOTICE_FIELDS["title"]] = title
+            fields[CHANGE_NOTICE_FIELDS["title"]] = validated_notice_title(title, payload.buildings or ())
 
         ali_level = self._detect_ali_level(payload.text, info.get("level", ""))
         if ali_level:

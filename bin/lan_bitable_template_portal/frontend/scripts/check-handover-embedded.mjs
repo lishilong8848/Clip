@@ -6,7 +6,7 @@ import { preview } from 'vite';
 
 const build = process.env.CLIPFLOW_WORKSPACE_BUILD_DIR;
 assert(build, 'Use an isolated workspace build directory.');
-const output = path.resolve('../../../output/handover-native-20261202/verification');
+const output = path.resolve(process.env.CLIPFLOW_HANDOVER_TEST_OUTPUT || '../../../output/handover-native-20261202/verification');
 await mkdir(output, {recursive: true});
 const scopes = ['A', 'B', 'C', 'D', 'E', 'H', '110'].map(value => ({
   value, label: value === '110' ? '110站' : value + '楼',
@@ -116,6 +116,34 @@ try {
   assert.equal(await page.getByRole('link', {name:'在内网办理'}).getAttribute('href'), original+'a');
   assert.equal(await page.getByRole('button', {name:'确认审核'}).count(), 0);
   assert.equal(new URL(page.url()).searchParams.get('view'), 'handover');
+  const layouts = {};
+  const cdp = await context.newCDPSession(page);
+  for (const width of [1440, 820, 390, 320]) {
+    await page.setViewportSize({width, height:900});
+    await cdp.send('Emulation.setTouchEmulationEnabled', {enabled:width<=390});
+    const layout = await page.locator('.handover-review').evaluate(panel => {
+      const toolbar = panel.querySelector('.review-tools').getBoundingClientRect();
+      const frame = panel.querySelector('.review-frame').getBoundingClientRect();
+      const buildings = [...panel.querySelectorAll('.review-buildings button')].map(button => button.getBoundingClientRect());
+      const actions = [...panel.querySelectorAll('.review-actions .n-button')].map(button => button.getBoundingClientRect());
+      return {
+        contentOffset: Math.round(frame.top - panel.getBoundingClientRect().top),
+        overflow: Math.max(0, Math.round(Math.max(frame.right, ...buildings.map(button => button.right),
+          ...actions.map(button => button.right)) - innerWidth)),
+        toolbarHeight: Math.round(toolbar.height),
+        minimumBuildingHeight: Math.min(...buildings.map(button => button.height)),
+      };
+    });
+    layouts[width] = layout;
+    await page.screenshot({path:path.join(output, 'review-toolbar-'+width+'.png')});
+  }
+  await writeFile(path.join(output,'review-toolbar-dimensions.json'), JSON.stringify(layouts, null, 2));
+  assert(layouts[1440].contentOffset <= 44, 'desktop audit content should begin just below one toolbar row');
+  for (const layout of Object.values(layouts)) assert.equal(layout.overflow, 0);
+  for (const width of [390, 320]) assert(layouts[width].minimumBuildingHeight >= 44);
+  await page.setViewportSize({width:1440, height:900});
+  await cdp.send('Emulation.setTouchEmulationEnabled', {enabled:false});
+  await cdp.detach();
   delayA = true;
   const rereading = page.waitForRequest(r => new URL(r.url()).pathname === '/handover/review/a');
   await page.getByRole('button', {name:'重新读取审核表'}).click();

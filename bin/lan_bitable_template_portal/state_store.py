@@ -59,7 +59,7 @@ class LanPortalStateStore:
     are migration inputs only and are never deleted or overwritten here.
     """
 
-    SCHEMA_VERSION = 42
+    SCHEMA_VERSION = 43
     _schema_process_lock = threading.RLock()
     _live_portal_restore_last: dict[str, float] = {}
     SOURCE_SCOPE_TABLES = {
@@ -999,7 +999,7 @@ class LanPortalStateStore:
         except OSError:
             return None
 
-    def _schema_version_matches_locked(self, conn: sqlite3.Connection) -> bool:
+    def _schema_version_matches_locked(self, conn: sqlite3.Connection, version: int | None = None) -> bool:
         try:
             row = conn.execute(
                 "SELECT value FROM meta WHERE key='schema_version'"
@@ -1009,7 +1009,7 @@ class LanPortalStateStore:
         if row is None:
             return False
         try:
-            return int(row["value"] or 0) == self.SCHEMA_VERSION
+            return int(row["value"] or 0) == (self.SCHEMA_VERSION if version is None else version)
         except (KeyError, TypeError, ValueError):
             return False
 
@@ -1029,6 +1029,15 @@ class LanPortalStateStore:
             return
         self._initialized = False
         with self._schema_process_lock:
+            # Version 43 changes data only. An initialized v42 store needs no table
+            # rebuild, historical backfill or repair of unrelated business domains.
+            if self.SCHEMA_VERSION == 43 and self._schema_version_matches_locked(conn, 42):
+                run_schema_migrations(conn, target_version=self.SCHEMA_VERSION)
+                conn.execute("UPDATE meta SET value='43' WHERE key='schema_version'")
+                conn.commit()
+                self._initialized = True
+                self._initialized_db_identity = self._database_file_identity()
+                return
             if self._schema_version_matches_locked(conn):
                 self._migrate_legacy_change_notice_labels_locked(conn)
                 self._cleanup_invalid_notice_identity_targets_locked(conn)
@@ -8502,6 +8511,32 @@ class LanPortalStateStore:
     def get_workspace_layout(self, owner: str, device: str, page: str) -> dict[str, Any]:
         key = self._json([owner, device, page])
         return self.get_document("workspace_layout", key) or {"revision": 0, "value": None}
+
+    def get_work_item_remark(self, key: str) -> dict[str, Any]:
+        current = self.get_document("work_item_remark", key)
+        if current is None:
+            return {"revision": 0, "text": "", "updated_by": "", "updated_at": None}
+        return current
+
+    def save_work_item_remark(self, key: str, text: str, expected: int,
+                              actor_id: str, actor_name: str) -> dict[str, Any]:
+        from datetime import datetime, timezone
+        from .portal_service import PortalConflictError
+
+        with self._lock, closing(self._connect()) as conn:
+            self._ensure_schema_locked(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            current = self._get_legacy_json_document_locked(conn, "work_item_remark", key)
+            if (current["revision"] if current is not None else 0) != expected:
+                raise PortalConflictError("备注已被修改，请重新读取后再保存。")
+            now = datetime.now(timezone.utc)
+            saved = {"revision": expected + 1, "text": text, "updated_at": now.isoformat(),
+                     "updated_by": actor_name, "actor_id": actor_id}
+            # Keep the revision and attribution even when the note has been cleared.
+            conn.execute("INSERT OR REPLACE INTO json_documents(namespace,key,payload_json,updated_at) VALUES(?,?,?,?)",
+                         ("work_item_remark", key, self._json(saved), now.timestamp()))
+            conn.commit()
+            return saved
 
     def save_workspace_layout(
         self, owner: str, device: str, page: str, value: dict[str, Any], expected: int

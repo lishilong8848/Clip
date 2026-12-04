@@ -42,6 +42,7 @@ export interface StocktakeBulkSummary {
   failures?: StocktakeBulkFailure[];
 }
 export interface StocktakeSyncSummary {
+  workerEnabled?: boolean;
   pending: number;
   syncing: number;
   success: number;

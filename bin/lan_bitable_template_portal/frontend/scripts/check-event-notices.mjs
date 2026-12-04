@@ -24,7 +24,7 @@ for(const legacy of [false,true])for(const [width,height] of [[402,874],[440,956
   if(pathname==='/api/workbench-events/options')data=options;
   else if(pathname==='/api/personal-calendar'){
    assert.equal(new URL(req.url()).searchParams.get('view'),'seals');
-   data={day,seal_status:'ready',seal_windows:[{title:'D 楼隔离封网',start:day+'T08:00:00+08:00',end:day+'T12:00:00+08:00',scopes:['D']}]};
+   data={day,seal_status:'ready',seal_windows:[{title:'D 楼隔离封网',start:day+'T00:00:00+08:00',end:new Date(Date.parse(day+'T00:00:00+08:00')+86400000).toISOString(),scopes:['D']}]};
   }
   else if(pathname==='/api/workbench-events')data={...options,items:rows};
   else if(pathname==='/api/workbench-events/parse'){if(req.postDataJSON().text.includes('自动识别测试')){await new Promise(resolve=>setTimeout(resolve,350));data={summary:'自动概述',building:'D',level:'I3',specialty:'电气'};}else if(req.postDataJSON().text.includes('无等级识别测试'))data={building:'D'};}
@@ -41,22 +41,21 @@ for(const legacy of [false,true])for(const [width,height] of [[402,874],[440,956
  await page.getByRole('button',{name:/默认钉钉机器人/}).click();const dialog=page.getByRole('dialog',{name:'默认钉钉机器人'});await dialog.getByLabel('钉钉测试群一',{exact:false}).check();await dialog.getByRole('button',{name:'保存默认选择'}).click();
  const card=page.locator('.raw-event-card').first(),raw='【事件通告】状态：新增\n【标题】D楼I2测试\n保留完整原文';
  const fillEvent=card.getByRole('button',{name:'填写独立事件通告'});
- const confirmSeal=()=>page.getByRole('button',{name:'确认发送',exact:true}).click();
- await fillEvent.click();await page.getByText('D 楼隔离封网',{exact:true}).waitFor();
- assert.equal(await card.getByLabel('本次通告原文').count(),0);
- await page.getByRole('button',{name:'不发送',exact:true}).click();assert.equal(posts.length,0);
- await fillEvent.click();await confirmSeal();assert.equal(posts.length,0);
+ const banner=card.locator('..').getByLabel('封网提示');
+ await fillEvent.click();await banner.getByText(/D 楼隔离封网/).waitFor();
+ assert.equal(await page.getByRole('button',{name:'不发送',exact:true}).count(),0);
+ assert.equal(posts.length,0);
  await card.getByLabel('本次通告原文').fill(raw);await page.screenshot({path:path.join(output,`event-${legacy?'legacy':'new'}-${width}.png`),fullPage:true});
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false,'horizontal overflow');
  await card.getByRole('button',{name:'发送新增',exact:true}).click();await card.getByRole('button',{name:'核验并重试原发送'}).waitFor();await page.reload();await card.getByRole('button',{name:'核验并重试原发送'}).waitFor();assert.equal(await card.getByLabel('本次通告原文').inputValue(),raw);
  await card.getByRole('button',{name:'核验并重试原发送'}).click();const sent=page.locator('.event-grid .raw-event-card').filter({hasText:'D楼I2测试'});await sent.waitFor();
  assert.equal(posts.length,2);assert.deepEqual(posts[0],posts[1]);assert.equal(posts[0].dingtalk_robot_ids,undefined);assert.deepEqual(posts[0].metadata_patch,{});
- await sent.getByRole('button',{name:'结束',exact:true}).click();await confirmSeal();await sent.getByLabel('本次通告原文').fill('【事件通告】状态：结束\n【标题】D楼I2测试');await sent.getByRole('button',{name:'发送结束',exact:true}).click();
+ await sent.getByRole('button',{name:'结束',exact:true}).click();await sent.locator('..').getByLabel('封网提示').waitFor();await sent.getByLabel('本次通告原文').fill('【事件通告】状态：结束\n【标题】D楼I2测试');await sent.getByRole('button',{name:'发送结束',exact:true}).click();
  const history=page.locator('.event-history').filter({hasText:'D楼I2测试'});await history.locator(':scope > summary').click();const ended=history.locator('.raw-event-card');if(width<850)await ended.locator('.metadata-side > summary').click();
  await ended.getByLabel('告警描述',{exact:true}).fill('结束后补充的资料');await ended.getByRole('status').filter({hasText:'多维资料已同步'}).waitFor();assert.equal(posts.length,3);assert(metadataWrites>0);
  const existing=page.locator('.event-grid .raw-event-card').filter({has:page.getByRole('heading',{name:'隔离事件卡片',exact:true})});
  await existing.getByRole('button',{name:'删除',exact:true}).click();await existing.getByRole('button',{name:'确认删除',exact:true}).click();await existing.getByText('模拟故障，原任务保留',{exact:true}).waitFor();assert.equal(await existing.count(),1);await existing.getByRole('button',{name:'确认删除',exact:true}).click();await existing.waitFor({state:'detached'});
- await fillEvent.click();await confirmSeal();
+ await fillEvent.click();await banner.waitFor();
  if(width<850)await card.locator('.metadata-side > summary').click();
  await card.getByLabel('本次通告原文').fill('自动识别测试');
  await card.getByLabel('告警描述',{exact:true}).fill('用户手填优先');

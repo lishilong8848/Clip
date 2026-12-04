@@ -687,6 +687,14 @@ def _resolve_handler(notice_type: str):
     return handler, table_id, None
 
 
+def _apply_payload_title(notice_type: str, payload: NoticePayload) -> str:
+    try:
+        payload.text = canonical_notice_text(payload.text, notice_type, payload.buildings)
+    except ValueError as exc:
+        return str(exc)
+    return ""
+
+
 def _send_robot_message(handler, payload: NoticePayload):
     setattr(payload, "_clipflow_robot_sent", False)
     setattr(payload, "_clipflow_robot_error", "")
@@ -753,7 +761,9 @@ def send_robot_message_by_payload(
     """Send a deferred notice message and expose its durable result."""
 
     handler = get_notice_handler(notice_type)
-    payload.text = canonical_notice_text(payload.text, notice_type)
+    error = _apply_payload_title(notice_type, payload)
+    if error:
+        return {"robot_sent": False, "robot_skipped": False, "last_robot_error": error}
     setattr(payload, "_clipflow_defer_robot_message", False)
     setattr(payload, "_clipflow_robot_message_uuid", str(message_uuid or "").strip())
     _send_robot_message(handler, payload)
@@ -808,6 +818,9 @@ def create_bitable_record_by_payload(notice_type: str, payload: NoticePayload, *
     cycle_error = maintenance_cycle_error(notice_type, payload.maintenance_cycle, payload.text)
     if cycle_error:
         return False, cycle_error
+    error = _apply_payload_title(notice_type, payload)
+    if error:
+        return False, error
     if not check_token_status():
         return False, feishu_auth_error()
 
@@ -815,7 +828,6 @@ def create_bitable_record_by_payload(notice_type: str, payload: NoticePayload, *
     if err:
         return False, err
 
-    payload.text = canonical_notice_text(payload.text, notice_type)
     fields = _filter_missing_optional_fields(notice_type, handler.build_create_fields(payload))
     confirmation_error = _change_end_confirmation_error(target_record_id, notice_type, fields)
     if confirmation_error:
@@ -916,9 +928,10 @@ def batch_create_bitable_records_by_payload(notice_type: str, payloads: list[Not
     if not payloads:
         return []
     from .notice_cycle_warnings import maintenance_cycle_error
-    errors = [maintenance_cycle_error(notice_type, payload.maintenance_cycle, payload.text) for payload in payloads]
+    errors = [maintenance_cycle_error(notice_type, payload.maintenance_cycle, payload.text)
+              or _apply_payload_title(notice_type, payload) for payload in payloads]
     if any(errors):
-        return [(False, error or "本批次存在维保周期冲突，未发送，请修正后重试。") for error in errors]
+        return [(False, error or "本批次有通告未通过校验，请修正后重试。") for error in errors]
     if not check_token_status():
         return [(False, feishu_auth_error()) for _ in payloads]
 
@@ -926,8 +939,6 @@ def batch_create_bitable_records_by_payload(notice_type: str, payloads: list[Not
     if err:
         return [(False, err) for _ in payloads]
 
-    for payload in payloads:
-        payload.text = canonical_notice_text(payload.text, notice_type)
     fields_list = [
         _filter_missing_optional_fields(
             notice_type, handler.build_create_fields(payload)
@@ -1160,6 +1171,9 @@ def update_bitable_record_by_payload(record_id: str, notice_type: str, payload: 
     cycle_error = maintenance_cycle_error(notice_type, payload.maintenance_cycle, payload.text)
     if cycle_error:
         return False, cycle_error
+    error = _apply_payload_title(notice_type, payload)
+    if error:
+        return False, error
     if not check_token_status():
         return False, feishu_auth_error()
 
@@ -1167,7 +1181,6 @@ def update_bitable_record_by_payload(record_id: str, notice_type: str, payload: 
     if err:
         return False, err
 
-    payload.text = canonical_notice_text(payload.text, notice_type)
     fields = _filter_missing_optional_fields(notice_type, handler.build_update_fields(payload))
     confirmation_error = _change_end_confirmation_error(record_id, notice_type, fields)
     if confirmation_error:
@@ -1209,9 +1222,10 @@ def batch_update_bitable_records_by_payload(notice_type: str, updates: list[tupl
     if not normalized:
         return []
     from .notice_cycle_warnings import maintenance_cycle_error
-    errors = [maintenance_cycle_error(notice_type, payload.maintenance_cycle, payload.text) for _, payload in normalized]
+    errors = [maintenance_cycle_error(notice_type, payload.maintenance_cycle, payload.text)
+              or _apply_payload_title(notice_type, payload) for _, payload in normalized]
     if any(errors):
-        return [(False, error or "本批次存在维保周期冲突，未发送，请修正后重试。") for error in errors]
+        return [(False, error or "本批次有通告未通过校验，请修正后重试。") for error in errors]
     if not check_token_status():
         return [(False, feishu_auth_error()) for _ in normalized]
 
@@ -1219,8 +1233,6 @@ def batch_update_bitable_records_by_payload(notice_type: str, updates: list[tupl
     if err:
         return [(False, err) for _ in normalized]
 
-    for _, payload in normalized:
-        payload.text = canonical_notice_text(payload.text, notice_type)
     fields_list = [
         _filter_missing_optional_fields(
             notice_type, handler.build_update_fields(payload)

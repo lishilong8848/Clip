@@ -67,6 +67,33 @@ class UpdateCheckRecoveryTests(unittest.TestCase):
                     self.assertEqual(mirror.request('POST', '/records/search')['items'], [])
                 self.assertEqual(len(requests), 3)
 
+    def test_bitable_read_honors_throttling_in_successful_http_responses(self):
+        for method, suffix in (('GET', '/records/recFixture'), ('POST', '/records/search')):
+            with self.subTest(method=method, suffix=suffix):
+                requests = []
+
+                def handler(request):
+                    requests.append(request)
+                    if len(requests) < 3:
+                        return httpx.Response(200, json={'code': 1254290}, headers={'Retry-After': '2'})
+                    return httpx.Response(200, json={'code': 0, 'data': {'verified': True}})
+
+                mirror = self.mirror(FeishuHttpClient(transport=httpx.MockTransport(handler)))
+                with patch('upload_event_module.services.http_client.time.sleep') as pause:
+                    self.assertEqual(mirror.request(method, suffix), {'verified': True})
+                self.assertEqual(len(requests), 3)
+                self.assertEqual([call.args for call in pause.call_args_list], [(2.0,), (2.0,)])
+
+    def test_bitable_rate_limit_stops_after_bounded_reads_and_does_not_retry_writes(self):
+        for method, suffix, expected in (('GET', '/records/recFixture', 3), ('POST', '/records', 1)):
+            with self.subTest(method=method, suffix=suffix):
+                handler = Mock(return_value=httpx.Response(200, json={'code': 1254290}))
+                mirror = self.mirror(FeishuHttpClient(transport=httpx.MockTransport(handler)))
+                with patch('upload_event_module.services.http_client.time.sleep'), self.assertRaises(MirrorRequestError) as error:
+                    mirror.request(method, suffix)
+                self.assertEqual(error.exception.code, 1254290)
+                self.assertEqual(handler.call_count, expected)
+
     def test_exhausted_read_and_uncertain_write_have_distinct_attempt_counts(self):
         for suffix, expected in (('/records/search', 3), ('/records', 1)):
             requests = []

@@ -20,7 +20,7 @@ MODULE_OPTIONS = [{"value": key, "label": label} for key, label in (
     ("tool_management", "工具管理"), ("daily_inspection", "日常巡检"), ("cold_source", "冷源运行状态"),
     ("eop_scenarios", "EOP 场景维护"), ("documents", "南通文件"), ("sops", "SOP 步骤编辑"),
     ("pre_shift", "班前检查"), ("zhihang_data", "智航数据拉取"), ("dingtalk_settings", "钉钉推送"),
-    ("dingtalk_sync", "钉钉文档同步"),
+    ("alarm_scan_status", "告警扫码中转"), ("dingtalk_sync", "钉钉文档同步"),
     ("handover_settings", "交接班链接配置"), ("mop_settings", "MOP 配置"), ("feishu_settings", "飞书智能体配置"),
     ("release_journal", "开发问题与更新记录"), ("notice_history", "通告历史记忆"),
     ("notice_timeline", "通告时间台账"), ("notice_time_edit", "通告时间更正"),
@@ -29,6 +29,7 @@ MODULE_OPTIONS = [{"value": key, "label": label} for key, label in (
 SETTINGS_MODULES = {
     "permissions": "accounts", "handover": "handover_settings", "mop": "mop_settings",
     "feishu": "feishu_settings", "dingtalk": "dingtalk_settings", "development": "release_journal",
+    "alarm-scan": "alarm_scan_status",
     "status": "backend_status", "pressure": "backend_diagnostics",
 }
 SYSTEM_MODULES = frozenset(SETTINGS_MODULES.values()) - {"accounts"} | {"zhihang_data", "notice_history"}
@@ -132,6 +133,7 @@ PREFIXES = (
     ("/api/handover-links-auth", "handover_settings"),
     ("/api/handover-links", "handover_settings"),
     ("/api/admin/mop-settings", "mop_settings"),
+    ("/api/admin/alarm-scan/status", "alarm_scan_status"),
     ("/api/assistant", "assistant"), ("/assistant", "assistant"),
     ("/api/message-delivery", "assistant"),
     ("/api/feishu-workpartner", "assistant"),
@@ -160,6 +162,9 @@ PREFIXES = (
 
 def required_modules(path, work_type="", *, view="", tab="", method="GET"):
     path = path.rstrip("/") or "/"
+    if path == "/api/workbench/item-note":
+        # The note resolver checks the original business route and record.
+        return frozenset()
     if path == "/stocktake" or path == "/api/inventory-management/stocktake" or path.startswith("/api/inventory-management/stocktake/"):
         return frozenset({"inventory_stocktake", "inventory_stocktake_read"})
     if path == "/risk-inspections" and view == "tool-self-check":

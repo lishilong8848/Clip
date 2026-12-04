@@ -114,6 +114,15 @@ class ZhihangSyncTests(unittest.TestCase):
             future.result(5)
         return self.worker.detail(run["id"])
 
+    def test_saved_change_preview_formats_title_without_rewriting_order_keys_or_fields(self):
+        run_id = "a" * 32
+        original = {"order:ZH-110":{"工单号":"ZH-110", "标题":"设备调整", "楼栋":"C楼"}}
+        self.store.put_document(self.worker.namespace, "run:"+run_id, {"id":run_id,"kind":"change"})
+        self.store.put_document(self.worker.namespace, "rows:"+run_id, deepcopy(original))
+        row, = self.worker.detail(run_id)["rows"]
+        self.assertEqual(row, {"工单号":"ZH-110", "标题":"EA118_C01机房C楼设备调整", "楼栋":"C楼"})
+        self.assertEqual(self.worker.read("rows:"+run_id), original)
+
     def test_panorama_tasks_still_sync_after_upgrade_without_sending_cards(self):
         for kind, fields in (("risk", {"楼栋": "A楼", "风险编号": "R1"}),
                              ("drill", {"计划ID": "D1", "演练月份": "11月"})):

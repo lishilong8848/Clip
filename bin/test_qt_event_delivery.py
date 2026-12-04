@@ -465,3 +465,87 @@ class QtEventDeliveryTests(unittest.TestCase):
         self.assertEqual(client.post("/api/qt/commands", json=body).json()["data"], settled["result"]["qt_result"])
         web = EventNoticeDelivery(self.runtime).public({"state": "active", "target_record_id": self.target})
         self.assertEqual(web["state"], "ended")
+
+    def test_closed_alarm_scan_switch_does_not_block_qt_group_send_or_bitable_upload(self):
+        import hmac
+        import json
+        from urllib.parse import quote
+
+        import httpx
+        from fastapi.testclient import TestClient
+
+        from alarm_scan import configuration
+        from clipflow_backend.main import FastAPIPortalController
+        from public_access.config import Settings as PublicAccessSettings
+        from upload_event_module.services import feishu_service, robot_webhook
+
+        alarm_directory = Path(self.directory) / "alarm_scan"
+        alarm_directory.mkdir()
+        key = b"test-local-alarm-switch-key"
+        (alarm_directory / "config.json").write_text(json.dumps({
+            "enabled": True, "FEISHU_CHAT_ID": "oc_alarm_only_fixture", "SCAN_RELAY_SIGNING_KEY": key.decode(),
+        }), encoding="utf-8")
+        controller = FastAPIPortalController(host="127.0.0.1", port=18766)
+        self.send.side_effect = feishu_service.send_robot_message_by_payload
+        self.stack.enter_context(patch.object(configuration, "data_dir", return_value=alarm_directory))
+        self.stack.enter_context(patch.object(configuration, "qt_credentials",
+                                              return_value=("cli_fixture_qt", "fixture-only")))
+        self.stack.enter_context(patch.object(PublicAccessSettings, "read", return_value=PublicAccessSettings()))
+        self.stack.enter_context(patch.object(controller, "_current_session",
+                                              return_value={"user": {"open_id": "ou_fixture"}}))
+        self.stack.enter_context(patch.object(self.runtime.auth_manager, "is_admin", return_value=True))
+        self.stack.enter_context(patch.object(self.runtime.auth_manager, "account_profile",
+                                              return_value={"modules": ["alarm_scan_status"]}))
+        self.stack.enter_context(patch.object(robot_webhook.config, "group_name_event_i3", "Qt I3 fixture group"))
+        find_group = self.stack.enter_context(patch.object(robot_webhook, "_find_chat_id_by_name",
+                                                          return_value=("oc_qt_group_fixture", "")))
+        delivery = self.stack.enter_context(patch.object(robot_webhook, "_deliver_many",
+                                                        return_value=(True, "ok", [])))
+        alarm_http = self.stack.enter_context(patch.object(httpx.AsyncHTTPTransport, "handle_async_request",
+                                                          side_effect=AssertionError("Unexpected outbound HTTP")))
+        self.stack.enter_context(patch("requests.sessions.Session.request",
+                                       side_effect=AssertionError("Unexpected external request")))
+
+        app = controller._build_app()
+        # Keep the scan receiver lifespan while skipping unrelated portal workers.
+        app.router.on_startup.clear()
+        app.router.on_shutdown.clear()
+        with TestClient(app, client=("127.0.0.1", 5000)) as client:
+            origin = {"Origin": "http://testserver"}
+            switch = client.put("/api/admin/alarm-scan/status", headers=origin,
+                                json={"feishu_send_enabled": False})
+            self.assertEqual(switch.status_code, 200, switch.text)
+            self.assertIs(switch.json()["feishu_send_enabled"], False)
+
+            building, text = "A", "隔离扫码告警"
+            body = json.dumps([building, text], ensure_ascii=False, separators=(",", ":")).encode()
+            scan = client.post("/api/alarm-scan/events", headers=origin, json={
+                "louhao": building, "content": text, "ts": 1, "signature": hmac.digest(key, body, "sha256").hex(),
+            })
+            self.assertEqual(scan.status_code, 200, scan.text)
+            self.assertEqual(scan.json()["feishu"]["status"], "disabled")
+            alarm_http.assert_not_called()
+            delivery.assert_not_called()
+
+            command = self.request("upload", target="localid-qt-with-scan-disabled")
+            receipt = client.post("/api/qt/commands", json={"command": "notice_upload", "payload": command})
+            self.assertEqual(receipt.status_code, 200, receipt.text)
+            self.assertTrue(receipt.json()["data"].get("event_delivery_pending"), receipt.text)
+            self.delivery.process_messages()
+            find_group.assert_called_once_with("Qt I3 fixture group")
+            delivery.assert_called_once()
+            self.assertEqual(delivery.call_args.args[2:4], (["oc_qt_group_fixture"], "chat_id"))
+            self.assertIn("A楼BMS测试事件", delivery.call_args.args[1]["text"])
+            self.create.assert_not_called()
+
+            self.delivery.process_archives()
+            self.create.assert_called_once()
+            self.assertIn("A楼BMS测试事件", self.remote["fields"][EVENT_NOTICE_FIELDS["alarm_desc"]])
+            delivery.assert_called_once()
+            status = client.get("/api/qt/notice-operations/" + quote(command["operation_id"], safe=""))
+            self.assertEqual(status.status_code, 200, status.text)
+            result = status.json()["data"]["result"]
+            self.assertEqual(result["archive_state"], "synced")
+            self.assertTrue(result["qt_result"]["robot_sent"])
+            self.assertEqual(result["qt_result"]["real_record_id"], self.target)
+            self.assertIs(client.get("/api/admin/alarm-scan/status").json()["feishu_send_enabled"], False)

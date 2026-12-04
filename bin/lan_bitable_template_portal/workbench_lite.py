@@ -14,7 +14,10 @@ from urllib.parse import quote, urlencode
 from lan_bitable_template_portal.identity_utils import is_local_record_id
 from lan_bitable_template_portal.notice_undo_time import undo_time_text
 from upload_event_module.building_normalizer import extract_building_codes
-from upload_event_module.core.notice_titles import LEGACY_NOTICE_SITE_PATTERN, NOTICE_SITE_PREFIX, canonical_notice_title
+from upload_event_module.core.notice_titles import (
+    SCOPED_NOTICE_SITE_PATTERN, NOTICE_SITE_PREFIX, TITLE_BUILDING_PATTERN, TITLE_SCOPE_CONTINUATION,
+    canonical_notice_title, notice_title_prefix, record_notice_buildings, validated_notice_title,
+)
 from upload_event_module.services.handlers.base import notice_field_text
 from upload_event_module.services.notice_cycle_warnings import maintenance_cycle_rules, MAINTENANCE_CYCLE_DURATION_PATTERN, MAINTENANCE_CYCLE_DATE_PATTERN
 
@@ -456,12 +459,13 @@ def _record_title(record: dict[str, Any]) -> str:
         if match:
             text_title = match.group(1).strip()
     if work_type == "change":
-        return _first(
+        title = _first(
             record.get("title"),
             _field(record, "变更简述", "名称", "标题"),
             text_title,
             record.get("record_id"),
         )
+        return canonical_notice_title(title, record_notice_buildings(record) or _record_building(record) or ())
     if work_type == "repair":
         fields = (
             record.get("display_fields")
@@ -511,7 +515,9 @@ def _record_display_title(record: dict[str, Any]) -> str:
         for technical_id in technical_ids
     )
     if title and not title_exposes_identity:
-        return title
+        return title if _item_work_type(record) == "event" else canonical_notice_title(
+            title, record_notice_buildings(record) or _record_building(record)
+        )
     work_type = _item_work_type(record)
     raw_notice_type = str(record.get("notice_type") or "").strip()
     notice_label = (
@@ -1208,6 +1214,7 @@ def parse_pasted_notice_to_draft(
     text: str,
     *,
     fallback_work_type: str = "",
+    selected_scope: str = "",
 ) -> tuple[str, str, dict[str, Any]]:
     sections = _parse_notice_sections(text)
     work = _pasted_work_type(
@@ -1261,14 +1268,20 @@ def parse_pasted_notice_to_draft(
     }
     if notice_type:
         draft["notice_type"] = notice_type
-    building_codes = extract_building_codes(
-        [draft.get("title"), draft.get("location"), explicit_building]
-    )
+    stated_scope = extract_building_codes(explicit_building)
+    if not stated_scope and explicit_building.strip().upper() in {"园区", "全园区", "CAMPUS"}:
+        stated_scope = list("ABCDE")
+    stated_scope = stated_scope or extract_building_codes(draft.get("location"))
+    building_codes = stated_scope or extract_building_codes(draft.get("title"))
     if not building_codes:
         # Some pasted notices use a non-standard section label or only mention the
         # scope in the content. Keep this as a fallback so explicit form fields stay
         # authoritative when they are available.
         building_codes = extract_building_codes(text)
+    if selected_scope and work != "event" and draft["title"]:
+        if not stated_scope and selected_scope in BUILDING_SCOPE_CODES and len(building_codes) <= 1:
+            building_codes = [selected_scope]
+        validated_notice_title(draft["title"], building_codes)
     if building_codes:
         draft["building_codes"] = building_codes
         draft["building"] = "、".join(
@@ -1295,19 +1308,19 @@ def _draft_from_record(record: dict[str, Any], *, manual: bool = False, work_typ
     title = _record_title(record)
     if manual:
         title = ""
+    elif work == "maintenance" and not record.get("active_item_id") and not record.get("target_record_id"):
+        # Keep the source business name so the editor can track a generated building on a new plan.
+        original = _field(record, "维护总项")
+        if original and title == canonical_notice_title(original, record_notice_buildings(record) or _record_building(record)):
+            title = canonical_notice_title(original)
     location = _first(record.get("location"), _field(record, "位置", "地点"))
     draft = {
         "title": title,
         "notice_type": str(record.get("notice_type") or "").strip(),
         "building": _record_building(record),
-        "building_codes": extract_building_codes(
-            [
-                record.get("building_codes"),
-                _record_building(record),
-                location,
-                title,
-            ]
-        ),
+        "building_codes": (extract_building_codes(record_notice_buildings(record))
+                           or extract_building_codes(_record_building(record))
+                           or extract_building_codes([location, title])),
         "specialty": _record_specialty(record),
         "maintenance_cycle": _first(record.get("maintenance_cycle"), _field(record, "维护周期")),
         "execution_party": _first(record.get("execution_party"), _field(record, "执行方")),
@@ -1334,6 +1347,8 @@ def _draft_from_record(record: dict[str, Any], *, manual: bool = False, work_typ
             record.get("repair_management_record_id") or ""
         ).strip(),
     }
+    if work == "change" and not draft["content"]:
+        draft["content"] = _field(record, "变更内容", "工作内容")
     memory = _record_history_memory(record)
     memory_applied = _history_memory_has_meaningful_fields(memory)
     if memory_applied:
@@ -1385,6 +1400,15 @@ def _draft_from_record(record: dict[str, Any], *, manual: bool = False, work_typ
             draft["_auto_plan_times"] = "1"
     if work != "event" and isinstance(submitted, dict):
         draft.update({key: value for key, value in submitted.items() if key in draft})
+    if work == "change" and draft.get("title"):
+        selected = draft.get("building_codes") or ()
+        original = notice_field_text((submitted or {}).get("title") if isinstance(submitted, dict) else "").strip()
+        original = original or _field(record, "变更简述", "名称", "标题") or _first(record.get("title"), draft["title"])
+        draft["title"] = canonical_notice_title(notice_field_text(draft["title"]), selected)
+        prefix = notice_title_prefix(selected)
+        body = canonical_notice_title(original, ()).removeprefix(NOTICE_SITE_PREFIX)
+        if prefix != NOTICE_SITE_PREFIX and draft["title"] == prefix + body:
+            draft["_auto_title_prefix"] = prefix
     return draft
 
 
@@ -1414,6 +1438,7 @@ def _input(
     datalist: str = "",
     required: bool = False,
     hint: str = "",
+    auto_title_prefix: str = "",
 ) -> str:
     label_class = " class=\"required\"" if required else ""
     required_attr = " required aria-required=\"true\"" if required else ""
@@ -1424,9 +1449,10 @@ def _input(
             f"<textarea name=\"{_e(name)}\" rows=\"1\"{required_attr}>{_e(value)}</textarea></label>"
         )
     list_attr = f" list=\"{_e(datalist)}\"" if datalist else ""
+    auto_attr = f' data-auto-prefix="{_e(auto_title_prefix)}"' if auto_title_prefix else ""
     return (
         f"<label{label_class}><span>{_e(label)}{hint_html}</span>"
-        f"<input name=\"{_e(name)}\" type=\"{_e(input_type)}\" value=\"{_e(value)}\"{list_attr}{required_attr}></label>"
+        f"<input name=\"{_e(name)}\" type=\"{_e(input_type)}\" value=\"{_e(value)}\"{auto_attr}{list_attr}{required_attr}></label>"
     )
 
 
@@ -1454,14 +1480,9 @@ def _select(
 
 
 def _building_scope_field(draft: dict[str, Any], *, scope: str) -> str:
-    selected_codes = extract_building_codes(
-        [
-            draft.get("building_codes"),
-            draft.get("building"),
-            draft.get("location"),
-            draft.get("title"),
-        ]
-    )
+    selected_codes = (extract_building_codes(draft.get("building_codes"))
+                      or extract_building_codes(draft.get("building"))
+                      or extract_building_codes([draft.get("location"), draft.get("title")]))
     normalized_scope = str(scope or "").strip().upper()
     if not selected_codes and normalized_scope in BUILDING_SCOPE_CODES:
         selected_codes = [normalized_scope]
@@ -1516,7 +1537,8 @@ def _form_fields(work_type: str, draft: dict[str, Any], *, scope: str) -> str:
             "title",
             "名称" if work_type not in {"repair", "polling"} else "标题",
             draft.get("title"),
-            hint=f"通告名称以 {NOTICE_SITE_PREFIX} 开头。" if work_type != "event" else "",
+            auto_title_prefix=draft.get("_auto_title_prefix", ""),
+            hint=f"通告名称以 {NOTICE_SITE_PREFIX} 开头。单选 A/B/C/D/E/H 时紧接所选楼栋。" if work_type != "event" else "",
         ),
         _building_scope_field(draft, scope=scope),
         field("start_time", "开始时间" if work_type != "repair" else "期望完成时间", draft.get("start_time"), input_type="datetime-local"),
@@ -1617,7 +1639,7 @@ def _record_rows(
             ongoing_page=ongoing_page,
         )
         active = " active" if record_id == selected_id else ""
-        title = _record_title(row_source)
+        title = _record_display_title(row_source)
         progress = _record_progress(row_source)
         draft = _draft_from_record(row_source, work_type=row_work_type)
         source_record_id = _source_id(record)
@@ -2311,8 +2333,12 @@ def _detail_form(
         work_type=work,
     )
     if parsed_draft:
+        if "title" in parsed_draft:
+            draft.pop("_auto_title_prefix", None)
         draft.update(parsed_draft)
     if prefill_draft:
+        if "title" in prefill_draft and prefill_draft["title"] != draft.get("title"):
+            draft.pop("_auto_title_prefix", None)
         draft.update(prefill_draft)
         draft["start_time"] = _datetime_local(draft.get("start_time"))
         draft["end_time"] = _datetime_local(draft.get("end_time"))
@@ -2506,9 +2532,8 @@ def _detail_form(
     cycle_rules_attr = (f' data-maintenance-cycle-rules="{_e(_json_dumps(maintenance_cycle_rules()))}"'
         if work == 'maintenance' and notice_type_value == '维保通告' else '')
     cycle_warning_html = '<div id="lite-cycle-warning" class="notice-cycle-warning" role="status" hidden></div>' if cycle_rules_attr else ''
-    start_stage = ' data-start-stage="checking"' if action in {"start", "update", "end"} else ""
     return f"""
-      <form id="lite-notice-form" class="detail-form" data-action="{_e(action)}" data-detail-mode="{_e(detail_mode)}" data-work-type="{_e(work)}" data-draft-context="{draft_context}"{parsed_keys_attr}{cycle_rules_attr}{start_stage}>
+      <form id="lite-notice-form" class="detail-form" data-action="{_e(action)}" data-detail-mode="{_e(detail_mode)}" data-work-type="{_e(work)}" data-draft-context="{draft_context}"{parsed_keys_attr}{cycle_rules_attr}>
         {datalists}
         <input type="hidden" name="scope" value="{_e(scope)}">
         <input type="hidden" name="source_month" value="{_e(source_month)}">
@@ -2528,7 +2553,6 @@ def _detail_form(
           <strong>{_e(title)}</strong>
           {mode_note_html}
         </header>
-        <p class="start-gate-status" role="status">正在核对今天的封网安排…</p>
         {mop_action_panel}
         {source_link_html}
         {repair_event_link_panel}
@@ -2916,10 +2940,7 @@ def render_workbench_lite(
     .btn.danger-ghost {{ color:#b42318; border:1px solid #ffc7bf; background:#fff1f0; }}
     .btn.danger-ghost:hover {{ border-color:#f58b88; background:#ffe9e7; }}
     [hidden] {{ display:none !important; }}
-    .start-gate-status {{ display:none; }}
-    .detail-form[data-start-stage] > :where(:not(.detail-head,.start-gate-status,input,datalist)) {{ display:none !important; }}
-    .detail-form:is([data-start-stage="checking"],[data-start-stage="scope"]) > .start-gate-status {{ display:block; }}
-    .detail-form > .start-gate-status[data-seal-unverified] {{ display:block; }}
+    .detail-form[data-start-stage] > :where(:not(.detail-head,input,datalist)) {{ display:none !important; }}
     .detail-form[data-start-stage="choice"] > .manual-source-binding,
     .detail-form:is([data-start-stage="scope"],[data-start-stage="choice"]) > .form-section:has([data-building-picker]) {{ display:grid !important; }}
     .detail-form[data-start-stage] .form-section > header,
@@ -2927,12 +2948,12 @@ def render_workbench_lite(
     .detail-form[data-start-stage] .manual-source-recommendations,
     .workspace:has(.detail-form[data-start-stage]) [data-bind-current-manual],
     .notice-drawer-body:has(.detail-form[data-start-stage]) > .paste-drawer {{ display:none; }}
-    #lite-start-seal {{ width:min(500px,calc(100% - 28px)); max-height:85vh; box-sizing:border-box; padding:20px; border:1px solid #d0dced; border-radius:14px; color:#142c46; }}
-    #lite-start-seal::backdrop {{ background:rgb(16 35 57 / 45%); }}
-    #lite-start-seal h3 {{ margin:0; }}
-    #lite-start-seal ul {{ padding-left:20px; max-height:45vh; overflow:auto; overflow-wrap:anywhere; }}
-    #lite-start-seal li {{ margin:.5em 0; }}
-    #lite-start-seal footer {{ display:flex; flex-wrap:wrap; gap:8px; justify-content:flex-end; }}
+    .lite-seal-banner {{ box-sizing:border-box; min-width:0; width:fit-content; max-width:100%; margin:0 auto; padding:7px 12px; text-align:center; overflow-wrap:anywhere; background:#fff5dc; color:#67420c; border:1px solid #e6b965; border-radius:8px; line-height:1.45; font-size:13px; flex:none; max-height:26dvh; overflow:auto; }}
+    .lite-seal-banner ul {{ margin:0; padding:0; list-style:none; }}
+    .lite-seal-banner button {{ padding:4px; border:0; background:transparent; font:inherit; color:inherit; text-decoration:underline; cursor:pointer; }}
+    @media(min-width:1101px) {{ #page-navigation:has(#lite-home-seals:not([hidden])) {{ display:grid; grid-template-columns:minmax(0,1fr) fit-content(36%) minmax(0,1fr); gap:8px; }} }}
+    #page-navigation:has(#lite-home-seals:not([hidden])) {{ flex-wrap:wrap; }}
+    @media(max-width:1100px) {{ #lite-home-seals {{ order:4; max-width:100%; flex-basis:100%; }} }}
     .btn.is-busy,.btn[aria-busy="true"] {{ position:relative; color:transparent !important; pointer-events:none; }}
     .btn.is-busy::after,.btn[aria-busy="true"]::after {{ content:""; width:16px; height:16px; border-radius:999px; border:2px solid rgba(255,255,255,.55); border-top-color:#fff; animation:liteSpin .8s linear infinite; position:absolute; inset:auto; }}
     .btn.ghost.is-busy::after,.btn.ghost[aria-busy="true"]::after {{ border-color:rgba(10,79,196,.25); border-top-color:#0a4fc4; }}
@@ -3508,6 +3529,7 @@ def render_workbench_lite(
       <img class="brand-logo" src="/assets/vnet-logo.png" alt="世纪互联官方标识">
       <div><h1>南通基地-运维灯塔工作台</h1><!--LITE_FRAGMENT:subtitle:START--><p id="lite-workbench-subtitle">{_e(WORK_TYPE_FILTER_LABELS.get(view_work, '通告'))} · 工作台</p><!--LITE_FRAGMENT:subtitle:END--></div>
     </div>
+    <aside id="lite-home-seals" class="lite-seal-banner" role="status" aria-label="封网提示" hidden></aside>
     <nav class="top-actions">
       <label class="scope-switch"><b class="scope-icon" aria-hidden="true">楼</b><span>当前楼栋</span><select class="scope-select" id="lite-scope-select" aria-label="切换楼栋">{scope_select}</select></label>
       {engineer_link}
@@ -3603,6 +3625,7 @@ def render_workbench_lite(
                 </form>
               </div>
             </section>
+            <aside id="lite-editor-seals" class="lite-seal-banner" role="status" aria-label="封网提示" hidden></aside>
             {_detail_form(record=selected_record, ongoing_item=selected_ongoing, scope=scope, work_type=detail_work, manual=manual or bool(parsed_draft), source_month=selected_month, parsed_draft=parsed_draft, parsed_action=parsed_action, source_link_options=source_options, is_admin=is_admin_session, can_delete=can_delete_notice, prefill_draft=prefill_draft, prefill_source_record_id=prefill_source_record_id, prefill_target_record_id=prefill_target_record_id, prefill_action=prefill_action, prefill_context_id=prefill_context_id)}
             <section id="lite-alert-tags" class="notice-alert-tags" aria-live="polite" hidden></section>
           </div>
@@ -3610,15 +3633,6 @@ def render_workbench_lite(
       </div><!--LITE_FRAGMENT:detail:END-->
     </section><!--LITE_FRAGMENT:workspace:END-->
   </main>
-  <dialog id="lite-start-seal" aria-labelledby="lite-start-seal-title">
-    <h3 id="lite-start-seal-title">今日封网详情</h3>
-    <p data-seal-message></p><ul data-seal-windows></ul>
-    <footer>
-      <button type="button" class="btn ghost" data-seal-retry hidden>重新核对</button>
-      <button type="button" class="btn ghost" data-seal-cancel autofocus>不发送，取消</button>
-      <button type="button" class="btn primary" data-seal-continue>发送，继续填写</button>
-    </footer>
-  </dialog>
   <div class="end-check-backdrop" id="lite-polling-sop-modal" hidden>
     <section class="end-check-dialog polling-sop-dialog" role="dialog" aria-modal="true" aria-labelledby="lite-polling-sop-title">
       <header class="end-check-head"><span>工单 SOP</span><strong id="lite-polling-sop-title">SOP 管理</strong><button class="end-check-close" type="button" data-dialog-dismiss="#lite-polling-sop-close" aria-label="关闭 SOP 管理" title="关闭">×</button></header>
@@ -4341,6 +4355,8 @@ def render_workbench_lite(
             syncBuildingSelection(form);
             if (form.isConnected) checkStartGate(form);
           }}
+          if (fields.title) delete form.elements.namedItem('title').dataset.autoPrefix;
+          fillTitle(form);
           const actualTime = form.querySelector('[name="actual_action_time"]');
           if (actualTime && Object.prototype.hasOwnProperty.call(fields, 'actual_action_time')) {{
             actualTime.dataset.autoActualTime = '0';
@@ -4449,129 +4465,95 @@ def render_workbench_lite(
       const heading = document.getElementById('lite-notice-drawer-title');
       if (heading && String(title || '').trim()) heading.textContent = String(title).trim();
     }}
-    let startCheck = null;
-    const sealDialog = document.getElementById('lite-start-seal');
     const sealDay = () => new Date(Date.now() + 8*3600000).toISOString().slice(0,10);
-    function resetStartCheck() {{
-      startCheck?.controller.abort();
-      startCheck = null;
-      if (sealDialog.open) sealDialog.close();
+    let sealRead = null;
+    function resetSealBanner() {{
+      if (!sealRead) return;
+      sealRead.controller.abort();
+      clearTimeout(sealRead.timer);
+      sealRead.banner.hidden = true;
+      sealRead = null;
+    }}
+    function updateSealBanner(banner, codes, retry = false) {{
+      const day = sealDay(), key = [day, ...codes].join(',');
+      if (!retry && sealRead?.banner === banner && sealRead.key === key) return;
+      resetSealBanner();
+      if (!banner || !codes.length) return;
+      const read = sealRead = {{banner, key, controller:new AbortController(), timer:0}};
+      const current = () => sealRead === read && banner.isConnected;
+      const query = new URLSearchParams({{scope:codes.length === 1 ? codes[0] : 'ALL', month:day.slice(0,7), view:'seals'}});
+      if (retry) query.set('retry','seal');
+      async function load() {{
+        const timeout = setTimeout(() => read.controller.abort(), 6500);
+        const windows = [];
+        let uncertain = false;
+        try {{
+          const response = await fetch('/api/personal-calendar?' + query, {{credentials:'same-origin',cache:'no-store',signal:read.controller.signal}});
+          const payload = await response.json();
+          if (!current() || handleLiteAuthRequired(response,payload)) return;
+          const data = payload.data;
+          if (!response.ok || !payload.ok || data?.day !== day || data.seal_status !== 'ready' || !Array.isArray(data.seal_windows)) throw Error();
+          for (const row of data.seal_windows) {{
+            const start = Date.parse(row?.start), end = Date.parse(row?.end);
+            if (!row?.title || !Array.isArray(row.scopes) || !(start < end)) {{ uncertain = true; continue; }}
+            const buildings = row.scopes.filter(code => codes.includes(code) || codes.includes('ALL') || (codes.includes('CAMPUS') && 'ABCDE'.split('').includes(code)));
+            if (!row.scopes.length || buildings.length) windows.push({{title:row.title, start, end, buildings}});
+          }}
+        }} catch {{ uncertain = true; }}
+        finally {{ clearTimeout(timeout); }}
+        if (!current()) return;
+        const refreshAt = Math.min(Date.now() + 300000, Date.parse(day + 'T00:00:00+08:00') + 86400000);
+        const time = value => new Date(value).toLocaleString('sv-SE',{{timeZone:'Asia/Shanghai',hourCycle:'h23'}});
+        function render() {{
+          if (!current()) return;
+          const now = Date.now();
+          if (now >= refreshAt || day !== sealDay()) {{ resetSealBanner(); checkStartGate(document.getElementById('lite-notice-form')); return; }}
+          let next = refreshAt;
+          const list = document.createElement('ul');
+          for (const row of windows) {{
+            if (row.start > now) next = Math.min(next, row.start);
+            if (row.end > now) next = Math.min(next, row.end);
+            if (row.start > now || now >= row.end) continue;
+            const line = document.createElement('li');
+            const range = row.buildings.length ? row.buildings.map(buildingLabelFromCode).join('、') : '全园区';
+            line.textContent = '封网中 · ' + row.title + ' · ' + range + ' · ' + time(row.start) + ' 至 ' + time(row.end);
+            list.append(line);
+          }}
+          banner.replaceChildren();
+          if (list.childElementCount) banner.append(list);
+          if (uncertain) {{
+            const note = document.createElement('span'), retryButton = document.createElement('button');
+            note.textContent = '封网信息暂未核实，请人工核对后办理。';
+            retryButton.textContent = '重新核对'; retryButton.type = 'button';
+            retryButton.onclick = () => updateSealBanner(banner, codes, true);
+            banner.append(note, retryButton);
+          }}
+          banner.hidden = !banner.childElementCount;
+          read.timer = setTimeout(render, next - now);
+        }}
+        render();
+      }}
+      void load();
     }}
     function showStartChoice(form) {{
-      if (startCheck?.form !== form || !startCheck.ready) return;
-      const needsChoice = form.dataset.action === 'start' && form.dataset.detailMode === 'manual' && form.querySelector('[data-manual-source-binding]')
-        && !previewValue(form,'source_record_id') && previewValue(form,'manual_binding_choice') !== 'unbound';
-      if (needsChoice && !startCheck.entered) form.dataset.startStage = 'choice';
+      if (!form) return;
+      const manual = form.dataset.action === 'start' && form.dataset.detailMode === 'manual' && form.querySelector('[data-manual-source-binding]');
+      if (manual && !selectedBuildingCodes(form).length) form.dataset.startStage = 'scope';
+      else if (manual && !form.dataset.choiceEntered && !previewValue(form,'source_record_id') && previewValue(form,'manual_binding_choice') !== 'unbound') form.dataset.startStage = 'choice';
       else {{
-        startCheck.entered = true;
+        form.dataset.choiceEntered = '1';
         delete form.dataset.startStage;
       }}
     }}
-    function checkStartGate(form, retry = false) {{
-      if (!form || !noticeDrawerOverlay()?.classList.contains('open') || !['start','update','end'].includes(form.dataset.action)
-          || form.dataset.localOnly === '1' || form.dataset.pendingActionJobId || form.classList.contains('is-submitting')) {{
-        resetStartCheck();
-        if (form) delete form.dataset.startStage;
-        return;
-      }}
-      const codes = selectedBuildingCodes(form).sort();
-      const scope = previewValue(form,'scope') || getCurrentScope();
-      const day = sealDay();
-      const identity = previewValue(form,'target_record_id') || previewValue(form,'active_item_id')
-        || previewValue(form,'manual_id') || previewValue(form,'source_record_id');
-      const key = JSON.stringify([identity, form.dataset.workType, form.dataset.detailMode, scope, codes, day]);
-      if (!retry && startCheck?.key === key && (startCheck.form === form || startCheck.ready && identity)) {{
-        startCheck.form = form;
-        showStartChoice(form);
-        return;
-      }}
-      const entered = startCheck?.form === form && startCheck.identity === identity && startCheck.entered;
-      resetStartCheck();
-      const check = startCheck = {{form, identity, key, entered, ready:false, controller:new AbortController()}};
-      const status = form.querySelector('.start-gate-status');
-      delete status.dataset.sealUnverified;
-      if (!codes.length) {{
-        form.dataset.startStage = 'scope';
-        status.textContent = '请选择本次通告的楼栋，以核对今日封网安排。';
-        return;
-      }}
-      form.dataset.startStage = 'checking';
-      status.textContent = '正在核对今天的封网安排…';
-      const current = () => startCheck === check && form.isConnected && noticeDrawerOverlay()?.classList.contains('open');
-      const continueFilling = (uncertain = false) => {{
-        check.ready = true;
-        if (uncertain) {{
-          status.dataset.sealUnverified = '1';
-          status.textContent = '封网信息暂未核实，请人工核对后办理。';
-        }}
-        showStartChoice(form);
-      }};
-      const show = (message, windows, canRetry) => {{
-        sealDialog.querySelector('[data-seal-message]').textContent = message;
-        const time = value => new Date(value).toLocaleString('sv-SE',{{timeZone:'Asia/Shanghai',hourCycle:'h23'}});
-        sealDialog.querySelector('[data-seal-windows]').replaceChildren(...windows.map(row => {{
-          const line = document.createElement('li');
-          const range = row.scopes.length ? row.scopes.map(buildingLabelFromCode).join('、') : '全园区';
-          line.textContent = row.title + ' · ' + range + ' · ' + time(row.start) + ' 至 ' + time(row.end);
-          return line;
-        }}));
-        sealDialog.querySelector('[data-seal-retry]').hidden = !canRetry;
-        sealDialog.showModal();
-      }};
-      async function read() {{
-        const queryScope = codes.length === 1 ? codes[0] : scope === 'CAMPUS' ? 'CAMPUS' : 'ALL';
-        const params = new URLSearchParams({{scope:queryScope, month:day.slice(0,7), view:'seals'}});
-        if (retry) params.set('retry','seal');
-        const timeout = setTimeout(() => check.controller.abort(), 12000);
-        try {{
-          const response = await fetch('/api/personal-calendar?' + params, {{credentials:'same-origin',cache:'no-store',signal:check.controller.signal}});
-          const payload = await response.json();
-          if (!current() || handleLiteAuthRequired(response,payload)) return;
-          if (sealDay() !== day) {{ checkStartGate(form); return; }}
-          if (response.status === 403) {{
-            continueFilling(true);
-            return;
-          }}
-          const data = payload.data;
-          if (!response.ok || !payload.ok || !(data?.day || data?.month)
-              || (data.month && data.month !== params.get('month')) || (data.day && data.day !== day)
-              || !['ready','stale'].includes(data.seal_status) || !Array.isArray(data.seal_windows)) throw Error();
-          const midnight = Date.parse(day + 'T00:00:00+08:00');
-          let uncertain = data.seal_status === 'stale';
-          const windows = data.seal_windows.filter(row => {{
-            if (!row?.title || !Array.isArray(row.scopes) || !(Date.parse(row.start) < Date.parse(row.end))) {{
-              uncertain = true;
-              return false;
-            }}
-            return Date.parse(row.start) < midnight + 86400000 && Date.parse(row.end) > midnight
-              && (!row.scopes.length || row.scopes.some(code => codes.includes(code)));
-          }});
-          if (windows.length) show(uncertain ? '下列封网来自最近一次核验，请核对后决定是否继续填写。'
-            : '本次通告楼栋今天有封网安排。请选择是否继续填写。', windows, uncertain);
-          else continueFilling(uncertain);
-        }} catch {{
-          if (current()) continueFilling(true);
-        }} finally {{ clearTimeout(timeout); }}
-      }}
-      void read();
+    function checkStartGate(form) {{
+      const open = noticeDrawerOverlay()?.classList.contains('open');
+      if (open && form) showStartChoice(form);
+      const codes = open ? selectedBuildingCodes(form).sort() : [getCurrentScope()];
+      updateSealBanner(document.getElementById(open ? 'lite-editor-seals' : 'lite-home-seals'), codes);
     }}
-    sealDialog.querySelector('[data-seal-continue]').onclick = () => {{
-      const check = startCheck;
-      sealDialog.close();
-      if (check?.form.isConnected) {{
-        check.ready = true;
-        showStartChoice(check.form);
-      }}
-    }};
-    sealDialog.querySelector('[data-seal-retry]').onclick = () => {{
-      if (startCheck) checkStartGate(startCheck.form, true);
-    }};
-    function cancelSealNotice() {{
-      if (liteFormDirty && liteDraftContext(startCheck?.form)) void requestCloseNoticeDrawer();
-      else closeNoticeDrawer();
-    }}
-    sealDialog.querySelector('[data-seal-cancel]').onclick = cancelSealNotice;
-    sealDialog.addEventListener('cancel', event => {{ event.preventDefault(); cancelSealNotice(); }});
+    document.addEventListener('visibilitychange', () => {{
+      if (!document.hidden) {{ resetSealBanner(); checkStartGate(document.getElementById('lite-notice-form')); }}
+    }});
     function syncNoticeDrawerState() {{
       const overlay = noticeDrawerOverlay();
       if (!overlay) {{
@@ -4605,7 +4587,7 @@ def render_workbench_lite(
       }}
     }}
     function closeNoticeDrawer({{ resetUrl = true }} = {{}}) {{
-      resetStartCheck();
+      resetSealBanner();
       stopNoticeTags();
       const overlay = noticeDrawerOverlay();
       if (!overlay) return;
@@ -4618,6 +4600,7 @@ def render_workbench_lite(
       overlay.classList.remove('open');
       overlay.setAttribute('aria-hidden', 'true');
       document.body.classList.remove('notice-drawer-open');
+      checkStartGate(null);
       syncManualSourceBindingControls(null);
       if (liteQtActiveRefreshPending) scheduleLiteQtActiveRefresh();
       document.querySelectorAll('.notice-row.active,.ongoing-row.active').forEach(row => {{
@@ -5409,6 +5392,10 @@ def render_workbench_lite(
         changed += 1;
       }}
       const title = String(values.title || '').trim();
+      if (title) {{
+        delete form.elements.namedItem('title').dataset.autoPrefix;
+        fillTitle(form);
+      }}
       const heading = form.querySelector('.detail-head strong');
       if (heading && title) heading.textContent = title;
       updateNoticePreview(form);
@@ -6257,12 +6244,49 @@ def render_workbench_lite(
         .filter((code, index, values) => ['110', 'A', 'B', 'C', 'D', 'E', 'H'].includes(code) && values.indexOf(code) === index);
     }}
     const noticeTitlePrefix = {json.dumps(NOTICE_SITE_PREFIX, ensure_ascii=False)};
-    const legacyTitlePrefix = new RegExp({json.dumps(LEGACY_NOTICE_SITE_PATTERN, ensure_ascii=False)}, 'i');
+    const legacyTitlePrefix = new RegExp({json.dumps(SCOPED_NOTICE_SITE_PATTERN, ensure_ascii=False)}, 'i');
+    const statedTitleBuilding = new RegExp({json.dumps(TITLE_BUILDING_PATTERN, ensure_ascii=False)}, 'i');
+    const titleScopeContinuation = new RegExp({json.dumps(TITLE_SCOPE_CONTINUATION, ensure_ascii=False)}, 'i');
+    function requiredTitlePrefix(form) {{
+      const codes = selectedBuildingCodes(form);
+      return noticeTitlePrefix + (codes.length === 1 && codes[0] !== '110' ? codes[0] + '楼' : '');
+    }}
     function noticeTitle(form) {{
       const workType = previewValue(form, 'work_type') || form?.dataset.workType || '';
       const title = previewValue(form, 'title');
-      if (workType === 'event' || !title || title.startsWith(noticeTitlePrefix)) return title;
-      return noticeTitlePrefix + title.replace(legacyTitlePrefix,'');
+      if (workType === 'event') return title;
+      const prefix = requiredTitlePrefix(form);
+      let body = title.replace(legacyTitlePrefix, '');
+      if (prefix !== noticeTitlePrefix) {{
+        body = body.trimStart();
+        const stated = body.match(statedTitleBuilding);
+        if (!stated) return prefix + body;
+        if (stated[1].toUpperCase().replace('栋','楼') === prefix.slice(-2)) return prefix + body.slice(stated[0].length);
+      }}
+      return noticeTitlePrefix + body;
+    }}
+    function fillTitle(form, selectionChanged = false) {{
+      const field = form?.elements.namedItem('title');
+      if (!field || previewValue(form, 'work_type') === 'event') return;
+      const previous = field.dataset.autoPrefix;
+      const keep = previous && field.value.startsWith(previous);
+      if (selectionChanged && keep) field.value = field.value.slice(previous.length);
+      const automatic = !statedTitleBuilding.test(field.value.trim().replace(legacyTitlePrefix,'').trimStart());
+      field.value = noticeTitle(form);
+      field.dataset.autoPrefix = automatic ? requiredTitlePrefix(form) : !selectionChanged && keep ? previous : '';
+    }}
+    function titleIssue(form) {{
+      if (previewValue(form,'work_type') === 'event') return '';
+      const title = noticeTitle(form), prefix = requiredTitlePrefix(form);
+      if (title === prefix) return '请在通告名称前缀后填写具体事项。';
+      if (prefix !== noticeTitlePrefix && title.startsWith(prefix)) {{
+        let suffix = title.slice(prefix.length), extra;
+        while ((extra = suffix.match(titleScopeContinuation))) {{
+          if (extra[1].toUpperCase().replace('栋','楼') !== prefix.slice(-2)) return '通告名称列出了多个楼栋，当前仅选择「' + prefix.slice(-2) + '」。';
+          suffix = suffix.slice(extra[0].length);
+        }}
+      }}
+      return title.startsWith(prefix) ? '' : '通告名称与所选楼栋不符，应以「' + prefix + '」开头。';
     }}
     function buildingLabelFromCode(code) {{
       return code === '110' ? '110站' : `${{code}}楼`;
@@ -6499,6 +6523,12 @@ def render_workbench_lite(
       if (workType === 'polling') updatePollingSelectionSummary(targetForm);
       const sitePhotoCount = Number(previewValue(targetForm, 'site_photo_count') || 0);
       const buttons = targetForm.querySelectorAll('button[name="submit_action"]');
+      const titleError = titleIssue(targetForm);
+      if (titleError) {{
+        buttons.forEach(button => button.disabled = true);
+        setActionReason(titleError, 'blocked');
+        return;
+      }}
       const cycleIssues=updateMaintenanceCycleWarnings(targetForm);
       if(cycleIssues.length) {{
         buttons.forEach(button=>button.disabled=true);
@@ -7793,6 +7823,7 @@ def render_workbench_lite(
     }}
     function hydrateLitePreview() {{
       const form = document.getElementById('lite-notice-form');
+      fillTitle(form);
       restoreManualImageIdentity(form);
       resetSitePhotoState(form);
       resetAliConfirmationState(form);
@@ -7998,6 +8029,8 @@ def render_workbench_lite(
       for (const [key, value] of Object.entries(draft)) {{
         setFormValue(form, key, value);
       }}
+      form.elements.namedItem('title').dataset.autoPrefix = draft._auto_title_prefix || '';
+      fillTitle(form);
       const sourceRecordId = link.getAttribute('data-source-record-id') || (!isOngoing ? link.getAttribute('data-record-id') : '') || '';
       const sourceEventId = link.getAttribute('data-source-event-id') || '';
       const sourceEventTitle = link.getAttribute('data-source-event-title') || '';
@@ -9085,8 +9118,10 @@ def render_workbench_lite(
         return;
       }}
       if (event.target && event.target.id === 'lite-scope-select') {{
+        resetSealBanner();
         if (!(await prepareLiteNavigation())) {{
           event.target.value = currentUrlScope();
+          checkStartGate(document.getElementById('lite-notice-form'));
           return;
         }}
         setLiteFormDirty(false);
@@ -9180,7 +9215,6 @@ def render_workbench_lite(
     }});
     document.addEventListener('keydown', (event) => {{
       if (event.key === 'Escape') {{
-        if (sealDialog.open) return;
         if(document.getElementById('lite-convergence-confirm')?.open)return;
         const changeScreenshotPreview=document.getElementById('lite-change-screenshot-preview');
         if(changeScreenshotPreview&&!changeScreenshotPreview.hidden){{closeChangeScreenshotPreview();return}}
@@ -10047,7 +10081,7 @@ def render_workbench_lite(
       }}
       const titleField = form.querySelector('[name="title"]');
       if (titleField) titleField.value = noticeTitle(form);
-      const durationIssue = noticeDurationIssue(form);
+      const durationIssue = titleIssue(form) || noticeDurationIssue(form);
       if (durationIssue) {{
         showLiteError(durationIssue);
         setLiteStatus('提交失败：' + durationIssue);
@@ -10103,6 +10137,18 @@ def render_workbench_lite(
         if (!accepted) setFormSubmitBusy(form, false);
       }}
     }});
+    document.addEventListener('focusout', (event) => {{
+      if (event.target.matches?.('#lite-notice-form [name="title"]')) fillTitle(event.target.form);
+    }});
+    document.addEventListener('paste', (event) => {{
+      const field = event.target;
+      if (!field.matches?.('#lite-notice-form [name="title"]') || !field.dataset.autoPrefix) return;
+      if (field.value === field.dataset.autoPrefix) field.select();
+      const pasted = event.clipboardData?.getData('text/plain')?.trim() || '';
+      if (field.selectionStart === field.dataset.autoPrefix.length &&
+          (legacyTitlePrefix.test(pasted) || statedTitleBuilding.test(pasted))) field.setSelectionRange(0, field.selectionEnd);
+      if (field.selectionStart < field.dataset.autoPrefix.length) delete field.dataset.autoPrefix;
+    }}, true);
     document.addEventListener('input', (event) => {{
       if (event.target && event.target.id === 'lite-manual-source-search') {{
         window.clearTimeout(liteManualSourceSearchTimer);
@@ -10131,6 +10177,7 @@ def render_workbench_lite(
       if (event.target && event.target.closest('#lite-notice-form')) {{
         if (event.target.name === 'building_codes') {{
           const form = event.target.closest('#lite-notice-form');
+          fillTitle(form, true);
           syncBuildingSelection(form);
           checkStartGate(form);
         }}

@@ -1,6 +1,11 @@
 import type { Dict } from "./api/client";
 
-export type ScopeHomeEntryKey = "" | "event" | "maintenance" | "maintenance_mop" | "change" | "repair_management" | "repair" | "capacity" | "water" | "risk" | "critical_guard" | "risk_inspection" | "drill" | "learning" | "knowledge" | "documents" | "cabinet_power" | "tools" | "special" | "daily" | "power" | "polling" | "adjust" | "handover" | "plan_convergence" | "pre_shift" | "work_handover";
+/** Identify work orders by their stored module/type, even when a notice mentions a MOP. */
+export function isHomeMaintenanceOrder(item:{kind?:string;module?:string;work_type?:string}) {
+  return [item.kind,item.module,item.work_type].some(value=>value==='engineer_mop'||value==='maintenance_mop'||value==='维保单'||value==='维护单');
+}
+
+export type ScopeHomeEntryKey = "" | "event" | "maintenance" | "change" | "repair_management" | "repair" | "capacity" | "water" | "risk" | "critical_guard" | "risk_inspection" | "drill" | "learning" | "knowledge" | "documents" | "cabinet_power" | "tools" | "special" | "daily" | "power" | "polling" | "adjust" | "handover" | "plan_convergence" | "pre_shift" | "work_handover";
 export type ScopeHomeModuleAction = { key: ScopeHomeEntryKey; label: string; primary?: boolean; disabled?: boolean };
 export type ScopeHomeModuleMetric = {
   primaryLabel: string;
@@ -71,12 +76,9 @@ export const SCOPE_HOME_MODULE_CARDS: ScopeHomeModuleCard[] = [
     tone: "blue",
     icon: "wrench",
     badge: "核心模块",
-    title: "维护管理",
-    tags: ["维保计划", "MOP 执行"],
+    title: "维保通告",
+    tags: ["维保计划"],
     primaryAction: { key: "maintenance", label: "进入维护管理", primary: true },
-    secondaryActions: [
-      { key: "maintenance_mop", label: "维护单管理" },
-    ],
   },
   {
     key: "change",
@@ -167,12 +169,6 @@ export const SCOPE_HOME_ENTRY_CONFIGS: Record<Exclude<ScopeHomeEntryKey, "">, Sc
     description: "",
     actionLabel: "进入维护管理",
     workType: "maintenance",
-  },
-  maintenance_mop: {
-    kicker: "维护单管理",
-    title: "选择楼栋进入 MOP 填写",
-    description: "",
-    actionLabel: "进入维护单管理",
   },
   change: {
     kicker: "变更管理",

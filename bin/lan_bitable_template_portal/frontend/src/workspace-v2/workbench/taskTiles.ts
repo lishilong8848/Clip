@@ -16,7 +16,7 @@ const styles:Record<string,[typeof ClipboardList,number]>={
   events:[Siren,352],critical_guard:[ShieldCheck,32],'notices:变更':[ArrowLeftRight,218],risk_inspection:[ScanLine,278],
   'notices:维保':[Wrench,165],'notices:检修':[FileCheck2,186],'notices:轮巡':[Route,240],
   'notices:设备调整':[SlidersHorizontal,295],'notices:上下电':[Zap,46],
-  engineer_mop:[ClipboardList,220],repair_management:[Wrench,172],cabinet:[Layers3,252],drills:[Activity,205],
+  repair_management:[Wrench,172],cabinet:[Layers3,252],drills:[Activity,205],
   water:[Droplets,202],accounts:[KeyRound,38],tool_management:[Package,26],tool_external:[FileCheck2,42],learning:[BookOpen,270],
   inspection:[ListChecks,157],signatures:[PenLine,219],ali_confirmation:[FileCheck2,219],
   pre_shift:[ClipboardList,157],seal:[ShieldCheck,32],
@@ -27,15 +27,16 @@ export const noticeTileLabel=(item:WorkItem)=>item.detail==='维保'?'维保通�
 export const taskStatus=(item:WorkItem)=>item.kind==='notices'&&item.ongoing?'进行中':item.status;
 export const taskStart=(item:WorkItem)=>todoTimestamp(item.noticeWindow?.start||item.scheduledAt||item.time);
 export const taskDeadline=(item:WorkItem)=>item.dueAt??todoTimestamp(item.noticeWindow?.end);
-export function mopOverlapsPeriod(item:WorkItem,range:{start:number;end:number}):boolean {
-  const start=taskStart(item),end=taskDeadline(item);
-  if(start!==undefined&&end!==undefined)return start<=end&&start<range.end&&end>=range.start;
-  const date=start??end;
-  return date!==undefined&&date>=range.start&&date<range.end;
-}
 export function taskIsRunning(item:WorkItem):boolean {
   return item.kind==='notices'?item.ongoing===true:
-    item.kind==='events'||item.ongoing===true||/进行中|处理中|维修中/.test(item.status);
+    item.kind==='events'||item.ongoing===true||/进行中|处理中|维修中|答题中|巡检中/.test(item.status);
+}
+export function visibleInWorkStatus(item:WorkItem,today:string):boolean {
+  if(item.planEvidenceOnly || item.planOutcome==='已完成' || statusTone(item.status)==='done')return false;
+  if(item.kind==='notices')return item.ongoing===true;
+  if(/未开始|待开始|待发起|待实施/.test(item.sourceStatus||item.status))return false;
+  const end=taskDeadline(item);
+  return taskIsRunning(item)||(end!==undefined&&beijingDate(end)===today);
 }
 export function statusTone(status:string){
   if(/逾期|失败|驳回/.test(status))return 'late';

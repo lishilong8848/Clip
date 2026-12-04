@@ -20,7 +20,6 @@ const sections = {
     { key: 'readings', label: '运行台账', entries: ['cold_source', 'water', 'drills'] },
     { key: 'handover', label: '交接管理', entries: ['handover', 'work_handover', 'settings:handover'] },
     { key: 'notice', label: '通告中心', entries: ['notices'] },
-    { key: 'stocktake', label: '库存管理', entries: ['inventory_stocktake'] },
   ] },
   safety: { label: '应急保障', icon: ShieldCheck, branches: [
     { key: 'events', label: '事件处置', entries: ['event', 'repair_management'] },
@@ -28,6 +27,7 @@ const sections = {
   ] },
   resources: { label: '资产管理', icon: Server, branches: [
     { key: 'resources', label: '', entries: ['cabinet', 'tool_management'] },
+    { key: 'stocktake', label: '库存管理', entries: ['inventory_stocktake'] },
   ] },
   learning: { label: '知识中心', icon: BookOpen, branches: [
     { key: 'study', label: '学习成长', entries: ['learning', 'life_guide'] },
@@ -37,7 +37,7 @@ const sections = {
   administration: { label: '平台运维', icon: Settings, branches: [
     { key: 'permissions', label: '人员与权限', entries: ['settings:permissions', 'signatures'] },
     { key: 'configuration', label: '业务配置', entries: ['settings:mop'] },
-    { key: 'channels', label: '消息推送', entries: ['settings:feishu', 'settings:dingtalk'] },
+    { key: 'channels', label: '消息推送', entries: ['settings:feishu', 'settings:dingtalk', 'settings:alarm-scan'] },
     { key: 'system', label: '数据与系统', entries: ['usage_statistics', 'zhihang_data', 'notice_history', 'settings:development'] },
     { key: 'retiring', label: '待下架功能', entries: ['plan_convergence', 'daily'] },
   ] },

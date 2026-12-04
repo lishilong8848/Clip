@@ -1,10 +1,12 @@
 """Public QR endpoints with their own signature check, hosted on the portal's port."""
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 import hashlib
 import hmac
 import json
+import math
 import secrets
+import sqlite3
 import time
 from collections import deque
 from pathlib import Path
@@ -15,46 +17,129 @@ from fastapi import Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from . import configuration
-from .receiver import Settings, create_app as create_receiver, qt_ready
+from .receiver import Settings, create_app as create_receiver, qt_status
 
 PUBLIC_PAGE = 'https://lishilong8848.github.io/NanTongJiFangDianChi/copy.html'
 LEGACY_PAGE = 'https://lsldiyige-sys.github.io/ntsjhl/copy.html'
 MAX_REQUEST_BYTES = 96 * 1024
 
 
+REASONS = {
+    'ready': '扫码中转已就绪。',
+    'module_not_installed': '灯塔未加载扫码中转模块。',
+    'config_missing': '未找到灯塔的扫码中转配置。',
+    'config_disabled': '灯塔的扫码中转配置未启用。',
+    'config_read_failed': '扫码中转配置无法读取或格式有误。',
+    'config_decrypt_failed': '扫码中转配置无法用当前 Windows 账号解密。',
+    'config_invalid_chat': '扫码中转配置中的飞书群标识无效。',
+    'config_invalid_key': '扫码中转配置中的二维码签名密钥无效。',
+    'receiver_db_unavailable': '扫码送达记录库无法初始化，请检查数据目录权限和文件状态。',
+    'receiver_startup_failed': '飞书扫码接收端尚未就绪。',
+    'qt_credentials_missing': '灯塔 Qt 的飞书 App ID 或 App Secret 未配置完整。',
+    'qt_credentials_invalid': '灯塔 Qt 的飞书鉴权配置格式无效。',
+    'qt_credentials_read_failed': '灯塔无法读取 Qt 的飞书鉴权设置。',
+    'qt_migration_pending': '灯塔 Qt 的飞书应用鉴权尚未完成迁移。',
+}
+
+
+def _reason_code(state):
+    if state.get('ready'):
+        return qt_status(state['receiver'])
+    return state.get('reason_code', 'module_not_installed')
+
+
+def _read_receipts(path):
+    try:
+        path.stat()
+        uri = path.resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as db:
+            result = {'records_status': 'available', 'sent_total': 0, 'pending_total': 0,
+                      'recent_sent': [], 'recent_pending': []}
+            rows = db.execute('''
+                SELECT 'sent', (SELECT COUNT(*) FROM delivered), sent_at
+                FROM (SELECT sent_at FROM delivered ORDER BY sent_at DESC LIMIT 10)
+                UNION ALL
+                SELECT 'pending', (SELECT COUNT(*) FROM pending_delivery), created_at
+                FROM (SELECT created_at FROM pending_delivery ORDER BY created_at DESC LIMIT 10)
+                ORDER BY 3 DESC
+            ''')
+            for name, total, stamp in rows:
+                result[f'{name}_total'] = total
+                if isinstance(stamp, (int, float)) and math.isfinite(stamp):
+                    result[f'recent_{name}'].append(stamp)
+            return result
+    except FileNotFoundError:
+        return {'records_status': 'missing'}
+    except (OSError, ValueError, sqlite3.Error):
+        return {'records_status': 'unavailable'}
+
+
+async def alarm_scan_status(app):
+    """Return redacted scan readiness and receipt metadata for administrators."""
+    state = getattr(app.state, 'alarm_scan', {})
+    reason_code = _reason_code(state)
+    ready = reason_code == 'ready'
+    status = {
+        'ready': ready, 'reason_code': reason_code, 'reason': REASONS[reason_code],
+        'signing_key_configured': state.get('signing_key_configured'),
+        'feishu_configured': ready if state.get('ready') else None,
+        'feishu_send_enabled': state.get('feishu_send_enabled'),
+        'records_status': 'unavailable', 'sent_total': None, 'pending_total': None,
+        'recent_sent': [], 'recent_pending': [], 'dingtalk_managed': False,
+    }
+    if state.get('receipt_path') is not None:
+        status.update(await asyncio.to_thread(_read_receipts, state['receipt_path']))
+    return status
+
+
 def install_alarm_scan_routes(app, config_path=None, transport=None):
     config_path = Path(config_path) if config_path is not None else configuration.data_dir() / 'config.json'
-    state = {'ready': False}
+    receipt_path = config_path.parent / 'delivered.sqlite3'
+    send_path = config_path.with_name('feishu-send.json')
+    idle_state = {'ready': False, 'reason_code': 'receiver_startup_failed', 'receipt_path': receipt_path,
+                  'feishu_send_path': send_path}
+    state = idle_state.copy()
     attempts = deque()
     app.state.alarm_scan = state
     original_lifespan = app.router.lifespan_context
 
     @asynccontextmanager
     async def receiver_lifespan():
+        state.clear()
+        state.update(idle_state)
+        state['feishu_send_enabled'] = configuration.read_feishu_send_enabled(send_path)
         try:
             config = configuration.read(config_path)
-        except Exception:
-            # Missing, disabled or undecryptable scan settings only disable this module.
+        except configuration.ConfigurationError as exc:
+            state.update(reason_code=exc.code, signing_key_configured=exc.signing_key_configured)
             yield
             return
+        except Exception:
+            # Missing, disabled or undecryptable scan settings only disable this module.
+            state['reason_code'] = 'config_read_failed'
+            yield
+            return
+        state.update(signing_key_configured=True, signing_key=config['SCAN_RELAY_SIGNING_KEY'])
         settings = Settings(
             chat_id=config['FEISHU_CHAT_ID'], token=secrets.token_urlsafe(32),
-            db_path=str(config_path.parent / 'delivered.sqlite3'), dedup_mode='scan',
+            db_path=str(receipt_path), dedup_mode='scan',
+            send_allowed=lambda: state.get('feishu_send_enabled') is True,
         )
         receiver = create_receiver(settings=settings, transport=transport)
         async with receiver.router.lifespan_context(receiver):
             if not receiver.state.receiver.get('ready'):
+                state['reason_code'] = qt_status(receiver)
                 yield
                 return
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=receiver),
                                          base_url='http://internal.receiver', trust_env=False) as client:
-                state.update(ready=True, receiver=receiver, signing_key=config['SCAN_RELAY_SIGNING_KEY'],
+                state.update(ready=True, receiver=receiver,
                              token=settings.token, client=client, semaphore=asyncio.Semaphore(8))
                 try:
                     yield
                 finally:
                     state.clear()
-                    state['ready'] = False
+                    state.update(idle_state)
 
     @asynccontextmanager
     async def lifespan(application):
@@ -76,14 +161,14 @@ def install_alarm_scan_routes(app, config_path=None, transport=None):
 
     @app.get('/api/alarm-scan/health')
     async def health():
-        ready = state['ready'] and qt_ready(state['receiver'])
+        ready = _reason_code(state) == 'ready'
         return reply({'ok': ready, 'service': 'alarm_scan',
                       'feishu_configured': ready, 'dingtalk_managed': False},
                      200 if ready else 503)
 
     @app.post('/api/alarm-scan/events')
     async def receive(request: Request):
-        if not state['ready']:
+        if 'signing_key' not in state:
             return reply({'error': '告警扫码模块尚未配置'}, 503)
         now = time.monotonic()
         while attempts and now - attempts[0] >= 60:
@@ -119,6 +204,10 @@ def install_alarm_scan_routes(app, config_path=None, transport=None):
                 return reply({'error': '二维码签名无效，请重新生成'}, 403)
         except (ValueError, TypeError, UnicodeError):
             return reply({'error': '告警数据格式错误'}, 400)
+        if state.get('feishu_send_enabled') is not True:
+            return reply({'status': 'accepted', 'feishu': {'status': 'disabled'}, 'dingtalk_managed': False})
+        if not state['ready']:
+            return reply({'error': '告警扫码模块尚未配置'}, 503)
         if state['semaphore'].locked():
             return reply({'error': '正在处理其他扫码，请稍后重试'}, 429)
         async with state['semaphore']:
@@ -127,7 +216,7 @@ def install_alarm_scan_routes(app, config_path=None, transport=None):
                     json={'louhao': building, 'content': content, 'ts': stamp},
                     headers={'Authorization': 'Bearer ' + state['token']})
                 result = response.json()
-                if response.status_code == 200 and result.get('status') in {'sent', 'duplicate'}:
+                if response.status_code == 200 and result.get('status') in {'sent', 'duplicate', 'disabled'}:
                     return reply({'status': 'accepted', 'feishu': result, 'dingtalk_managed': False})
                 if result.get('code') == 'delivery_uncertain':
                     return reply({'status': 'uncertain', 'error': '上次发送结果待核对，未重复发送。', 'dingtalk_managed': False}, 409)
@@ -136,3 +225,60 @@ def install_alarm_scan_routes(app, config_path=None, transport=None):
             except (httpx.HTTPError, ValueError):
                 pass
         return reply({'status': 'failed', 'error': '飞书发送未确认，请核对原消息后重试。', 'dingtalk_managed': False}, 503)
+
+
+def install_alarm_scan_admin_routes(app, require_admin):
+    from public_access.config import Settings as PublicAccessSettings
+
+    @app.get('/api/admin/alarm-scan/status')
+    async def admin_alarm_scan_status(request: Request):
+        denied, _ = require_admin(request)
+        if denied is not None:
+            return denied
+
+        report = await alarm_scan_status(app)
+        try:
+            settings = await asyncio.to_thread(PublicAccessSettings.read)
+            origin = settings.origin if settings.enabled else ''
+        except (OSError, ValueError):
+            origin = ''
+        report['public_scan_url'] = f'{origin}/alarm-scan/scan' if origin else None
+        return JSONResponse(report, headers={'Cache-Control': 'no-store'})
+
+    @app.put('/api/admin/alarm-scan/status')
+    async def set_feishu_send_enabled(request: Request):
+        denied, _ = require_admin(request)
+        if denied is not None:
+            return denied
+
+        def reply(data, status=200):
+            return JSONResponse(data, status_code=status, headers={'Cache-Control': 'no-store'})
+
+        try:
+            source = urlsplit(request.headers.get('origin') or request.headers.get('referer') or '')
+        except ValueError:
+            return reply({'error': '操作来源无效。'}, 403)
+        if ((source.scheme, source.netloc.lower()) != (request.url.scheme, request.url.netloc.lower())
+                or request.headers.get('sec-fetch-site') == 'cross-site'):
+            return reply({'error': '不允许跨来源修改发送开关。'}, 403)
+
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if (not isinstance(body, dict) or set(body) != {'feishu_send_enabled'}
+                or type(body['feishu_send_enabled']) is not bool):
+            return reply({'error': '发送开关必须为布尔值。'}, 400)
+
+        state = getattr(app.state, 'alarm_scan', {})
+        path = state.get('feishu_send_path')
+        if path is None:
+            return reply({'error': '扫码中转模块尚未加载。'}, 503)
+        enabled = body['feishu_send_enabled']
+        try:
+            # Keep the atomic replace and the in-memory update in the same event-loop turn.
+            configuration.write_feishu_send_enabled(path, enabled)
+        except OSError:
+            return reply({'error': '无法保存飞书发送开关。'}, 503)
+        state['feishu_send_enabled'] = enabled
+        return reply({'feishu_send_enabled': enabled})

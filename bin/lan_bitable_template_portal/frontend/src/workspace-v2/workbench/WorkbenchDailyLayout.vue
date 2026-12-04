@@ -6,6 +6,7 @@ import { NModal, NPopover } from 'naive-ui';
 import { ArrowRight, Bell, CalendarDays, ChevronLeft, ChevronRight, CircleCheck, ShieldCheck, X } from 'lucide-vue-next';
 import { todoTimestamp } from '../businessTodos';
 import { waitWithSignal } from '../client';
+import { isHomeMaintenanceOrder } from '../../scopeHomeUtils';
 import { formatSealTimeRange } from '../noticeSeal';
 import { readWorkbenchRequest } from './useWorkbenchReads';
 import { cachedRead, invalidateReadKey, readCacheGeneration, readIdentityVersion, saveRead } from '../../api/readCache';
@@ -18,6 +19,7 @@ import { statusTone, taskStatus } from './taskTiles';
 import './workbench.css';
 
 type AgendaEntry = {key:string; item:WorkItem; type:'plan'|'change'|'due'; label:string; time:string; stamp:number};
+type ItineraryEntry = InstanceType<typeof WorkbenchAgendaList>['$props']['entries'][number] & {stamp:number|undefined};
 type SealWindow={title:string;start?:string;end?:string};
 type SealNote=SealWindow&{text:string;conflict:boolean};
 export type CalendarItem=SealWindow&{kind:string;scopes?:string[];notes?:string[];seal_notes?:SealNote[];source_id?:string;source?:string;finished?:boolean};
@@ -78,6 +80,11 @@ const autoWeeks=ref(1);
 const compactRail=ref(false), guardExpanded=ref(false);
 const agendaPreviewLimit=ref(2);
 const agendaView=ref<'cards'|'table'>('table');
+function agendaTone(kind:string) {
+  if (['events','event','event_notices','事件','事件通告'].includes(kind)) return 'event';
+  if (['inspection','daily_inspection','巡检','日常巡检'].includes(kind)) return 'routine';
+  return 'default';
+}
 const finishedAgendaStatus = /^(完成|已完成|正常完成|结束|已结束|正常结束|延期结束|延迟结束|已归档|已关闭|已闭环|已结案|已解决|审核通过|检修完成|维修完成|排查完成|演练完成|巡检完成|COMPLETED|CLOSED|FINISHED|ENDED|RESOLVED)$/i;
 const calendarItemFinished=(item:CalendarItem)=>item.finished??
   (item.source==='智航'&&finishedAgendaStatus.test(item.notes?.[0]?.trim()||''));
@@ -96,8 +103,9 @@ function moveCalendar(delta:number){
 const byDay = computed(()=>{
   const days = new Map<string,AgendaEntry[]>();
   for (const task of props.tasks) {
-    if(task.kind==='engineer_mop'||task.planEvidenceOnly||task.planOutcome==='已完成'||finishedAgendaStatus.test(task.status?.trim()||''))continue;
-    const start = task.kind === 'notices' ? task.noticeWindow?.start || (!task.ongoing ? task.time : '') : task.scheduledAt;
+    if(isHomeMaintenanceOrder(task)||task.planEvidenceOnly||task.planOutcome==='已完成'||finishedAgendaStatus.test(task.status?.trim()||''))continue;
+    const event = task.kind==='events'||task.kind==='event_notices';
+    const start = task.kind === 'notices' ? task.noticeWindow?.start || (!task.ongoing ? task.time : '') : task.scheduledAt || (event ? task.time : '');
     const startAt = todoTimestamp(start);
     const dueAt = task.dueAt ?? todoTimestamp(task.noticeWindow?.end);
     const add = (stamp:number, type:AgendaEntry['type'], label:string, raw?:string) => {
@@ -108,7 +116,7 @@ const byDay = computed(()=>{
       if(entries) entries.push(entry);
       else days.set(day,[entry]);
     };
-    if (startAt) add(startAt,task.detail==='变更'?'change':'plan',task.detail ? task.detail+'计划' : '计划开始',typeof start==='string'?start:undefined);
+    if (startAt) add(startAt,task.detail==='变更'?'change':'plan',event?'事件':task.detail ? task.detail+'计划' : '计划开始',typeof start==='string'?start:undefined);
     if (dueAt) add(dueAt,'due','截止',task.noticeWindow?.end);
   }
   for (const entries of days.values()) entries.sort((a,b)=>a.stamp-b.stamp);
@@ -129,8 +137,9 @@ const mergedAgenda=computed(()=>{
   return days;
 });
 const calendarDays=ref<Record<string,CalendarDay>>({});
+const deskCalendarItems=(entry?:CalendarDay)=>(entry?.items||[]).filter(item=>!isHomeMaintenanceOrder(item));
 const calendarSourceKeys=computed(()=>new Map(Object.entries(calendarDays.value).map(([day,record])=>[
-  day,new Set(record.items.filter(item=>item.source_id).map(item=>'change:'+item.source_id)),
+  day,new Set(deskCalendarItems(record).filter(item=>item.source_id).map(item=>'change:'+item.source_id)),
 ])));
 function separateTasks(day:string){
   const represented=calendarSourceKeys.value.get(day);
@@ -163,7 +172,7 @@ const activeSeals=computed(()=>sealIntervals.value
   .map(({item})=>item));
 const sealKey=({title,start,end}:SealWindow)=>JSON.stringify([title,start,end]);
 const activeSealKeys=computed(()=>new Set(activeSeals.value.map(sealKey)));
-const visibleCalendarItems=(day:string)=>(calendarDays.value[day]?.items||[])
+const visibleCalendarItems=(day:string)=>deskCalendarItems(calendarDays.value[day])
   .filter(item=>item.kind!=='封网'||activeSealKeys.value.has(sealKey(item)))
   .filter(item=>item.kind!=='变更'||!calendarItemFinished(item));
 let sealTimer:ReturnType<typeof setTimeout>|undefined;
@@ -199,8 +208,7 @@ function scheduleTime(value?:string){
   return stamp===undefined?'—':dayTime(stamp);
 }
 async function readCalendar(month:string,scope:string,signal:AbortSignal,rosterOnly=false,retrySeal=false):Promise<CalendarResponse>{
-  const query=new URLSearchParams({month,scope});
-  if(rosterOnly)query.set('view','roster');
+  const query=new URLSearchParams({month,scope,view:rosterOnly?'roster':'agenda'});
   if(retrySeal)query.set('retry','seal');
   const firstRead=rosterOnly ? !visibleRoster.value : !calendarReadAt;
   const data=await readWorkbenchRequest('/api/personal-calendar?'+query,signal,firstRead||retrySeal);
@@ -353,21 +361,6 @@ watch(()=>props.calendarIdentity,()=>{
   void loadCalendarWeather();
 });
 watch(()=>props.clock,()=>{if(!document.hidden)void loadCalendarWeather();});
-const noticesByDay = computed(()=>{
-  const days = new Map<string, {item:WorkItem; times:string[]}[]>();
-  for(const [day,entries] of byDay.value){
-    const notices = new Map<string, {item:WorkItem; times:string[]}>();
-    for(const {item,type,time} of entries){
-      if(item.kind!=='notices'&&item.kind!=='event_notices') continue;
-      let notice=notices.get(item.key);
-      if(!notice){notice={item,times:[]};notices.set(item.key,notice);}
-      notice.times.push(type==='due'?'截止 '+time:time);
-    }
-    if(notices.size) days.set(day,[...notices.values()]);
-  }
-  return days;
-});
-
 function refreshDirty(){
   if(!plannerActive||document.hidden||props.guest||!calendarScope.value)return;
   if(calendarDirty&&!calendarBusy.value)calendarRevision.value++;
@@ -428,19 +421,18 @@ onBeforeUnmount(()=>{
 
 
 const agendaPanel=ref<HTMLElement>();
-const overviewBody=ref<HTMLElement>(),queueBody=ref<HTMLElement>(),rosterModule=ref<HTMLElement>();
+const overviewBody=ref<HTMLElement>(),rosterModule=ref<HTMLElement>();
 let layoutObserver:ResizeObserver|undefined, layoutFrame=0;
 onMounted(()=>{
-  const rail=agendaPanel.value,overview=overviewBody.value,queue=queueBody.value,roster=rosterModule.value;
-  if(!rail||!overview||!queue||!roster)return;
-  const grid=rail.parentElement!,leftPanel=overview.closest<HTMLElement>('.desk-supplement')!;
-  const shortcuts=grid.querySelector<HTMLElement>('.desk-shortcuts');
+  const rail=agendaPanel.value,overview=overviewBody.value,roster=rosterModule.value;
+  if(!rail||!overview||!roster)return;
+  const grid=rail.parentElement!;
   const planner=rail.querySelector<HTMLElement>('.planner-module')!;
   const calendar=planner.querySelector<HTMLElement>('.planner-head')!;
   const guard=rail.querySelector<HTMLElement>('.weather-guard')!;
   const rosterContent=roster.firstElementChild!;
   const measure=()=>{
-    if(getComputedStyle(leftPanel).display!=='flex'){
+    if(!getComputedStyle(grid).gridTemplateAreas.includes('supplement agenda')){
       autoWeeks.value=1;compactRail.value=false;agendaPreviewLimit.value=2;return;
     }
     const cells=planner.querySelectorAll<HTMLElement>('.day-cell');
@@ -448,9 +440,7 @@ onMounted(()=>{
     const first=cells[0]!.getBoundingClientRect(),last=cells[cells.length-1]!.getBoundingClientRect();
     const step=first.height+parseFloat(getComputedStyle(cells[0]!.parentElement!).rowGap);
     if(!step)return;
-    const left=overview.getBoundingClientRect().height+queue.getBoundingClientRect().height
-      +(parseFloat(getComputedStyle(leftPanel).rowGap)||0)
-      +(shortcuts?(parseFloat(getComputedStyle(grid).rowGap)||0)+shortcuts.getBoundingClientRect().height:0);
+    const available=document.documentElement.clientHeight - (rail.getBoundingClientRect().top+window.scrollY) - 24;
     // Subtract the rows currently on screen. The one-week baseline is the same
     // before and after switching weeks and never includes a stretched grid track.
     const extra=last.top-first.top;
@@ -460,11 +450,11 @@ onMounted(()=>{
       +parseFloat(rosterStyle.paddingBottom)+parseFloat(rosterStyle.borderTopWidth)+parseFloat(rosterStyle.borderBottomWidth);
     const plannerHeight=planner.getBoundingClientRect().height,guardHeight=guard.getBoundingClientRect().height;
     // Reserve space for the whole roster using a one-week baseline unaffected by preview expansion.
-    compactRail.value=left-natural < calendar.getBoundingClientRect().height-extra+4*step+2*railGap;
+    compactRail.value=available-natural < calendar.getBoundingClientRect().height-extra+4*step+2*railGap;
     const agendaRows=[...planner.querySelectorAll<HTMLElement>('.timeline[data-compact=true] > li')];
     const additionalAgendaHeight=agendaRows.slice(2).reduce((sum,row)=>sum+row.getBoundingClientRect().height,0);
     const base=plannerHeight-additionalAgendaHeight+guardHeight+2*railGap-extra+natural;
-    const budget=left-base;
+    const budget=available-base;
     autoWeeks.value=compactRail.value?1:Math.max(1,Math.min(3,1+Math.floor((budget+0.5)/step)));
     const calendarExtra=monthExpanded.value?extra:(autoWeeks.value-1)*step;
     agendaPreviewLimit.value=compactRail.value?1:Math.max(2,Math.min(6,2+Math.floor((budget-calendarExtra+0.5)/36)));
@@ -473,8 +463,7 @@ onMounted(()=>{
     cancelAnimationFrame(layoutFrame);
     layoutFrame=requestAnimationFrame(measure);
   });
-  for(const el of [grid,overview,queue,planner,guard,rosterContent])layoutObserver.observe(el);
-  if(shortcuts)layoutObserver.observe(shortcuts);
+  for(const el of [document.documentElement,grid,overview,planner,guard,rosterContent])layoutObserver.observe(el);
   measure();
 });
 onBeforeUnmount(()=>{layoutObserver?.disconnect();cancelAnimationFrame(layoutFrame);});
@@ -494,10 +483,10 @@ function openNotification(item:WorkItem){
   dismiss();
   emit('task',item);
 }
-const itinerary=computed(()=>{
-  const records=visibleCalendarItems(selected.value).map((record,index)=>{
+function itineraryFor(day:string){
+  const records=visibleCalendarItems(day).map<ItineraryEntry>((record,index)=>{
     const task=record.source_id?props.tasks.find(row=>row.sourceKey==='change:'+record.source_id):undefined;
-    const related=task && mergedAgenda.value.get(selected.value)?.find(entry=>entry.item.key===task.key);
+    const related=task && mergedAgenda.value.get(day)?.find(entry=>entry.item.key===task.key);
     const due=related?.type==='due'?related.time:related?.due;
     const stamp=todoTimestamp(record.start), end=todoTimestamp(record.end);
     const range=record.kind==='封网'&&stamp!==undefined&&end!==undefined&&end>stamp?formatSealTimeRange(stamp,end):undefined;
@@ -511,12 +500,15 @@ const itinerary=computed(()=>{
     }
     const finished=calendarItemFinished(record);
     return {key:'schedule:'+index,stamp,time:scheduleTime(record.start),range,label,title:record.title,finished,
+      tone:agendaTone(record.kind),
       meta:[record.source,...(record.scopes||[]),...notes,due?'截止 '+due:''].filter(Boolean).join(' · '),task};
   });
-  const entries=separateTasks(selected.value).map(entry=>({key:entry.key,stamp:entry.stamp,time:entry.time,label:entry.label,title:entry.item.title,
+  const entries=separateTasks(day).map<ItineraryEntry>(entry=>({key:entry.key,stamp:entry.stamp,time:entry.time,label:entry.label,title:entry.item.title,
+    tone:agendaTone(entry.item.kind),
     meta:[entry.item.scope,entry.due?'截止 '+entry.due:''].filter(Boolean).join(' · '),task:entry.item,finished:false}));
   return [...records,...entries].sort((a,b)=>Number(a.finished)-Number(b.finished)||(a.stamp??Infinity)-(b.stamp??Infinity));
-});
+}
+const itinerary=computed(()=>itineraryFor(selected.value));
 function openAgendaTask(item:WorkItem) {
   pendingAgendaTask.value=item;
   agendaExpanded.value=false;
@@ -559,10 +551,7 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
     </Teleport>
 
     <div :class="{'working-grid':!guest,'overview-first':!guest&&$slots.overview}">
-      <div v-if="$slots.overview" class="desk-supplement">
-        <div ref="overviewBody" class="desk-overview"><slot name="overview" :seals="activeSeals" :seal-status="sealStatus" /></div>
-        <div class="desk-content"><div ref="queueBody"><slot /></div></div>
-      </div>
+      <div v-if="$slots.overview" ref="overviewBody" class="desk-overview"><slot name="overview" :seals="activeSeals" :seal-status="sealStatus" /></div>
       <aside v-if="!guest" ref="agendaPanel" class="day-planner" :class="{'compact-rail':compactRail}" tabindex="-1" aria-label="我的日程">
         <div class="planner-module rail-module">
         <header class="planner-head">
@@ -571,14 +560,15 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
           </div></div>
           <div class="month-grid">
             <span v-for="weekday in ['一','二','三','四','五','六','日']" :key="weekday" class="weekday">{{ weekday }}</span>
-            <NPopover v-for="cell in visibleDates" :key="cell.key" :disabled="!noticesByDay.get(cell.key)?.length" trigger="hover" placement="top"
+            <NPopover v-for="cell in visibleDates" :key="cell.key" :disabled="!dayCount(cell.key)" trigger="hover" placement="top"
               keep-alive-on-hover :duration="240">
               <template #trigger><button class="day-cell" :class="{adjacent:!cell.inMonth,current:cell.key===today}" :aria-pressed="cell.key===selected"
                 :aria-current="cell.key===today?'date':undefined" :aria-label="cell.key+'，已载入 '+dayCount(cell.key)+' 项日程'" @click="selectDay(cell.key)">
                 {{ cell.number }}<i v-if="dayCount(cell.key)" aria-hidden="true" />
               </button></template>
-              <section class="day-preview" :aria-label="cell.key+' 通告预览'"><strong>{{ cell.key }} 通告预览</strong>
-                <p v-for="entry in noticesByDay.get(cell.key)" :key="entry.item.key"><b>{{ entry.item.title }}</b><small>{{ entry.item.scope }} · {{ entry.times.join(' / ') }}</small></p>
+              <section class="day-preview" :aria-label="cell.key+' 日程预览'"><strong>{{ cell.key }} 日程预览</strong>
+                <p v-for="entry in itineraryFor(cell.key)" :key="entry.key" :data-tone="entry.tone"><b>{{ entry.title }}</b>
+                  <small>{{ entry.range||entry.time }} · {{ entry.label }}{{ entry.finished?' · 已完成':'' }}</small></p>
               </section>
             </NPopover>
           </div>
@@ -633,7 +623,7 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
             :can-retry="visibleRoster?.state==='failed'&&!rosterReading" :impersonating="impersonating" @retry="rosterRevision++" />
         </div>
       </aside>
-      <div v-if="!$slots.overview" class="desk-content"><slot /></div>
+      <div class="desk-content"><slot /></div>
       <div v-if="!guest&&$slots.shortcuts" class="desk-shortcuts">
         <slot v-if="!guest" name="shortcuts" />
       </div>
@@ -647,11 +637,13 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
   --desk-ink:var(--v2-ink,#20373b); --desk-muted:var(--v2-muted); --desk-line:var(--soft-edge);
   --desk-green:var(--v2-palette-accent-text); --desk-green-wash:var(--v2-palette-selection);
   --desk-blue:#1353ce; --desk-blue-wash:#e9f1ff; --desk-primary:#1254dc; --desk-shadow:var(--soft-key);
+  --desk-event:#b3261e; --desk-event-wash:#fdecea; --desk-routine:var(--v2-muted,#5b6f73);
   display:grid; gap:14px; width:100%; min-width:0; container:daily-desk / inline-size; color:var(--desk-ink);
   font-family:var(--cf-font-family,system-ui,sans-serif);line-height:1.45;
 }
 :global([data-v2-theme="dark"] .daily-desk) {
   --desk-blue:#a9cbff; --desk-blue-wash:#233d62; --desk-primary:#245fcc;
+  --desk-event:#ff938a; --desk-event-wash:#43211f; --desk-routine:#a3b3b6;
 }
 .daily-desk *, .daily-desk *::after { box-sizing:border-box }
 .daily-desk :is(h1,h2,h3,p,ul,ol) { margin:0 }
@@ -686,7 +678,6 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
 .month-mode span { color:var(--desk-blue);font-size:11px }
 .working-grid { display:grid;align-items:start;gap:12px;min-width:0;grid-template-columns:minmax(0,1fr);grid-template-areas:"tasks" "agenda" "supplement" "shortcuts" }
 .desk-content { grid-area:tasks;min-width:0 }
-.desk-supplement { grid-area:supplement;display:grid;gap:10px;min-width:0 }
 .desk-shortcuts { grid-area:shortcuts;min-width:0 }
 .day-planner { grid-area:agenda;display:grid;align-items:start;gap:9px;min-width:0;scroll-margin-top:72px }
 .rail-module { min-width:0;padding:11px 13px;border:1px solid var(--desk-line);border-radius:15px;background:var(--desk-paper);box-shadow:var(--desk-shadow) }
@@ -706,19 +697,24 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
 .day-cell { position:relative; min-width:0; min-height:31px; border:1px solid transparent; border-radius:8px; background:transparent; font-size:13px!important; font-variant-numeric:tabular-nums }
 .day-cell.adjacent { color:var(--desk-muted); font-weight:normal }
 .day-cell.current { border-color:var(--desk-green) }
+.day-cell:hover:not([aria-pressed="true"]) { background:var(--desk-blue-wash); border-color:var(--desk-line) }
 .day-cell[aria-pressed="true"] { background:var(--desk-primary);border-color:transparent;color:#fff;font-weight:700 }
 .day-cell i { display:block; position:absolute; bottom:2px; left:calc(50% - 2px); border-radius:50%; background:currentColor; width:4px; height:4px }
 .day-preview { max-width:min(280px,80vw); max-height:230px; overflow:auto; overscroll-behavior:contain; font-size:13px }
 .day-preview p { display:grid; margin:6px 0; gap:2px }
+.day-preview p>small { color:var(--desk-muted) }
+.day-preview p[data-tone=event]>b { color:var(--desk-event,var(--cf-danger,#b3261e)); font-weight:700 }
+.day-preview p[data-tone=routine]>b { color:var(--desk-routine,var(--v2-muted)); font-weight:400 }
 .itinerary .muted { margin-top:9px }
-:global(.wb-agenda-dialog) { --desk-blue:var(--v2-palette-accent-text,var(--v2-blue)); --desk-green:var(--desk-blue); --desk-muted:var(--v2-muted); --desk-line:var(--v2-border) }
+:global(.wb-agenda-dialog) { --desk-blue:var(--v2-palette-accent-text,var(--v2-blue)); --desk-green:var(--desk-blue); --desk-muted:var(--v2-muted); --desk-line:var(--v2-border);
+  --desk-event:#b3261e; --desk-event-wash:#fdecea; --desk-routine:var(--v2-muted,#5b6f73) }
+:global([data-v2-theme="dark"] .wb-agenda-dialog) { --desk-event:#ff938a; --desk-event-wash:#43211f; --desk-routine:#a3b3b6 }
 .agenda-scroll { max-height:min(58dvh,480px);overflow:auto;overscroll-behavior:contain }
 .retry-note,.weather-guard { font-size:12px }
 .retry-note,.weather-guard>*+* { margin-top:6px }
 .weather-guard ul { padding-left:18px }
 .warning { display:flex; justify-content:space-between; padding:6px 9px; background:var(--desk-blue-wash); border-radius:8px }
 .overview-first.working-grid { grid-template-areas:"supplement" "agenda" "tasks" "shortcuts";gap:16px }
-.overview-first .desk-supplement { display:contents }
 .desk-overview { grid-area:supplement;min-width:0 }
 .overview-first .day-planner { gap:10px }
 .overview-first .rail-module { padding:clamp(10px,1cqw,16px);border:1px solid var(--desk-line);border-radius:10px;background:var(--desk-paper);box-shadow:none }
@@ -740,12 +736,11 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
 @media (min-width:1367px), (hover:hover), (pointer:fine) {
 @container daily-desk (min-width:980px) {
   .working-grid { grid-template-columns:minmax(0,1fr) minmax(310px,25%);grid-template-areas:"tasks agenda" "supplement agenda" "shortcuts shortcuts";grid-template-rows:auto 1fr auto }
-  .desk-supplement,.day-planner { align-self:stretch }
-  .desk-supplement :deep(.wb-period) { display:flex;flex-direction:column }
+  .day-planner { align-self:stretch }
   .day-planner { grid-template-rows:auto auto auto;align-content:start }
-  .overview-first.working-grid { grid-template-columns:minmax(0,7fr) minmax(325px,3fr);grid-template-areas:"supplement agenda" "shortcuts agenda";gap:14px clamp(14px,1.35cqw,24px);grid-template-rows:1fr auto }
-  .overview-first .desk-supplement { display:flex;flex-direction:column;gap:8px }
-  .overview-first .desk-content { margin-block-start:auto }
+  .overview-first.working-grid { grid-template-columns:minmax(0,7fr) minmax(325px,3fr);grid-template-areas:"supplement agenda" "tasks tasks" "shortcuts shortcuts";gap:14px clamp(14px,1.35cqw,24px);grid-template-rows:auto auto auto }
+  .overview-first .desk-overview { display:grid;align-self:stretch }
+  .desk-overview :deep(.period-body) { contain:size;min-block-size:128px;max-block-size:none;overscroll-behavior-y:contain }
   .overview-first .day-planner { grid-template-rows:auto auto minmax(min-content,1fr) }
   .overview-first .roster-module { align-self:stretch;position:relative }
   .overview-first .roster-module:has(.roster-head .roster-all) { padding-block-end:42px }

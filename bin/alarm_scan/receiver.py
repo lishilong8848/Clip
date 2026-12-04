@@ -9,6 +9,7 @@ import math
 import secrets
 import sqlite3
 import time
+from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +34,7 @@ class Settings:
     db_path: str
     dedup_mode: str = "scan"
     timeout_seconds: float = 8.0
+    send_allowed: Callable[[], bool] = lambda: True
 
 
 @dataclass(repr=False, eq=False)
@@ -45,11 +47,21 @@ class CredentialSlot:
 def _current_slot(state):
     try:
         app_id, secret = configuration.qt_credentials()
-        if not all(isinstance(part, str) and part.strip() for part in (app_id, secret)):
-            raise ValueError()
-    except Exception:
+    except Exception as exc:
+        code = getattr(exc, "code", None)
+        if code == "migration_pending":
+            state["qt_reason_code"] = "qt_migration_pending"
+        elif code in ("settings_credentials_invalid", "qt_app_invalid", "qt_secret_invalid"):
+            state["qt_reason_code"] = "qt_credentials_invalid"
+        else:
+            state["qt_reason_code"] = "qt_credentials_read_failed"
         state["slot"] = None
         return None
+    if not all(isinstance(part, str) and part.strip() for part in (app_id, secret)):
+        state["qt_reason_code"] = "qt_credentials_missing"
+        state["slot"] = None
+        return None
+    state["qt_reason_code"] = "ready"
     credentials = (app_id, secret)
     slot = state.get("slot")
     if slot is None or slot.credentials != credentials:
@@ -57,13 +69,23 @@ def _current_slot(state):
     return slot
 
 
-def qt_ready(app):
+def qt_status(app):
     state = getattr(app.state, "receiver", {})
-    return state.get("ready", False) and _current_slot(state) is not None
+    if not state.get("ready", False):
+        return state.get("reason_code", "receiver_startup_failed")
+    return "ready" if _current_slot(state) is not None else state["qt_reason_code"]
+
+
+def qt_ready(app):
+    return qt_status(app) == "ready"
 
 
 def _error(status: int, code: str) -> JSONResponse:
     return JSONResponse({"status": "error", "code": code}, status_code=status)
+
+
+def _sending_disabled():
+    return JSONResponse({"status": "disabled"})
 
 
 def _app_payload(chat_id: str, content: str, uuid: str) -> bytes:
@@ -151,7 +173,10 @@ def _app_message_ok(response: httpx.Response) -> str | None:
 
 async def _deliver(state, key, body, slot):
     db = state["db"]
+    send_allowed = state["settings"].send_allowed
     token, failure = await _tenant_token(state, slot)
+    if not send_allowed():
+        return None, _sending_disabled()
     if failure is not None:
         return None, failure
     with db:
@@ -161,6 +186,9 @@ async def _deliver(state, key, body, slot):
 
     for attempt in range(2):
         # Token acquisition and the previous 401 can yield while Qt changes identity.
+        if not send_allowed():
+            failure = _sending_disabled()
+            break
         if _current_slot(state) is not slot:
             failure = _error(503, "not_configured")
             break
@@ -174,7 +202,9 @@ async def _deliver(state, key, body, slot):
             return None, _error(502, "upstream_error")
         if response.status_code == 401:
             slot.token = ""
-            if _current_slot(state) is not slot:
+            if not send_allowed():
+                failure = _sending_disabled()
+            elif _current_slot(state) is not slot:
                 failure = _error(503, "not_configured")
             elif attempt == 0:
                 token, failure = await _tenant_token(state, slot)
@@ -199,12 +229,13 @@ async def _deliver(state, key, body, slot):
 def create_app(settings: Settings | None = None, transport=None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        state = {"ready": False}
+        state = {"ready": False, "reason_code": "receiver_startup_failed"}
         app.state.receiver = state
         async with AsyncExitStack() as stack:
             try:
                 current = settings
                 if current and current.token.strip() and current.chat_id.startswith("oc_") and current.db_path:
+                    state["reason_code"] = "receiver_db_unavailable"
                     db_file = Path(current.db_path)
                     db_file.parent.mkdir(parents=True, exist_ok=True)
                     db = sqlite3.connect(str(db_file), timeout=5.0)
@@ -213,6 +244,7 @@ def create_app(settings: Settings | None = None, transport=None) -> FastAPI:
                                "(event_key TEXT PRIMARY KEY, sent_at REAL NOT NULL)")
                     db.execute("CREATE TABLE IF NOT EXISTS pending_delivery (event_key TEXT PRIMARY KEY, created_at REAL NOT NULL)")
                     db.commit()
+                    state["reason_code"] = "receiver_startup_failed"
                     client = await stack.enter_async_context(httpx.AsyncClient(
                         transport=transport, timeout=current.timeout_seconds,
                         follow_redirects=False, trust_env=False,
@@ -276,6 +308,8 @@ def create_app(settings: Settings | None = None, transport=None) -> FastAPI:
         db = state["db"]
         try:
             async with state["lock"]:
+                if not current.send_allowed():
+                    return _sending_disabled()
                 slot = _current_slot(state)
                 if slot is None:
                     return _error(503, "not_configured")

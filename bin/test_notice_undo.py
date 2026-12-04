@@ -86,13 +86,13 @@ class NoticeUndoTests(unittest.TestCase):
             service = self._service(tmpdir)
             store = service._state_store
             source_id, target_id, active_id = "rec-fixture-plan", "rec-fixture-notice", "localid-fixture-notice"
-            old_title, title = "EA118机房B楼隔离风冷空调维护", "EA118_C01机房B楼隔离风冷空调维护"
+            old_title, title = "EA118机房隔离风冷空调维护", "EA118_C01机房B楼隔离风冷空调维护"
             start = (datetime.now() - timedelta(hours=2)).replace(second=0, microsecond=0)
             end = start + timedelta(hours=2)
             start_ms = int(start.timestamp() * 1000)
             source_fields = {"维护总项": title, "楼栋": "B楼", "计划维护月份": f"{start.month}月",
                              "维护周期": "每月", "维护实施状态": "进行中", "实际开始时间": start_ms}
-            target_fields = {"名称": title, "楼栋": "B楼", "维保状态": "开始", "实际开始时间": start_ms,
+            target_fields = {"名称": old_title, "楼栋": "B楼", "维保状态": "开始", "实际开始时间": start_ms,
                              "进度": "开始前核验", "现场图片": [{"file_token": "fixture-photo"}]}
             identity = {"scope": "B", "work_type": WORK_TYPE_MAINTENANCE, "notice_type": NOTICE_TYPE_MAINTENANCE,
                         "record_id": target_id, "target_record_id": target_id, "source_record_id": source_id,
@@ -135,8 +135,8 @@ class NoticeUndoTests(unittest.TestCase):
             def request(action, state, progress, at, screenshot):
                 return {"action_type": action, "operation_id": f"qt_notice:renamed-fixture-{action}",
                         "response_time": at.strftime("%Y-%m-%d %H:%M"), "screenshot_upload_id": screenshot,
-                        "data_dict": {**identity, "title": title,
-                                      "text": f"【维保通告】状态：{state}\n【名称】{title}\n【位置】B楼\n【进度】{progress}"}}
+                        "data_dict": {**identity, "title": old_title,
+                                      "text": f"【维保通告】状态：{state}\n【名称】{old_title}\n【位置】B楼\n【进度】{progress}"}}
 
             guard = {"mock_external": False, "real_write_allowed": True}
             try:

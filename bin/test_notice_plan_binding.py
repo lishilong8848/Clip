@@ -12,10 +12,156 @@ import test_planned_notices
 from clipflow_backend.main import FastAPIPortalController, PortalRuntime
 from lan_bitable_template_portal.notice_plan_binding import _title_key
 from lan_bitable_template_portal.plan_convergence_send import NoticeConvergenceGuard
-from upload_event_module.core.notice_titles import canonical_notice_text, canonical_notice_title
+from upload_event_module.core.notice_titles import NOTICE_SITE_PREFIX, canonical_notice_text, canonical_notice_title, validated_notice_title
 
 
 class NoticeTitlePrefixTests(unittest.TestCase):
+    def test_scoped_site_separators_find_the_unchanged_physical_key_after_v43(self):
+        import json
+        import sqlite3
+        import tempfile
+        from contextlib import closing
+        from threading import RLock
+        from lan_bitable_template_portal.portal_service import MaintenancePortalService
+        from lan_bitable_template_portal.state_store import LanPortalStateStore
+
+        class V42(LanPortalStateStore):
+            SCHEMA_VERSION = 42
+
+        entries = {}
+        for index, site in enumerate(("EA118-数据中心", "EA118_C01-机房", "EA118－C01—数据中心")):
+            raw = f"{site}D楼UPS-{index:02d}检查"
+            key = raw.lower() + "|cycle:monthly"
+            entries[key] = {"memory_name": raw, "maintenance_cycle": "每月", "content": f"原文{index}"}
+            self.assertEqual(canonical_notice_title(raw), NOTICE_SITE_PREFIX + raw)
+            self.assertEqual(canonical_notice_title(raw, []), NOTICE_SITE_PREFIX + f"D楼UPS-{index:02d}检查")
+            with self.assertRaisesRegex(ValueError, "与所选楼栋不符"):
+                validated_notice_title(raw, ["A"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "memory.sqlite"
+            V42(db).schema_health()
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("INSERT INTO notice_memory VALUES (?,?,?)",
+                             ("D楼", json.dumps({"building": "D楼", "items": entries}, ensure_ascii=False), 1))
+            store = LanPortalStateStore(db)
+            upgraded = store.get_document("notice_memory", "D楼")
+            self.assertEqual(set(upgraded["items"]), set(entries))
+            service = object.__new__(MaintenancePortalService)
+            service._state_store = store
+            service._memory_lock = RLock()
+            for n, key in enumerate(entries):
+                expected = NOTICE_SITE_PREFIX + f"D楼UPS-{n:02d}检查"
+                self.assertEqual(upgraded["items"][key]["memory_name"], expected)
+                record = {"work_type": "maintenance", "display_fields": {
+                    "楼栋": "D楼", "维护总项": expected, "维护周期": "每月"}}
+                self.assertEqual(service._get_record_memory(record)["content"], f"原文{n}")
+            self.assertEqual(store.get_document("notice_memory", "D楼"), upgraded)
+
+    def test_selected_scope_only_changes_the_leading_building(self):
+        for code in "ABCDEH":
+            with self.subTest(code=code):
+                expected = NOTICE_SITE_PREFIX + code + "楼核对B楼联络信号"
+                for title in ("核对B楼联络信号", "EA118机房" + code + "栋核对B楼联络信号", expected):
+                    self.assertEqual(validated_notice_title(title, [code, code]), expected)
+                with self.assertRaisesRegex(ValueError, "与所选楼栋不符"):
+                    validated_notice_title("EA118机房110站联调", [code])
+                with self.assertRaisesRegex(ValueError, "与所选楼栋不符"):
+                    validated_notice_title("EA118机房－F楼检查", [code])
+                with self.assertRaisesRegex(ValueError, "具体事项"):
+                    validated_notice_title(NOTICE_SITE_PREFIX, [code])
+        for buildings in (["110"], ["A", "B"], ["A", "110"], ["园区（ABCDE楼）"], []):
+            with self.subTest(buildings=buildings):
+                for body in ("月度检查", "B楼／110站联调"):
+                    self.assertEqual(validated_notice_title(body, buildings), NOTICE_SITE_PREFIX + body)
+
+    def test_upload_all_types_rewrite_only_the_title_section(self):
+        for kind in ("维保通告", "变更通告", "上电通告", "下电通告", "上下电通告", "设备调整", "设备轮巡", "设备检修", "事件通告"):
+            field = "标题" if kind in {"设备轮巡", "设备检修", "事件通告"} else "名称"
+            text = f"【{kind}】状态：更新\r\n【{field}】 月度检查 \r\n【内容】 月度检查，参照H楼记录"
+            with self.subTest(kind=kind):
+                expected = text if kind == "事件通告" else text.replace(" 月度检查 ", " " + NOTICE_SITE_PREFIX + "C楼月度检查 ", 1)
+                self.assertEqual(canonical_notice_text(text, kind, ["C楼"]), expected)
+
+    def test_single_batch_and_deferred_upload_reject_wrong_floor_before_io(self):
+        from upload_event_module.services import feishu_service as feishu
+        kind = "维保通告"
+        wrong = feishu.NoticePayload(text="【名称】B楼月度检查", buildings=["A楼"])
+        valid = feishu.NoticePayload(text="【名称】月度检查", buildings=["H楼"])
+        with patch.object(feishu, "check_token_status", side_effect=AssertionError("unexpected authentication")), \
+             patch.object(feishu, "_send_robot_message", side_effect=AssertionError("unexpected delivery")):
+            for ok, error in [feishu.create_bitable_record_by_payload(kind, wrong),
+                              feishu.update_bitable_record_by_payload("rec-old", kind, wrong)]:
+                self.assertFalse(ok)
+                self.assertIn("A楼", error)
+            creates = feishu.batch_create_bitable_records_by_payload(kind, [valid, wrong])
+            updates = feishu.batch_update_bitable_records_by_payload(kind, [("rec-old", valid), ("rec-other", wrong)])
+            for batch in [creates, updates]:
+                self.assertEqual(len(batch), 2)
+                self.assertFalse(any(ok for ok, _ in batch))
+                self.assertIn("A楼", batch[1][1])
+            self.assertEqual(valid.text, "【名称】" + NOTICE_SITE_PREFIX + "H楼月度检查")
+            self.assertIn("A楼", feishu.send_robot_message_by_payload(kind, wrong)["last_robot_error"])
+
+    def test_qt_final_confirmation_uses_the_current_selection_without_editing_the_copy(self):
+        from upload_event_module.ui.main_window_workflow import MainWindowWorkflowMixin
+        window = Mock()
+        window._pending_cache_refresh = False
+        window._resolve_upload_fields_from_cache.side_effect = lambda data, fields: fields
+        window._normalize_buildings_value.side_effect = list
+        window._resolve_robot_group_choice_for_upload.return_value = None
+        data = {"record_id": "rec-original", "notice_type": "设备调整", "text": "【名称】B楼风机检查"}
+        MainWindowWorkflowMixin.do_feishu_upload(window, data, None, "update", buildings=["H楼"])
+        self.assertIn("机房H楼", window.show_message.call_args.args[0])
+        window._resolve_robot_group_choice_for_upload.assert_not_called()
+        window._restore_screenshot_dialog_after_group_choice_cancel.assert_called_once()
+        self.assertEqual(data["text"], "【名称】B楼风机检查")
+        MainWindowWorkflowMixin.do_feishu_upload(window, data, None, "update", buildings=["B楼"])
+        payload = window._resolve_robot_group_choice_for_upload.call_args.args[1]
+        self.assertEqual(payload.text, "【名称】" + NOTICE_SITE_PREFIX + "B楼风机检查")
+        self.assertEqual(data["record_id"], "rec-original")
+
+    def test_existing_qt_notice_uses_structured_scope_for_display_only(self):
+        from upload_event_module.ui.display_state import build_notice_display_snapshot
+        old = {"record_id":"recOriginal", "target_record_id":"recOriginal", "buildings":["H楼"],
+               "notice_type":"维保通告", "text":"【维保通告】状态：更新\n【名称】风机巡查\n【位置】A楼联络点"}
+        self.assertEqual(build_notice_display_snapshot(old)["title"], NOTICE_SITE_PREFIX+"H楼风机巡查")
+        self.assertIn("【名称】风机巡查", old["text"])
+
+    def test_history_form_uses_building_fields_and_never_the_location_or_entry(self):
+        from lan_bitable_template_portal.portal_service import MaintenancePortalService
+        service = MaintenancePortalService.__new__(MaintenancePortalService)
+        for fields, expected in [({"机楼-L":"C楼"}, "C楼检查"), ({"涉及楼栋":["A楼","H楼"]}, "检查"),
+                                 ({"楼栋":"110站"}, "检查"), ({}, "检查")]:
+            record = {"record_id":"recOriginal", "scope":"D", "display_fields":{"名称":"检查","位置":"E楼",**fields}}
+            form = service._target_record_form_fields(work_type="maintenance", notice_type="维保通告", target_record=record)
+            self.assertEqual(form["title"], NOTICE_SITE_PREFIX+expected)
+            self.assertEqual(record["display_fields"]["名称"], "检查")
+
+    def test_maintenance_plan_projection_and_explicit_multi_building_titles(self):
+        from lan_bitable_template_portal.portal_service import MaintenancePortalService
+        from lan_bitable_template_portal.workbench_lite import _draft_from_record
+        service = MaintenancePortalService.__new__(MaintenancePortalService)
+        record = {"work_type":"maintenance", "display_fields":{"维护总项":"设备联调", "楼栋":"A楼"}}
+        record["title"] = service._maintenance_title(record)
+        self.assertEqual(record["title"], NOTICE_SITE_PREFIX + "A楼设备联调")
+        self.assertEqual(_draft_from_record(record)["title"], NOTICE_SITE_PREFIX + "设备联调")
+        for text in ("A楼、B楼联调", "A楼 / 110站联调", "A楼至H楼检查", "A楼、A楼、D楼巡查", "A楼及B／C楼联调"):
+            with self.subTest(text=text):
+                with self.assertRaisesRegex(ValueError, "多个楼栋"):
+                    validated_notice_title(text, ["A"])
+                self.assertEqual(validated_notice_title(text, ["A","B"]), NOTICE_SITE_PREFIX + text)
+        self.assertEqual(validated_notice_title("A楼设备联调（参考B楼方案）", ["A"]),
+                         NOTICE_SITE_PREFIX + "A楼设备联调（参考B楼方案）")
+
+        from lan_bitable_template_portal.portal_service import PortalError
+        with self.assertRaisesRegex(PortalError, "多个楼栋"):
+            service.create_action_job({"action":"start", "work_type":"maintenance", "manual":True,
+                "notice_type":"维保通告", "title":"A楼、B楼联调", "building_codes":["A"]})
+        with self.assertRaisesRegex(PortalError, "多个楼栋"):
+            PortalRuntime._execute_local_notice_upload({"action_type":"update", "data_dict":{
+                "record_id":"recOriginal", "notice_type":"维保通告", "text":"【名称】A楼、B楼联调", "buildings":["A楼"]}})
+
     def test_title_prefix_and_legacy_plan_matching(self):
         for original, expected in (
             ('消防报警系统维护', 'EA118_C01机房消防报警系统维护'),
@@ -96,6 +242,17 @@ class BindingWebTests(unittest.TestCase):
         self.assertIn('id="lite-notice-form"', legacy.text)
         self.enqueue.assert_not_called()
 
+    def test_wrong_floor_paste_is_a_correctable_request_error(self):
+        with patch.object(self.controller, '_ensure_source_snapshot_background'):
+            for area in ("", "【位置】C楼机房", "【楼栋/范围】C楼"):
+                response = self.client.post('/workbench-lite/parse', data={
+                    "scope": "C", "work_type": "change",
+                    "paste_text": f"【变更通告】状态：开始\n【名称】EA118机房D楼检查\n{area}",
+                }, headers={"Accept": "application/json"})
+                self.assertEqual(response.status_code, 400, response.text)
+                self.assertIn("EA118_C01机房C楼", response.json()["error"])
+        self.enqueue.assert_not_called()
+
     def match(self, title=None, cycle='非计划性', *, work='maintenance', **options):
         resp=self.client.get('/api/workbench/source-options',params={'scope':'C','work_type':work,
             'binding_match':'1','building_codes':'C','notice_type':'变更通告' if work=='change' else '维保通告',
@@ -130,6 +287,18 @@ class BindingWebTests(unittest.TestCase):
         self.history()
         match=self.match();self.assertFalse(match['required']);self.assertEqual(match['items'],[])
         self.start()
+
+    def test_prefix_variants_find_the_same_current_plan_id(self):
+        self.fixture.records = [self.plan]
+        self.plan['display_fields']['维护总项'] = 'EA118_C01机房C楼HVDC均充维护'
+        for name in ('HVDC均充维护', 'EA118机房C栋HVDC均充维护', 'EA118_C01机房HVDC均充维护',
+                     'EA118_C01机房C楼HVDC均充维护通告'):
+            with self.subTest(name=name):
+                match = self.match(name, cycle='每月')
+                self.assertEqual(match['recommended']['source_record_id'], 'recCurrent')
+                self.assertTrue(match['required'])
+        self.assertIsNone(self.match('EA118_C01机房B楼HVDC均充维护', cycle='每月')['recommended'])
+        self.enqueue.assert_not_called()
 
     def test_unplanned_notice_can_confirm_monthly_candidate_before_first_send(self):
         self.history()

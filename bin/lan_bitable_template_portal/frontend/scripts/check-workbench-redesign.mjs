@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { preview } from 'vite';
+import { createServer, preview } from 'vite';
 import { chromium } from 'playwright';
 
 const root=fileURLToPath(new URL('..',import.meta.url));
@@ -17,13 +17,18 @@ const sealsOnly=process.argv.includes('--seals-only');
 const responsivelyScript=process.env.WORKBENCH_RESPONSIVELY_SCRIPT;
 const output=process.env.WORKBENCH_REDESIGN_OUTPUT||await mkdtemp(path.join(tmpdir(),'workbench-redesign-'));
 let previewApi;
-const server=await preview({root,configFile:false,base:'/assets/workspace-v2/',build:{outDir:process.env.CLIPFLOW_WORKSPACE_BUILD_DIR||'dist/assets/workspace-v2'},logLevel:'error',preview:{host:'127.0.0.1',port:0},
+const sourceMode=process.argv.includes('--source');
+const server=sourceMode?await createServer({root,configFile:path.join(root,'vite.workspace-v2.config.ts'),
+  base:'/',cacheDir:path.join(output,'vite-cache'),logLevel:'error',server:{host:'127.0.0.1',port:0},
+  optimizeDeps:{entries:[],include:['vue','naive-ui','lucide-vue-next','@tanstack/vue-virtual','gridstack']},
+}):await preview({root,configFile:false,base:'/assets/workspace-v2/',build:{outDir:process.env.CLIPFLOW_WORKSPACE_BUILD_DIR||'dist/assets/workspace-v2'},logLevel:'error',preview:{host:'127.0.0.1',port:0},
   plugins:[{name:'workbench-fixture-api',configurePreviewServer({middlewares}){
     middlewares.use((request,response,next)=>{
       if(!previewApi||!request.url.startsWith('/api/'))return next();
       previewApi(request,response).catch(next);
     });
   }}]});
+if(sourceMode)await server.listen();
 const origin='http://127.0.0.1:'+server.httpServer.address().port;
 const entry=origin+'/assets/workspace-v2/index.html';
 let browser,page;
@@ -43,16 +48,27 @@ try {
   let aggregateTrial=false, lateForecast=false, missingWeather=false;
   let pausedReads;
   let repairTrial=false, historyClosed=false;
-  let mopDelayed=false, riskDenied=false, mopRetryFailures=0;
-  let mopCrossMonth=false;
+  let eventDelayed=false, riskDenied=false, eventRetryFailures=0;
+  let maintenanceRevision=1;
   let embeddedTest=false, inlineRead, drillState='pending';
   let waterTrial=false,waterSaved=false;
   const waterWrites=[];
+  const notes=new Map();
   const waterRow=()=>({record_id:'water-home',statistic_date:'2026-11-18',meter:'工作台验收水表',
     frequency:'日',shift:'白',meter_value:waterSaved?1250:null,photo_count:1});
   const periodDates=['2026-11-18','2026-11-17','2026-11-10'];
   const selfPerson={id:'one',name:'隔离学练人员',scopes:['A'],active:true};
   function workbenchFixture(url,scope){
+    if(currentAccount.open_id==='mop-period-fixture'){
+      const buildings=scopeOptions.map(option=>option.value).filter(code=>/^(?:[A-EH]|110)$/.test(code));
+      const floors=scope==='ALL'?buildings:scope==='CAMPUS'?[]:[scope];
+      return {scope,source_snapshot_ready:true,records:[],ongoing:floors.map(code=>({
+        work_type:'maintenance',active_item_id:'active-'+code,scope:code,building_codes:[code],status:'开始',
+        title:code+' 维保通告 '+maintenanceRevision,start_time:'2026-11-18 08:00',end_time:'2026-11-18 18:00',
+        planned_start_time:'2026-11-18 08:00',planned_end_time:'2026-11-18 18:00',
+        mop_binding:{id:'old-binding'},mop_uploaded:false,
+      }))};
+    }
     if(currentAccount.open_id==='period-boundaries'&&url.searchParams.get('sections')==='records'){
       const plan=(id,day,progress,extra={})=>({record_id:id,work_type:'maintenance',building_codes:[scope],
         title:scope+'楼-'+id,source_progress:progress,planned_start_time:day+' 08:00',planned_end_time:day+' 17:00',...extra});
@@ -63,7 +79,7 @@ try {
         plan('已撤回时间','2026-11-18','已撤回',{work_summary:{ended_at:'2026-11-18 08:30'}}),
         plan('已取消','2026-11-18','已完成',{status:'已取消'}),plan('仅读取状态','2026-11-18','未读'),
         plan('本周计划','2026-11-22','未开始'),plan('本月计划','2026-11-23','未开始'),
-        ...Array.from({length:18},(_,i)=>plan('周期任务'+i,'2026-11-27','未开始'))];
+        ...Array.from({length:18},(_,i)=>plan('周期任务'+i,'2026-11-27','进行中',{work_summary:{started_at:'2026-11-16 08:00'}}))];
       return {scope,source_snapshot_ready:true,records,records_pagination:{total:records.length,total_pages:1}};
     }
     const planPage=Number(url.searchParams.get('records_page')||1);
@@ -127,12 +143,24 @@ try {
     const req=route.request(),url=new URL(req.url()),scope=url.searchParams.get('scope');
     if(url.origin!==origin)return route.abort();
 
+    if(sourceMode && url.pathname==='/assets/workspace-v2/index.html')return route.fulfill({contentType:'text/html',body:'<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><div id="app"></div><script type="module">import {mountWorkspace} from "/src/workspace-v2/main.ts";mountWorkspace()</script>'});
     if(!url.pathname.startsWith('/api/')){
       assert.equal(req.method(),'GET','static preview only serves read requests');
       return route.continue();
     }
     requests.push([req.method(),url.pathname,scope,url.searchParams]);
     const ok=data=>route.fulfill({json:{ok:true,data}});
+    if(url.pathname==='/api/workbench/item-note'){
+      const key=url.searchParams.get('key');
+      const saved=notes.get(key)||{text:'',revision:0,can_edit:true,updated_at:'',updated_by:''};
+      if(req.method()==='GET')return ok(saved);
+      assert.equal(req.method(),'PUT');
+      const update=req.postDataJSON();
+      if(saved.revision!==update.revision)return route.fulfill({status:409,json:{ok:false,error:'备注已被修改'}});
+      const value={...saved,text:update.text,revision:update.revision+1,updated_at:'2026-11-18T03:00:00Z',updated_by:'隔离账号'};
+      notes.set(key,value);
+      return ok(value);
+    }
     if(url.pathname==='/api/usage/events'&&req.method()==='POST')return ok({});
     if(waterTrial&&url.pathname==='/api/capacity/water/records/water-home'&&req.method()==='PATCH'){
       waterWrites.push(req.postDataJSON());
@@ -156,6 +184,9 @@ try {
     });
     if(url.pathname==='/api/personal-calendar'){
       if(holdAgenda&&url.searchParams.get('view')!=='roster')await new Promise(resolve=>releaseAgenda=resolve);
+      if(currentAccount.open_id==='mop-period-fixture')return ok({month:url.searchParams.get('month'),unavailable:[],seal_status:'ready',seal_windows:[],
+        days:{'2026-11-18':{staff:[],items:[{kind:'维保单',title:'旧维保单验收项',start:'2026-11-18 08:00'},
+          {kind:'巡检',title:scope+' 日程核对项',start:'2026-11-18 08:05'}]}}});
       const allowed=building=>scope==='ALL'||scope===building;
       const staff=(building,name,detail={})=>({scope:building,people:[{name,...detail}]});
       const current=[staff('A','验收值班员',{open_id:'ou_fixtureA1',group:'A班',position:'值班员'}),staff('A','白班第二人'),
@@ -186,6 +217,9 @@ try {
           kind:'冲突',title:'隔离封网关联变更',scopes:['A'],start:'2026-11-18T09:15:00+08:00',
           notes:sealConflicts.map(note=>note.text),seal_notes:sealConflicts,
         }]:[sealing]),
+          ...(currentAccount.open_id==='period-boundaries'?[
+            {kind:'事件',source:'智航',title:'隔离事件处置',start:'2026-11-18T00:10:00+08:00'},
+            {kind:'巡检',source:'智航',title:'隔离例行巡检',start:'2026-11-18T00:15:00+08:00'}]:[]),
           {kind:'风险排查',source:'智航',title:'隔离智航风险',start:'2026-11-18T09:30:00+08:00'},
           {kind:'风险排查',source:'智航',title:'隔离智航已完成排查',start:'2026-11-18T09:30:00+08:00',notes:['已完成']},
           {kind:'变更',source:'智航',title:'隔离智航已结束变更',start:'2026-11-18T09:30:00+08:00',notes:['已结束']},
@@ -212,8 +246,12 @@ try {
       view_scope:url.searchParams.get('view_scope'),duty:{scope:'D',date:'2026-11-18',shift:'白'},
       next_round:2,round_limit:2,opens_at:Date.parse('2026-11-18T16:00:00+08:00'),
     });
-    if(url.pathname.startsWith('/api/workspace-layouts/'))return ok({revision:0,value:null});
+    if(url.pathname.startsWith('/api/workspace-layouts/'))return currentAccount.open_id==='mop-period-fixture'
+      ?ok({revision:1,value:{version:1,widgets:[{kind:'shortcuts',links:['engineer_mop','notices']},{kind:'tasks',taskKinds:['engineer_mop','notices']}]}})
+      :ok({revision:0,value:null});
     if(url.pathname==='/api/events/monthly'){
+      if(eventDelayed)return ok({scope,month:'2026-11',snapshot_exists:false,records:[]});
+      if(eventRetryFailures>0){eventRetryFailures--;return route.fulfill({status:503,json:{ok:false,error:'隔离临时读取失败'}});}
       const month=url.searchParams.get('month');
       if(url.searchParams.get('date_field')==='occurrence_time'){
         const dates=scope==='B'?[periodDates[0],...periodDates]:periodDates;
@@ -297,25 +335,7 @@ try {
     });
     if(url.pathname==='/api/drills/bootstrap')return ok({scope,items:[],people:[]});
     if(url.pathname==='/api/drills')return ok({scope,items:[]});
-    if(url.pathname==='/api/engineer/mop/bootstrap'){
-      if(mopDelayed&&url.searchParams.get('view')==='todos')return ok({notices:[],snapshot_pending:true});
-      if(mopRetryFailures>0&&scope==='D'&&url.searchParams.get('view')==='todos'){
-        mopRetryFailures--;
-        return route.fulfill({status:503,json:{ok:false,error:'隔离临时读取失败'}});
-      }
-      const plan=(id,title,day,extra={})=>({notice_key:id,title,status:'开始',
-        ...(day?{plan_start_time:day+' 09:00',plan_end_time:day+' 18:00'}:{}),...extra});
-      if(mopCrossMonth&&currentAccount.open_id==='mop-period-fixture'){
-        const previous=url.searchParams.get('month')==='2026-11';
-        return ok({notices:[plan(scope+(previous?'-prior':'-current'),
-          scope+(previous?'楼上月周内维保':'楼本月当日维保'),previous?'2026-11-30':'2026-12-03')]});
-      }
-      const notices=[plan('mop-live','待处理维护单甲','2026-11-18'),plan('mop-done','已上传维护单甲','2026-11-18',{mop_binding:{id:'bound'},mop_uploaded:true})];
-      if(currentAccount.open_id==='mop-period-fixture')notices.push(
-        plan('mop-week','本周维保单','2026-11-20'),plan('mop-month','本月维保单','2026-11-27'),
-        plan('mop-undated','无日期维保单',''),plan('mop-ended','已结束维保单','2026-11-18',{status:'已结束'}));
-      return ok({notices});
-    }
+    if(url.pathname==='/api/engineer/mop/bootstrap')return ok({notices:[{notice_key:'old-mop',title:'旧维保单验收项',status:'开始'}]});
     if(url.pathname==='/api/workbench-events')return ok({items:[{event_id:'event-active',state:'active',metadata:{summary:'进行中事件通告甲'}},{event_id:'event-ended',state:'ended'}]});
     if(url.pathname==='/api/learning/issues/workbench-questions')return ok({total:0,items:[]});
     if(url.pathname==='/api/learning/workbench-summary')return ok({scopes:scope==='ALL'?['A','B']:[scope],
@@ -413,11 +433,11 @@ try {
   }
   async function verifyCaseSwitch(viewport){
     embeddedTest=true;
-    await reveal('engineer_mop');
-    await task('待处理维护单甲').click();
-    const mopPanel=dialog('待处理维护单甲');
-    const switchTask=mopPanel.getByRole('button',{name:'切换待办',exact:true});
-    const choices=mopPanel.getByRole('region',{name:'选择另一条待办'});
+    await reveal('notices:维保');
+    await pop.getByRole('button',{name:'更新／结束 计划和进行中同一条',exact:true}).click();
+    const noticePanel=dialog('计划和进行中同一条');
+    const switchTask=noticePanel.getByRole('button',{name:'切换待办',exact:true});
+    const choices=noticePanel.getByRole('region',{name:'选择另一条待办'});
     const search=choices.getByRole('searchbox',{name:'搜索可切换待办'});
     const option=choices.getByRole('button',{name:/待完成演练甲/});
     await switchTask.click();
@@ -442,7 +462,7 @@ try {
     await page.screenshot({path:path.join(output,'case-switch-'+viewport+'.png'),animations:'disabled'});
     await search.press('Escape');
     await choices.waitFor({state:'hidden'});
-    await mopPanel.waitFor();
+    await noticePanel.waitFor();
     await switchTask.click();
     await search.fill('待完成演练甲');
     await option.click();
@@ -459,8 +479,8 @@ try {
     await grid.getByRole('complementary',{name:'我的日程'}).getByRole('button',{name:'排班详情'}).waitFor();
     await page.evaluate(()=>document.fonts.ready);
     const geometry=await grid.evaluate(element=>{
-      const left=element.querySelector('.desk-supplement');
-      const overview=left.querySelector('.desk-overview');
+      const left=element.querySelector('.period-surface');
+      const overview=element.querySelector('.desk-overview');
       const right=element.querySelector('.day-planner');
       const rect=node=>{const {top,right,bottom,left}=node.getBoundingClientRect();return {top,right,bottom,left};};
       const rail=getComputedStyle(right);
@@ -474,9 +494,9 @@ try {
     assert(geometry.pageOverflow<=0,JSON.stringify(geometry));
     assert.deepEqual(geometry.cardBorders,['1px','1px','1px']);
     if(width>=980){
-      assert(geometry.right.left>geometry.shortcuts.right&&Math.abs(geometry.right.top-geometry.left.top)<=1
-        &&Math.abs(geometry.roster.bottom-geometry.shortcuts.bottom)<=1,JSON.stringify(geometry));
-      assert(geometry.rosterAction.top>=geometry.shortcuts.top&&geometry.rosterAction.bottom<=geometry.roster.bottom,JSON.stringify(geometry));
+      assert(geometry.right.left>geometry.left.right&&Math.abs(geometry.right.top-geometry.left.top)<=1
+        &&Math.abs(geometry.roster.bottom-geometry.left.bottom)<=1&&geometry.shortcuts.top>=geometry.roster.bottom,JSON.stringify(geometry));
+      assert(geometry.rosterAction.top>=geometry.roster.top&&geometry.rosterAction.bottom<=geometry.roster.bottom,JSON.stringify(geometry));
     }else{
       assert.equal(geometry.divider,'0px');
       assert.equal(geometry.dividerStyle,'none');
@@ -488,51 +508,61 @@ try {
     return geometry;
   }
   if(process.argv.includes('--mop-period')){
-    await set({...account('mop-period-fixture','manager',['engineer_mop','maintenance','tool_management']),
-      level:'L1',home_scope:'D',tool_management_enabled:true},['D','E']);
-    const region=page.getByRole('region',{name:'工作状态'});
-    const chips=region.getByRole('group',{name:'事项类别'});
-    const mop=chips.locator('[data-category=engineer_mop]');
-    const tools=chips.locator('[data-category=tool_external]');
-    const list=region.locator('.desk-record-list');
-    const metric=region.locator('[data-metric=today]');
-    for(const [index,period] of ['今日','本周','本月'].entries()){
-      const tab=region.getByRole('button',{name:period,exact:true});
-      if(!index)assert.equal(await tab.getAttribute('aria-pressed'),'true');
-      else await tab.click();
-      const count=index+1;
-      await mop.getByText(String(count),{exact:true}).waitFor();
-      await tools.getByText(String(count),{exact:true}).waitFor();
-      await metric.getByText(period+'待办',{exact:true}).waitFor();
-      const total=await chips.locator('button:not([data-category=seal]) b').allTextContents();
-      const expectedTotal=total.reduce((sum,value)=>sum+Number(value),0);
-      assert.equal(expectedTotal,Number(await metric.locator('strong').innerText()));
-      await mop.click();
-      assert.equal(await list.locator('.desk-record').count(),count);
-      assert.equal(expectedTotal,Number(await metric.locator('strong').innerText()),'opening a category preserves the period total');
-      await list.getByText('待处理维护单甲',{exact:true}).waitFor();
-      assert.equal(await list.getByText('本周维保单',{exact:true}).count(),Number(index>=1));
-      assert.equal(await list.getByText('本月维保单',{exact:true}).count(),Number(index>=2));
-      await mop.click();
-      await tools.click();
-      assert.equal(await list.locator('.desk-record').count(),count);
-      await tools.click();
+    const floors=['A','B','C','D','E','H','110'];
+    const manager={...account('mop-period-fixture','manager',['engineer_mop','maintenance']),level:'L1',role:'admin',home_scope:'D'};
+    const region=page.getByRole('region',{name:'工作状态',exact:true}),home=page.locator('.wb-home');
+    const chip=region.locator('[data-category="notices:维保"]'),metric=region.locator('[data-metric=today]');
+    const mopReads=()=>requests.filter(([,path])=>path.startsWith('/api/engineer/mop/')).length;
+    const checked=[];
+    for(const scope of [...floors,'ALL','CAMPUS']){
+      const aggregate=['ALL','CAMPUS'].includes(scope);
+      await set(manager,aggregate?[scope,...floors]:[scope]);
+      const count=aggregate?floors.length:1;
+      for(const period of ['今日','本周','本月']){
+        await region.getByRole('button',{name:period,exact:true}).click();
+        await chip.getByText(String(count),{exact:true}).waitFor();
+        assert.match(await chip.innerText(),/维保通告/);
+        assert.equal(Number(await metric.locator('strong').innerText()),count);
+        assert.equal(Number(await region.locator('[data-metric=running] strong').innerText()),count);
+        for(const view of ['卡片显示','表单显示']){
+          await region.getByRole('button',{name:view,exact:true}).click();
+          const rows=region.locator(view==='卡片显示'?'.period-grid .period-entry':'.desk-record-list .period-entry');
+          await rows.first().waitFor();
+          assert.equal(await rows.count(),count,scope+period+view);
+          assert.equal(await home.locator('[data-category=engineer_mop],[data-group=engineer_mop]').count(),0);
+          assert(!/维保单办理|待处理维保单|旧维保单验收项/.test(await home.innerText()));
+        }
+        checked.push({scope,period,count,views:2});
+      }
+      await openQueue();await settleQueue();
+      assert.equal(await tile('notices:维保').getAttribute('data-count'),String(count));
+      const agendaCell=home.locator('.day-cell[aria-pressed=true]');
+      await page.waitForFunction(n=>document.querySelector('.day-cell[aria-pressed=true]')?.getAttribute('aria-label')?.includes(' '+n+' 项日程'),count+1);
+      const picker=page.locator('.wb-shortcuts');
+      assert.equal(await picker.getByRole('button',{name:/维保单/}).count(),0);
+      assert.equal(mopReads(),0);
     }
-    mopCrossMonth=true;
-    await page.clock.setSystemTime(new Date('2026-12-03T03:00:00Z'));
-    await set(currentAccount,['D','E']);
-    await region.getByRole('button',{name:'本周',exact:true}).click();
-    await mop.getByText('2',{exact:true}).waitFor();
-    await mop.click();
-    await list.getByText('D楼上月周内维保',{exact:true}).waitFor();
-    await list.getByText('D楼本月当日维保',{exact:true}).waitFor();
-    await page.getByLabel('工作台楼栋',{exact:true}).selectOption('E');
-    await mop.getByText('2',{exact:true}).waitFor();
-    await mop.click();
-    await list.getByText('E楼上月周内维保',{exact:true}).waitFor();
-    assert.equal(await list.getByText('D楼上月周内维保',{exact:true}).count(),0);
-    assert.deepEqual(unexpected,[]);assert.deepEqual(errors,[]);
-    console.log('今日、本周、本月分类数字与可办理记录一致，维保单和送检按实际日期进入对应区间。');
+    await set(manager,['D','E']);
+    const scopePicker=page.getByLabel('工作台楼栋',{exact:true});
+    await chip.getByText('1',{exact:true}).waitFor();
+    await scopePicker.selectOption('E');
+    await region.getByText('E 维保通告 1',{exact:true}).waitFor();
+    holdAgenda=true;
+    await scopePicker.selectOption('D');
+    await page.waitForFunction(()=>document.querySelector('.day-cell[aria-pressed=true]')?.getAttribute('aria-label')?.includes(' 2 项日程'));
+    assert(!(await home.innerText()).includes('旧维保单验收项'),'restored calendar excludes cached orders');
+    holdAgenda=false;releaseAgenda?.();
+    maintenanceRevision++;
+    await page.evaluate(()=>window.dispatchEvent(new Event('clipflow-business-changed')));
+    await region.getByText('D 维保通告 2',{exact:true}).waitFor();
+    await reveal('notices:维保');
+    const detail=page.waitForRequest(request=>new URL(request.url()).pathname==='/api/workbench/lite-detail');
+    embeddedTest=true;await task('D 维保通告 2').click();
+    const params=new URL((await detail).url()).searchParams;
+    assert.equal(params.get('active_item_id'),'active-D');assert.equal(params.get('work_type'),'maintenance');
+    assert.equal(mopReads(),0);assert.deepEqual(errors,[]);assert.deepEqual(unexpected,[]);
+    await writeFile(path.join(output,'maintenance-notices.json'),JSON.stringify({checked,mopReads:mopReads(),opened:params.get('active_item_id')},null,2));
+    console.log('PASS 9 个范围 × 3 个周期 × 2 种视图，维保通告计数、日程缓存、增量刷新、原记录入口和零维保单请求');
   }else if(drillsOnly){
     const drillReads=()=>requests.filter(([,url])=>url==='/api/drills/workbench').map(([, , ,params])=>params.get('scope'));
     for(const [level,category] of [['L3','supervisor'],['L2','engineer'],['L4','operator'],['L4','duty']]){
@@ -541,7 +571,7 @@ try {
       await drillTask().click();
       await verifyDrillDestination('D');
     }
-    const duty={...account('drill-completion','duty',['drills','engineer_mop']),level:'L4',home_scope:'D'};
+    const duty={...account('drill-completion','duty',['drills','event']),level:'L4',home_scope:'D'};
     await set(duty,['D']);
     await reveal('drills');
     drillState='completed';
@@ -551,9 +581,9 @@ try {
     await checked;
     await tile('drills').waitFor({state:'hidden'});
     const drillRetry=todo.locator('button[aria-label="重试待完成演练"]');
-    const otherRetry=todo.locator('button[aria-label="重试待处理维保单"]');
+    const otherRetry=todo.locator('button[aria-label="重试处理中事件"]');
     assert.equal(await drillRetry.count(),0);
-    mopDelayed=true;
+    eventDelayed=true;
     for(const state of ['missing','prior','failed']){
       drillState=state;
       await set({...duty,open_id:'drill-'+state},['D']);
@@ -570,7 +600,7 @@ try {
     await tile('drills').waitFor();
     await drillRetry.waitFor({state:'detached'});
     assert.equal(await otherRetry.count(),1);
-    mopDelayed=false;
+    eventDelayed=false;
     const after=drillReads().length;
     drillState='pending';
     await set({...account('drill-park','manager',['drills']),level:'L1',role:'admin'},['ALL','D','E','H','110'],false);
@@ -654,12 +684,43 @@ try {
     const region=page.getByRole('region',{name:'工作状态'});
     const categories=region.getByRole('group',{name:'事项类别'});
     const metric=page.locator('[data-metric=today]');
-    const detail=region.locator('.plan-details');
+    const detail=page.locator('.work-queue-drawer .plan-details');
     const switchPeriod=name=>region.getByRole('button',{name,exact:true}).click();
     const list=region.locator('.desk-record-list');
     assert.equal(await region.getByRole('group',{name:'工作状态筛选'}).count(),0);
     await switchPeriod('今日');
-    await list.getByText('A楼-本日待办',{exact:true}).waitFor();
+    await list.getByText('A楼-周期任务1',{exact:true}).waitFor();
+    const agenda=page.getByRole('region',{name:'所选日期日程'});
+    const renderedTone=el=>({weight:getComputedStyle(el).fontWeight,color:getComputedStyle(el).color});
+    const eventStyle=await agenda.getByText('隔离事件处置',{exact:true}).evaluate(renderedTone);
+    const routineStyle=await agenda.getByText('隔离例行巡检',{exact:true}).evaluate(renderedTone);
+    assert(Number(eventStyle.weight)>=700&&Number(routineStyle.weight)<=500&&eventStyle.color!==routineStyle.color);
+    await page.getByRole('button',{name:/2026-11-18，已载入/}).hover();
+    const hoverDay=page.getByRole('region',{name:'2026-11-18 日程预览'});
+    await hoverDay.locator('[data-tone=event]').getByText('隔离事件处置').waitFor();
+    await hoverDay.locator('[data-tone=routine]').getByText('隔离例行巡检').waitFor();
+    await page.mouse.move(0,0);
+    assert.equal(await list.getByText('A楼-本日待办',{exact:true}).count(),0);
+    const noteButton=list.getByRole('button',{name:'查看备注 A楼-周期任务1',exact:true});
+    const noteText=page.getByRole('textbox',{name:'共享办理备注'});
+    const noteKey='notice:maintenance:plan:周期任务1';
+    await noteButton.click();
+    await noteText.fill('隔离备注');
+    await page.getByRole('button',{name:'保存备注',exact:true}).click();
+    await noteText.waitFor({state:'hidden'});
+    await noteButton.click();
+    assert.equal(await noteText.inputValue(),'隔离备注');
+    const current=notes.get(noteKey);
+    assert(current);
+    notes.set(noteKey,{...current,revision:2,text:'同事的修改'});
+    await noteText.fill('我的补充');
+    await page.getByRole('button',{name:'保存备注',exact:true}).click();
+    await page.getByText('最新备注：同事的修改',{exact:true}).waitFor();
+    assert.equal(await noteText.inputValue(),'我的补充');
+    await page.getByRole('button',{name:'保存我的修改',exact:true}).click();
+    await noteText.waitFor({state:'hidden'});
+    assert.equal(notes.get(noteKey).text,'我的补充');
+    await openQueue();
     await detail.locator('summary').click();
     const seals=region.getByLabel('当前封网');
     await seals.locator('summary').filter({hasText:'隔离封网安排'}).getByText('封网中',{exact:true}).waitFor();
@@ -682,26 +743,32 @@ try {
     assert.equal(await seals.locator('summary').count(),1,'task metrics keep the active seal advisory');
     await switchPeriod('本周');
     assert.equal(await metric.getAttribute('aria-pressed'),'false');
-    await list.getByText('A楼-本周计划',{exact:true}).waitFor();
+    assert.equal(await list.getByText('A楼-本周计划',{exact:true}).count(),0);
     assert.equal(await list.getByText('A楼-本月计划',{exact:true}).count(),0);
     await metric.click();
     await categories.getByRole('button',{name:/维保/}).click();
-    await list.getByText('A楼-本日待办',{exact:true}).waitFor();
-    await list.getByText('A楼-本周计划',{exact:true}).waitFor();
+    await list.getByText('A楼-周期任务1',{exact:true}).waitFor();
+    assert.equal(await list.getByText('A楼-本日待办',{exact:true}).count(),0);
+    assert.equal(await list.getByText('A楼-本周计划',{exact:true}).count(),0);
     assert.equal(await metric.getAttribute('aria-pressed'),'true');
     assert.equal(await seals.count(),0);
     await categories.getByRole('button',{name:/维保/}).click();
     await switchPeriod('本月');
-    await list.getByText('A楼-本月计划',{exact:true}).waitFor();
+    assert.equal(await list.getByText('A楼-本月计划',{exact:true}).count(),0);
     while(await list.locator('.record-more').count())await list.locator('.record-more').click();
     await list.getByText('A楼-周期任务17',{exact:true}).scrollIntoViewIfNeeded();
     const last=list.locator('button.desk-record').last();
-    await last.scrollIntoViewIfNeeded();
-    assert(await last.evaluate(el=>{
-      for(let p=el.parentElement;p&&!p.matches('.wb-home');p=p.parentElement)
-        if(['auto','scroll','hidden','clip'].includes(getComputedStyle(p).overflowY)&&p.scrollHeight>p.clientHeight+1)return false;
-      return el.getBoundingClientRect().bottom<=innerHeight+1;
-    }),'all rows are reachable by page scrolling');
+    const scrollBody=region.getByRole('region',{name:'事项列表',exact:true});
+    assert(await scrollBody.evaluate(el=>el.scrollHeight>el.clientHeight),'a long list scrolls within its card');
+    await scrollBody.evaluate(el=>{el.scrollTop=0;});
+    await scrollBody.focus();
+    await page.keyboard.press('End');
+    await page.waitForFunction(()=>{
+      const el=document.querySelector('.period-body');
+      return el&&el.scrollTop+el.clientHeight>=el.scrollHeight-2;
+    });
+    assert(await last.evaluate(el=>el.getBoundingClientRect().bottom<=el.closest('.period-body').getBoundingClientRect().bottom+1));
+    assert.equal(await region.getByText('显示更多',{exact:true}).count(),0);
     for(const view of ['卡片显示','表单显示']){
       await switchPeriod(view);
       assert.equal(await categories.getByRole('button').first().getAttribute('data-category'),'seal');
@@ -732,11 +799,11 @@ try {
     await page.clock.runFor(61000);
     await page.getByLabel('工作台楼栋',{exact:true}).selectOption('B');
     await switchPeriod('今日');
-    await list.getByText('B楼-本日待办',{exact:true}).waitFor();
+    await list.getByText('B楼-周期任务0',{exact:true}).waitFor();
     assert.equal(await categories.locator('[data-category=seal]').count(),0);
     assert.equal(await region.getByText('A楼-本日待办',{exact:true}).count(),0);
     assert.deepEqual(unexpected,[]);assert.deepEqual(errors,[]);
-    console.log('Period, category and metric interactions, scoped completion evidence, seal priority in both views and page scrolling passed.');
+    console.log('Period and category interactions, seal priority and keyboard scrolling within the complete list passed.');
   }else if(currentOnly){
     dailyDesk=true;
     const viewports=[];
@@ -1024,19 +1091,16 @@ try {
   assert.equal(await pop.getByText('计划和进行中同一条',{exact:true}).count(),1);
   await reveal('drills');
   await drillTask().waitFor();
-  await reveal('engineer_mop');
-  await task('待处理维护单甲').waitFor();
+  assert.equal(await tile('engineer_mop').count(),0);
   assert.equal(await tiles.last().getAttribute('data-source'),'drills');
-  assert.ok(requests.slice(dutyReadStart).some(([,url,,params])=>url==='/api/engineer/mop/bootstrap'&&params.get('view')==='todos'));
+  assert(!requests.slice(dutyReadStart).some(([,url])=>url.startsWith('/api/engineer/mop/')));
   await absent('drills','已完成演练甲');
-  await absent('engineer_mop','已上传维护单甲');
   assert.equal(await personalCard.getByRole('button',{name:'打开画像学练'}).count(),0);
   assert.ok(!requests.slice(dutyReadStart).some(([,url])=>url==='/api/learning/papers'));
   await closeWhileReading('notices:维保','计划和进行中同一条',url=>url.pathname==='/api/workbench/lite-detail',true);
 
   const drillReads=requests.length;
   assert.ok(requests.slice(dutyReadStart).some(([,url,,params])=>url==='/api/drills/workbench'&&params.get('scope')==='D'));
-  await closeWhileReading('engineer_mop','待处理维护单甲',url=>url.pathname==='/api/engineer/mop/bootstrap'&&url.searchParams.get('view')!=='todos');
   await verifyCaseSwitch(page.viewportSize().width);
   assert.ok(!requests.slice(drillReads).some(([method,url])=>url.startsWith('/api/drills/')&&method!=='GET'));
 
@@ -1070,7 +1134,7 @@ try {
   }
   dailyDesk=true;
   holdAgenda=true;
-  mopDelayed=true; riskDenied=true;
+  eventDelayed=true; riskDenied=true;
   await page.setViewportSize({width:1440,height:1000});
   await set({...account('global-desk','manager',full),name:'陈晨',level:'L0',can_manage_accounts:true},['A','B','D'],false);
   await page.getByRole('region',{name:'交接班人员'}).getByRole('rowheader',{name:'B楼'}).waitFor();
@@ -1082,13 +1146,13 @@ try {
   assert.equal(await health.getAttribute('open'),null);
   assert.equal(await todo.getByText(/明细尚未读全|当前无权查看|数据待更新/).count(),0);
   await health.locator('summary').click();
-  await health.getByRole('button',{name:'重试待处理维保单'}).waitFor();
+  await health.getByRole('button',{name:'重试处理中事件'}).waitFor();
   assert.equal(await health.getByText('专项排查待办',{exact:true}).count(),0);
-  mopDelayed=false; riskDenied=false; mopRetryFailures=1;
-  await health.getByRole('button',{name:'重试待处理维保单'}).click();
-  await reveal('engineer_mop');
-  await task('待处理维护单甲').first().waitFor();
-  assert.equal(mopRetryFailures,0);
+  eventDelayed=false; riskDenied=false; eventRetryFailures=1;
+  await health.getByRole('button',{name:'重试处理中事件'}).click();
+  await reveal('events');
+  await task('A楼隔离事件').first().waitFor();
+  assert.equal(eventRetryFailures,0);
   const overview=page.getByRole('region',{name:'工作状态',exact:true});
   await overview.getByRole('button',{name:'画像学练情况汇总',exact:true}).waitFor();
   await verifyTeamTotals();
@@ -1164,7 +1228,7 @@ try {
   await page.getByLabel('工作台楼栋').selectOption('A');
   const futureDate=agenda.getByRole('button',{name:/^2026-11-20/});
   await futureDate.hover();
-  const preview=page.getByRole('region',{name:'2026-11-20 通告预览'});
+  const preview=page.getByRole('region',{name:'2026-11-20 日程预览'});
   await preview.getByText('配电柜保护定值复核',{exact:true}).waitFor();
   assert.equal(await preview.getByText('已结束的通告').count(),0);
   assert.equal(await preview.getByText(/B楼/).count(),0);
@@ -1451,4 +1515,4 @@ try {
   assert.deepEqual(errors,[]);
   console.log('Workbench roles, responsive layouts, todo filters and pagination, exact record dispatch and completion refresh passed.');
   }
-} catch(error){console.error((await page?.locator('main').innerText({timeout:1500}).catch(()=>''))?.slice(-3500));throw error;} finally { await browser?.close(); await new Promise(resolve=>server.httpServer.close(resolve)); }
+} catch(error){console.error((await page?.locator('main').innerText({timeout:1500}).catch(()=>''))?.slice(-3500));throw error;} finally { await browser?.close(); if(sourceMode)await server.close();else await new Promise(resolve=>server.httpServer.close(resolve)); }

@@ -103,7 +103,7 @@ class TargetCandidateSearchTests(unittest.TestCase):
         self.assertEqual((len(ids), listing['total_matched'], listing['limited']), (509, 509, False))
         self.assertEqual(ids.index(TARGET) + 1, 255)
         self.assertEqual(self.pages, [('fixtureMaintenance', 0, 500), ('fixtureMaintenance', 500, 500)])
-        found, = [r for r in listing['candidates'] if r['title'] == TITLE]
+        found, = [r for r in listing['candidates'] if r['title'] == 'EA118_C01机房C楼旁滤装置月度维护']
         self.assertEqual((found['target_record_id'], found['work_type'], found['building_codes'], found['start_time']),
                          (TARGET, 'maintenance', ['C'], self.day + 'T09:30'))
         self.assertTrue(found['target_active'])

@@ -19,7 +19,7 @@ sys.path.insert(0,'bin')
 from lan_bitable_template_portal.workbench_lite import render_workbench_lite,extract_workbench_lite_fragments
 from test_lighthouse_notice_command_regression import VALID_STARTS
 now=dt.datetime.now()
-row={**VALID_STARTS['change'],'title':'EA118数据中心ABCDEH楼消防月度维保超低风险变更（二阶段）',
+row={**VALID_STARTS['change'],'title':'EA118_C01机房A楼消防月度维保超低风险变更（二阶段）',
  'active_item_id':'active_fixture','record_id':'recTarget','target_record_id':'recTarget',
  'source_record_id':'recSource','scope':'A','building':'A楼','work_type':'change','notice_type':'变更通告',
  'status':'开始','site_photo_count':0,'local_site_images':[{'local_image_id':'a'*32,'file_name':'此前的现场照片.png','target_written':True,'preview_url':'/api/notice-images/'+'a'*32}],
@@ -57,7 +57,7 @@ try{
     const day=new Date(Date.now()+8*3600000).toISOString().slice(0,10);
     const scopes=width===402?['A']:width===1440&&action==='end'?['110']:[];
     return ok({day,seal_status:width===440?'stale':'ready',seal_windows:scopes.length?[
-     {title:'隔离测试封网',start:day+'T09:00:00+08:00',end:day+'T18:00:00+08:00',scopes},
+     {title:'隔离测试封网',start:day+'T00:00:00+08:00',end:new Date(Date.parse(day+'T00:00:00+08:00')+86400000).toISOString(),scopes},
     ]:[]});
    }
    if(url.pathname==='/api/workbench')return ok({records:[],ongoing:[fixture.row],source_snapshot_ready:true,records_pagination:{total:0},ongoing_pagination:{total:1}});
@@ -86,17 +86,14 @@ try{
   try{
    await page.goto(origin+(legacy?'/__legacy':'/assets/workspace-v2/index.html?scope=A&__page=/workbench-lite&work_type=change&active_item_id=active_fixture'));
    const field=legacy?page.locator('#lite-notice-form [name=content]'):page.locator('[data-notice-field=content] textarea').first();
-   const seal=legacy?page.locator('#lite-start-seal'):page.locator('.n-dialog').filter({hasText:'今日封网提醒'});
-   if(width===402){
-    await seal.getByText(/隔离测试封网/).waitFor();
-    assert.equal(requests.length,0);
-    await seal.getByRole('button',{name:legacy?'发送，继续填写':'确认发送',exact:true}).click();
-   }
+   const seal=legacy?page.locator('#lite-editor-seals'):page.locator('.notice-editor-frame .notice-seal-banner');
    await field.waitFor();
-   assert((await field.inputValue()).trim(),'approval and an incomplete draft preserve the original data');
-   assert.equal(await seal.isVisible(),false);
+   if(width===402)await seal.getByText(/隔离测试封网/).waitFor();
+   if(width===1440)assert.equal(await seal.isVisible(),false);
+   assert.equal(requests.length,0);
+   assert((await field.inputValue()).trim(),'opening the editor preserves the original data');
    await page.getByText('此前的现场照片.png',{exact:true}).waitFor();
-   if(width===440)await page.getByText('封网信息暂未核实，请人工核对后办理。',{exact:true}).waitFor();
+   if(width===440)await seal.getByText(/封网信息暂未核实/).waitFor();
    await field.fill('用户手填内容，取消确认后必须保留。');
    if(!legacy)await page.locator('.v2-notice-submit-group .n-radio-button').filter({hasText:label}).click();
    const entry=legacy?page.locator('#lite-notice-form button[value='+action+']'):page.getByRole('button',{name:'预览并确认'+label,exact:true});

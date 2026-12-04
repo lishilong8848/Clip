@@ -40,6 +40,7 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
   month,
   scope = 'sample',
   readOnly,
+  syncWorkerEnabled,
   searchPeople,
   onSaved,
   onPhotoSaved,
@@ -50,6 +51,7 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
   month: string;
   scope?: StocktakeScope;
   readOnly: boolean;
+  syncWorkerEnabled: boolean;
   searchPeople: StocktakePeopleSearch;
   onSaved: (line: StocktakeLine, sheetVersion: number) => void;
   onPhotoSaved: (target: StocktakePhotoTarget, photo: StocktakePhoto) => void;
@@ -316,7 +318,7 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
       </div>
       <div className="stocktake-row-actions">
         {line.status === 'confirmed' ? (
-          line.sync?.status === 'error' ? (
+          syncWorkerEnabled && line.sync?.status === 'error' ? (
             <Badge
               variant="outline"
               role="alert"
@@ -324,7 +326,7 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
             >
               已确认 · 结果待核对
             </Badge>
-          ) : line.sync && line.sync.status !== 'success' ? (
+          ) : syncWorkerEnabled && line.sync && line.sync.status !== 'success' ? (
             <Badge
               variant="outline"
               role="status"

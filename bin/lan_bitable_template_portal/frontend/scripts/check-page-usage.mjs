@@ -158,14 +158,20 @@ try {
   for (const id of ['generic','refresh','annotated','destination']) await restored.locator('#'+id).click();
   await restored.evaluate(async () => {
     await fetch('/api/daily-inspection/day-sheet?token=SECRET-QUERY');
+    await fetch('/api/personal-calendar?view=roster&token=SECRET-QUERY');
+    await fetch('/api/personal-calendar?view=agenda');
+    await fetch('/api/personal-calendar?view=seals');
+    await fetch('/api/workbench/lite-detail?record_id=SECRET-RECORD');
     await fetch('/api/daily-inspection-private/SECRET-PATH');
   });
-  await until(() => sent.flat().filter(e => e.kind).length >= 5);
+  await until(() => sent.flat().filter(e => e.kind).length >= 9);
   const activity = sent.flat().filter(e => e.kind);
   assert.deepEqual(activity.map(e => [e.kind,e.module,e.page,e.detail]), [
     ['click','learning','review',undefined], ['click','learning','review','refresh'],
     ['click','learning','review','export'], ['click','learning','review','nav:water'],
     ['request','daily_inspection','sheet',undefined],
+    ['request','portal','roster',undefined], ['request','portal','calendar',undefined],
+    ['request','portal','seals',undefined], ['request','notices','notice_detail',undefined],
   ]);
   assert.equal(activity[0].action,'button');
   assert.ok(Number.isInteger(activity.at(-1).duration_ms) && activity.at(-1).duration_ms >= 0);

@@ -10,17 +10,17 @@ const branches = {
     ['运行台账', ['cold_source', 'water', 'drills']],
     ['交接管理', ['handover', 'work_handover', 'settings:handover']],
     ['通告中心', ['notices']],
-    ['库存管理', ['inventory_stocktake']],
   ],
   safety: [
     ['事件处置', ['event', 'repair_management']],
     ['风险与重保', ['risk_inspection', 'critical_guard']],
   ],
+  resources: [['库存管理', ['inventory_stocktake']]],
   administration: [
     ['人员与权限', ['settings:permissions', 'signatures']],
     ['业务配置', ['settings:mop']],
     ['消息推送', ['settings:feishu', 'settings:dingtalk']],
-    ['数据与系统', ['zhihang_data', 'notice_history', 'settings:development']],
+    ['数据与系统', ['usage_statistics', 'zhihang_data', 'notice_history', 'settings:development']],
     ['待下架功能', ['plan_convergence', 'daily']],
   ],
 };
@@ -121,7 +121,7 @@ if (process.argv.includes('--preview')) {
           for (const [name, expected] of Object.entries(branches)) {
             const panel=nav.locator('#nav-panel-'+name);
             const actual=await panel.locator('.topnav-branch').evaluateAll(nodes=>nodes.map(branch=>[
-              branch.querySelector('.topnav-subtitle')?.textContent,
+              branch.querySelector('.topnav-subtitle')?.textContent || '',
               [...branch.querySelectorAll('[data-nav-entry]')].map(node=>node.dataset.navEntry),
             ]));
             assert.deepEqual(actual,expected,name+' has the requested headings and entry order');
@@ -186,8 +186,9 @@ if (process.argv.includes('--preview')) {
           }
           if (id==='inventoryOnly') {
             assert.equal(await nav.locator('[data-group="inventory"]').count(),0);
-            await nav.getByRole('button',{name:'运行值守',exact:true}).click();
-            const stocktake=nav.getByRole('region',{name:'运行值守',exact:true});
+            assert.equal(await nav.getByRole('button',{name:'运行值守',exact:true}).count(),0);
+            await nav.getByRole('button',{name:'资产管理',exact:true}).click();
+            const stocktake=nav.getByRole('region',{name:'资产管理',exact:true});
             await stocktake.getByText('库存管理',{exact:true}).waitFor();
             await stocktake.getByRole('button',{name:'盘点与核盘',exact:true}).click();
             await page.waitForURL(url=>url.searchParams.get('__page')==='/stocktake');

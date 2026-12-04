@@ -10,6 +10,7 @@ import { widget, type Widget } from '../dashboard/layout';
 import { preShiftHomeAccount, preShiftHomeVisible, preShiftSummary } from '../../preShiftUtils';
 import { requestEmbeddedChange, runNavigationAction } from '../navigation';
 import type PreShiftCheckComponent from '../dashboard/PreShiftCheck.vue';
+import WorkbenchPlanReport from './WorkbenchPlanReport.vue';
 import PeriodOverview, { type OverviewFilter, type OverviewMetric } from './PeriodOverview.vue';
 import WorkbenchDailyLayout from './WorkbenchDailyLayout.vue';
 import WorkbenchTaskRows from './WorkbenchTaskRows.vue';
@@ -21,9 +22,8 @@ import { readWorkbenchRequest, useLearningBootstrap, useReadOnlyLayout, useWorkb
 import { deskActionOrder, deskRole, deskSources, deskTaskVisible, inDeskScope } from './deskPolicy';
 import { todoTimestamp } from '../businessTodos';
 import { eventLevelTone } from '../../eventManagementUtils';
-import { isMopBuilding } from '../../mopSelectionUtils';
 import { beijingDate, eventPeriodRange } from '../eventPeriod';
-import { mopOverlapsPeriod, noticeTileLabel, statusTone, taskDeadline, taskIsRunning, taskPeriodRange, taskStart, taskStatus, taskTileKey, taskTilePriority, taskTileStyle, type TaskPeriod } from './taskTiles';
+import { noticeTileLabel, statusTone, taskDeadline, taskIsRunning, taskStart, taskStatus, taskTileKey, taskTilePriority, taskTileStyle, type TaskPeriod } from './taskTiles';
 
 const props=withDefaults(defineProps<{user:Dict;scopes:ScopeOption[];scope:string;explicitScope?:boolean;toolbar?:HTMLElement}>(),{explicitScope:true});
 const emit=defineEmits<{open:[url:string]}>();
@@ -81,8 +81,6 @@ const context=computed(()=>JSON.stringify([accessKey.value,dataScope.value]));
 const readBootstrap=useLearningBootstrap(context);
 const overviewFilter=ref<OverviewFilter>('today');
 const overviewPeriod=ref<TaskPeriod>('day');
-const deskRange=computed(()=>taskPeriodRange(overviewPeriod.value,clock.value));
-const mopMonths=computed(()=>deskRange.value.months.filter(month=>month<=beijingDate(clock.value).slice(0,7)));
 const lazy=(loader:()=>Promise<any>)=>defineAsyncComponent({loader,loadingComponent:AsyncPageState,errorComponent:AsyncPageState,delay:80,timeout:30000});
 const PreShiftCheck=lazy(()=>import('../dashboard/PreShiftCheck.vue'));
 const ModuleWidget=lazy(()=>import('../ModuleWidget.vue'));
@@ -113,17 +111,13 @@ const modules=computed(()=>workbenchModules(props.user,scopeOptions.value).filte
   entry.id!=='handover' && (!recipe.value.pending||recipe.value.actions.includes(entry.id))
   && !(entry.id==='learning'&&props.user.category==='duty')
   && !(entry.id==='daily_inspection'&&!['ALL','CAMPUS','D','E'].includes(selectedScope.value))
-  && !(entry.id==='engineer_mop'&&!(isMopBuilding(selectedScope.value)||
-    composite(selectedScope.value)&&concreteScopes.value.some(option=>isMopBuilding(option.value))))
   && !(['cabinet','critical_guard','drills'].includes(entry.id)&&['H','110'].includes(selectedScope.value))));
 const shortcuts=computed(()=>{
   const entries=new Map(modules.value.map(entry=>[entry.id,entry]));
   return [...new Set([...preferredLinks.value,...recipe.value.actions,...entries.keys()])].flatMap(id=>{
     const entry=entries.get(id);
     if (!entry) return [];
-    const scope=entry.id==='engineer_mop'&&composite(selectedScope.value)
-      ?concreteScopes.value.find(option=>isMopBuilding(option.value))?.value||''
-      :entry.id==='daily_inspection'&&selectedScope.value==='CAMPUS'
+    const scope=entry.id==='daily_inspection'&&selectedScope.value==='CAMPUS'
       ?concreteScopes.value.find(option=>['D','E'].includes(option.value))?.value||''
       :composite(selectedScope.value)?readScopes.value?.[0]||selectedScope.value:selectedScope.value;
     return [{...entry,url:moduleUrl(entry,scope)}];
@@ -140,7 +134,7 @@ const pendingSources=computed(()=>accountLevel.value
   ?deskSources[accountLevel.value==='L4'&&role.value==='duty'?'duty':accountLevel.value]:recipe.value.pending);
 const sourceContext=computed(()=>({user:props.user,scope:dataScope.value,scopes:authorizedScopes.value,
   selectedScopes:readScopes.value,role:role.value,pending:pendingSources.value,accessLevel:accountLevel.value,
-  inspectionOnDuty:dutyOverview.value&&!!shift.value,mopMonths:mopMonths.value}));
+  inspectionOnDuty:dutyOverview.value&&!!shift.value}));
 const planMonths=computed(()=>[...new Set([beijingDate(clock.value).slice(0,7),
   ...eventPeriodRange('week','',clock.value).months,beijingDate(clock.value+86400000).slice(0,7)])]
   .map(month=>Number(month.slice(5))+'月'));
@@ -168,7 +162,6 @@ watch(()=>states.value.pre_shift,state=>{
   else if(state?.status==='deny')readDuty({});
 });
 watch(()=>planMonths.value.join(','),()=>refresh(['notice_plans']));
-watch(()=>mopMonths.value.join(','),()=>refresh(['engineer_mop']));
 const allShortcuts=ref(false);
 const sourceOrder=computed(()=>[...new Set<SourceId>([
   ...(pendingSources.value||[]),...(Array.isArray(preferredTasks.value)?preferredTasks.value:[]),...sources.value.map(source=>source.id),
@@ -195,9 +188,6 @@ const allTasks=computed(()=>orderedSources.value
   .filter(item=>(item.kind!=='drills'||(item.drillShiftExpiry??0)>clock.value)
     &&(accountLevel.value!=='L2'||inDeskScope(item,dataScope.value))
     &&deskTaskVisible(accountLevel.value,props.user,item,ownScope.value)));
-const missingOwnership=computed(()=>['L2','L3','L4'].includes(accountLevel.value||'')&&orderedSources.value.some(source=>
-  source.id==='engineer_mop' && states.value[source.id]?.result?.rows.some(item=>
-    accountLevel.value==='L4' ? !item.actorIds?.length : (accountLevel.value==='L3'||!inDeskScope(item,ownScope.value))&&!item.ownerLevel)));
 const readStorageKey=computed(()=>{
   const id=props.user.open_id||props.user.union_id;
   return id&&!props.user.impersonation?'clipflow:workbench-read:'+id+':'+dataScope.value:'';
@@ -206,13 +196,12 @@ const readKeys=ref(new Set<string>());
 const readIdentity=(item:WorkItem)=>JSON.stringify([item.kind,item.scope,item.key,item.status,item.time,item.dueAt,item.noticeWindow?.start,item.noticeWindow?.end]);
 const isRead=(item:WorkItem)=>readKeys.value.has(readIdentity(item));
 const inQueueScope=(row:WorkItem)=>composite(selectedScope.value)||inDeskScope(row,selectedScope.value);
-const scopedTasks=computed(()=>allTasks.value.filter(inQueueScope));
-const queueTasks=computed(()=>scopedTasks.value.filter(item=>item.kind!=='engineer_mop'||mopOverlapsPeriod(item,deskRange.value)));
+const queueTasks=computed(()=>allTasks.value.filter(inQueueScope));
 const periodPlans=computed(()=>(states.value.notice_plans?.result?.rows||[]).filter(item=>
   inQueueScope(item)&&deskTaskVisible(accountLevel.value,props.user,item,ownScope.value)));
 const periodTasks=computed(()=>{
-  const current=new Set(scopedTasks.value.flatMap(item=>item.sourceKey?[item.sourceKey]:[]));
-  return [...scopedTasks.value,...periodPlans.value.filter(item=>!item.planEvidenceOnly&&(!item.sourceKey||!current.has(item.sourceKey)))];
+  const current=new Set(queueTasks.value.flatMap(item=>item.sourceKey?[item.sourceKey]:[]));
+  return [...queueTasks.value,...periodPlans.value.filter(item=>!item.planEvidenceOnly&&(!item.sourceKey||!current.has(item.sourceKey)))];
 });
 const unreadTasks=computed(()=>queueTasks.value.filter(item=>!isRead(item)));
 watch(context,()=>{
@@ -256,7 +245,6 @@ function scheduledToday(row:WorkItem) {
   return onDeskDay(start)||onDeskDay(end)||(start!==undefined&&start<dayStart.value&&end!==undefined&&end>dayStart.value);
 }
 function isTodayTask(row:WorkItem) {
-  if(row.kind==='engineer_mop')return mopOverlapsPeriod(row,{start:dayStart.value,end:dayEnd.value});
   return taskIsRunning(row)||scheduledToday(row);
 }
 function isPreviousRepair(row:WorkItem) {
@@ -267,7 +255,7 @@ const hasPreviousRepairs=computed(()=>queueTasks.value.some(isPreviousRepair)||s
 const taskScopeLabel=(scope:string)=>/^[A-EH]$/.test(scope)?scope+'楼':scope==='110'?'110站':scope==='ALL'||scope==='CAMPUS'?'园区':scope;
 const taskModuleLabels:Partial<Record<SourceId,string>>={
   notices:'通告',events:'事件',event_notices:'事件',repair_management:'维修',critical_guard:'重保',risk_inspection:'专项排查',
-  water:'水耗',engineer_mop:'维保单',cabinet:'机柜',drills:'演练',accounts:'权限',ali_confirmation:'阿里确认',
+  water:'水耗',cabinet:'机柜',drills:'演练',accounts:'权限',ali_confirmation:'阿里确认',
   tool_management:'工具自检',tool_external:'工具送检',inspection:'巡检',learning:'学练',signatures:'签名',pre_shift:'班前检查',
 };
 const taskModuleLabel=(kind:SourceId)=>taskModuleLabels[kind]||sourceLabels.value.get(kind);
@@ -398,7 +386,6 @@ const queueStatus=computed(()=>{
   if (taskGroups.value.length) return '';
   if (allLoading.value) return '正在读取…';
   if (queueIssues.value.length) return '暂无已读取的待办，请重试待更新数据';
-  if (missingOwnership.value) return '待办归属待核对';
   if (taskView.value==='today') return '今日暂无待办';
   if (taskView.value==='previous-repairs') return '暂无未完维修';
   if (taskView.value==='unread') return '暂无未读待办';
@@ -570,7 +557,6 @@ const queueNote=computed(()=>{
   if(!queueSources.value.length)return '暂无待办';
   if(queueSources.value.every(source=>!states.value[source.id]?.result))
     return queueSources.value.some(source=>!states.value[source.id]||states.value[source.id]?.status==='loading')?'正在读取…':'待办暂不可用';
-  if(missingOwnership.value)return '部分归属待核对';
   if(queueSources.value.some(source=>states.value[source.id]?.status!=='ok'||states.value[source.id]?.result?.more))return '部分待办待更新';
   return '';
 });
@@ -584,7 +570,7 @@ const overviewCounts=ref<Record<OverviewMetric,number>>({today:0,late:0,soon:0,r
 const overviewReadNote=computed(()=>{
   const visible=orderedSources.value.map(source=>states.value[source.id]).filter(state=>state?.status!=='deny');
   if(visible.some(state=>!state||state.status==='loading'))return '统计中 · 显示已读取项';
-  if(visible.some(state=>state?.status==='down'||state?.status==='stale'||state?.result?.more)||missingOwnership.value)
+  if(visible.some(state=>state?.status==='down'||state?.status==='stale'||state?.result?.more))
     return '部分数据待更新 · 显示已读取项';
   return '';
 });
@@ -682,15 +668,15 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
           </li>
         </ul>
       </section>
+        <WorkbenchPlanReport :scope="dataScope" :scope-label="currentScopeLabel" :period="overviewPeriod" :clock="clock"
+          :plans="periodPlans" :plan-state="states.notice_plans?.status" :plans-restricted="states.notice_plans?.result?.restricted"/>
       </details>
-      <template #overview="{seals,sealStatus}"><PeriodOverview :key="accessKey" :user="user" :scope="dataScope" :scope-label="currentScopeLabel" :read-bootstrap="readBootstrap"
-        :scopes="concreteScopes" :role="role" :clock="clock" :tasks="periodTasks" :plans="periodPlans"
-        :plan-state="states.notice_plans?.status" :plans-restricted="states.notice_plans?.result?.restricted"
+      <template #overview="{seals,sealStatus}"><PeriodOverview :key="accessKey" :user="user" :scope="dataScope" :scope-label="currentScopeLabel"
+        :scopes="concreteScopes" :role="role" :clock="clock" :tasks="periodTasks"
+        :plan-state="states.notice_plans?.status"
         :seal-status="sealStatus" :seals="seals" :partial="!!queueNote && queueNote!=='暂无待办'" :action="actionLabel"
-        :inspection-state="orderedSources.some(source=>source.id==='inspection')?states.inspection?.status||'loading':undefined"
-        v-model:filter="overviewFilter" v-model:period="overviewPeriod" :learning-revision="learningRevision" :today-task="isTodayTask"
-        @metrics="overviewCounts=$event" @task="openItem" @retry="load('notice_plans',true)"
-        @retry-inspection="load('inspection',true)">
+        v-model:filter="overviewFilter" v-model:period="overviewPeriod" :learning-revision="learningRevision"
+        @metrics="overviewCounts=$event" @task="openItem" @retry="load('notice_plans',true)">
         <template #metrics>
           <div class="work-metrics" role="group" aria-label="待办概览" :aria-busy="overviewReadNote.startsWith('统计中')">
             <button v-for="metric in metricItems" :key="metric.id" type="button" class="work-metric" :data-metric="metric.id"

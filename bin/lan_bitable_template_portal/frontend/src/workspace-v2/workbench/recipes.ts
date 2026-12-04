@@ -23,7 +23,7 @@ export const recipes: Record<Role, Recipe> = {
   engineer: {label:'楼栋工程师',focusTitle:'维修与闭环',sections:['urgent','operations','business','people'],
     actions:['repair_management','risk_inspection','notices','event'],pending:['repair_management','risk_inspection','notices','events','water'],rail:true},
   duty: {label:'值班人员',focusTitle:'本班关注',sections:['operations','urgent','business','people'],
-    actions:['notices','drills','engineer_mop','water','learning','pre_shift'],pending:['notices','event_notices','events','repair_management','drills','engineer_mop','water','learning'],rail:true},
+    actions:['notices','drills','water','learning','pre_shift'],pending:['notices','event_notices','events','repair_management','drills','water','learning'],rail:true},
   specialist: {label:'园区主管工程师',focusTitle:'专业关注',sections:['operations','urgent','people','business'],
     actions:['station','repair_management','plan_convergence','risk_inspection','event','notices'],pending:['repair_management','risk_inspection','events','notices','water'],rail:true},
   administrator: {label:'综合管理员',focusTitle:'业务关注',sections:['business','urgent','people','operations'],
@@ -57,7 +57,7 @@ export function workbenchScopes(options: ScopeOption[]) {
 export function workbenchModules(user: Dict, scopes: ScopeOption[]): ModuleEntry[] {
   const grants = Array.isArray(user.modules) ? user.modules : [];
   const entries = navigationModules(grants, user.tool_management_enabled === true, canViewInspectionHistory(user))
-    .filter(entry => (entry.id !== 'signatures' || user.role !== 'guest' && !user.impersonation)
+    .filter(entry => entry.id !== 'engineer_mop' && (entry.id !== 'signatures' || user.role !== 'guest' && !user.impersonation)
       && (entry.id !== 'daily_inspection' || scopes.some(s => ['ALL','D','E'].includes(s.value))));
   if (grants.includes('event') && !grants.some((id: string) => NOTICE_IDS.includes(id))) {
     entries.push({ id:'notices', label:'通告办理', group:'通告办理', path:'/workbench-lite?work_type=event', icon:'notice' });

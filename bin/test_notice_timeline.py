@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from openclaw_service.assistant.lighthouse_ai import AssistantError
 from lan_bitable_template_portal import portal_service as portal
 from lan_bitable_template_portal.event_notice_delivery import NS, OPS
-from lan_bitable_template_portal.notice_history import ZONE
+from lan_bitable_template_portal.notice_history import NoticeHistory, ZONE
 from lan_bitable_template_portal.notice_history_routes import _photo_preview
 from lan_bitable_template_portal.notice_timeline import EDIT, EVENT_END, EVENT_LINK, REPAIR_END, VIEW, NoticeTimeline
 from lan_bitable_template_portal.state_store import LanPortalStateStore
@@ -120,6 +120,30 @@ class TimelineTests(unittest.TestCase):
         details = self.page.detail(self.session, work_type=kind, record_id=record)
         return {'work_type': kind, 'scope': 'A', 'record_id': record, 'operation_id': operation,
                 'expected_revision': details['revision'], 'changes': {'target': {field_id: value}}, 'reason': '隔离核验'}
+
+    def test_history_list_and_edit_form_project_legacy_title_without_a_write(self):
+        self.profile['modules'].append('maintenance')
+        history = NoticeHistory(None, self.runtime)
+        old = {'楼栋': 'A楼', '名称': 'EA118机房风机保养', '实际开始时间': stamp(9), '位置': '参照H楼示意图'}
+        record_id = 'recOldTitle'
+        title = 'EA118_C01机房A楼风机保养'
+        with patch.object(portal.config, 'app_token', 'fixturebase'), patch.object(portal.config, 'table_id_weibao', 'fixturetable'):
+            self.seed('maintenance', record_id, [field('楼栋', 1), field('名称', 1), field('实际开始时间', 5), field('位置', 1)], old)
+            with patch.object(history, '_remote', self.page._remote), patch.object(history, '_relations', return_value=([], [])), \
+                 patch.object(history.service, '_target_records_for_notice_type', return_value=[
+                     {'record_id': record_id, 'display_fields': old, 'raw_fields': old}]):
+                page = history.list(self.session, scope='A', month='2026-12', work_type='maintenance', q=title)
+                self.assertEqual([(row['record_id'], row['title']) for row in page['items']], [(record_id, title)])
+                detail = history.detail(self.session, work_type='maintenance', record_id=record_id)
+                self.assertEqual(detail['record']['title'], title)
+                name = next(f for f in detail['groups'][0]['fields'] if f['name'] == '名称')
+                self.assertEqual((name['value'], name['display']), (title, title))
+                with self.assertRaisesRegex(AssistantError, '与所选楼栋不符'):
+                    history.save(self.session, {'work_type':'maintenance', 'record_id':record_id,
+                        'operation_id':'fixture-wrong-floor-name', 'expected_revision':detail['revision'],
+                        'changes':{'target':{'名称':'H楼风机保养'}}})
+        self.assertEqual(old['名称'], 'EA118机房风机保养')
+        self.assertEqual(self.runtime.writes, [])
 
     def test_list_supplies_timeline_values_without_opening_remote_records(self):
         with patch.object(self.page, '_remote', side_effect=AssertionError('list must use its local snapshot')):

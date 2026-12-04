@@ -3056,7 +3056,13 @@ class MainWindowWorkflowMixin:
             or data_dict.get("maintenance_cycle")
             or ""
         ).strip()
-        title_text = canonical_notice_text(data_dict.get("text", ""), notice_type)
+        try:
+            title_text = canonical_notice_text(data_dict.get("text", ""), notice_type, _buildings)
+        except ValueError as exc:
+            if getattr(self, "screenshot_dialog", None):
+                self._restore_screenshot_dialog_after_group_choice_cancel()
+            self.show_message(str(exc))
+            return
         route_payload = NoticePayload(
             text=title_text,
             level=resolved_level or data_dict.get("level"),

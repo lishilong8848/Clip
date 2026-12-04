@@ -2453,6 +2453,14 @@ class DailyInspection:
                     next_number = max(next_number, number)
         return next_number
 
+    def note_target(self, duty, can_edit):
+        state = self.load(duty['scope'])
+        active = state.get('active') or {}
+        current = active and duty_key(active['duty']) == duty_key(duty) and 'completed' not in active
+        number = active['round'] if current else self.next_round(state, duty)
+        return {'duty': {k: duty[k] for k in ('date', 'shift', 'scope')}, 'round': number,
+                'round_limit': ROUNDS_PER_SHIFT, 'can_edit': bool(can_edit)}
+
     @staticmethod
     def history_with_keys(history, owner):
         return [{**row, 'draft_key': hashlib.sha256(f'{owner}:{row["id"]}'.encode()).hexdigest()}
@@ -4159,6 +4167,11 @@ def install_daily_inspection(app, controller, runtime):
                 scope = selected_scope or (scopes[0] if viewer else home_scopes[0])
                 if not viewer and scope not in home_scopes:
                     raise RiskError('没有该楼栋的巡检权限。',403)
+                if request.query_params.get('note_target') == '1':
+                    date, shift = duty_period(dt.datetime.now(CN))
+                    data = await asyncio.to_thread(svc.note_target, {'scope': scope, 'date': date, 'shift': shift},
+                                                   (viewer or local_write) and not impersonating)
+                    return JSONResponse({'ok': True, 'data': data}, headers={'Cache-Control': 'no-store'})
                 await asyncio.to_thread(svc.rollover_due,scope)
                 state = await asyncio.to_thread(svc.sync_active_live, scope, cached_only=True)
                 date,shift = duty_period(dt.datetime.now(CN))
@@ -4373,6 +4386,9 @@ def install_daily_inspection(app, controller, runtime):
                         headers={'Cache-Control': 'private, no-store'})
                 raise RiskError('没有可办理的 D 楼或 E 楼当班排班。', 403)
             scope = duty['scope']
+            if request.method == 'GET' and action == 'status' and request.query_params.get('note_target') == '1':
+                data = await asyncio.to_thread(svc.note_target, duty, can_edit and not impersonating)
+                return JSONResponse({'ok': True, 'data': data}, headers={'Cache-Control': 'no-store'})
             if action != 'view-sheet':
                 await asyncio.to_thread(svc.rollover_due, scope)
             if request.method == 'POST' and selected_scope and selected_scope != scope:
