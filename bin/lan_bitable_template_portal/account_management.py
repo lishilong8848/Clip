@@ -302,6 +302,7 @@ class AccountManagement:
                     for key in ("level", "category", "modules"):
                         before_summary[key] = before.get(key)
                         after_summary[key] = users[oid].get(key)
+                    before_summary["modules"] = list(target_profile["modules"])
                 changes.append({"name": item["name"], "open_id": oid,
                                 "before": before_summary, "after": after_summary})
             if not self.store.get_document("account_management", "permissions_before_upgrade"):

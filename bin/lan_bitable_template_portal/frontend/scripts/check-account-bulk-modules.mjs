@@ -100,7 +100,7 @@ app.component('LoadingIndicator', LoadingIndicator).component('UiTransition', Ui
           if (state.readDelay) await new Promise(resolve => setTimeout(resolve, state.readDelay));
           if (state.readFail) return send('隔离目录读取失败', 503);
           return send({ items: state.people, policy: state.policy, scope_options: scopeOptions,
-            category_options: [{ value: 'operator', label: '值班员' }], module_options: modules,
+            category_options: [{ value: 'operator', label: '值班员' }, { value: 'shift_leader', label: '值班长' }], module_options: modules,
             level_options: ['L1', 'L2', 'L3', 'L4'].map(value => ({ value, label: value })), loaded_at: 1700000000 });
         }
         if (url.pathname === '/api/repair-management/people') {
@@ -243,6 +243,8 @@ try {
         break;
       }
       state=fixture();
+      Object.assign(state.people[31], { position:'体系值班长', category:'shift_leader', level:'L3' });
+      state.people[7].authorized=false;
       await page.goto(origin + '/__account-bulk-fixture');
       const rows = page.locator('.account-directory article');
       await rows.first().waitFor();
@@ -270,20 +272,43 @@ try {
       await page.getByRole('button', {name:'按功能授权',exact:true}).click();
       const grant = page.getByRole('dialog', {name:'按功能授权',exact:true});
       assert.notEqual(await grant.evaluate(el=>getComputedStyle(el).backgroundColor),'rgba(0, 0, 0, 0)');
-      assert.match(await grant.getByRole('combobox', {name:'选择授权功能'}).innerText(), /日常巡检/);
-      await grant.getByRole('combobox', {name:'选择授权功能'}).selectOption('tool_management');
+      const functions=grant.getByRole('group', {name:'授权功能',exact:true});
+      const people=grant.getByRole('group', {name:'可授权人员',exact:true});
+      const noticeGroup=functions.getByRole('checkbox',{name:'选择通告办理全部模块',exact:true});
+      await noticeGroup.check();
+      assert(await functions.getByRole('checkbox',{name:'变更通告',exact:true}).isChecked());
+      await functions.getByRole('checkbox',{name:'变更通告',exact:true}).uncheck();
+      assert.equal(await noticeGroup.evaluate(input=>input.indeterminate),true);
+      await grant.getByRole('button',{name:'全选功能',exact:true}).click();
+      assert(await functions.getByRole('checkbox',{name:'日常巡检',exact:true}).isChecked());
+      await grant.getByRole('button',{name:'清空功能',exact:true}).click();
+      await functions.getByRole('checkbox',{name:'工具管理',exact:true}).check();
+      await functions.getByRole('checkbox',{name:'账号与设置',exact:true}).check();
       await grant.getByRole('combobox', {name:'按楼栋筛选授权人员'}).selectOption('B');
-      assert.equal(await grant.getByRole('checkbox').count(),17);
-      await page.screenshot({path:path.join(output,'permission-first-picker-390.png'),animations:'disabled'});
-      await grant.getByRole('searchbox', {name:'筛选授权人员'}).fill('TEST-31');
-      assert.equal(await grant.getByRole('checkbox').count(), 1);
-      await grant.getByRole('button', {name:'选中筛选结果'}).click();
-      assert(await grant.getByRole('checkbox', {name:/隔离人员31/}).isChecked());
+      assert.equal(await people.getByRole('checkbox').count(),16);
+      assert.equal(await people.getByRole('checkbox',{name:/隔离人员7\s/}).count(),0);
+      await grant.getByRole('combobox', {name:'按职位筛选授权人员'}).selectOption('position:体系值班长');
+      assert.equal(await people.getByRole('checkbox').count(),1);
+      for(const width of [390,820,1440]){
+        await page.setViewportSize({width,height:width===390?844:960});
+        assert(await grant.evaluate(el=>el.scrollWidth<=el.clientWidth+1&&el.getBoundingClientRect().right<=innerWidth+1));
+        await page.screenshot({path:path.join(output,`permission-first-picker-${width}.png`),animations:'disabled'});
+      }
+      await page.setViewportSize({width:390,height:844});
+      await grant.getByRole('button', {name:'全选筛选结果',exact:true}).click();
+      assert(await people.getByRole('checkbox', {name:/隔离人员31/}).isChecked());
+      await grant.getByRole('button', {name:'取消本次全选',exact:true}).click();
+      assert.equal(await people.getByRole('checkbox', {name:/隔离人员31/}).isChecked(),false);
+      await grant.getByRole('button', {name:'全选筛选结果',exact:true}).click();
       await grant.getByRole('combobox', {name:'按楼栋筛选授权人员'}).selectOption('A');
+      await grant.getByRole('combobox', {name:'按职位筛选授权人员'}).selectOption('category:operator');
       await grant.getByRole('searchbox', {name:'筛选授权人员'}).fill('TEST-22');
-      await grant.getByRole('checkbox', {name:/隔离人员22/}).check();
+      await people.getByRole('checkbox', {name:/隔离人员22/}).check();
+      await grant.getByText('（含筛选外 1 人）',{exact:true}).waitFor();
       await grant.getByRole('button', {name:'预览调整'}).click();
       assert.equal(await grant.locator('li').count(), 2);
+      assert.match(await grant.locator('li').filter({hasText:'隔离人员31'}).innerText(),/新增 工具管理、账号与设置/);
+      assert.doesNotMatch(await grant.locator('li').filter({hasText:'隔离人员22'}).innerText(),/账号与设置/);
       await grant.getByRole('button', {name:'返回修改'}).click();
       assert(await grant.getByRole('checkbox', {name:/隔离人员22/}).isChecked());
       await grant.getByRole('button', {name:'预览调整'}).click();
@@ -293,8 +318,8 @@ try {
       await grant.getByRole('button', {name:'确认保存'}).click();
       await grant.waitFor({state:'hidden'});
       assert.deepEqual(state.posts[1].changes.map(({id,add_modules})=>({id,add_modules})),
-        [{id:'rec22',add_modules:['tool_management']},{id:'rec31',add_modules:['tool_management']}]);
-      assert.deepEqual(state.people[31].modules, ['maintenance','knowledge','water','tool_management']);
+        [{id:'rec22',add_modules:['tool_management']},{id:'rec31',add_modules:['tool_management','accounts']}]);
+      assert.deepEqual(state.people[31].modules, ['maintenance','knowledge','water','tool_management','accounts']);
       console.log('PASS: V2 account-first and permission-first authorization, pagination, mobile, prior modules preserved.');
       await context.close(); await server.close(); server = null;
       continue;
@@ -309,6 +334,9 @@ try {
     Object.assign(state.people[5], { enabled: false, modules: [] });
     await refresh(page);
     for (let index = 1; index <= 5; index++) assert.equal(await page.getByRole('checkbox', { name: '选择隔离人员' + index, exact: true }).isDisabled(), true);
+    await page.getByRole('button', {name:'全选筛选结果',exact:true}).click();
+    assert.match(await page.locator('.account-bulk-bar').innerText(), /已选 29 \/ 300 人/);
+    await page.getByRole('button', {name:'清空选择',exact:true}).click();
     await page.getByRole('checkbox', { name: '选择本页可管理人员' }).check();
     assert.match(await page.locator('.account-bulk-bar').innerText(), /已选 25 \/ 300 人/);
     await page.getByRole('button', { name: '下一页', exact: true }).click();

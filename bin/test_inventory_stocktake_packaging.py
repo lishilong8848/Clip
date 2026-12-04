@@ -20,10 +20,12 @@ from bin.alarm_scan import bootstrap as alarm_bootstrap
 ENGINE = Path("bin/inventory_stocktake_engine")
 PORTAL = Path("bin/lan_bitable_template_portal/inventory_stocktake_portal.py")
 REQUIRED = {"engine.cjs", "fixture.cjs", "reminder_authority.py", "stocktake_authority.py",
-            "unpack_runtime.py", "runtime-bundle-proof.json", "engine-runtime-win64.zip", "ledger_authority.cjs"}
+            "unpack_runtime.py", "runtime-bundle-proof.json", "engine-runtime-win64.zip", "ledger_authority.cjs",
+            "closed_history.cjs"}
 PRIVATE = (
     ".runtime/inventory-stocktake-ledger.json", "private/inventory-stocktake-ledger.json",
     "private/inventory-stocktake-ledger.json.lock", "private/inventory-stocktake-ledger.json.fixture.tmp",
+    "private/inventory-stocktake-frozen-reference.json", "private/inventory-stocktake-frozen-reference.json.fixture.tmp",
     "private/inventory-stocktake-photos/fixture.jpeg", "private/stocktake-reminder-authority.json",
     "private/warehouse-responsibility.json", "private/.stocktake-authority-fixture",
     "private/stocktake-runtime-cache/fixture/node.exe", "bin/data/stocktake/fixture.json",

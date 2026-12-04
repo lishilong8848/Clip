@@ -1,6 +1,7 @@
 """Offline notice queue integration against the account-impersonation contract."""
 import asyncio
 import copy
+import json
 import socket
 import sqlite3
 import sys
@@ -27,6 +28,9 @@ class NoticeImpersonationTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.store = LanPortalStateStore(Path(self.temp.name) / 'state.sqlite3')
         self.addCleanup(lambda: self.store.shutdown_write_worker(timeout=2))
+        # The regular notice robot test owns this SQLite file. Other delivery workers have their own fixtures.
+        self.enterContext(patch('lan_bitable_template_portal.event_notice_delivery.dispatch'))
+        self.enterContext(patch('lan_bitable_template_portal.dingtalk_notices.dispatch'))
         self.service = self.bare_service()
         self.auth = SimpleNamespace(operators={'ou_admin'}, targets={'ou_target'}, scopes={'A'}, modules={'maintenance'})
         self.module = actions.impersonation
@@ -170,6 +174,38 @@ class NoticeImpersonationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 202)
         self.assertEqual(len(self.service._jobs), 1)
         self.runtime.enqueue_initial_message_or_upload_job.assert_called_once()
+
+    def test_web_send_waits_for_choice_not_for_event_completion(self):
+        from lan_bitable_template_portal import event_priority
+        self.auth.is_admin = lambda session: False
+        own = dict(notice_type='事件通告', title='A楼隔离事件', building_codes=['A'])
+        hidden = dict(notice_type='事件通告', title='B楼保密详情', building_codes=['B'])
+        event_priority.record_result(self.store, own, 'start', 'recEventA')
+        event_priority.record_result(self.store, hidden, 'start', 'recEventB')
+        with patch('lan_bitable_template_portal.module_access.allowed_modules', return_value={'event'}):
+            response = asyncio.run(actions.submit_notice_action(self.controller, self.runtime,
+                self.session, self.payload(_event_send_choice_checked=True)))
+            self.assertEqual(response.status_code, 409)
+            details = json.loads(response.body)['details']
+            self.assertIn('A楼隔离事件', details['events'][0])
+            self.assertNotIn('B楼保密详情', str(details))
+            self.assertIn('另有 1 起事件', details['events'][1])
+            self.assertEqual(self.service._jobs, {})
+            self.runtime.enqueue_initial_message_or_upload_job.assert_not_called()
+            event_priority.record_result(self.store, hidden, 'end', 'recEventB')
+            old_reply = asyncio.run(actions.submit_notice_action(self.controller, self.runtime,
+                self.session, self.payload(active_event_confirmation=details['confirmation'])))
+            self.assertEqual(old_reply.status_code, 409)
+            self.assertEqual(self.service._jobs, {})
+            reply = json.loads(old_reply.body)['details']['confirmation']
+            approved = asyncio.run(actions.submit_notice_action(self.controller, self.runtime,
+                self.session, self.payload(active_event_confirmation=reply)))
+        self.assertEqual(approved.status_code, 202)
+        job_id = next(iter(self.service._jobs))
+        self.assertFalse(self.runtime._hold_for_active_event(job_id))
+        self.assertFalse(event_priority.delivery_waits_for_event(self.store, 'notice_action:'+job_id))
+        self.assertTrue(event_priority.delivery_waits_for_event(self.store, 'notice_action:other'))
+        self.runtime.enqueue_initial_message_or_upload_job.assert_called_once_with(job_id)
 
     def test_bind_disk_failure_recovers_automatically_without_user_resubmission(self):
         token = self.current.set(self.grant)

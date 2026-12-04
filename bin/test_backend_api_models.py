@@ -431,7 +431,7 @@ class _FakeRepairEventRouteService:
         )
         return {"record_id": record_id, "deleted": True}
 
-    def mark_event_transferred_to_repair(self, record_id: str = "", month: str = "") -> dict:
+    def mark_event_transferred_to_repair(self, record_id: str = "", month: str = "", *, refresh_snapshot: bool = True) -> dict:
         self.calls.append(("transfer_repair", record_id, month))
         return {"record_id": record_id, "transfer_to_overhaul": True}
 

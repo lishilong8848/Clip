@@ -207,6 +207,61 @@ class EventDeliveryTests(unittest.TestCase):
         manager.process_messages();self.assertEqual(len(self.calls),2)
         with self.assertRaises(PortalError):self.accept(text='不同原文')
 
+    def test_pending_web_deliveries_stay_ordered_when_workers_start_in_reverse(self):
+        first = '【标题】D楼I2测试\n【进展】首报'
+        second = '【标题】D楼I2测试\n【进展】第二条'
+        third = '【标题】D楼I2测试\n【进展】第三条'
+        self.accept(text=first)
+        self.accept('update', text=second)
+        self.accept('update', text=third, operation='4' * 32)
+        first_task, second_task, third_task = self.manager.claim_messages()
+        self.manager.process_message_task(third_task)
+        self.manager.process_message_task(second_task)
+        self.assertEqual(self.calls, [])
+        self.manager.process_message_task(first_task)
+        self.assertEqual(len(self.calls), 2)
+
+        # A restart keeps the queued operations and their original sequence.
+        restarted = EventNoticeDelivery(self.runtime)
+        restarted.ding.transport = self.manager.ding.transport
+        second_task, third_task = restarted.claim_messages()
+        for robot in self.robots:
+            self.store.put_document('dingtalk_notices', 'rate:' + robot['id'], {'next_at': 0})
+        restarted.process_message_task(second_task)
+        for robot in self.robots:
+            self.store.put_document('dingtalk_notices', 'rate:' + robot['id'], {'next_at': 0})
+        restarted.process_message_task(third_task)
+        restarted.process_messages()
+        for token in {token for token, _ in self.calls}:
+            self.assertEqual([value for sent_to, value in self.calls if sent_to == token], [first, second, third])
+        self.assertEqual(len(self.calls), 6)
+
+    def test_metadata_sync_keeps_last_delivered_title_while_update_is_pending(self):
+        from lan_bitable_template_portal.event_priority import send_confirmation
+
+        self.accept(text='【事件通告】状态：新增\n【标题】D楼I2已发送标题\n【概述】隔离测试')
+        self.process()
+        self.accept('update', text='【事件通告】状态：更新\n【标题】D楼I2待发送标题\n【概述】隔离更新')
+        records = {}
+
+        def create(_, fields, **kwargs):
+            records['rec_fixture'] = copy.deepcopy(fields)
+            return True, 'rec_fixture'
+
+        with patch('upload_event_module.services.service_registry.create_bitable_record_fields', side_effect=create), \
+             patch('upload_event_module.services.service_registry.query_record_by_id',
+                   side_effect=lambda record, *_: (True, {'fields': records[record]})):
+            self.manager.process_metadata()
+
+        request = {'action': 'start', 'scope': 'D', 'operation_id': 'isolated-notice'}
+        warning = send_confirmation(self.store, None, None, request, None)
+        self.assertIn('D楼I2已发送标题', warning['events'][0])
+        for robot in self.robots:
+            self.store.put_document('dingtalk_notices', 'rate:' + robot['id'], {'next_at': 0})
+        self.process()
+        changed = send_confirmation(self.store, None, None, request, warning['confirmation'])
+        self.assertIn('D楼I2待发送标题', changed['events'][0])
+
     def test_closed_event_blocks_new_sends_and_allows_original_end_replay(self):
         self.accept();self.process()
         for robot in self.robots:

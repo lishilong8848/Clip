@@ -7789,12 +7789,44 @@ class LanPortalStateStore:
     def _active_event_month_snapshot_key(month: str) -> str:
         return f"active_event_month_snapshot_id:{month}"
 
+    @staticmethod
+    def _apply_event_transfer_to_snapshot(item, field_name, confirmed_at):
+        item["transfer_to_overhaul"] = True
+        item["under_repair"] = not bool(item.get("repair_completion_time"))
+        item["_transfer_confirmed_at"] = confirmed_at
+        for key in ("raw_fields", "display_fields"):
+            item[key] = {**(item.get(key) or {}), field_name: True}
+
+    def patch_event_month_transfer(self, record_id: str, field_name: str) -> None:
+        confirmed_at = time.time()
+        with self._lock, closing(self._connect()) as conn:
+            self._ensure_schema_locked(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """SELECT r.snapshot_id,r.source_key,r.payload_json
+                   FROM event_month_snapshot_manifest m
+                   JOIN event_month_snapshot_records r ON r.snapshot_id=m.snapshot_id
+                   WHERE m.status='active' AND r.source_record_id=?""",
+                (record_id,),
+            ).fetchall()
+            for row in rows:
+                item = self._loads(row["payload_json"], {})
+                self._apply_event_transfer_to_snapshot(item, field_name, confirmed_at)
+                conn.execute(
+                    """UPDATE event_month_snapshot_records SET payload_json=?
+                       WHERE snapshot_id=? AND source_key=? AND source_record_id=?""",
+                    (self._json(item), row["snapshot_id"], row["source_key"], record_id),
+                )
+            conn.commit()
+
     def replace_event_month_snapshot(
         self,
         month: str,
         records: list[dict[str, Any]],
         *,
         meta: dict[str, Any] | None = None,
+        transfer_field: str = "",
+        fetch_started_at: float = 0,
     ) -> dict[str, Any]:
         month = self._normalize_event_month(month)
         snapshot_id = uuid.uuid4().hex
@@ -7827,6 +7859,17 @@ class LanPortalStateStore:
             with closing(self._connect()) as conn:
                 self._ensure_schema_locked(conn)
                 conn.execute("BEGIN IMMEDIATE")
+                transfers = {}
+                if transfer_field and fetch_started_at:
+                    transfers = dict(conn.execute(
+                        """SELECT r.source_record_id,MAX(json_extract(r.payload_json, '$._transfer_confirmed_at'))
+                           FROM event_month_snapshot_manifest m
+                           JOIN event_month_snapshot_records r ON r.snapshot_id=m.snapshot_id
+                           WHERE m.status='active'
+                             AND json_extract(r.payload_json, '$._transfer_confirmed_at') > ?
+                           GROUP BY r.source_record_id""",
+                        (fetch_started_at,),
+                    ).fetchall())
                 now = time.time()
                 conn.execute(
                     """
@@ -7864,6 +7907,8 @@ class LanPortalStateStore:
                         source_record_id = hashlib.sha1(
                             self._stable_json(item).encode("utf-8")
                         ).hexdigest()
+                    if source_record_id in transfers:
+                        self._apply_event_transfer_to_snapshot(item, transfer_field, transfers[source_record_id])
                     conn.execute(
                         """
                         INSERT OR REPLACE INTO event_month_snapshot_records(
@@ -7965,7 +8010,7 @@ class LanPortalStateStore:
             "updated_at": now,
         }
 
-    def get_event_month_snapshot(self, month: str) -> dict[str, Any]:
+    def get_event_month_snapshot(self, month: str, *, record_id: str = "") -> dict[str, Any]:
         month = self._normalize_event_month(month)
         if not self.db_path.exists():
             return {
@@ -7999,14 +8044,16 @@ class LanPortalStateStore:
                         (active_snapshot_id, month),
                     ).fetchone()
                     if manifest_row:
+                        record_filter = " AND source_record_id = ?" if record_id else ""
+                        parameters = (active_snapshot_id, month, record_id) if record_id else (active_snapshot_id, month)
                         records_rows = conn.execute(
-                            """
+                            f"""
                             SELECT payload_json
                             FROM event_month_snapshot_records
-                            WHERE snapshot_id = ? AND month = ?
+                            WHERE snapshot_id = ? AND month = ?{record_filter}
                             ORDER BY sort_order ASC, source_key ASC, source_record_id ASC
                             """,
-                            (active_snapshot_id, month),
+                            parameters,
                         ).fetchall()
                 failed_row = conn.execute(
                     """

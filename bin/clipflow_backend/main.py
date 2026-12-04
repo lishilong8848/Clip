@@ -5134,6 +5134,7 @@ class FastAPIPortalController:
                     PortalRuntime.service.mark_event_transferred_to_repair,
                     record_id=str(payload.get("record_id") or ""),
                     month=str(payload.get("month") or ""),
+                    refresh_snapshot=False,
                 )
                 return self._json_ok(request, session, data)
             except Exception as exc:

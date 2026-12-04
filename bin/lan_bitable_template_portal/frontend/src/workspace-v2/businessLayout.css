@@ -159,22 +159,31 @@
   .account-dialog fieldset label {max-width:100%;gap:6px;overflow-wrap:anywhere}
   .account-dialog fieldset label small {display:block;color:var(--v2-muted);white-space:normal}
   .account-grants p {margin:6px 0;color:var(--v2-muted);font-size:13px}
-  .account-grant-dialog {display:grid;grid-template-rows:auto minmax(0,1fr) auto;width:min(600px,100%);overflow:hidden;gap:10px}
+  .account-grant-dialog {display:grid;grid-template-rows:auto minmax(0,1fr) auto;width:min(960px,100%);overflow:hidden;gap:10px}
   .account-grant-dialog .account-grant-content {overflow:auto;overscroll-behavior:contain;padding-inline:2px}
   .account-grant-dialog footer {margin-top:0}
-  .account-grant-picker {display:grid;gap:8px;min-width:0}
+  .account-grant-layout {display:grid;grid-template-columns:minmax(0,1.12fr) minmax(0,1fr);gap:16px}
+  .account-grant-picker {display:grid;align-content:start;gap:8px;min-width:0}
+  .account-grant-layout .module-groups {max-height:min(51dvh,420px);overflow:auto;overscroll-behavior:contain;padding:2px 6px 2px 2px}
+  .account-grant-layout .module-options {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px}
+  .account-grant-layout .module-options>label {min-height:40px;margin:0;padding-inline:4px}
   .account-grant-picker > label {display:grid;gap:4px;min-width:0}
   .account-grant-picker select,.account-grant-picker input[type=search] {width:100%;min-width:0}
-  .grant-filters {display:grid;grid-template-columns:minmax(0,1fr) minmax(100px,auto);gap:8px}
+  .grant-filters {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .grant-filters input {grid-column:1/-1}
   .grant-actions {display:flex;align-items:center;flex-wrap:wrap;gap:6px}
   .grant-actions small {margin-inline-end:auto;color:var(--v2-muted)}
-  .account-grant-people {display:grid;gap:3px}
+  .account-grant-people {display:grid;gap:3px;max-height:min(38dvh,320px);overflow:auto;overscroll-behavior:contain}
   .account-grant-people > label:has(input:checked) {background:var(--soft-selected, var(--soft-field));border-radius:7px}
   .account-grant-people > label {display:flex;align-items:center;gap:8px;min-height:38px;overflow-wrap:anywhere}
   .account-decisions {margin-block:10px;padding:8px;border-block:1px solid var(--soft-edge);justify-content:flex-end}
   .account-decisions>:first-child:not(:only-child) {margin-inline-end:auto}
   .account-password {margin-top:10px}
   .account-password .settings-fields {grid-template-columns:repeat(2,minmax(0,1fr)) auto;align-items:end;margin-top:8px;gap:6px}
+  @media(max-width:760px){
+    .account-grant-layout {grid-template-columns:minmax(0,1fr)}
+    .account-grant-layout .module-groups {max-height:min(32dvh,255px)}
+  }
   @media(max-width:480px){
     .account-password .settings-fields {grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr))}
     .account-password button {justify-self:start}
@@ -242,6 +251,15 @@
     box-shadow:0 12px 42px rgb(24 42 50 / .22),inset 0 1px 0 var(--soft-glint);
   }
   html.workspace-v2[data-v2-theme] :is(.n-dialog__title,.n-card-header__main,.modal-title,.confirm-content>header strong) {font-weight:700;line-height:1.35;color:var(--v2-ink)}
+  html.workspace-v2[data-v2-theme] [data-notice-send-confirmation] .confirm-modal {
+    background:var(--v2-palette-surface,#fff);
+  }
+  html.workspace-v2[data-v2-theme=dark] [data-notice-send-confirmation] .confirm-modal {
+    background:var(--v2-palette-surface,#1f252d);
+  }
+  html.workspace-v2[data-v2-theme] [data-notice-send-confirmation] .confirm-content :is(p,ul) {
+    color:var(--v2-ink,#334155);
+  }
   html.workspace-v2[data-v2-theme] :is(.n-modal.n-card>.n-card-header,.n-drawer-header,.event-drawer>header,.link-modal>header,.learning-modal>header) {
     padding:12px 16px;background:var(--soft-title-line);border-bottom:1px solid var(--soft-edge);
   }

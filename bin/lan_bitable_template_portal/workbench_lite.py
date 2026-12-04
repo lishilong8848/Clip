@@ -2963,12 +2963,6 @@ def render_workbench_lite(
     .detail-form[data-start-stage] .manual-source-recommendations,
     .workspace:has(.detail-form[data-start-stage]) [data-bind-current-manual],
     .notice-drawer-body:has(.detail-form[data-start-stage]) > .paste-drawer {{ display:none; }}
-    .lite-seal-banner {{ box-sizing:border-box; min-width:0; width:fit-content; max-width:100%; margin:0 auto; padding:7px 12px; text-align:center; overflow-wrap:anywhere; background:#fff5dc; color:#67420c; border:1px solid #e6b965; border-radius:8px; line-height:1.45; font-size:13px; flex:none; max-height:26dvh; overflow:auto; }}
-    .lite-seal-banner ul {{ margin:0; padding:0; list-style:none; }}
-    .lite-seal-banner button {{ padding:4px; border:0; background:transparent; font:inherit; color:inherit; text-decoration:underline; cursor:pointer; }}
-    @media(min-width:1101px) {{ #page-navigation:has(#lite-home-seals:not([hidden])) {{ display:grid; grid-template-columns:minmax(0,1fr) fit-content(36%) minmax(0,1fr); gap:8px; }} }}
-    #page-navigation:has(#lite-home-seals:not([hidden])) {{ flex-wrap:wrap; }}
-    @media(max-width:1100px) {{ #lite-home-seals {{ order:4; max-width:100%; flex-basis:100%; }} }}
     .btn.is-busy,.btn[aria-busy="true"] {{ position:relative; color:transparent !important; pointer-events:none; }}
     .btn.is-busy::after,.btn[aria-busy="true"]::after {{ content:""; width:16px; height:16px; border-radius:999px; border:2px solid rgba(255,255,255,.55); border-top-color:#fff; animation:liteSpin .8s linear infinite; position:absolute; inset:auto; }}
     .btn.ghost.is-busy::after,.btn.ghost[aria-busy="true"]::after {{ border-color:rgba(10,79,196,.25); border-top-color:#0a4fc4; }}
@@ -3544,7 +3538,6 @@ def render_workbench_lite(
       <img class="brand-logo" src="/assets/vnet-logo.png" alt="世纪互联官方标识">
       <div><h1>南通基地-运维灯塔工作台</h1><!--LITE_FRAGMENT:subtitle:START--><p id="lite-workbench-subtitle">{_e(WORK_TYPE_FILTER_LABELS.get(view_work, '通告'))} · 工作台</p><!--LITE_FRAGMENT:subtitle:END--></div>
     </div>
-    <aside id="lite-home-seals" class="lite-seal-banner" role="status" aria-label="封网提示" hidden></aside>
     <nav class="top-actions">
       <label class="scope-switch"><b class="scope-icon" aria-hidden="true">楼</b><span>当前楼栋</span><select class="scope-select" id="lite-scope-select" aria-label="切换楼栋">{scope_select}</select></label>
       {engineer_link}
@@ -3640,7 +3633,6 @@ def render_workbench_lite(
                 </form>
               </div>
             </section>
-            <aside id="lite-editor-seals" class="lite-seal-banner" role="status" aria-label="封网提示" hidden></aside>
             {detail_form}
             <section id="lite-alert-tags" class="notice-alert-tags" aria-live="polite" hidden></section>
           </div>
@@ -4481,74 +4473,42 @@ def render_workbench_lite(
       if (heading && String(title || '').trim()) heading.textContent = String(title).trim();
     }}
     const sealDay = () => new Date(Date.now() + 8*3600000).toISOString().slice(0,10);
-    let sealRead = null;
-    function resetSealBanner() {{
-      if (!sealRead) return;
-      sealRead.controller.abort();
-      clearTimeout(sealRead.timer);
-      sealRead.banner.hidden = true;
-      sealRead = null;
+    function noticeSealCodes(form) {{
+      const selected = selectedBuildingCodes(form).sort();
+      return selected.length ? selected : [previewValue(form,'scope') || getCurrentScope()];
     }}
-    function updateSealBanner(banner, codes, retry = false) {{
-      const day = sealDay(), key = [day, ...codes].join(',');
-      if (!retry && sealRead?.banner === banner && sealRead.key === key) return;
-      resetSealBanner();
-      if (!banner || !codes.length) return;
-      const read = sealRead = {{banner, key, controller:new AbortController(), timer:0}};
-      const current = () => sealRead === read && banner.isConnected;
+    async function confirmNoticeSeal(form, trigger) {{
+      const codes = noticeSealCodes(form), day = sealDay();
       const query = new URLSearchParams({{scope:codes.length === 1 ? codes[0] : 'ALL', month:day.slice(0,7), view:'seals'}});
-      if (retry) query.set('retry','seal');
-      async function load() {{
-        const timeout = setTimeout(() => read.controller.abort(), 6500);
-        const windows = [];
-        let uncertain = false;
-        try {{
-          const response = await fetch('/api/personal-calendar?' + query, {{credentials:'same-origin',cache:'no-store',signal:read.controller.signal}});
-          const payload = await response.json();
-          if (!current() || handleLiteAuthRequired(response,payload)) return;
-          const data = payload.data;
-          if (!response.ok || !payload.ok || data?.day !== day || data.seal_status !== 'ready' || !Array.isArray(data.seal_windows)) throw Error();
-          for (const row of data.seal_windows) {{
-            const start = Date.parse(row?.start), end = Date.parse(row?.end);
-            if (!row?.title || !Array.isArray(row.scopes) || !(start < end)) {{ uncertain = true; continue; }}
-            const buildings = row.scopes.filter(code => codes.includes(code) || codes.includes('ALL') || (codes.includes('CAMPUS') && 'ABCDE'.split('').includes(code)));
-            if (!row.scopes.length || buildings.length) windows.push({{title:row.title, start, end, buildings}});
-          }}
-        }} catch {{ uncertain = true; }}
-        finally {{ clearTimeout(timeout); }}
-        if (!current()) return;
-        const refreshAt = Math.min(Date.now() + 300000, Date.parse(day + 'T00:00:00+08:00') + 86400000);
-        const time = value => new Date(value).toLocaleString('sv-SE',{{timeZone:'Asia/Shanghai',hourCycle:'h23'}});
-        function render() {{
-          if (!current()) return;
-          const now = Date.now();
-          if (now >= refreshAt || day !== sealDay()) {{ resetSealBanner(); checkStartGate(document.getElementById('lite-notice-form')); return; }}
-          let next = refreshAt;
-          const list = document.createElement('ul');
-          for (const row of windows) {{
-            if (row.start > now) next = Math.min(next, row.start);
-            if (row.end > now) next = Math.min(next, row.end);
-            if (row.start > now || now >= row.end) continue;
-            const line = document.createElement('li');
-            const range = row.buildings.length ? row.buildings.map(buildingLabelFromCode).join('、') : '全园区';
-            line.textContent = '封网中 · ' + row.title + ' · ' + range + ' · ' + time(row.start) + ' 至 ' + time(row.end);
-            list.append(line);
-          }}
-          banner.replaceChildren();
-          if (list.childElementCount) banner.append(list);
-          if (uncertain) {{
-            const note = document.createElement('span'), retryButton = document.createElement('button');
-            note.textContent = '封网信息暂未核实，请人工核对后办理。';
-            retryButton.textContent = '重新核对'; retryButton.type = 'button';
-            retryButton.onclick = () => updateSealBanner(banner, codes, true);
-            banner.append(note, retryButton);
-          }}
-          banner.hidden = !banner.childElementCount;
-          read.timer = setTimeout(render, next - now);
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 6500);
+      let uncertain = false, rows = [];
+      try {{
+        const response = await fetch('/api/personal-calendar?' + query, {{credentials:'same-origin',cache:'no-store',signal:controller.signal}});
+        const payload = await response.json();
+        if (handleLiteAuthRequired(response,payload)) return false;
+        const data = payload.data;
+        if (!response.ok || !payload.ok || data?.day !== day || !Array.isArray(data.seal_windows)) throw Error();
+        uncertain = data.seal_status !== 'ready' || day !== sealDay();
+        rows = data.seal_windows;
+      }} catch {{ uncertain = true; }}
+      finally {{ clearTimeout(timeout); }}
+      if (!form.isConnected || noticeSealCodes(form).join(',') !== codes.join(',')) return false;
+      const now = Date.now(), entries = [];
+      const time = value => new Date(value).toLocaleString('sv-SE',{{timeZone:'Asia/Shanghai',hourCycle:'h23'}});
+      for (const row of rows) {{
+        const start = Date.parse(row?.start), end = Date.parse(row?.end);
+        if (!row?.title || !Array.isArray(row.scopes) || !(start < end)) {{ uncertain = true; continue; }}
+        const buildings = row.scopes.filter(code => codes.includes(code) || codes.includes('ALL') || (codes.includes('CAMPUS') && 'ABCDE'.split('').includes(code)));
+        if (start <= now && now < end && (!row.scopes.length || buildings.length)) {{
+          const scope = buildings.length ? buildings.map(buildingLabelFromCode).join('、') : '全园区';
+          entries.push([row.title, scope + ' · ' + time(start) + ' 至 ' + time(end)]);
         }}
-        render();
       }}
-      void load();
+      if (!entries.length && !uncertain) return true;
+      if (uncertain) entries.unshift(['封网信息暂未核实','请人工核对，确认后再发送。']);
+      const approved = await confirmLiteNotice('封网发送确认',entries,'确认发送','取消发送',trigger);
+      return approved && form.isConnected && noticeSealCodes(form).join(',') === codes.join(',');
     }}
     function showStartChoice(form) {{
       if (!form) return;
@@ -4563,12 +4523,7 @@ def render_workbench_lite(
     function checkStartGate(form) {{
       const open = noticeDrawerOverlay()?.classList.contains('open');
       if (open && form) showStartChoice(form);
-      const codes = open ? selectedBuildingCodes(form).sort() : [getCurrentScope()];
-      updateSealBanner(document.getElementById(open ? 'lite-editor-seals' : 'lite-home-seals'), codes);
     }}
-    document.addEventListener('visibilitychange', () => {{
-      if (!document.hidden) {{ resetSealBanner(); checkStartGate(document.getElementById('lite-notice-form')); }}
-    }});
     function syncNoticeDrawerState() {{
       const overlay = noticeDrawerOverlay();
       if (!overlay) {{
@@ -4602,7 +4557,6 @@ def render_workbench_lite(
       }}
     }}
     function closeNoticeDrawer({{ resetUrl = true }} = {{}}) {{
-      resetSealBanner();
       stopNoticeTags();
       const overlay = noticeDrawerOverlay();
       if (!overlay) return;
@@ -4745,18 +4699,27 @@ def render_workbench_lite(
       if (modal) modal.hidden = true;
       pendingEndSubmitter = null;
     }}
-    function confirmPlanConvergence(data, action, trigger) {{
+    function confirmLiteNotice(title, entries, sendLabel, cancelLabel, trigger) {{
       const modal=document.getElementById('lite-convergence-confirm'),list=document.getElementById('lite-convergence-list'),cancel=document.getElementById('lite-convergence-cancel'),send=document.getElementById('lite-convergence-send');
-      if(!modal||!list||!cancel||!send||!data.details?.confirmation)throw new Error('发送确认暂不可用，当前尚未发送，请重试。');
-      const label=({{start:'开始',update:'更新',end:'结束'}})[action]||'当前';
-      list.replaceChildren(endCheckItem('核对结果',data.details.reason||data.error||'尚未取得有效匹配结果。','warn'),endCheckItem('本次通告',data.details.notice_name||'当前通告','warn'),endCheckItem('发送说明',`确认后将继续发送${{label}}通告；返回核对会保留本次填写，不发送通告。`,'warn'));
-      send.textContent=`仍然发送${{label}}`;
+      if(!modal||!list||!cancel||!send)throw new Error('发送确认暂不可用，当前尚未发送，请重试。');
+      document.getElementById('lite-convergence-title').textContent=title;
+      list.replaceChildren(...entries.map(([heading,description])=>endCheckItem(heading,description,'warn')));
+      send.textContent=sendLabel;cancel.textContent=cancelLabel;
       return new Promise(resolve=>{{
         let settled=false;
         const finish=approved=>{{if(settled)return;settled=true;modal.removeEventListener('cancel',onCancel);modal.removeEventListener('close',onClose);send.onclick=cancel.onclick=null;modal.close();resolve(approved);requestAnimationFrame(()=>{{if(trigger?.isConnected)trigger.focus({{preventScroll:true}})}});}};
         const onCancel=event=>{{event.preventDefault();finish(false);}},onClose=()=>{{if(!modal.open)finish(false);}};
         send.onclick=()=>finish(true);cancel.onclick=()=>finish(false);modal.addEventListener('cancel',onCancel);modal.addEventListener('close',onClose);modal.showModal();cancel.focus();
       }});
+    }}
+    function confirmPlanConvergence(data, action, trigger) {{
+      if(!data.details?.confirmation)throw new Error('发送确认暂不可用，当前尚未发送，请重试。');
+      const label=({{start:'开始',update:'更新',end:'结束'}})[action]||'当前';
+      return confirmLiteNotice('计划收敛核对待确认', [
+        ['核对结果',data.details.reason||data.error||'尚未取得有效匹配结果。'],
+        ['本次通告',data.details.notice_name||'当前通告'],
+        ['发送说明',`确认后将继续发送${{label}}通告；返回核对会保留本次填写。`],
+      ], `仍然发送${{label}}`, '返回核对', trigger);
     }}
     function replaceFromDocument(nextDoc, selector) {{
       const current = document.querySelector(selector);
@@ -9133,7 +9096,6 @@ def render_workbench_lite(
         return;
       }}
       if (event.target && event.target.id === 'lite-scope-select') {{
-        resetSealBanner();
         if (!(await prepareLiteNavigation())) {{
           event.target.value = currentUrlScope();
           checkStartGate(document.getElementById('lite-notice-form'));
@@ -10109,6 +10071,9 @@ def render_workbench_lite(
       setFormSubmitBusy(form, true);
       setLiteStatus('正在提交');
       try {{
+        if (!await confirmNoticeSeal(form, submitter) || !form.isConnected) {{
+          setLiteStatus('已取消发送，填写已保留'); return;
+        }}
         if (liteDraftContext(form) && liteFormDirty && !(await saveLiteDraftNow(form))) {{
           showLiteError('自动保存失败，已保留当前页面，请重试后再发送。');
           return;
@@ -10126,11 +10091,18 @@ def render_workbench_lite(
           body: JSON.stringify(payload),
         }});
         let data = await response.json().catch(() => ({{}}));
-        while (data.error_code === 'confirmation_required' && data.details?.kind === 'plan_convergence_unmatched') {{
-          if (!await confirmPlanConvergence(data, submitAction, submitter)) {{
+        while (data.error_code === 'confirmation_required' && ['active_events','plan_convergence_unmatched'].includes(data.details?.kind)) {{
+          const activeEvents = data.details.kind === 'active_events';
+          const key = activeEvents ? 'active_event_confirmation' : 'plan_convergence_confirmation';
+          const mark = data.details.confirmation;
+          if (!mark || payload[key] === mark) break;
+          const approved = activeEvents
+            ? await confirmLiteNotice('有已上传的事件正在处理中', [...(data.details.events || []), '可能是演练，具体请到钉钉群查看。是否继续发送当前通告？'], '继续发送', '暂等', submitter)
+            : await confirmPlanConvergence(data, submitAction, submitter);
+          if (!approved || !form.isConnected) {{
             setLiteFormDirty(true); setLiteStatus('已取消发送，填写已保留'); return;
           }}
-          payload.plan_convergence_confirmation = data.details.confirmation;
+          payload[key] = mark;
           response = await fetch('/api/workbench-actions', {{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(payload)}});
           data = await response.json().catch(() => ({{}}));
         }}

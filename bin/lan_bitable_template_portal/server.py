@@ -9540,8 +9540,8 @@ class PortalRuntime:
                 operation = cls._get_notice_remote_operation(operation_id) or {}
                 previous = operation.get("result") or {}
                 if previous.get("robot_notice_type") != "事件通告":
-                    from .event_priority import blockers
-                    if blockers(cls.state_store):
+                    from .event_priority import delivery_waits_for_event
+                    if delivery_waits_for_event(cls.state_store, operation_id):
                         cls.state_store.mark_outbox_event(task["id"], "pending",
                             error="等待事件结束后发送", count_attempt=False)
                         continue
@@ -13958,7 +13958,7 @@ class PortalRuntime:
 
     @classmethod
     def execute_local_notice_upload(cls, request_payload: dict, *, _queued_job_id: str = "") -> dict:
-        from .event_priority import blockers, is_event
+        from .event_priority import blockers, is_event, send_confirmation
         from .notice_actions import (trusted_notice_request, check_notice_job_owner,
                                      bind_notice_job, notice_job_impersonation)
         # This endpoint and its deferred queue are exclusively for Qt. Ignore
@@ -13972,9 +13972,17 @@ class PortalRuntime:
             request_payload['data_dict'] = trusted_notice_request(request_payload.get('data_dict') or {})
         data = request_payload.get("data_dict") or {}
         if not _queued_job_id and (not is_event(data) or data.get('_admin_impersonation_id')):
-            events = blockers(cls.state_store)
             operation_id = request_payload.get("operation_id") or data.get("operation_id")
             existing = cls.state_store.find_qt_event_wait_job(operation_id) if operation_id else None
+            if request_payload.get("active_event_prompt") is True and not existing and not data.get('_admin_impersonation_id'):
+                warning = send_confirmation(cls.state_store, None, None, {
+                    "operation_id": operation_id, "action": request_payload.get("action_type"), "scope": data.get("scope"),
+                }, request_payload.get("active_event_confirmation"))
+                if warning:
+                    return {"ok": False, "event_send_confirmation": warning, "record_id": data.get("record_id") or ""}
+                events = []
+            else:
+                events = blockers(cls.state_store)
             if events or existing or data.get('_admin_impersonation_id'):
                 job = existing or cls.service.create_qt_event_wait_job(request_payload, events)
                 check_notice_job_owner(job.get('request') or {}, data)
@@ -16649,9 +16657,7 @@ class PortalRuntime:
 
     @classmethod
     def _hold_for_active_event(cls, job_id: str) -> bool:
-        from .event_priority import blockers
-        events = blockers(cls.state_store)
-        return bool(events) and cls.service.hold_action_job_for_event(job_id, events)
+        return cls.service.hold_action_job_for_event(job_id)
 
     @classmethod
     def _cancel_waiting_notice(cls, payload: dict) -> None:

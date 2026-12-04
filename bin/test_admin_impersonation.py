@@ -689,8 +689,14 @@ class AdminImpersonationTests(_TempDirTestCase, unittest.IsolatedAsyncioTestCase
                         and decorator.args[0].value == '/api/workbench/draft'):
                     routes[decorator.func.attr] = node
         self.assertEqual(set(routes), {'get', 'put', 'delete'})
+        shared_reader = next(node for node in ast.walk(MAIN_AST)
+                             if isinstance(node, ast.AsyncFunctionDef) and node.name == 'workbench_draft_payload')
         for method, node in routes.items():
             with self.subTest(method=method):
+                if method == 'get':
+                    self.assertTrue(any(isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                                        and call.func.id == shared_reader.name for call in ast.walk(node)))
+                    node = shared_reader
                 self.assertTrue(any(isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
                     and call.func.attr == '_workbench_draft_identity' for call in ast.walk(node)))
 

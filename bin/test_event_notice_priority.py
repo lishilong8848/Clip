@@ -164,6 +164,36 @@ class EventNoticePriorityTests(unittest.TestCase):
         self.assertEqual(len(blockers), 1)
         self.assertEqual(blockers[0]["title"], "Uploaded event")
 
+    def test_send_confirmation_keeps_published_title_until_update_succeeds(self):
+        published = _event_payload("已上传的事件", target="rec-published")
+        request = _maintenance_request()
+        ep.record_result(self.store, published, "upload")
+        original = ep.send_confirmation(self.store, None, None, request, None)
+
+        draft = {**published, "title": "尚未上传的标题", "_has_unuploaded_changes": True}
+        self.assertTrue(self.store.upsert_qt_active_item(draft, section="event", origin="test"))
+        self.assertEqual(ep.send_confirmation(self.store, None, None, request, None), original)
+
+        ep.record_result(self.store, draft, "update")
+        updated = ep.send_confirmation(self.store, None, None, request, original["confirmation"])
+        self.assertIn("尚未上传的标题", updated["events"][0])
+
+    def test_send_confirmation_requires_new_choice_when_same_title_event_replaces_another(self):
+        request = _maintenance_request()
+        first = _event_payload("同名事件", target="rec-first")
+        second = _event_payload("同名事件", target="rec-second")
+        # The events can share the displayed title, building and times.
+        first["last_remote_write_at"] = second["last_remote_write_at"] = 1788141600
+        ep.record_result(self.store, first, "upload")
+        original = ep.send_confirmation(self.store, None, None, request, None)
+
+        ep.record_result(self.store, first, "end")
+        ep.record_result(self.store, second, "upload")
+        replacement = ep.send_confirmation(self.store, None, None, request, original["confirmation"])
+        self.assertEqual(replacement["events"], original["events"])
+        self.assertNotEqual(replacement["confirmation"], original["confirmation"])
+        self.assertIsNone(ep.send_confirmation(self.store, None, None, request, replacement["confirmation"]))
+
     # ------------------------------------------------------------------
     # Distinct real IDs remain independent
     # ------------------------------------------------------------------
@@ -573,6 +603,33 @@ class EventNoticePriorityTests(unittest.TestCase):
             self.assertEqual(sent["data_dict"]["text"], command["data_dict"]["text"])
             self.assertEqual(sent["response_time"], command["response_time"])
             self.assertEqual(self.store.list_outbox_events("qt_action")[-1]["payload"]["kind"], "notice_wait_result")
+
+    def test_modern_qt_only_asks_for_uploaded_active_event_and_wait_writes_nothing(self):
+        from lan_bitable_template_portal.server import PortalRuntime
+        command = {**self.qt_command(), "active_event_prompt": True}
+        self.store.upsert_qt_active_item(_event_payload("未上传Qt事件", target="rec-bound"),
+                                         section="event", origin="test")
+        self.store.put_document(ep.NAMESPACE, "qt-message:sent-only",
+            {"state": "active", "target_record_id": "", "first_delivered_at": 1796371950,
+             "summary": ep.summary(_event_payload("已发群还没上传"))})
+        self.store.put_document(ep.NAMESPACE, "rec-scan",
+            {"state": "active", "target_record_id": "rec-scan", "scan_registered_at": 1796371950,
+             "summary": ep.summary(_event_payload("扫码归档待核对"))})
+        with (patch.object(PortalRuntime, "state_store", self.store),
+              patch.object(PortalRuntime, "service", self.bare_service()),
+              patch.object(PortalRuntime, "_execute_local_notice_upload", return_value={"ok": True}) as execute):
+            self.assertTrue(PortalRuntime.execute_local_notice_upload(command)["ok"])
+            execute.reset_mock()
+            self.store.put_document(ep.NAMESPACE, "rec-live",
+                {"state": "active", "target_record_id": "rec-live", "first_uploaded_at": 1796372010,
+                 "first_delivered_at": 1796371950, "summary": ep.summary(_event_payload("已上传事件"))})
+            reply = PortalRuntime.execute_local_notice_upload(command)["event_send_confirmation"]
+            self.assertEqual(reply["events"], ["A楼 · 已上传事件｜发送时间："+ep._time_text(1796371950)])
+            execute.assert_not_called()
+            self.assertEqual(self.store.list_runtime_queue_items("qt_action",statuses=("event_waiting",)), [])
+            self.assertTrue(PortalRuntime.execute_local_notice_upload(
+                {**command, "active_event_confirmation": reply["confirmation"]})["ok"])
+            execute.assert_called_once()
 
     def test_same_notice_start_update_end_chain_and_failed_predecessor(self):
         from lan_bitable_template_portal.server import PortalRuntime

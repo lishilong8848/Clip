@@ -6,7 +6,6 @@
           <span class="desk-mark" aria-hidden="true"><RadioTower :size="24" /></span>
           <div><h1>通告办理</h1><small>{{ scopeLabel }}</small></div>
         </div>
-        <NoticeSealBanner v-if="active && !editing" class="notice-home-seal" :scopes="selectedBuildings ?? [scope]" />
         <div v-if="kind!=='event'" class="desk-commands">
           <NButton data-v2-navigation aria-label="查看历史通告" @click="historyOpen=true"><History :size="16" />历史通告</NButton>
           <NDropdown :options="moreOptions" trigger="click" @select="more"><NButton data-v2-navigation aria-label="更多办理"><Ellipsis :size="16" />更多办理</NButton></NDropdown>
@@ -82,7 +81,6 @@
     </template>
     <component v-if="!recordOnly||editing" :is="recordOnly?'div':NModal" v-bind="recordOnly?{}:{show:editing,maskClosable:false,closeOnEsc:!busy&&!uploading&&!saving}" @update:show="(value:boolean)=>{if(!value)closeEditor()}">
       <div class="notice-editor-frame" :class="{'inline-seal-frame':recordOnly}" :role="recordOnly?undefined:'dialog'" :aria-modal="recordOnly?undefined:true" :aria-label="recordOnly?undefined:(form?.values.title || '填写通告')">
-      <NoticeSealBanner v-if="active && editing && form" :scopes="form.values.building_codes || []" />
       <NCard class="v2-notice-editor desk-editor" :class="{'is-inline-record':recordOnly}" data-v2-inline-feedback :aria-label="form?.values.title || '填写通告'" :bordered="false" :closable="!recordOnly&&!busy&&!uploading&&!saving" @close="closeEditor()">
       <template v-if="!recordOnly" #header>
         <div class="notice-editor-title">
@@ -216,6 +214,7 @@
     <NoticeHistory v-if="historyVisited" workspace ref="historyDialog" :scope="scope" :work-type="kind" :show="historyOpen" @close="historyOpen=false" @changed="load(true)" />
     <NoticeTaskRecords v-if="recordsOpen" :user-id="user.open_id" :scope="scope" :modules="user.modules||[]" @close="recordsOpen=false" @changed="load(true)" />
     <NModal v-model:show="undoOpen" preset="card" class="v2-notice-confirm desk-dialog" title="近三天可回退" :bordered="false" :closable="!busy" :mask-closable="!busy" :close-on-esc="!busy"><NSpin :show="undoLoading"><NAlert v-if="undoError" role="alert" type="error" :bordered="false">{{ undoError }}</NAlert><NAlert v-if="undoJob" role="status" :type="undoJob.phase==='failed'?'error':undoJob.phase==='success'?'success':'info'" :bordered="false"><NSpin v-if="undoPending" size="small" />{{ undoJob.error || (undoJob.phase==='success'?'回退已完成':'回退任务已受理，正在处理') }}<NButton v-if="undoPending" text @click="pollUndo">查询进度</NButton></NAlert><ul v-if="undos.length" class="undo-list"><li v-for="item in undos" :key="item.undo_id"><History :size="18" /><div><strong>{{ item.title }}</strong><small>{{ item.undo_label }} · 操作时间（北京时间）{{ undoOperationTime(item) }}</small></div><NButton :disabled="busy||undoPending" @click="undo(item)">回退上一步</NButton></li></ul><NEmpty v-if="!undoLoading&&!undos.length" description="暂无可回退记录" /></NSpin></NModal>
+    <Teleport to="body"><div data-v2-inline-feedback data-notice-send-confirmation style="--cf-z-confirm:5300"><ConfirmDialog v-bind="sealConfirmation" @resolve="resolveSealConfirmation" /></div></Teleport>
   </section>
 </template>
 <script setup lang="ts">
@@ -239,7 +238,9 @@ import { trackButtonRequest } from './actionMotion';
 import { parseNoticeForm,noticeCommand,noticePreview,validateNotice,needsOriginalNotice,endProgress,normalizePastedNotice,noticeDraftContext,restoreNoticeEdits,noticeCacheKey,editableNoticeTitle,fillNoticeTitle,type NoticeForm } from './noticeForm';
 import { noticeCycleWarnings } from '../noticeCycleWarnings';
 import NoticeCandidatePicker from './NoticeCandidatePicker.vue';
-import NoticeSealBanner from './NoticeSealBanner.vue';
+import ConfirmDialog from '../components/ConfirmDialog.vue';
+import {useNoticeSealConfirmation} from './noticeSeal';
+const {confirmation:sealConfirmation,confirmNoticeSeal,requestConfirmation,resolveConfirmation:resolveSealConfirmation}=useNoticeSealConfirmation();
 import { noticeListStatus } from './noticeListMeta';
 import { NOTICE_LIST_TIMEOUT_MS, noticeCurrentMonth, noticeListFilters, noticeListPages, noticeListPath, noticeListQuery, noticePageNumber } from './noticeListQuery';
 import type NoticePhotoUpload from './NoticePhotoUpload.vue';
@@ -853,9 +854,15 @@ async function submit(){
   if(bindingFinished.value||!frozen&&verifyBeforeStart.value){detailError.value='请核对原通告的关联状态。';return {ok:false};}
   busy.value=true;detailError.value='';
   try{
+    const current=form.value;
     if(!frozen){
-      const issue=bindingIssue()||validateNotice(form.value,action.value,sop.value,photos.value);
+      const issue=bindingIssue()||validateNotice(current,action.value,sop.value,photos.value);
       if(issue)throw new Error(issue);
+    }
+    const buildings=current.values.building_codes;
+    const scopes=Array.isArray(buildings)&&buildings.length?buildings:[current.values.scope||props.scope];
+    if(!await confirmNoticeSeal(scopes)||disposed||!editing.value||form.value!==current)return {ok:false};
+    if(!frozen){
       operationId=planPreviewOperationId||createRepairOperationId('v2-notice');
       frozen=noticeCommand(form.value,action.value,operationId,draftVersion,sop.value,photos.value,aliPhotos.value);
       if(form.value.values.target_record_id&&['update','end'].includes(action.value)){
@@ -868,6 +875,21 @@ async function submit(){
       try{response=await requestJson('/api/workbench-actions',{method:'POST',body:JSON.stringify(frozen)});break;}
       catch(e){
         const payload=e instanceof ApiError?e.payload:{};
+        if(payload.error_code==='confirmation_required'&&payload.details?.kind==='active_events'){
+          const submission=frozen;
+          const mark=payload.details.confirmation;
+          if(!submission||!mark||submission.active_event_confirmation===mark)throw e;
+          const approved=await requestConfirmation({
+            title:'有已上传的事件正在处理中',tone:'warning',message:'可能是演练，具体请到钉钉群查看。是否继续发送当前通告？',
+            details:payload.details.events,confirmLabel:'继续发送',cancelLabel:'暂等',
+          });
+          if(!approved||disposed||!editing.value||frozen!==submission){
+            if(frozen===submission){frozen=null;operationId='';persist();}
+            return {ok:false};
+          }
+          submission.active_event_confirmation=mark;
+          continue;
+        }
         if(payload.error_code!=='confirmation_required'||payload.details?.kind!=='plan_convergence_unmatched')throw e;
         if(!payload.details.confirmation)throw new Error('发送确认暂不可用，当前尚未发送，请重试。');
         const submission:Dict|null=frozen;
@@ -1300,15 +1322,8 @@ useUsagePage('notices', () => !props.active ? '' : historyOpen.value ? 'notices/
 .v2-notice-upload {display:inline-flex;align-items:center;position:relative;cursor:pointer}
 .v2-notice-upload input {position:absolute;inset:0;width:100%;opacity:0;cursor:pointer}
 .notice-editor-frame {width:min(1560px,calc(100vw - 32px));max-height:calc(100dvh - 16px);display:flex;flex-direction:column;gap:8px;min-width:0}
-.notice-editor-frame>.notice-seal-banner {flex:none}
 .notice-editor-frame>.desk-editor.v2-notice-editor {width:100%;min-height:0}
 .notice-editor-frame.inline-seal-frame {width:100%;max-height:none}
-.notice-desk .notice-desk-head:has(>.notice-home-seal) {display:grid;grid-template-columns:minmax(0,1fr) fit-content(40%) minmax(0,1fr)}
-.notice-desk-head:has(>.notice-home-seal) .desk-commands {justify-content:flex-end}
-@container notice-desk (max-width:1100px){
-  .notice-desk .notice-desk-head:has(>.notice-home-seal) {display:flex}
-  .notice-desk-head>.notice-home-seal {order:3;flex-basis:100%}
-}
 @media(max-width:700px){.notice-editor-frame {width:calc(100vw - 10px);max-height:calc(100dvh - 10px)}}
 .desk-editor.v2-notice-editor {width:min(1560px,calc(100vw - 32px));max-height:calc(100dvh - 32px);border-radius:18px;overflow:hidden;background:var(--soft-face)}
 .desk-editor>.n-card-header,.desk-dialog>.n-card-header {padding:14px 20px;background:var(--desk-sky);align-items:center}

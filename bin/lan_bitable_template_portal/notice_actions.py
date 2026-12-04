@@ -292,7 +292,20 @@ async def preview_notice_convergence(controller, runtime, session, payload):
 
 async def submit_notice_action(controller, runtime, session, payload, *, card_submission=False):
     started = time.monotonic()
+    confirmation = payload.pop("active_event_confirmation", None)
+    payload.pop("_event_send_choice_checked", None)
     payload, admission = await prepare_notice_submission(controller, runtime, session, payload)
+    payload.pop("_event_send_choice_checked", None)
+    from .event_priority import is_event, send_confirmation
+    if not card_submission and not is_event(payload) and payload.get("action") in {"start", "update", "end"}:
+        warning = await asyncio.to_thread(
+            send_confirmation, runtime.state_store, runtime.auth_manager, session, payload, confirmation
+        )
+        if warning:
+            return JSONResponse({"ok": False, "error": "有事件正在处理中，请确认是否继续发送。",
+                                 "error_code": "confirmation_required", "details": warning},
+                                status_code=409)
+        payload["_event_send_choice_checked"] = True
     user = session.get("user") or {}
     scope = payload["scope"]
     if card_submission:

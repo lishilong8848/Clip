@@ -179,6 +179,7 @@ RUNTIME_DATA_SUFFIXES = {
 STOCKTAKE_ENGINE_FILES = {
     "engine.cjs", "engine-runtime-win64.zip", "runtime-bundle-proof.json",
     "unpack_runtime.py", "fixture.cjs", "reminder_authority.py", "stocktake_authority.py", "ledger_authority.cjs",
+    "closed_history.cjs",
 }
 
 
@@ -1627,8 +1628,10 @@ def _is_runtime_data_path(path: Path, root: Path | None = None, *, relative_path
     if {"inventory-stocktake-photos", "stocktake-runtime-cache", "stocktake-local-authority"}.intersection(lowered_parts):
         return True
     name = path.name.lower()
-    if (name in {"inventory-stocktake-ledger.json", "stocktake-reminder-authority.json", "warehouse-responsibility.json"}
-            or name.startswith(("inventory-stocktake-ledger.json.", ".stocktake-authority-"))):
+    if (name in {"inventory-stocktake-ledger.json", "inventory-stocktake-frozen-reference.json",
+                 "stocktake-reminder-authority.json", "warehouse-responsibility.json"}
+            or name.startswith(("inventory-stocktake-ledger.json.", "inventory-stocktake-frozen-reference.json.",
+                                ".stocktake-authority-"))):
         return True
     if name == ".env" or (name.startswith(".env.") and name not in {".env.example", ".env.sample", ".env.template"}):
         return True

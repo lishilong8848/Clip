@@ -28,7 +28,10 @@ function fakeTransports() {
       return adapter;
     } }} };
   }
-  substitute(moduleFile('inventory-management', 'inventory-stocktake.source'), 'InventoryStocktakeSource', source);
+  const inventorySource=process.env.FIXTURE_FROZEN_HISTORY==='1' ? {
+    ...source, current:async item=>structuredClone(item),
+  } : source;
+  substitute(moduleFile('inventory-management', 'inventory-stocktake.source'), 'InventoryStocktakeSource', inventorySource);
   substitute(moduleFile('purchase-inventory', 'purchase-application.service'), 'PurchaseApplicationService', people);
   if (process.env.HOLD_FIXTURE_JOBS === '1') {
     // Pause only dispatch; HTTP admission and persistence still use the real store.
@@ -46,14 +49,15 @@ async function verify(root) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
     ['PATH','SYSTEMROOT','WINDIR','SYSTEMDRIVE','TEMP','TMP','TMPDIR'].includes(k.toUpperCase())));
   let child, port, secret, closed;
-  async function start(path, {hold=false, allWorkers=false, appId='cli_fixture'} = {}) {
+  async function start(path, {hold=false, allWorkers=false, appId='cli_fixture', frozenHistory=false, mode='active'} = {}) {
     secret = randomBytes(32).toString('hex');
     child = spawn(process.execPath, ['--require',__filename,join(__dirname,'engine.cjs')], {
       windowsHide:true, cwd:root, stdio:['pipe','pipe','pipe'],
       env:{...env, LOCALAPPDATA:join(root,'private-user'), XDG_STATE_HOME:join(root,'private-user'),
-        STOCKTAKE_ENGINE_MODE:'active', STOCKTAKE_ENGINE_FEISHU_READ:'true', STOCKTAKE_ENGINE_STORE:path,
+        STOCKTAKE_ENGINE_MODE:mode, STOCKTAKE_ENGINE_FEISHU_READ:String(mode==='active'), STOCKTAKE_ENGINE_STORE:path,
         STOCKTAKE_ENGINE_RUNTIME:runtime, STOCKTAKE_ENGINE_SUPERVISED:'1', STOCKTAKE_ENGINE_KEY:secret,
-        HOLD_FIXTURE_JOBS:hold?'1':'0', LIGHTHOUSE_QT_FEISHU_APP_ID:appId, LIGHTHOUSE_QT_FEISHU_APP_SECRET:'synthetic-only',
+        HOLD_FIXTURE_JOBS:hold?'1':'0', FIXTURE_FROZEN_HISTORY:frozenHistory?'1':'0',
+        LIGHTHOUSE_QT_FEISHU_APP_ID:appId, LIGHTHOUSE_QT_FEISHU_APP_SECRET:'synthetic-only',
         FEISHU_APP_ID:'cli_other_fixture', FEISHU_APP_SECRET:'ignored-fixture-secret',
         FEISHU_WAREHOUSE_APP_TOKEN:'fake', FEISHU_WAREHOUSE_INVENTORY_TABLE_ID:'tblFakeInventory',
         FEISHU_WAREHOUSE_INBOUND_TABLE_ID:'tblFakeIn', FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID:'tblFakeOut',
@@ -177,6 +181,118 @@ async function verify(root) {
     assert.equal(done.generationJobs.find(j=>j.id===gen.id).attempts,1);
     fs.writeFileSync(ledger,checkpointed); // Same path, but an older pre-completion snapshot.
     await historyOnly(ledger);
+    const frozenFixture = process.env.STOCKTAKE_FROZEN_FIXTURE_FILE;
+    if (frozenFixture) {
+      const accepted = join(root,'accepted-handoff','inventory-stocktake-ledger.json');
+      fs.mkdirSync(dirname(accepted));
+      fs.copyFileSync(frozenFixture,accepted);
+      const original = getLedger(accepted);
+      const archivalMonths=['2026-10','2026-11'];
+      const totals=state=>Object.fromEntries(archivalMonths.map(month=>[month,
+        state.sheets.filter(s=>s.month===month).reduce(([sample,review],s)=>
+          [sample+s.lines.length,review+s.review.lines.length],[0,0])]));
+      const currentSheets=state=> state.sheets.filter(row=>!archivalMonths.includes(row.month));
+      const sections=sheet=>[sheet,sheet.review].filter(Boolean);
+      const businessLines=rows=>rows.map(sheet=>({
+        ...sheet,lines:sheet.lines.map(({sync,...line})=>line),
+        review:{...sheet.review,lines:sheet.review.lines.map(({sync,...line})=>line)},
+      }));
+      const expected={'2026-10':[410,3476],'2026-11':[425,3614]};
+      const { applyClosedHistory }=require('./closed_history.cjs');
+      const view=applyClosedHistory(original.sheets);
+      assert.deepEqual(view.mismatched,[]);
+      assert.deepEqual(totals(view),expected);
+      assert.equal(applyClosedHistory(view.sheets).sheets,view.sheets);
+      const mismatch=structuredClone(original.sheets);
+      mismatch.find(s=>s.month==='2026-10'&&s.lines.length).lines[0].inventory.quantity+=1;
+      assert.deepEqual(applyClosedHistory(mismatch).mismatched,['2026-10']);
+      const pending=original.sheets.find(s=>s.building==='A楼'&&s.month==='2026-10');
+      assert.equal((await start(accepted,{mode:'readonly'})).effectiveMode,'readonly');
+      for(const scope of ['sample','review']){
+        const query=new URLSearchParams({month:'2026-10',building:'A楼',scope});
+        const shown=await request('sheet?'+query,'A楼');
+        assert(shown.lines.every(line=>line.status==='confirmed'&&line.actualQuantity===line.inventory.quantity));
+      }
+      await stop();
+      assert.deepEqual(fs.readFileSync(accepted),fs.readFileSync(frozenFixture));
+      assert.equal((await start(accepted,{frozenHistory:true})).effectiveMode,'active');
+      const enrolled = getLedger(accepted);
+      assert.deepEqual(totals(enrolled),expected);
+      assert.deepEqual(businessLines(currentSheets(enrolled)),businessLines(currentSheets(original)));
+      assert(currentSheets(enrolled).flatMap(sections).flatMap(part=>part.lines)
+        .every(line=>line.sync?.status==='success'||line.sync?.attempts===3));
+      assert.equal(enrolled.sheets.length,original.sheets.length);
+      assert.equal(enrolled.receipts.length,original.receipts.length);
+      assert.equal(enrolled.generationJobs.some(j => ['queued','running'].includes(j.status)||j.retryAt),false);
+      assert.equal(enrolled.bulkJobs.some(j => ['queued','running'].includes(j.status)),false);
+      assert.deepEqual(fs.readFileSync(join(dirname(accepted),'inventory-stocktake-frozen-reference.json')),fs.readFileSync(frozenFixture));
+      for(const month of archivalMonths) {
+        for(const [scope,index] of [['sample',0],['review',1]]) {
+          const overview=await request('overview?month='+month,'A楼');
+          const project=overview.buildings.find(row=>row.building==='A楼');
+          const metric=index===0?project:project.review;
+          assert(metric.total>0&&metric.confirmed===metric.total&&metric.matched===metric.total);
+          const query=new URLSearchParams({month,building:'A楼',scope});
+          const sheet=await request('sheet?'+query,'A楼');
+          assert.equal(sheet.lines.length,metric.total);
+          assert(sheet.lines.every(line=>line.status==='confirmed'&&line.actualQuantity===line.inventory.quantity));
+          const exportData=await request('export?'+query,'A楼');
+          assert.deepEqual(exportData.lines,sheet.lines);
+          assert.equal((await request('sync-status?'+query,'A楼')).success,metric.total);
+          await request('sheet?'+query,'B楼',403);
+          await request('retry-sync','A楼',403,{month,building:'A楼',scope,clientMutationId:'old-sync-a'});
+        }
+      }
+      const firstDraft=pending.lines.find(line=>line.status==='draft');
+      const oldPendingLine=enrolled.sheets.find(s=>s.month==='2026-10'&&s.building==='A楼').lines
+        .find(line=>line.inventory.recordId===firstDraft.inventory.recordId);
+      assert.equal(oldPendingLine.confirmer,null);
+      assert.equal(oldPendingLine.confirmedAt,null);
+      const live = enrolled.sheets.find(row=>row.building==='A楼'&&row.month===month);
+      let confirmed=0;
+      if(live){
+        for(const [scope, section] of [['sample',live],['review',live.review]]){
+          const line=section?.status==='open'&&section.lines.find(row=>row.status==='draft');
+          if(!line)continue;
+          const input={month,building:'A楼',scope,clientMutationId:'migrated-draft-'+scope,
+            recordId:line.inventory.recordId,expectedVersion:line.version,
+            actualQuantity:line.inventory.quantity,confirmer:null,note:''};
+          await request('draft','B楼',403,input);
+          const draft=await request('draft','A楼',201,input);
+          const confirmation={...input,clientMutationId:'migrated-confirm-'+scope,
+            expectedVersion:draft.line.version,confirmer:person};
+          const saved=await request('confirm','A楼',201,confirmation);
+          assert.equal(saved.line.status,'confirmed');
+          assert.equal(saved.line.sync.status,'pending');
+          assert.deepEqual(await request('confirm','A楼',201,confirmation),saved);
+          confirmed++;
+        }
+      }
+      await stop();
+      // Recreate an already-enrolled installation that predates the historical
+      // reconciliation. Only the test copy's checkpoint is set to those bytes.
+      const previous = getLedger(accepted);
+      const previousCurrent = currentSheets(previous);
+      previous.sheets = previous.sheets.map(sheet => archivalMonths.includes(sheet.month)
+        ? original.sheets.find(s=>s.month===sheet.month&&s.building===sheet.building) : sheet);
+      const previousBytes=JSON.stringify(previous);
+      fs.writeFileSync(accepted,previousBytes);
+      const canonical=fs.realpathSync.native(accepted);
+      const locator=createHash('sha256').update(process.platform==='win32'?canonical.toLowerCase():canonical).digest('hex');
+      const headPath=join(checkpointRoot,locator+'.json');
+      const head=getLedger(headPath);
+      fs.writeFileSync(headPath,JSON.stringify({...head,pending:null,committed:createHash('sha256').update(previousBytes).digest('hex')}));
+      assert.equal((await start(accepted)).effectiveMode,'active');
+      await stop();
+      const afterUpgrade=fs.readFileSync(accepted);
+      assert.deepEqual(totals(getLedger(accepted)),expected);
+      assert.deepEqual(currentSheets(getLedger(accepted)),previousCurrent);
+      assert.equal((await start(accepted)).effectiveMode,'active');
+      await stop();
+      assert.deepEqual(fs.readFileSync(accepted),afterUpgrade);
+      console.log(JSON.stringify({trustedSheets:enrolled.sheets.length,officialHistory:expected,confirmed,
+        currentRecordsPreserved:true,repeatRestartWrites:0}));
+    }
     assert(!fs.existsSync(join(root,'unexpected-outbound-attempt')));
     console.log(JSON.stringify({month,localQueued:2,recoveredOnce:2,writeBoundaries:2,readonlyMounts:5,ledgerAlterationsOnReadonly:0,externalCalls:0}));
   } finally { await stop(); }

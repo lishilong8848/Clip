@@ -141,6 +141,20 @@ def frozen_history_source(data_dir):
     return None
 
 
+def production_stocktake_mode(data_dir):
+    from public_access.provisioning import local_host, read_deployment
+    from upload_event_module.utils import DATA_DIR
+    from .portal_service import external_real_write_guard
+
+    if data_dir != Path(DATA_DIR).resolve() or not external_real_write_guard()["real_write_allowed"]:
+        return "readonly"
+    try:
+        profile, _ = read_deployment()
+        return "active" if local_host(profile["deployment_host"]) else "readonly"
+    except (OSError, ValueError, KeyError):
+        return "readonly"
+
+
 def restore_frozen_history(source, target, release_seed=None):
     if target.exists():
         return
@@ -239,6 +253,27 @@ class Engine:
                     and k.startswith(("STOCKTAKE_ENGINE_", "FEISHU_WAREHOUSE_",
                     "FEISHU_STOCKTAKE_", "FEISHU_PERSONNEL_", "FEISHU_ACTIVE_EMPLOYEE_", "FEISHU_ORG_",
                     "FEISHU_ORGANIZATION_", "INVENTORY_INBOUND_PHOTO_")))}
+            if self.mode == "active":
+                from . import personnel_source
+                warehouse_base = "QmxAbhXNJaA9YKsbfZyclzhGnSd"
+                defaults = {
+                    "STOCKTAKE_ENGINE_FEISHU_READ": "true",
+                    "STOCKTAKE_ENGINE_RESULT_SYNC": "true",
+                    "FEISHU_WAREHOUSE_INVENTORY_TABLE_ID": "tblpVtCm9X0YYcdN",
+                    "FEISHU_WAREHOUSE_INBOUND_TABLE_ID": "tblZh4wODXl6u3oD",
+                    "FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID": "tblUBmchdnY9G3Lx",
+                    "FEISHU_STOCKTAKE_RESULTS_BASE": warehouse_base,
+                    "FEISHU_STOCKTAKE_RESULTS_TABLE": "tblAoZ4ngXT22mVU",
+                }
+                if not env.get("FEISHU_WAREHOUSE_SOURCE_URL"):
+                    defaults["FEISHU_WAREHOUSE_APP_TOKEN"] = warehouse_base
+                if not any(key.startswith(("FEISHU_ACTIVE_EMPLOYEE_", "FEISHU_PERSONNEL_MOVEMENT_", "FEISHU_ORG_", "FEISHU_ORGANIZATION_"))
+                           and key.endswith(("_SOURCE_URL", "_TABLE_ID", "_APP_TOKEN", "_WIKI_TOKEN")) and value
+                           for key, value in env.items()):
+                    defaults["FEISHU_ACTIVE_EMPLOYEE_APP_TOKEN"] = personnel_source.APP_TOKEN
+                    defaults["FEISHU_ACTIVE_EMPLOYEE_TABLE_ID"] = personnel_source.TABLE_ID
+                for key, value in defaults.items():
+                    env.setdefault(key, value)
             env.update(credentials)
             env.update(STOCKTAKE_ENGINE_MODE=self.mode, STOCKTAKE_ENGINE_PORT="0", STOCKTAKE_ENGINE_KEY=secret,
                        STOCKTAKE_ENGINE_RUNTIME=str(runtime), STOCKTAKE_ENGINE_STORE=str(self.ledger),
@@ -299,14 +334,15 @@ class Engine:
 
 
 def install_inventory_stocktake_portal(app, controller, runtime, *, engine=None, mode=None):
-    mode = mode or os.environ.get("STOCKTAKE_ENGINE_MODE", "readonly")
+    mode = mode or os.environ.get("STOCKTAKE_ENGINE_MODE")
+    data_dir = Path(runtime.state_store.db_path).resolve().parent if engine is None else None
+    mode = mode or (production_stocktake_mode(data_dir) if data_dir is not None else engine.mode)
     if mode not in {"readonly", "fixture", "active"}:
         raise ValueError("Unknown stocktake mode")
     history_source = release_seed = None
     if engine is None:
-        data_dir = Path(runtime.state_store.db_path).resolve().parent
-        ledger = readonly_ledger(data_dir) if mode == "readonly" else data_dir / "inventory-stocktake-ledger.json"
-        if mode == "readonly":
+        ledger = readonly_ledger(data_dir)
+        if mode != "fixture":
             from upload_event_module.utils import DATA_DIR
 
             history_source = frozen_history_source(data_dir)
@@ -314,7 +350,7 @@ def install_inventory_stocktake_portal(app, controller, runtime, *, engine=None,
             if data_dir == Path(DATA_DIR).resolve() and candidate.is_file():
                 release_seed = candidate
         if mode == "fixture":
-            ledger = ledger.parent / "stocktake-fixture" / ledger.name
+            ledger = data_dir / "stocktake-fixture" / ledger.name
         engine = Engine(ledger, mode, runtime)
     client = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=90)
     history_task = None
@@ -341,6 +377,12 @@ def install_inventory_stocktake_portal(app, controller, runtime, *, engine=None,
             except asyncio.TimeoutError:
                 pass
 
+    async def connect_after_history():
+        await wait_for_history_restore()
+        if mode == "active" and (history_source is not None or release_seed is not None) and not engine.ledger.is_file():
+            raise StocktakeUnavailable("盘点历史正在接入或尚未核验，暂未创建新账本")
+        return await asyncio.to_thread(engine.connect)
+
     def recheck_access(request, effective, *, history_import=False):
         from .portal_auth import request_profile_read
         # The GET middleware may still cache the grant used before the wait.
@@ -362,7 +404,7 @@ def install_inventory_stocktake_portal(app, controller, runtime, *, engine=None,
                     access.pop("canImportHistory", None)
         if not isinstance(access, Response) and mode != "readonly":
             try:
-                _, _, effective = await asyncio.to_thread(engine.connect)
+                _, _, effective = await connect_after_history()
             except StocktakeUnavailable as exc:
                 return error(503, str(exc))
             except (OSError, RuntimeError, ValueError, queue.Empty, subprocess.SubprocessError) as exc:
@@ -422,8 +464,6 @@ def install_inventory_stocktake_portal(app, controller, runtime, *, engine=None,
             needed = WRITE[action] if method == "POST" else "export" if action == "export" else "read"
             if needed not in access["actions"]:
                 return error(403, "当前账号或实例没有这项盘点操作权限")
-            if mode == "readonly":
-                await wait_for_history_restore()
             body = None
             headers = {}
             if method == "POST":
@@ -442,7 +482,7 @@ def install_inventory_stocktake_portal(app, controller, runtime, *, engine=None,
                     body.extend(part)
                 headers["content-type"] = request.headers.get("content-type", "")
             try:
-                port, secret, effective = await asyncio.to_thread(engine.connect)
+                port, secret, effective = await connect_after_history()
                 if method == "POST" and effective == "readonly":
                     return error(403, "历史盘点账本仅可查看，尚未核验接管")
                 # Uploading a photo or waiting for the engine can outlive a read, export or write grant.
@@ -485,7 +525,9 @@ def install_inventory_stocktake_portal(app, controller, runtime, *, engine=None,
     async def maintain_active_engine():
         while True:
             try:
-                await asyncio.to_thread(engine.maintain)
+                await wait_for_history_restore()
+                if (history_source is None and release_seed is None) or engine.ledger.is_file():
+                    await asyncio.to_thread(engine.maintain)
             except (OSError, RuntimeError, ValueError, queue.Empty, subprocess.SubprocessError) as exc:
                 logger.warning("盘点后台尚未就绪 (%s)", type(exc).__name__)
             await asyncio.sleep(30)

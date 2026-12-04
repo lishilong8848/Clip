@@ -29,6 +29,7 @@
       </nav>
       <div v-if="items.some(canSelectModules) || selectedIds.size" class="account-bulk-bar" aria-label="模块权限批量操作">
         <label class="check"><input type="checkbox" aria-label="选择本页可管理人员" :checked="pageSelectable.length > 0 && pageSelectable.every(item => selectedIds.has(item.id))" :indeterminate="pageSelectable.some(item => selectedIds.has(item.id)) && !pageSelectable.every(item => selectedIds.has(item.id))" :disabled="loading || saving || !pageSelectable.length" @change="selectModulePage(($event.target as HTMLInputElement).checked)" />本页可管理人员</label>
+        <button type="button" :disabled="loading || saving || !filteredSelectable.some(item => !selectedIds.has(item.id))" @click="selectAllFilteredAccounts">全选筛选结果</button>
         <span role="status">已选 {{ selectedIds.size }} / 300 人</span>
         <button type="button" :disabled="loading || saving" @click="openGrantByModule"><Settings2 :size="16" />按功能授权</button>
         <button type="button" :disabled="!selectedIds.size || loading || saving" @click="openBulkModules"><Settings2 :size="16" />批量设置模块</button>
@@ -63,7 +64,7 @@
     <template v-else>
       <button type="button" :disabled="auditLoading || saving" @click="loadAudit"><RefreshCw :size="16" :class="{ spin: auditLoading }" />刷新记录</button>
       <div class="table-wrap"><table><thead><tr><th>时间</th><th>操作人</th><th>操作</th><th>账号及变更</th><th>结果</th></tr></thead>
-        <tbody><tr v-for="row in audits" :key="row.audit_id"><td>{{ formatTime(row.updated_at) }}</td><td>{{ row.actor_name || '管理员' }}</td><td>{{ actionLabel(row.action) }}</td><td><template v-if="row.metadata?.impersonation">代办账号：{{ row.metadata.impersonation.target_name }}<div v-if="row.metadata.path">{{ row.metadata.method }} {{ row.metadata.path }}</div></template><template v-else-if="row.action === 'password' || row.action === 'delete'">{{ row.metadata?.name }}</template><div v-for="(change, i) in row.metadata?.changes || []" :key="i">{{ change.name }}：{{ scopesLabel(change.before?.scopes || []) }} → {{ scopesLabel(change.after?.scopes || []) }}；{{ change.after?.enabled === false ? '停用' : change.after?.role === 'admin' ? '管理员' : '普通用户' }}</div></td><td>{{ statusLabel(row.status) }}</td></tr><tr v-if="!audits.length"><td colspan="5" class="empty">暂无变更记录</td></tr></tbody></table></div>
+        <tbody><tr v-for="row in audits" :key="row.audit_id"><td>{{ formatTime(row.updated_at) }}</td><td>{{ row.actor_name || '管理员' }}</td><td>{{ actionLabel(row.action) }}</td><td><template v-if="row.metadata?.impersonation">代办账号：{{ row.metadata.impersonation.target_name }}<div v-if="row.metadata.path">{{ row.metadata.method }} {{ row.metadata.path }}</div></template><template v-else-if="row.action === 'password' || row.action === 'delete'">{{ row.metadata?.name }}</template><div v-for="(change, i) in row.metadata?.changes || []" :key="i">{{ change.name }}：{{ scopesLabel(change.before?.scopes || []) }} → {{ scopesLabel(change.after?.scopes || []) }}；{{ change.after?.enabled === false ? '停用' : change.after?.role === 'admin' ? '管理员' : '普通用户' }}<small v-for="detail in auditModuleChanges(change)" :key="detail" class="audit-module-change">{{ detail }}</small></div></td><td>{{ statusLabel(row.status) }}</td></tr><tr v-if="!audits.length"><td colspan="5" class="empty">暂无变更记录</td></tr></tbody></table></div>
     </template>
     <Teleport to="body"><div style="--cf-z-confirm:5100" data-v2-inline-feedback>
       <ConfirmDialog :open="!!impersonationTarget" tone="warning" kicker="管理员临时代办" :title="`临时以${impersonationTarget?.name||''}身份办理？`" message="临时代登录有效期20分钟，可查看及办理已开放的业务，所有操作记录真实管理员。" :details="['仅限同级或低级账号，且其楼栋、模块均须在你的授权范围内。不能代签、代审批、代答题、修改账号权限或读取私人聊天。','确认后将整页进入当前版本首页，当前页面未提交的填写不会保留。']" confirm-label="确认临时代登录" @resolve="confirmImpersonation" />
@@ -77,33 +78,38 @@
             <div class="account-bulk-body">
               <p v-if="bulkError" class="error" role="alert">{{ bulkError }}</p>
               <p v-if="selectionNotice" class="warning" role="status">{{ selectionNotice }}</p>
-              <div v-if="grantByModule" v-show="!bulkPreview" class="account-grant-picker">
-                <label>功能<select v-model="grantModule" :disabled="saving || loading" aria-label="选择授权功能"><option value="">请选择功能</option><optgroup v-for="group in moduleGroups" :key="group.label" :label="group.label"><option v-for="opt in group.options" :key="opt.value" :value="opt.value">{{ moduleOptionLabel(opt) }}</option></optgroup></select></label>
-                <template v-if="grantModule">
+              <div v-show="!grantByModule || !bulkPreview" :class="{ 'account-grant-layout': grantByModule }">
+                <div class="account-grant-picker">
+                  <fieldset v-if="!grantByModule" class="account-bulk-mode" :disabled="saving || loading"><legend>模块操作</legend><label class="check"><input v-model="bulkMode" type="radio" value="add" name="account-module-mode" />添加模块</label><label class="check"><input v-model="bulkMode" type="radio" value="remove" name="account-module-mode" />移除模块</label></fieldset>
+                  <div class="grant-actions"><strong>授权功能</strong><small role="status">已选 {{ bulkModules.length }} 项</small>
+                    <button type="button" :disabled="saving || loading || selectableModuleIds.every(id => bulkModules.includes(id))" @click="selectBulkGroup(selectableModuleIds, true)">全选功能</button>
+                    <button type="button" :disabled="saving || loading || !bulkModules.length" @click="bulkModules = []">清空功能</button></div>
+                  <div class="module-groups" role="group" aria-label="授权功能">
+                    <fieldset v-for="group in bulkModuleGroups" :key="group.label" class="module-group" :disabled="saving || loading"><legend><label class="check"><input type="checkbox" :aria-label="`选择${group.label}全部模块`" :checked="group.selectable.length > 0 && group.selectedCount === group.selectable.length" :indeterminate="group.selectedCount > 0 && group.selectedCount < group.selectable.length" :disabled="!group.selectable.length" @change="selectBulkGroup(group.selectable.map(option => option.value), ($event.target as HTMLInputElement).checked)" />{{ group.label }}</label></legend>
+                      <div class="module-options"><label v-for="mod in group.options" :key="mod.value" class="check" :class="{ granted: bulkModules.includes(mod.value) }"><input v-model="bulkModules" type="checkbox" :value="mod.value" :disabled="!selectableModuleIds.includes(mod.value)" /><span>{{ mod.label }}<small v-if="mod.includes">含 {{ mod.includes }}</small></span></label></div>
+                    </fieldset>
+                  </div>
+                  <p v-if="!grantByModule && bulkMode === 'add' && selectedAccounts.some(item => item.level === 'L4')" class="muted">所选人员含 L4，不能添加账号与权限模块。</p>
+                </div>
+                <div v-if="grantByModule" class="account-grant-picker">
+                  <strong>授权人员</strong>
                   <div class="grant-filters"><input v-model.trim="grantSearch" type="search" aria-label="筛选授权人员" placeholder="姓名、工号或岗位" />
-                    <select v-model="grantScope" aria-label="按楼栋筛选授权人员"><option value="">全部楼栋</option><option v-for="opt in ownScopeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option></select></div>
-                  <div class="grant-actions"><small role="status">可选 {{ grantCandidates.length }} 人 · 已选 {{ grantIds.size }} 人</small>
-                    <button type="button" :disabled="!canSelectGrantMatches" @click="selectGrantMatches">选中筛选结果</button>
-                    <button type="button" :disabled="saving || loading || !grantIds.size" @click="grantIds.clear()">清空已选</button></div>
-                  <div class="account-grant-people" role="group" aria-label="可授权人员"><label v-for="item in grantCandidates" :key="item.id" class="check"><input type="checkbox" :checked="grantIds.has(item.id)" :disabled="saving || loading || (!grantIds.has(item.id) && grantIds.size >= 300)" @change="selectGrantAccount(item.id, ($event.target as HTMLInputElement).checked)" />{{ item.name }} · {{ scopesLabel(item.own_scopes) }} · {{ categoryLabel(item.category) }}</label><p v-if="!grantCandidates.length">没有符合条件且尚未授权的人员。</p></div>
-                </template>
+                    <select v-model="grantScope" aria-label="按楼栋筛选授权人员"><option value="">全部楼栋</option><option v-for="opt in ownScopeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option></select>
+                    <select v-model="grantPosition" aria-label="按职位筛选授权人员"><option value="">全部职位</option><optgroup label="岗位分类"><option v-for="opt in categoryOptions" :key="opt.value" :value="`category:${opt.value}`">{{ opt.label }}</option></optgroup><optgroup v-if="grantPositions.length" label="原岗位"><option v-for="position in grantPositions" :key="position" :value="`position:${position}`">{{ position }}</option></optgroup></select></div>
+                  <div class="grant-actions"><small role="status">匹配 {{ grantCandidates.length }} 人 · 已选 {{ grantIds.size }} 人<span v-if="hiddenGrantCount">（含筛选外 {{ hiddenGrantCount }} 人）</span></small>
+                    <button type="button" :disabled="!canToggleGrantMatches" @click="toggleGrantMatches">{{ allGrantMatchesSelected ? '取消本次全选' : '全选筛选结果' }}</button>
+                    <button type="button" :disabled="saving || loading || !grantIds.size" @click="grantIds.clear()">清空人员</button></div>
+                  <p v-if="grantLimitExceeded" class="warning">每批最多 300 人，请缩小楼栋或职位范围。</p>
+                  <div class="account-grant-people" role="group" aria-label="可授权人员"><label v-for="item in grantCandidates" :key="item.id" class="check"><input type="checkbox" :checked="grantIds.has(item.id)" :disabled="saving || loading || (!grantIds.has(item.id) && grantIds.size >= 300)" @change="selectGrantAccount(item.id, ($event.target as HTMLInputElement).checked)" />{{ item.name }} · {{ scopesLabel(item.own_scopes) }} · {{ item.position || categoryLabel(item.category) }}</label><p v-if="!grantCandidates.length" class="muted">{{ bulkModules.length ? '没有符合条件且可新增权限的人员。' : '请先选择授权功能。' }}</p></div>
+                </div>
               </div>
-              <template v-else>
-              <fieldset class="account-bulk-mode" :disabled="saving || loading"><legend>模块操作</legend><label class="check"><input v-model="bulkMode" type="radio" value="add" name="account-module-mode" />添加模块</label><label class="check"><input v-model="bulkMode" type="radio" value="remove" name="account-module-mode" />移除模块</label></fieldset>
-              <div class="module-groups">
-                <fieldset v-for="group in bulkModuleGroups" :key="group.label" class="module-group" :disabled="saving || loading"><legend><label class="check"><input type="checkbox" :aria-label="`选择${group.label}全部模块`" :checked="group.selectable.length > 0 && group.selectedCount === group.selectable.length" :indeterminate="group.selectedCount > 0 && group.selectedCount < group.selectable.length" :disabled="saving || loading || !group.selectable.length" @change="selectBulkGroup(group.selectable.map(option => option.value), ($event.target as HTMLInputElement).checked)" />{{ group.label }}</label></legend>
-                  <div class="module-options"><label v-for="mod in group.options" :key="mod.value" class="check" :class="{ granted: bulkModules.includes(mod.value) }"><input v-model="bulkModules" type="checkbox" :value="mod.value" :disabled="bulkMode === 'add' && selectedAccounts.some(item => !grantableModule(mod.value,item.level))" /><span>{{ mod.label }}<small v-if="mod.includes">含 {{ mod.includes }}</small></span></label></div>
-                </fieldset>
-              </div>
-              <p v-if="bulkMode === 'add' && selectedAccounts.some(item => item.level === 'L4')" class="muted">所选人员含 L4，不能添加账号与权限模块。</p>
-              </template>
               <section v-show="!grantByModule || bulkPreview" ref="bulkSummary" class="account-bulk-preview" aria-label="模块操作预览" tabindex="-1">
-                <h3>{{ bulkMode === 'add' ? '添加' : '移除' }}：{{ moduleLabel(selectedModules) }}</h3>
+                <h3>{{ bulkMode === 'add' ? '添加' : '移除' }}：{{ moduleLabel(bulkModules) }}</h3>
                 <p class="muted">仅调整指定模块；其他模块、级别、角色、楼栋、启用状态、密码、签名及历史记录保留。</p>
-                <ul aria-label="所选人员"><li v-for="item in bulkPeople" :key="item.id"><span>{{ item.name }}<small>{{ item.employee_no || item.open_id }} · {{ levelLabel(item.level) }}</small></span><span v-if="bulkPreview" class="muted">{{ moduleDelta(item) }} 项变更</span></li></ul>
+                <ul aria-label="所选人员"><li v-for="item in bulkPeople" :key="item.id"><span>{{ item.name }}<small>{{ item.employee_no || item.open_id }} · {{ levelLabel(item.level) }}</small><small v-if="grantByModule && bulkPreview">新增 {{ moduleLabel(grantAdditions.get(item.id)) }}</small></span><span v-if="bulkPreview" class="muted">{{ moduleDelta(item) }} 项变更</span></li></ul>
               </section>
             </div>
-            <footer class="editor-footer"><button v-if="bulkNeedsRefresh" type="button" :disabled="loading || saving" @click="load(true)"><RefreshCw :size="16" />刷新账号</button><button v-if="grantByModule && bulkPreview" type="button" :disabled="saving" @click="bulkPreview=null">返回修改</button><button type="button" :disabled="saving" @click="closeBulkModules">取消</button><button v-if="bulkPreview" type="button" class="primary" :disabled="saving || loading || bulkNeedsRefresh" @click="saveBulkModules"><Save :size="16" />{{ saving ? '正在提交' : `确认提交 ${bulkPreview.length} 人` }}</button><button v-else type="button" class="primary" :disabled="saving || loading || bulkNeedsRefresh || !bulkPeople.length || !selectedModules.length" @click="previewBulkModules">预览变更<ChevronRight :size="16" /></button></footer>
+            <footer class="editor-footer"><button v-if="bulkNeedsRefresh" type="button" :disabled="loading || saving" @click="load(true)"><RefreshCw :size="16" />刷新账号</button><button v-if="grantByModule && bulkPreview" type="button" :disabled="saving" @click="bulkPreview=null">返回修改</button><button type="button" :disabled="saving" @click="closeBulkModules">取消</button><button v-if="bulkPreview" type="button" class="primary" :disabled="saving || loading || bulkNeedsRefresh" @click="saveBulkModules"><Save :size="16" />{{ saving ? '正在提交' : `确认提交 ${bulkPreview.length} 人` }}</button><button v-else type="button" class="primary" :disabled="saving || loading || bulkNeedsRefresh || !bulkPeople.length || !bulkModules.length" @click="previewBulkModules">预览变更<ChevronRight :size="16" /></button></footer>
           </section>
         </div>
       </UiTransition>
@@ -244,34 +250,51 @@ const actorModules = computed(() => Array.isArray(policy.value?.modules) ? polic
 const selectedIds = ref(new Set<string>()), selectionNotice = ref('');
 const selectedAccounts = computed(() => items.value.filter(item => selectedIds.value.has(item.id)));
 const pageSelectable = computed(() => pageItems.value.filter(canSelectModules));
+const filteredSelectable = computed(() => filtered.value.filter(canSelectModules));
 const bulkOpen = ref(false), bulkEditor = ref<HTMLElement | null>(null), bulkMode = ref('add');
 const bulkSummary = ref<HTMLElement | null>(null);
 const bulkModules = ref<string[]>([]), bulkPreview = ref<ModuleChange[] | null>(null), bulkError = ref(''), bulkNeedsRefresh = ref(false);
-const grantByModule = ref(false), grantModule = ref(''), grantSearch = ref(''), grantScope = ref(''), grantIds = ref(new Set<string>());
+const grantByModule = ref(false), grantSearch = ref(''), grantScope = ref(''), grantPosition = ref(''), grantIds = ref(new Set<string>());
 const bulkPeople = computed(() => grantByModule.value ? items.value.filter(item => grantIds.value.has(item.id)) : selectedAccounts.value);
-const selectedModules = computed(() => grantByModule.value ? (grantModule.value ? [grantModule.value] : []) : bulkModules.value);
-const grantCandidates = computed(() => items.value.filter(item => canGrantModule(item) &&
-  (!grantScope.value || item.own_scopes.includes(grantScope.value)) && (!grantSearch.value ||
-  `${item.name} ${item.employee_no} ${item.position} ${scopesLabel(item.own_scopes)} ${categoryLabel(item.category)}`.toLowerCase().includes(grantSearch.value.toLowerCase()))));
+const grantablePeople = computed(() => items.value.filter(item => item.authorized && canSelectModules(item)));
+const grantPositions = computed(() => [...new Set(grantablePeople.value.map(item => item.position?.trim()).filter(Boolean))]
+  .sort((a,b) => a.localeCompare(b, 'zh-CN')));
+const grantAdditions = computed(() => {
+  const changes = new Map<string, string[]>();
+  if (!grantByModule.value || !bulkModules.value.length) return changes;
+  for (const item of grantablePeople.value) {
+    const modules = bulkModules.value.filter(module => !item.modules?.includes(module) && grantableModule(module, item.level));
+    if (modules.length) changes.set(item.id, modules);
+  }
+  return changes;
+});
+const grantCandidates = computed(() => {
+  const query = grantSearch.value.toLowerCase();
+  return grantablePeople.value.filter(item => grantAdditions.value.has(item.id) &&
+    (!grantScope.value || item.own_scopes.includes(grantScope.value)) &&
+    (!grantPosition.value || grantPosition.value === `category:${item.category}` || grantPosition.value === `position:${item.position?.trim()}`) &&
+    (!query || `${item.name} ${item.employee_no || ''} ${item.position || ''} ${scopesLabel(item.own_scopes)} ${categoryLabel(item.category)}`.toLowerCase().includes(query)));
+});
 const grantMatches = computed(() => grantCandidates.value.filter(item => !grantIds.value.has(item.id)));
-const canSelectGrantMatches = computed(() => !saving.value && !loading.value && grantMatches.value.length > 0 &&
-  grantMatches.value.length + grantIds.value.size <= 300);
-function selectGrantMatches() {
-  if (canSelectGrantMatches.value) grantIds.value = new Set([...grantIds.value, ...grantMatches.value.map(item => item.id)]);
-}
-function canGrantModule(item: Account) {
-  return !!grantModule.value && canSelectModules(item) && !item.modules?.includes(grantModule.value) &&
-    grantableModule(grantModule.value, item.level);
+const allGrantMatchesSelected = computed(() => grantCandidates.value.length > 0 && !grantMatches.value.length);
+const hiddenGrantCount = computed(() => grantIds.value.size - (grantCandidates.value.length - grantMatches.value.length));
+const grantLimitExceeded = computed(() => grantMatches.value.length + grantIds.value.size > 300);
+const canToggleGrantMatches = computed(() => !saving.value && !loading.value && grantCandidates.value.length > 0 && !grantLimitExceeded.value);
+function toggleGrantMatches() {
+  if (!canToggleGrantMatches.value) return;
+  const next = new Set(grantIds.value);
+  for (const item of grantCandidates.value) {
+    if (allGrantMatchesSelected.value) next.delete(item.id);
+    else next.add(item.id);
+  }
+  grantIds.value = next;
 }
 function selectGrantAccount(id: string, checked: boolean) {
-  if (saving.value || loading.value || (checked && grantIds.value.size >= 300)) return;
+  if (saving.value || loading.value || (checked && (grantIds.value.size >= 300 || !grantAdditions.value.has(id)))) return;
   if (checked) grantIds.value.add(id); else grantIds.value.delete(id);
 }
 function grantableModule(module: string, level?: string) {
   return !(module==='accounts' && level==='L4') && (!moduleOptions.value.find(option=>option.value===module)?.admin_only || level==='L0' || level==='L1');
-}
-function moduleOptionLabel(option: ModuleOption) {
-  return option.includes ? `${option.label}（含${option.includes}）` : option.label;
 }
 function canSelectModules(item: Account) {
   // Disabled profiles expose effective [] instead of saved modules; merging would lose grants.
@@ -285,13 +308,20 @@ function selectModuleAccount(item: Account, checked: boolean) {
   selectedIds.value = next;
 }
 function selectModulePage(checked: boolean) {
+  selectModuleAccounts(pageSelectable.value, checked);
+}
+function selectAllFilteredAccounts() {
+  selectModuleAccounts(filteredSelectable.value, true);
+}
+function selectModuleAccounts(accounts: Account[], checked: boolean) {
   if (saving.value || loading.value) return;
   const next = new Set(selectedIds.value);
-  if (checked && next.size + pageSelectable.value.filter(item => !next.has(item.id)).length > 300) {
-    selectionNotice.value = '最多同时设置 300 人，请减少选择后再选本页。'; return;
+  if (checked && next.size + accounts.filter(item => !next.has(item.id)).length > 300) {
+    selectionNotice.value = '最多同时设置 300 人，请缩小筛选范围或清空部分选择。'; return;
   }
-  for (const item of pageSelectable.value) { if (checked) next.add(item.id); else next.delete(item.id); }
+  for (const item of accounts) { if (checked) next.add(item.id); else next.delete(item.id); }
   selectedIds.value = next;
+  selectionNotice.value = '';
 }
 function openBulkModules() {
   if (saving.value || loading.value || !selectedAccounts.value.length) return;
@@ -300,7 +330,7 @@ function openBulkModules() {
 }
 function openGrantByModule() {
   if (saving.value || loading.value || !items.value.some(canSelectModules)) return;
-  grantByModule.value = true; grantModule.value = ''; grantSearch.value = ''; grantScope.value = ''; grantIds.value.clear();
+  grantByModule.value = true; grantSearch.value = ''; grantScope.value = ''; grantPosition.value = ''; grantIds.value.clear();
   resetBulk();
 }
 function resetBulk() {
@@ -323,16 +353,16 @@ function moduleDelta(item: Account) {
 function previewBulkModules() {
   bulkPreview.value = null; bulkError.value = '';
   if (saving.value || loading.value || bulkNeedsRefresh.value) return;
-  const people = bulkPeople.value, modules = selectedModules.value;
+  const people = bulkPeople.value, modules = bulkModules.value;
   const ids = grantByModule.value ? grantIds.value : selectedIds.value;
-  if (!people.length || people.length > 300 || people.length !== ids.size || people.some(item => !(grantByModule.value ? canGrantModule(item) : canSelectModules(item)))) {
+  if (!people.length || people.length > 300 || people.length !== ids.size || people.some(item => !(grantByModule.value ? grantAdditions.value.has(item.id) : canSelectModules(item)))) {
     bulkError.value = '请选择 1 至 300 名可管理人员；人员权限变化后请刷新重试。'; return;
   }
   if (!modules.length || modules.some(module => !accessModuleOptions.value.some(option => option.value === module))) {
     bulkError.value = '请选择本人拥有权限的模块。'; return;
   }
   if (grantByModule.value) {
-    bulkPreview.value = people.map(item => ({ id: item.id, revision: item.revision, enabled: true, add_modules: modules }));
+    bulkPreview.value = people.map(item => ({ id: item.id, revision: item.revision, enabled: true, add_modules: grantAdditions.value.get(item.id)! }));
     void nextTick(() => bulkSummary.value?.focus());
     return;
   }
@@ -363,10 +393,17 @@ async function saveBulkModules() {
     }
   } finally { saving.value = false; }
 }
-watch([bulkMode, bulkModules, selectedIds, grantModule, grantIds], () => { bulkPreview.value = null; }, { deep: true });
-watch(grantModule, () => { grantIds.value.clear(); grantSearch.value = ''; bulkError.value = ''; });
+watch([bulkMode, bulkModules, selectedIds, grantIds], () => { bulkPreview.value = null; }, { deep: true });
+watch(bulkModules, () => {
+  if (!grantByModule.value) return;
+  const kept = [...grantIds.value].filter(id => grantAdditions.value.has(id));
+  if (kept.length !== grantIds.value.size) {
+    grantIds.value = new Set(kept);
+    if (!bulkNeedsRefresh.value) bulkError.value = '已移除无可新增模块的已选人员，请核对名单。';
+  }
+});
 watch([bulkMode, selectedAccounts], () => {
-  if (bulkMode.value === 'add') bulkModules.value = bulkModules.value.filter(module => selectedAccounts.value.every(item=>grantableModule(module,item.level)));
+  if (!grantByModule.value && bulkMode.value === 'add') bulkModules.value = bulkModules.value.filter(module => selectedAccounts.value.every(item=>grantableModule(module,item.level)));
 });
 const isSuperAdmin = computed(() => ['L0', 'L1'].includes(myLevel.value));
 const accessLevelOptions = computed(() => {
@@ -386,9 +423,10 @@ const moduleGroups = computed(() => catalogModuleGroups.value.map(group => ({
   ...group, options: group.options.filter(option => actorModules.value.includes(option.value)),
 })).filter(group => group.options.length));
 const bulkModuleGroups = computed(() => moduleGroups.value.map(group => {
-  const selectable = group.options.filter(option => bulkMode.value !== 'add' || selectedAccounts.value.every(item=>grantableModule(option.value,item.level)));
+  const selectable = group.options.filter(option => grantByModule.value || bulkMode.value !== 'add' || selectedAccounts.value.every(item=>grantableModule(option.value,item.level)));
   return { ...group, selectable, selectedCount: selectable.filter(option => bulkModules.value.includes(option.value)).length };
 }));
+const selectableModuleIds = computed(() => bulkModuleGroups.value.flatMap(group => group.selectable.map(option => option.value)));
 const accessScopeOptions = computed(() => {
   const options = scopeOptions.value;
   if (!draft.value) return options;
@@ -425,6 +463,13 @@ function moduleLabel(modules?: string[]) {
   if (!list.length) return '未配置';
   return list.map(value => moduleOptions.value.find(option => option.value === value)?.label || value).join('、');
 }
+function auditModuleChanges(change: Dict): string[] {
+  const before = change.before?.modules, after = change.after?.modules;
+  if (!Array.isArray(before) || !Array.isArray(after)) return [];
+  const added = after.filter(id => !before.includes(id));
+  const removed = before.filter(id => !after.includes(id));
+  return [...(added.length ? [`新增 ${moduleLabel(added)}`] : []), ...(removed.length ? [`移除 ${moduleLabel(removed)}`] : [])];
+}
 function actionLabel(action: string) { return ({password:'修改密码',delete:'撤销登录',permissions:'修改权限',impersonation_start:'进入代登录',impersonation_stop:'退出代登录',impersonation_request:'管理员代办请求'} as Record<string,string>)[action] || action; }
 function statusLabel(status: string) { return status === 'request_finished' ? '请求已处理，以业务结果为准' : status === 'success' ? '成功' : status === 'failed' ? '未完成' : status === 'denied' ? '已拒绝' : '处理中'; }
 function stateLabel(item: Account) { return item.blocked_reason ? '待核对' : !item.enabled ? '已停用' : item.scopes.length ? '已授权' : '未授权'; }
@@ -451,6 +496,7 @@ async function load(refresh = false, reuse = false) {
     items.value = data.items || []; scopeOptions.value = data.scope_options || []; categoryOptions.value = data.category_options || [];
     moduleOptions.value = data.module_options || []; levelOptions.value = data.level_options || [];
     policy.value = data.policy || {};
+    if (bulkOpen.value) bulkModules.value = bulkModules.value.filter(module => selectableModuleIds.value.includes(module));
     loadedAt.value = data.loaded_at || 0; warning.value = data.warning || '';
     directorySyncing.value=Boolean(data.directory_syncing);
     if(directorySyncing.value)warning.value=items.value.length ? '正在后台同步人员，当前显示上次核验的名单。' : '正在同步人员目录。';
@@ -461,7 +507,7 @@ async function load(refresh = false, reuse = false) {
     } else if (previousSelection.length) selectionNotice.value = `已刷新账号，保留 ${selectedIds.value.size} 人选择，请重新预览模块操作。`;
     if (previousGrant.length) {
       grantIds.value = new Set(previousGrant.filter(old => items.value.some(item => item.id === old.id &&
-        item.open_id === old.open_id && canGrantModule(item))).map(item => item.id));
+        item.open_id === old.open_id && grantAdditions.value.has(item.id))).map(item => item.id));
       bulkError.value = previousGrant.length === grantIds.value.size ? '' : '已移除身份变化、已有权限或不可管理的账号，请核对后重新预览。';
     }
     bulkPreview.value = null; bulkNeedsRefresh.value = false;
@@ -609,6 +655,7 @@ onBeforeUnmount(() => { clearTimeout(directoryCheck); abort.abort(); newPassword
 .account-select-cell { width: 44px; padding: 0; }
 .account-select-target { display: flex; align-items: center; justify-content: center; width: 44px; min-height: 44px; }
 .account-editor.account-bulk-editor { width: min(720px, 100%); }
+.account-editor.account-bulk-editor:has(.account-grant-layout) { width: min(960px, 100%); }
 .account-bulk-body { overflow: auto; min-height: 0; display: grid; gap: 16px; padding: 16px 24px; }
 .account-bulk-mode { display: flex; flex-wrap: wrap; gap: 8px 24px; }
 .account-bulk-body .check { min-height: 44px; overflow-wrap: anywhere; }
@@ -621,11 +668,15 @@ onBeforeUnmount(() => { clearTimeout(directoryCheck); abort.abort(); newPassword
 .account-bulk-preview li>span:first-child { min-width: 0; overflow-wrap: anywhere; }
 .account-bulk-preview li>span:last-child:not(:first-child) { flex: none; }
 .account-bulk-preview small { display: block; overflow-wrap: anywhere; }
-.account-grant-picker { display: grid; gap: 8px; min-width: 0; }
-.account-grant-picker > label { display: grid; gap: 4px; min-width: 0; }
+.audit-module-change { display: block; white-space: normal; overflow-wrap: anywhere; }
+.account-grant-layout { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); gap: 18px; }
+.account-grant-picker { display: grid; align-content: start; gap: 10px; min-width: 0; }
+.account-grant-layout .module-groups { min-height: 0; max-height: min(53dvh, 440px); overflow: auto; gap: 10px; padding: 4px; }
+.account-grant-layout .module-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .account-grant-picker select { width: 100%; }
-.grant-filters { display:grid;grid-template-columns:minmax(0,1fr) minmax(100px,auto);gap:8px }
+.grant-filters { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px }
 .grant-filters>* { min-width:0 }
+.grant-filters input { grid-column: 1 / -1; }
 .grant-actions { display:flex;align-items:center;flex-wrap:wrap;gap:6px }
 .grant-actions small { margin-inline-end:auto }
 .account-grant-people { max-height: min(34dvh, 270px); overflow: auto; }
@@ -639,6 +690,8 @@ onBeforeUnmount(() => { clearTimeout(directoryCheck); abort.abort(); newPassword
   .account-bulk-editor .editor-footer { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
   .account-bulk-editor .editor-footer>button { min-width: 0; white-space: normal; }
   .account-bulk-editor .editor-footer>.primary { justify-self: stretch; }
+  .account-grant-layout { grid-template-columns: minmax(0, 1fr); }
+  .account-grant-layout .module-groups { max-height: min(36dvh, 270px); }
 }
 @media(max-width:600px){
   .account-editor .editor-footer:has(.impersonate-action){display:grid;grid-template-columns:repeat(2,minmax(0,1fr));padding:10px 14px;gap:8px}

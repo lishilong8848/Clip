@@ -26,6 +26,7 @@ import copy
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import suppress
+from contextvars import copy_context
 from dataclasses import dataclass, field as dataclass_field
 from http.client import HTTPConnection
 from pathlib import Path
@@ -12949,9 +12950,8 @@ class MaintenancePortalService(RepairOperationsMixin):
             raise PortalError("设备检修关联只能选择一条记录。")
         if repair_ids and not str(event_record_id or "").strip():
             raise PortalError("请先选择关联事件单，再选择设备检修关联。")
-        _metas, meta_by_name, _records = (
-            self._load_repair_management_project_records()
-        )
+        schema = self._repair_management_snapshot_schema(prefill_only=True)
+        _metas, meta_by_name = schema if schema is not None else self._load_repair_management_project_records()[:2]
         return self._build_repair_management_prefill(
             scope=scope,
             event_record_id=event_record_id,
@@ -13019,6 +13019,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         self,
         *,
         force_refresh: bool = False,
+        prefill_only: bool = False,
     ) -> tuple[list[FieldMeta], dict[str, FieldMeta]] | None:
         if not self._repair_snapshots_enabled:
             return None
@@ -13032,6 +13033,8 @@ class MaintenancePortalService(RepairOperationsMixin):
             == REPAIR_MANAGEMENT_TABLE_ID
         )
         if force_refresh or not snapshot_meta.get("exists") or not source_matches:
+            if prefill_only:
+                return self._load_table_fields(app_token=REPAIR_SOURCE_APP_TOKEN, table_id=REPAIR_MANAGEMENT_TABLE_ID)
             metas, _meta_by_name, _records = (
                 self._load_repair_management_project_records(
                     force_refresh=True,
@@ -17609,6 +17612,8 @@ class MaintenancePortalService(RepairOperationsMixin):
             record_id=record_id,
             fields={field_name: True},
         )
+        self._state_store.patch_event_month_transfer(record_id, field_name)
+        self._touch_state_cache_version()
         self._invalidate_repair_management_event_cache()
         snapshot: dict[str, Any] = {}
         warning = ""
@@ -18841,6 +18846,8 @@ class MaintenancePortalService(RepairOperationsMixin):
                 month,
                 snapshot_records,
                 meta=meta,
+                transfer_field=EVENT_NOTICE_FIELDS.get("transfer_to_overhaul", "是否转检修"),
+                fetch_started_at=target_snapshot_started_at,
             )
             target_reconcile = self._reconcile_notice_target_snapshot(
                 work_type=WORK_TYPE_EVENT,
@@ -20718,10 +20725,15 @@ class MaintenancePortalService(RepairOperationsMixin):
         *,
         scope: str,
         record_id: str,
+        local_only: bool = False,
     ) -> dict[str, Any]:
-        _metas, _meta_by_name, projects = (
-            self._load_repair_management_project_records()
-        )
+        if local_only:
+            snapshot = self._state_store.get_repair_snapshot(REPAIR_SNAPSHOT_SOURCE_PROJECTS)
+            if (snapshot.get("app_token"), snapshot.get("table_id")) != (REPAIR_SOURCE_APP_TOKEN, REPAIR_MANAGEMENT_TABLE_ID):
+                return {}
+            projects = snapshot.get("records") or []
+        else:
+            _metas, _meta_by_name, projects = self._load_repair_management_project_records()
         for project in projects:
             raw_fields = (
                 project.get("raw_fields")
@@ -20821,11 +20833,19 @@ class MaintenancePortalService(RepairOperationsMixin):
         record_id = str(record_id or "").strip()
         if not record_id:
             raise PortalError("缺少来源事件记录 ID。")
-        del month
         event_app_token, event_table_id, _source_key = self._event_source_config()
-        _metas, meta_by_name, cached_records = (
-            self._load_repair_management_event_records()
-        )
+        if self._repair_snapshots_enabled:
+            snapshot = self._state_store.get_repair_snapshot(REPAIR_SNAPSHOT_SOURCE_EVENTS, record_ids=[record_id])
+            cached_records = []
+            if (snapshot.get("app_token"), snapshot.get("table_id")) == (event_app_token, event_table_id):
+                cached_records = snapshot.get("records") or []
+            if not cached_records:
+                snapshot = self._state_store.get_event_month_snapshot(self._normalize_event_month(month), record_id=record_id)
+                meta = snapshot.get("meta") or {}
+                if (meta.get("source_app_token"), meta.get("source_table_id")) == (event_app_token, event_table_id):
+                    cached_records = snapshot.get("records") or []
+        else:
+            _metas, meta_by_name, cached_records = self._load_repair_management_event_records()
         for cached_record in cached_records:
             if str(cached_record.get("record_id") or "").strip() != record_id:
                 continue
@@ -20836,6 +20856,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         saved_event = self._repair_management_event_from_project_snapshot(
             scope=scope,
             record_id=record_id,
+            **({"local_only": True} if self._repair_snapshots_enabled else {}),
         )
         linked_table_ids = {
             str(table_id or "").strip()
@@ -20854,12 +20875,16 @@ class MaintenancePortalService(RepairOperationsMixin):
         except PortalError as exc:
             if not self._repair_management_record_not_found_error(exc):
                 raise
+            if not saved_event and self._repair_snapshots_enabled:
+                saved_event = self._repair_management_event_from_project_snapshot(scope=scope, record_id=record_id)
             if saved_event:
                 return saved_event
             raise
         raw_record = (payload.get("data") or {}).get("record")
         if not isinstance(raw_record, dict):
             raise PortalError("未找到来源事件，可能已被删除。")
+        if self._repair_snapshots_enabled:
+            _metas, meta_by_name = self._load_event_table_fields(app_token=event_app_token, table_id=event_table_id)
         normalized = self._normalize_record(
             raw_record,
             meta_by_name=meta_by_name,
@@ -21482,12 +21507,10 @@ class MaintenancePortalService(RepairOperationsMixin):
         from .module_access import professional_record_visible
 
         month_key = self._normalize_event_month(month)
-        _metas, _meta_by_name, source_records = (
-            self._load_repair_management_event_records()
-        )
-        _project_metas, _project_meta_by_name, project_records = (
-            self._load_repair_management_project_records()
-        )
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="EventRepairOptions") as pool:
+            event_read = pool.submit(copy_context().run, self._load_repair_management_event_records)
+            _project_metas, _project_meta_by_name, project_records = self._load_repair_management_project_records()
+            _metas, _meta_by_name, source_records = event_read.result()
         linked_projects_by_event: dict[str, dict[str, str]] = {}
         for project in project_records:
             if not isinstance(project, dict) or not professional_record_visible(professions, project):
@@ -21699,9 +21722,8 @@ class MaintenancePortalService(RepairOperationsMixin):
     ) -> dict[str, Any]:
         from .module_access import professional_record_visible
 
-        _metas, meta_by_name, _records = (
-            self._load_repair_management_project_records()
-        )
+        schema = self._repair_management_snapshot_schema(prefill_only=True)
+        _metas, meta_by_name = schema if schema is not None else self._load_repair_management_project_records()[:2]
         payload = self._build_repair_management_prefill(
             scope=scope,
             event_record_id=record_id,
@@ -21724,6 +21746,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                 "source": event.get("source") or "",
                 "occurrence_time": event.get("occurrence_time") or "",
                 "status": event.get("status") or "",
+                "transfer_to_overhaul": event.get("transfer_to_overhaul"),
             },
             "fields": payload.get("fields") or {},
             "field_count": len(payload.get("fields") or {}),
@@ -44099,7 +44122,8 @@ class MaintenancePortalService(RepairOperationsMixin):
         if request_payload.get('_admin_impersonation_id'):
             job['impersonation_binding_pending'] = True
         from .event_priority import blockers, is_event
-        if request_payload.get("action") in {"start", "update", "end"} and not is_event(request_payload):
+        if (request_payload.get("action") in {"start", "update", "end"}
+                and not is_event(request_payload) and not request_payload.get("_event_send_choice_checked")):
             self._set_event_wait(job, blockers(self._state_store))
         return job
 
@@ -44628,7 +44652,8 @@ class MaintenancePortalService(RepairOperationsMixin):
             if not job or job.get("phase") in {"success", "failed", "cancelled"}:
                 return False
             request = job.get("request") or {}
-            if is_event(request) or request.get("action") not in {"start", "update", "end"}:
+            if (is_event(request) or request.get("action") not in {"start", "update", "end"}
+                    or request.get("_event_send_choice_checked")):
                 return False
             events = blockers(self._state_store) if events is None else events
             if not events:

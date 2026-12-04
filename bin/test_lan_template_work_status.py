@@ -39245,6 +39245,57 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
         self.assertIsNone(service._repair_management_event_cache)
         self.assertTrue(result["transfer_to_overhaul"])
 
+    def test_event_transfer_updates_both_months_while_a_refresh_is_in_flight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = self._new_temp_service(Path(tmp))
+            service._event_source_config = lambda: ("event-app", "event-table", "event_notice")
+            field_name = "是否转检修"
+            a = {"source_record_id": "rec-transfer", "building_codes": ["A"],
+                 "transfer_to_overhaul": False, "under_repair": False, "raw_fields": {}, "display_fields": {}}
+            b = {**a, "source_record_id": "rec-other", "building_codes": ["B"]}
+            for month in ("2026-11", "2026-12"):
+                service._state_store.replace_event_month_snapshot(month, [a,b])
+            began = time.time()
+            def cloud_write(**kwargs):
+                time.sleep(0.23)
+                self.assertEqual(kwargs["fields"], {field_name: True})
+            with patch.object(service, "_patch_record_fields", side_effect=cloud_write) as write, \
+                    patch.object(service, "refresh_event_month_snapshot", side_effect=AssertionError("bulk refresh in send")):
+                start = time.perf_counter()
+                response = service.mark_event_transferred_to_repair(record_id="rec-transfer", month="2026-12", refresh_snapshot=False)
+                elapsed = time.perf_counter() - start
+            print(f"isolated_transfer_accept_ms={elapsed * 1000:.1f}")
+            self.assertLess(elapsed, 1.0)
+            write.assert_called_once()
+            self.assertTrue(response["transfer_to_overhaul"])
+            service._state_store.replace_event_month_snapshot("2026-12", [a,b],
+                transfer_field=field_name, fetch_started_at=began)
+            for month in ("2026-11", "2026-12"):
+                marked, untouched = service._state_store.get_event_month_snapshot(month)["records"]
+                self.assertTrue(marked["transfer_to_overhaul"])
+                self.assertTrue(marked["under_repair"])
+                self.assertTrue(marked["raw_fields"][field_name])
+                self.assertFalse(untouched["transfer_to_overhaul"])
+            service._state_store.replace_event_month_snapshot("2026-12", [a,b],
+                transfer_field=field_name, fetch_started_at=time.time())
+            self.assertFalse(service._state_store.get_event_month_snapshot("2026-12")["records"][0]["transfer_to_overhaul"])
+
+    def test_repair_event_picker_reads_independent_sources_in_parallel(self):
+        service = _TestMaintenancePortalService()
+        barrier = threading.Barrier(2)
+        def source():
+            barrier.wait(timeout=1)
+            time.sleep(0.5)
+            return [], {}, []
+        with patch.object(service, "_load_repair_management_event_records", side_effect=source), \
+                patch.object(service, "_load_repair_management_project_records", side_effect=source):
+            start = time.perf_counter()
+            result = service.list_repair_management_event_candidates(scope="A", month="2026-12")
+            elapsed = time.perf_counter() - start
+        print(f"isolated_repair_event_picker_ms={elapsed * 1000:.1f}")
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(result["total"], 0)
+
     def test_successful_end_recovers_source_identity_without_overriding_plan_status(self):
         with tempfile.TemporaryDirectory() as tmp:
             service = self._new_temp_service(Path(tmp))

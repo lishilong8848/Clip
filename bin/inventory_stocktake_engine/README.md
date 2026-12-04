@@ -27,8 +27,8 @@
 
 库存读取、人员查询、结果回写和提醒共用灯塔 Qt 当前配置的飞书应用。宿主启动子进程时传入这一组凭据。库房多维表、人员表和结果表的标识只用于定位数据。主应用配置缺失时，正式盘点等待灯塔配置恢复。
 
-- `STOCKTAKE_ENGINE_MODE=fixture` 使用合成库存及人员，无正式飞书读写或推送。`readonly` 以指定快照提供已保存记录，禁止改变账本及后台任务。`active` 才允许正式写入本地持久目录，必须显式绑定 `STOCKTAKE_ENGINE_FEISHU_READ=true` 与灯塔自己的飞书配置。
-- 自动生成 `STOCKTAKE_ENGINE_AUTO_GENERATE=true`、结果同步 `STOCKTAKE_ENGINE_RESULT_SYNC=true`、提醒 `STOCKTAKE_ENGINE_REMINDERS=true` 各自显式开启。未启自动生成时，已接受的手动生成和恢复任务仍运行。结果同步需要明示结果 Base 和表 ID，提醒需要目标授权身份目录。只有在旧进程相同功能的写入关闭、停写快照验证完成后才可启用生产能力。
+- `STOCKTAKE_ENGINE_MODE=fixture` 使用合成库存及人员。`readonly` 提供快照预览。`active` 使用灯塔飞书应用和已授权楼栋办理。正式灯塔启用真实写入后，由宿主按已验证的部署主机选择 `active`，沿用原来接入的盘点数据目录；其它实例默认只读。
+- 正式灯塔由宿主提供库存、入库、出库、人员和结果表的默认绑定。结果同步由 `STOCKTAKE_ENGINE_RESULT_SYNC` 控制，自动生成和提醒由各自的显式开关控制。接管时在私有数据目录归档原快照，原平台未完成的任务和投递回执保留供核查，只有灯塔实际接单形成的新任务进入工作队列。
 - `STOCKTAKE_ENGINE_NOTICE_RESPONSIBILITIES` 指向灯塔运维维护的私有责任人文件，格式为 `{"appId":"cli_...","warehouseResponsibleByBuilding":{"A楼":["ou_..."]}}`。宿主每约 30 秒调用 `refresh_reminder_roster(auth, seed_path, snapshot_path, app_id)`，仅为显式责任名单中可用的真实账号生成提醒。查看资格接受旧模块 `inventory_stocktake` 或新仅读模块 `inventory_stocktake_read`，同时核对当前应用、在职状态及显式楼栋授权（含 ALL）。只有 `inventory_stocktake_manage` 的账号没有提醒资格。仅有 CAMPUS 不授予具体楼栋；工程师须有可识别的专业，提醒数量、未确认数量和链接由其可见盘点项决定。把私有快照路径传入子进程的 `STOCKTAKE_ENGINE_NOTICE_PRINCIPALS`。快照 70 秒过期。配置缺失、撤权及应用身份不一致时，提醒按待配置或待核对处理，页面仍可办理盘点。目标 `STOCKTAKE_ENGINE_PUBLIC_URL` 必须是 HTTPS 公开入口。提醒深链为 `/stocktake?scope=focus|review&month=YYYY-MM&building=楼栋&filter=pending`。
 - 飞书应用需要明确的库房三表配置和在职人员 Base/Wiki 及表绑定，也可使用同源的合法链接。人员配置采用 `FEISHU_ACTIVE_EMPLOYEE_*`，兼容原 `FEISHU_PERSONNEL_MOVEMENT_*`、`FEISHU_ORG_*`、`FEISHU_ORGANIZATION_*` 别名。权限快照、账号、真实数据与照片留在私有持久目录。新照片依赖宿主 Chromium/Edge 和可渲染中文的字体。
 - 同一台机器上的同一实际账本路径只能启动一个写实例。Windows 以独占命名管道实现，Linux 使用抽象本地 socket。进程异常终止也会由操作系统释放。启动另一个实例前必须完成旧进程退出；跨主机不要把同一账本通过网络共享同时写入。
@@ -36,6 +36,8 @@
 ## 历史接管与本机任务恢复
 
 正常运行 `package_portable.py` 时，打包机从当前 Windows 账号的 `.nantong-private/stocktake-handoffs/stocktake-c39c505cfa681c8c/inventory-stocktake-ledger.json` 读取已核验原件，将加密快照随更新发布。正式灯塔更新重启后，只读服务核对本机是否为公网配置指定的部署主机，再用已配置的灯塔飞书应用凭据解封。使用与打包机一致的应用凭据，用户打开页面即可按权限查看盘点历史。
+
+2026-10、2026-11 的历史盘平结果按已经回读的飞书月度数据核对库存条目 ID、盘点类型、原楼栋和台账数量。账本启用办理时通过原写入围栏一次落账，只读实例在读取时展示相同结果。原始快照继续保留，历史校正不会触发结果回推。
 
 自动接入校验文件大小和 SHA-256，仅接受停写原件。该批次涵盖 2026 年 10 至 12 月，两类盘点各 21 张，无照片附件。已有账本时沿用原路径。首次接入的历史位于灯塔运行账号的 LocalAppData/ClipFlow/stocktake-history，由应用继续按楼栋和专业限制访问。需要从单独的私有交接目录接入时，正式机可以通过 `STOCKTAKE_HISTORY_SOURCE` 指定原始账本绝对路径。
 

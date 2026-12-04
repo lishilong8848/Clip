@@ -669,6 +669,7 @@ class MainWindowWorkflowMixin:
             "response_time": str(response_time or ""),
             "recover_selected": bool(recover_selected),
             "robot_group_choice": str(robot_group_choice or "auto").strip() or "auto",
+            "active_event_prompt": True,
         }
         if data_snapshot.get("_event_wait_screenshot_id"):
             request_payload["screenshot_upload_id"] = data_snapshot["_event_wait_screenshot_id"]
@@ -734,6 +735,19 @@ class MainWindowWorkflowMixin:
             )
         if encoded_extra_images:
             request_payload["extra_images"] = encoded_extra_images
+        return self._submit_prepared_qt_notice(
+            controller=controller, request_payload=request_payload, data_snapshot=data_snapshot,
+            screenshot_bytes=screenshot_bytes, encoded_extra_images=encoded_extra_images,
+            action_type=action_type, response_time=response_time, recover_selected=recover_selected,
+            robot_group_choice=robot_group_choice, allow_target_selection=allow_target_selection,
+        )
+
+    def _submit_prepared_qt_notice(self, *, controller, request_payload, data_snapshot, screenshot_bytes,
+                                   encoded_extra_images, action_type, response_time, recover_selected,
+                                   robot_group_choice, allow_target_selection):
+        operation_id = request_payload["operation_id"]
+        record_id = str(data_snapshot.get("record_id") or "")
+
         try:
             result = controller.execute_qt_notice_upload(request_payload)
         except Exception as exc:
@@ -757,12 +771,48 @@ class MainWindowWorkflowMixin:
                     "action_type": str(action_type or "upload").strip() or "upload",
                     "remote_written": False,
                 }
-            _finish(
+            self._post_request_finished(
                 self._backend_upload_action_name(action_type),
                 False,
                 f"本机后端执行失败：{exc}",
-                str((data_snapshot or {}).get("record_id") or ""),
+                record_id,
+                operation_id,
             )
+            return True
+        warning = (result or {}).get("event_send_confirmation") if isinstance(result, dict) else None
+        if warning:
+            mark = warning.get("confirmation")
+
+            def choose():
+                if getattr(self, "_closing", False):
+                    return
+                if not mark or request_payload.get("active_event_confirmation") == mark:
+                    self._post_request_finished(self._backend_upload_action_name(action_type), False,
+                        "事件确认未完成，本次未发送。", record_id, operation_id)
+                    return
+                dialog = QMessageBox(self)
+                dialog.setWindowTitle("有已上传的事件正在处理中")
+                dialog.setIcon(QMessageBox.Icon.Warning)
+                dialog.setTextFormat(Qt.TextFormat.PlainText)
+                dialog.setText("\n".join(warning.get("events") or []))
+                dialog.setInformativeText("可能是演练，具体请到钉钉群查看。是否继续发送当前通告？")
+                later = dialog.addButton("暂等", QMessageBox.ButtonRole.RejectRole)
+                proceed = dialog.addButton("继续发送", QMessageBox.ButtonRole.AcceptRole)
+                dialog.setDefaultButton(later)
+                dialog.exec()
+                if dialog.clickedButton() != proceed:
+                    self._post_request_finished(self._backend_upload_action_name(action_type), False,
+                        "已暂等，本次未发送，填写已保留。", record_id, operation_id)
+                    return
+                request_payload["active_event_confirmation"] = mark
+                self._dispatch_backend_notice_upload(record_id, lambda: self._submit_prepared_qt_notice(
+                    controller=controller, request_payload=request_payload, data_snapshot=data_snapshot,
+                    screenshot_bytes=screenshot_bytes, encoded_extra_images=encoded_extra_images,
+                    action_type=action_type, response_time=response_time, recover_selected=recover_selected,
+                    robot_group_choice=robot_group_choice, allow_target_selection=allow_target_selection,
+                ), operation_id=operation_id)
+
+            self._enqueue_ui_mutation("active_event_send_choice", choose)
             return True
         if isinstance(result, dict) and result.get("event_delivery_pending"):
             self._enqueue_ui_mutation("event_delivery_pending", lambda: self._mark_event_delivery_pending(

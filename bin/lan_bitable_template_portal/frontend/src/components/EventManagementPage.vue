@@ -690,6 +690,9 @@ function setEventTransferState(recordId: string): void {
   if (selectedEvent.value) selectedEvent.value = mark(selectedEvent.value);
   events.value = events.value.map(mark);
   metricSourceRecords.value = metricSourceRecords.value.map(mark);
+  if (events.value.some(item => eventRecordId(item) === recordId)) {
+    stats.value = { ...stats.value, under_repair: events.value.filter(eventUnderRepair).length };
+  }
 }
 
 async function markSelectedEventTransferred(): Promise<void> {

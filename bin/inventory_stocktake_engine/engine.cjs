@@ -7,6 +7,7 @@ const { basename, dirname, isAbsolute, join, resolve } = require('node:path');
 const { createServer } = require('node:http');
 const { createServer: createFence } = require('node:net');
 const { openLedgerAuthority } = require('./ledger_authority.cjs');
+const { applyClosedHistory, closedHistoryMonth } = require('./closed_history.cjs');
 
 const runtime = resolve(process.env.STOCKTAKE_ENGINE_RUNTIME || join(__dirname, 'runtime'));
 const imported = createRequire(join(runtime, 'runtime-entry.cjs'));
@@ -124,8 +125,33 @@ function instantiate(options, authority) {
   const store = new Store(options.store);
   if (options.mode === 'readonly') required(existsSync(options.store), 'Readonly ledger snapshot is absent');
   // The canonical reader checks ledger format before any worker starts.
-  store.read();
+  const initialLedger = store.read();
   authority?.guard(store);
+  if (options.mode !== 'fixture') {
+    if (authority) {
+      const reconciled = applyClosedHistory(initialLedger.sheets, { freezeUnverified:true });
+      if (reconciled.sheets !== initialLedger.sheets) {
+        store.update(state => {
+          state.sheets = applyClosedHistory(state.sheets, { freezeUnverified:true }).sheets;
+          return true;
+        });
+      }
+      if (reconciled.mismatched.length) {
+        console.error('盘点历史结转未覆盖本地账本：' + reconciled.mismatched.join('、'));
+      }
+    } else {
+      const read = store.read.bind(store);
+      const views = new WeakMap();
+      store.read = () => {
+        const ledger = read();
+        if (!views.has(ledger)) {
+          const { sheets } = applyClosedHistory(ledger.sheets);
+          views.set(ledger, sheets === ledger.sheets ? ledger : { ...ledger, sheets });
+        }
+        return views.get(ledger);
+      };
+    }
+  }
 
   let source, people;
   if (options.mode === 'fixture') {
@@ -289,6 +315,8 @@ function routes(app, options, services, inflight) {
   post('bulk-confirm', 'confirm', (input, p, actor) => bulk.request(input, p, actor), 202);
   post('bulk-undo', 'delete', (input, p, actor) => sheets.undoReview(input, p, actor));
   post('retry-sync', 'update', (input, p, actor) => {
+    if (options.mode === 'active' && closedHistoryMonth(input?.month))
+      throw new ForbiddenException('该月盘点结果已按飞书历史核对，不能重放旧同步任务');
     if (!options.sync) throw new ServiceUnavailableException('此实例的飞书结果同步尚未启用');
     return sheets.retrySync(input, p, actor, sync);
   }, 202);

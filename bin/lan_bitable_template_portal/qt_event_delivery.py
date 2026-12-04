@@ -290,6 +290,7 @@ class QtEventDelivery:
         target = event.get("target_record_id")
         doc = {"state": event["state"], "target_record_id": target or "",
                "active_item_id": event.get("active_item_id", ""), "qt_event_id": event_id,
+               "first_delivered_at": event.get("first_delivered_at"), "first_uploaded_at": event.get("first_uploaded_at"),
                "summary": event_priority.summary(command["data_dict"]), "updated_at": time.time()}
         return {(event_priority.NAMESPACE, alias): {**doc, "state": "linked"},
                 (event_priority.NAMESPACE, target): doc} if target else {(event_priority.NAMESPACE, alias): doc}
@@ -332,6 +333,7 @@ class QtEventDelivery:
                         event["last_archive_operation"] = operation_id
                         documents = {(EVENTS, event_id): event, (OPERATIONS, operation_id): operation}
                         if sent_to_group:
+                            event.setdefault("first_delivered_at", time.time())
                             event["state"] = "ended" if operation["action"] == "end" else "active"
                             operation["qt_result"] = self.result(operation, ok=True, message="事件群消息已发送，多维表后台同步中。")
                             documents.update(self.priority_documents(event_id, event, operation["command"]))
@@ -408,6 +410,7 @@ class QtEventDelivery:
                     with self.lock(event_id):
                         event = self.store.get_document(EVENTS, event_id)
                         event["target_record_id"] = target = archived["real_record_id"]
+                        event.setdefault("first_uploaded_at", time.time())
                         if operation["action"] == "end":
                             event["state"] = "ended"
                         operation.update(archive_state="synced", updated_at=time.time(), error="")

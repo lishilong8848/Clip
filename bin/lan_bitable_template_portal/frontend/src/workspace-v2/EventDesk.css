@@ -4,7 +4,6 @@
   --evt-sky:color-mix(in srgb,#87ceee 22%,var(--evt-face));--evt-mint:color-mix(in srgb,#8dddb0 18%,var(--evt-face));
   --evt-green:#216c50;min-width:0;color:var(--evt-ink);font-size:14px;
 }
-.evt-editor-seal {margin-bottom:8px}
 .evt-board,.evt-selected,.evt-message,.evt-index,.evt-record {min-width:0}
 .evt-board {display:grid;gap:9px;container:evt-board / inline-size}
 .evt-desk :is(h1,h2,h3,h4,p,ul,pre){margin:0}

@@ -154,7 +154,7 @@ function adaptAdminAccounts(source) {
   </div>`;
 
   const bulkButtons = bulk.children.filter(node => node.type === 1 && node.tag === 'button' &&
-    !node.props.some(prop => prop.type === 7 && prop.exp?.content === 'openGrantByModule'));
+    !node.props.some(prop => prop.type === 7 && ['openGrantByModule','selectAllFilteredAccounts'].includes(prop.exp?.content)));
   const bulkLimit = bulk.children.find(node => has(node, 'account-bulk-limit'));
   const limitCondition = bulkLimit?.props.find(p => p.type === 7 && p.name === 'if')?.loc.source;
   const bulkCondition = bulk.props.find(p => p.type === 7 && p.name === 'if');

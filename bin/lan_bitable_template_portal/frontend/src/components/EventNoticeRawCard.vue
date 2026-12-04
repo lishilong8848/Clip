@@ -1,6 +1,6 @@
 <template>
   <div class="event-card-wrap">
-    <NoticeSealBanner v-if="creation ? composerOpen : editingAction" :scopes="sealScopes" />
+    <Teleport to="body"><div data-v2-inline-feedback data-notice-send-confirmation style="--cf-z-confirm:5300"><ConfirmDialog v-bind="sealConfirmation" @resolve="resolveSealConfirmation" /></div></Teleport>
   <article class="raw-event-card" :style="{height:creation&&!composerOpen?'auto':cardHeight+'px'}">
     <header><button type="button" aria-label="缩小事件卡片" :disabled="cardHeight<=360" @click="cardHeight=Math.max(360,cardHeight-120)">−</button><button type="button" aria-label="放大事件卡片" :disabled="cardHeight>=960" @click="cardHeight=Math.min(960,cardHeight+120)">＋</button><div><h3>{{ creation?'新建事件通告':title }}</h3><small>{{ stateLabel }}<span v-if="!creation&&unfilled.length"> · 待补充 {{ unfilled.length }} 项资料</span></small></div><button v-if="!creation&&options.can_delete" class="danger" :disabled="busy" @click="deleteOpen=true">删除</button></header>
     <div v-if="deleteOpen" role="alertdialog" class="feedback"><p>确认删除这条事件？已发群消息不会撤回，后台确认删除成功后才移除卡片。</p><button :disabled="busy" @click="deleteOpen=false">保留</button><button class="danger" :disabled="busy" @click="remove"><span v-if="busy" class="delete-spinner" aria-hidden="true"></span>{{busy?'正在删除…':'确认删除'}}</button></div>
@@ -45,11 +45,13 @@
 <script setup lang="ts">
 import {computed,nextTick,onBeforeUnmount,ref,watch} from 'vue';
 import {ApiError,requestJson,type Dict} from '../workspace-v2/client';
-import NoticeSealBanner from '../workspace-v2/NoticeSealBanner.vue';
+import ConfirmDialog from './ConfirmDialog.vue';
+import {useNoticeSealConfirmation} from '../workspace-v2/noticeSeal';
 import {noticeBuildings} from '../workspace-v2/noticeExperience';
 const props=defineProps<{row?:Dict;creation?:boolean;scope:string;options:Dict}>();
 const emit=defineEmits<{changed:[receipt?:Dict];accepted:[receipt:Dict]}>();
 const composerOpen=ref(false);
+const {confirmation:sealConfirmation,confirmNoticeSeal,resolveConfirmation:resolveSealConfirmation}=useNoticeSealConfirmation();
 import {randomHexId as uuid} from '../browserStorage';
 const pointer='event-compose:'+props.options.user_id+':'+props.scope;
 let initial=props.row?.event_id||'';
@@ -95,9 +97,10 @@ function scheduleParse(){persist();clearTimeout(parseTimer);const version=++pars
 
 async function saveMetadata(){clearTimeout(saveTimer);if(saving.value||removed)return;const changes=patch();if(!Object.keys(changes).length)return;const identity=eventId.value;saving.value=true;saveError.value='';try{const result=await requestJson('/api/workbench-events/metadata?work_type=event',{method:'POST',body:JSON.stringify({scope:props.scope,event_id:identity,patch:changes,base:base.value})});if(!disposed&&!removed&&eventId.value===identity){merge(result);if(current.value.metadata_issues&&Object.keys(current.value.metadata_issues).length)saveError.value='部分资料需核对，填写已保留。';}}catch(e){if(!disposed&&eventId.value===identity)saveError.value=(e as Error).message;}finally{saving.value=false;if(!disposed&&!removed&&Object.keys(patch()).length&&!saveError.value)saveTimer=window.setTimeout(saveMetadata,650);}}
 const sealScopes=computed(()=>{
-  if(metadata.value.building)return noticeBuildings({building:metadata.value.building});
+  const registered=noticeBuildings({building:metadata.value.building||current.value.metadata?.building});
+  if(registered.length)return registered;
   if(!['ALL','CAMPUS'].includes(props.scope))return [props.scope];
-  return props.options.scopes?.length===1 ? props.options.scopes : [];
+  return props.options.scopes?.length===1 ? props.options.scopes : [props.scope];
 });
 function edit(action:string){
   if(busy.value)return;
@@ -107,6 +110,9 @@ async function send(){
   if(busy.value||!text.value.trim())return;
   busy.value=true;error.value='';
   try{
+    const scopes=[...sealScopes.value];
+    if(!await confirmNoticeSeal(scopes)||disposed)return;
+    if(scopes.join(',')!==sealScopes.value.join(',')){error.value='事件楼栋已变化，请重新确认后发送。';return;}
     clearTimeout(saveTimer);clearTimeout(parseTimer);parseVersion++;
     if(!frozen.value){
       frozen.value={scope:props.scope,event_id:eventId.value,operation_id:uuid(),action:props.creation?'start':editingAction.value,
@@ -130,7 +136,7 @@ async function send(){
     }
   }finally{busy.value=false;}
 }
-async function retry(confirmed:boolean){if(busy.value||!current.value.delivery)return;if(!confirmed&&current.value.delivery.targets?.some((r:Dict)=>['posting','uncertain'].includes(r.state))){retryOpen.value=true;return;}busy.value=true;try{const result=await requestJson('/api/workbench-events/retry?work_type=event',{method:'POST',body:JSON.stringify({scope:props.scope,event_id:eventId.value,operation_id:current.value.delivery.operation_id,confirm_uncertain:confirmed})});merge(result);retryOpen.value=false;emit('changed');}catch(e){error.value=(e as Error).message;}finally{busy.value=false;}}
+async function retry(confirmed:boolean){if(busy.value||!current.value.delivery)return;if(!confirmed&&current.value.delivery.targets?.some((r:Dict)=>['posting','uncertain'].includes(r.state))){retryOpen.value=true;return;}busy.value=true;try{const operation=current.value.delivery.operation_id,scopes=[...sealScopes.value];if(!await confirmNoticeSeal(scopes)||disposed||current.value.delivery?.operation_id!==operation||scopes.join(',')!==sealScopes.value.join(','))return;const result=await requestJson('/api/workbench-events/retry?work_type=event',{method:'POST',body:JSON.stringify({scope:props.scope,event_id:eventId.value,operation_id:operation,confirm_uncertain:confirmed})});merge(result);retryOpen.value=false;emit('changed');}catch(e){error.value=(e as Error).message;}finally{busy.value=false;}}
 async function remove(){
   if(busy.value||!props.options.can_delete)return;
   busy.value=true;error.value='';

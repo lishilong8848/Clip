@@ -572,8 +572,8 @@ class DingTalkNotices:
                             if job.get('superseded_by_job_id'):
                                 self.store.mark_notice_remote_operation(operation_id,status=None,result={'dingtalk_delivery_state':'superseded'})
                                 self.store.mark_outbox_event(task['id'],'done',count_attempt=False);continue
-                        from .event_priority import blockers
-                        if blockers(self.store):
+                        from .event_priority import delivery_waits_for_event
+                        if delivery_waits_for_event(self.store, operation_id):
                             self.store.mark_outbox_event(task['id'],'deferred',error='等待事件结束',count_attempt=False);continue
                     else:
                         reason,error=runtime._event_robot_retry_guard(operation,check_remote=False)
@@ -628,8 +628,8 @@ class DingTalkNotices:
             with runtime._notice_robot_impersonation(operation):
                 result=operation.get('result') or {}
                 if result.get('robot_notice_type')!='事件通告':
-                    from .event_priority import blockers
-                    if blockers(self.store):return previous or {'state':'pending'}
+                    from .event_priority import delivery_waits_for_event
+                    if delivery_waits_for_event(self.store,operation_id):return previous or {'state':'pending'}
                 return self.deliver(key,previous.get('target',target) if previous else target,
                     str((result.get('robot_payload') or {}).get('text') or ''),operation_id=operation_id)
         except Exception:

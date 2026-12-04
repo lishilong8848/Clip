@@ -13,7 +13,9 @@
     <select v-model="v2Level" aria-label="筛选权限级别"><option value="">全部级别</option><option v-for="level in [...new Set(items.map(item=>item.level))].filter(Boolean).sort()" :key="level" :value="level">{{ levelLabel(level) }}</option></select>
     <select v-model="category" aria-label="筛选岗位"><option v-for="row in categoryTabs" :key="row.value" :value="row.value">{{ row.label }} · {{ row.count }}</option></select>
     <select v-model="state" aria-label="授权状态"><option value="">全部状态</option><option value="active">已授权</option><option value="pending">未授权</option><option value="disabled">已停用</option><option value="blocked">待核对</option><option value="admin">管理员</option></select>
-    <label v-if="v2AccountMode==='list' && pageSelectable.length"><input type="checkbox" :checked="pageSelectable.every(item=>selectedIds.has(item.id))" @change="selectModulePage(($event.target as HTMLInputElement).checked)">选择本页</label></div>
+    <label v-if="v2AccountMode==='list' && pageSelectable.length"><input type="checkbox" :checked="pageSelectable.every(item=>selectedIds.has(item.id))" @change="selectModulePage(($event.target as HTMLInputElement).checked)">选择本页</label>
+    <button v-if="v2AccountMode==='list' && filteredSelectable.length" type="button" :disabled="saving || loading || !filteredSelectable.some(item=>!selectedIds.has(item.id))" @click="selectAllFilteredAccounts">全选筛选结果</button>
+    <button v-if="v2AccountMode==='list' && selectedIds.size" type="button" :disabled="saving || loading" @click="selectedIds = new Set(); selectionNotice = ''">清空选择</button></div>
     <p v-if="selectionNotice">{{ selectionNotice }}</p>
     <div class="serenity-segment" role="tablist" aria-label="账号显示方式">
       <button type="button" role="tab" :aria-selected="v2AccountMode==='list'" @click="v2AccountMode='list'">列表</button>
@@ -30,7 +32,7 @@
     </template>
   </template><PermissionReview v-else-if="tab==='requests'" :scopes="scopeOptions" :modules="moduleOptions" :categories="categoryOptions" @pending-count="reviewedPendingCount=$event" @changed="load();emit('changed')"/>
   <section v-else class="serenity-panel"><h2>账号变更记录</h2><div v-for="(row,i) in audits" :key="i" class="transfer-item">
-    <strong>{{ actionLabel(row.action) }}</strong><span>{{ row.actor_name || row.actor }} · {{ row.target_name }} · {{ statusLabel(row.status) }}</span><time>{{ formatTime(row.created_at) }}</time></div>
+    <strong>{{ actionLabel(row.action) }}</strong><span>{{ row.actor_name || row.actor }} · {{ row.target_name }} · {{ statusLabel(row.status) }}</span><time>{{ formatTime(row.created_at) }}</time><div v-for="(change, index) in row.metadata?.changes || []" :key="index"><strong>{{ change.name }}</strong><small v-for="detail in auditModuleChanges(change)" :key="detail" class="audit-module-change">{{ detail }}</small></div></div>
     <p v-if="!audits.length">{{ auditLoading?'读取中…':'暂无变更记录' }}</p></section>
   <Teleport to="body"><div v-if="draft" class="serenity-scrim account-scrim" @click.self="closeEditor">
     <section ref="editor" tabindex="-1" class="serenity-decision account-dialog" role="dialog" aria-modal="true" :aria-label="draft.name+' 账号详情'">
@@ -55,28 +57,38 @@
     <div v-if="bulkOpen" class="serenity-scrim account-scrim" @click.self="closeBulkModules"><section ref="bulkEditor" tabindex="-1" class="serenity-decision account-dialog" :class="{'account-grant-dialog':grantByModule}" role="dialog" aria-modal="true" :aria-label="grantByModule ? '按功能授权' : '批量功能授权'">
       <header><h2>{{ grantByModule ? '按功能授权' : '批量功能授权' }} · {{ bulkPeople.length }} 人</h2><button type="button" aria-label="关闭批量授权" :disabled="saving" @click="closeBulkModules"><X :size="17"/></button></header>
       <div class="account-grant-content">
-      <div v-if="grantByModule" v-show="!bulkPreview" class="account-grant-picker">
-        <label>功能<select v-model="grantModule" :disabled="saving||loading" aria-label="选择授权功能"><option value="">请选择功能</option><optgroup v-for="group in moduleGroups" :key="group.label" :label="group.label"><option v-for="opt in group.options" :key="opt.value" :value="opt.value">{{ moduleOptionLabel(opt) }}</option></optgroup></select></label>
-        <template v-if="grantModule">
-          <div class="grant-filters"><input v-model.trim="grantSearch" type="search" aria-label="筛选授权人员" placeholder="姓名、工号或岗位">
-            <select v-model="grantScope" data-native-select aria-label="按楼栋筛选授权人员"><option value="">全部楼栋</option><option v-for="opt in ownScopeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option></select></div>
-          <div class="grant-actions"><small role="status">可选 {{ grantCandidates.length }} 人 · 已选 {{ grantIds.size }} 人</small>
-            <button type="button" :disabled="!canSelectGrantMatches" @click="selectGrantMatches">选中筛选结果</button>
-            <button type="button" :disabled="saving||loading||!grantIds.size" @click="grantIds.clear()">清空已选</button></div>
-          <div class="account-grant-people" role="group" aria-label="可授权人员"><label v-for="item in grantCandidates" :key="item.id"><input type="checkbox" :checked="grantIds.has(item.id)" :disabled="saving||loading||(!grantIds.has(item.id)&&grantIds.size>=300)" @change="selectGrantAccount(item.id, ($event.target as HTMLInputElement).checked)">{{ item.name }} · {{ scopesLabel(item.own_scopes) }} · {{ categoryLabel(item.category) }}</label><p v-if="!grantCandidates.length">没有符合条件且尚未授权的人员。</p></div>
-        </template></div>
-      <template v-else>
-      <label>调整方式<select v-model="bulkMode" :disabled="saving"><option value="add">增加功能</option><option value="remove">移除功能</option></select></label>
-      <fieldset v-for="group in bulkModuleGroups" :key="group.label"><legend>{{ group.label }}</legend>
-        <label v-for="opt in group.selectable" :key="opt.value"><input v-model="bulkModules" type="checkbox" :value="opt.value" :disabled="saving"><span>{{ opt.label }}<small v-if="opt.includes">含 {{ opt.includes }}</small></span></label></fieldset>
-      </template>
+      <div v-show="!grantByModule || !bulkPreview" :class="{ 'account-grant-layout': grantByModule }">
+        <div class="account-grant-picker">
+          <fieldset v-if="!grantByModule" class="account-bulk-mode" :disabled="saving || loading"><legend>模块操作</legend><label class="check"><input v-model="bulkMode" type="radio" value="add" name="account-module-mode" />添加模块</label><label class="check"><input v-model="bulkMode" type="radio" value="remove" name="account-module-mode" />移除模块</label></fieldset>
+          <div class="grant-actions"><strong>授权功能</strong><small role="status">已选 {{ bulkModules.length }} 项</small>
+            <button type="button" :disabled="saving || loading || selectableModuleIds.every(id => bulkModules.includes(id))" @click="selectBulkGroup(selectableModuleIds, true)">全选功能</button>
+            <button type="button" :disabled="saving || loading || !bulkModules.length" @click="bulkModules = []">清空功能</button></div>
+          <div class="module-groups" role="group" aria-label="授权功能">
+            <fieldset v-for="group in bulkModuleGroups" :key="group.label" class="module-group" :disabled="saving || loading"><legend><label class="check"><input type="checkbox" :aria-label="`选择${group.label}全部模块`" :checked="group.selectable.length > 0 && group.selectedCount === group.selectable.length" :indeterminate="group.selectedCount > 0 && group.selectedCount < group.selectable.length" :disabled="!group.selectable.length" @change="selectBulkGroup(group.selectable.map(option => option.value), ($event.target as HTMLInputElement).checked)" />{{ group.label }}</label></legend>
+              <div class="module-options"><label v-for="mod in group.options" :key="mod.value" class="check" :class="{ granted: bulkModules.includes(mod.value) }"><input v-model="bulkModules" type="checkbox" :value="mod.value" :disabled="!selectableModuleIds.includes(mod.value)" /><span>{{ mod.label }}<small v-if="mod.includes">含 {{ mod.includes }}</small></span></label></div>
+            </fieldset>
+          </div>
+          <p v-if="!grantByModule && bulkMode === 'add' && selectedAccounts.some(item => item.level === 'L4')" class="muted">所选人员含 L4，不能添加账号与权限模块。</p>
+        </div>
+        <div v-if="grantByModule" class="account-grant-picker">
+          <strong>授权人员</strong>
+          <div class="grant-filters"><input v-model.trim="grantSearch" type="search" aria-label="筛选授权人员" placeholder="姓名、工号或岗位" />
+            <select data-native-select v-model="grantScope" aria-label="按楼栋筛选授权人员"><option value="">全部楼栋</option><option v-for="opt in ownScopeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option></select>
+            <select data-native-select v-model="grantPosition" aria-label="按职位筛选授权人员"><option value="">全部职位</option><optgroup label="岗位分类"><option v-for="opt in categoryOptions" :key="opt.value" :value="`category:${opt.value}`">{{ opt.label }}</option></optgroup><optgroup v-if="grantPositions.length" label="原岗位"><option v-for="position in grantPositions" :key="position" :value="`position:${position}`">{{ position }}</option></optgroup></select></div>
+          <div class="grant-actions"><small role="status">匹配 {{ grantCandidates.length }} 人 · 已选 {{ grantIds.size }} 人<span v-if="hiddenGrantCount">（含筛选外 {{ hiddenGrantCount }} 人）</span></small>
+            <button type="button" :disabled="!canToggleGrantMatches" @click="toggleGrantMatches">{{ allGrantMatchesSelected ? '取消本次全选' : '全选筛选结果' }}</button>
+            <button type="button" :disabled="saving || loading || !grantIds.size" @click="grantIds.clear()">清空人员</button></div>
+          <p v-if="grantLimitExceeded" class="warning">每批最多 300 人，请缩小楼栋或职位范围。</p>
+          <div class="account-grant-people" role="group" aria-label="可授权人员"><label v-for="item in grantCandidates" :key="item.id" class="check"><input type="checkbox" :checked="grantIds.has(item.id)" :disabled="saving || loading || (!grantIds.has(item.id) && grantIds.size >= 300)" @change="selectGrantAccount(item.id, ($event.target as HTMLInputElement).checked)" />{{ item.name }} · {{ scopesLabel(item.own_scopes) }} · {{ item.position || categoryLabel(item.category) }}</label><p v-if="!grantCandidates.length" class="muted">{{ bulkModules.length ? '没有符合条件且可新增权限的人员。' : '请先选择授权功能。' }}</p></div>
+        </div>
+      </div>
       <p v-if="bulkError" role="alert">{{ bulkError }}</p>
       <section v-if="bulkPreview" ref="bulkSummary" tabindex="-1" aria-label="授权预览">
-        <p v-if="grantByModule">为 {{ bulkPeople.length }} 人添加 <strong>{{ moduleLabel(selectedModules) }}</strong></p>
-        <ul><li v-for="item in bulkPeople" :key="item.id">{{ item.name }} · {{ grantByModule ? scopesLabel(item.own_scopes) : moduleDelta(item) + ' 项调整' }}</li></ul>
+        <p v-if="grantByModule">为 {{ bulkPeople.length }} 人添加 <strong>{{ moduleLabel(bulkModules) }}</strong></p>
+        <ul><li v-for="item in bulkPeople" :key="item.id">{{ item.name }} · {{ grantByModule ? scopesLabel(item.own_scopes) : moduleDelta(item) + ' 项调整' }}<small v-if="grantByModule" class="audit-module-change">新增 {{ moduleLabel(grantAdditions.get(item.id)) }}</small></li></ul>
       </section></div>
       <footer><button v-if="grantByModule&&bulkPreview" type="button" :disabled="saving" @click="bulkPreview=null">返回修改</button>
-        <button v-if="!grantByModule||!bulkPreview" type="button" :disabled="saving||loading||bulkNeedsRefresh||!bulkPeople.length||!selectedModules.length" @click="previewBulkModules">预览调整</button>
+        <button v-if="!grantByModule||!bulkPreview" type="button" :disabled="saving||loading||bulkNeedsRefresh||!bulkPeople.length||!bulkModules.length" @click="previewBulkModules">预览调整</button>
         <button v-if="bulkNeedsRefresh" type="button" :disabled="saving" @click="load(true)">重新读取账号</button>
         <button v-if="!grantByModule||bulkPreview" type="button" class="decision-submit" :disabled="saving||loading||!bulkPreview||bulkNeedsRefresh" @click="saveBulkModules">{{ saving ? '正在保存' : '确认保存' }}</button></footer></section></div></Teleport>
   <ConfirmDialog :open="!!impersonationTarget" tone="warning" title="进入代登录" :message="'以 '+(impersonationTarget?.name||'')+' 的权限查看工作台'" confirm-label="确认进入" @resolve="confirmImpersonation"/>

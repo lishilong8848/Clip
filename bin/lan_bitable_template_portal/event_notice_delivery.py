@@ -299,16 +299,27 @@ class EventNoticeDelivery:
     def _priority_documents(self,row,operation_created_at=None):
         from . import event_priority
         metadata=row.get('metadata') or {};webkey='web-message:'+row['event_id'];key=row.get('target_record_id') or webkey
+        text = row.get('scan_original_text') or row.get('text') or ''
+        sequence = row.get('lifecycle_sequence', 0)
+        operations = row.get('operations') or []
+        if 0 < sequence <= len(operations):
+            operation = self.store.get_document(OPS, operations[sequence - 1]) or {}
+            intent = operation.get('intent') or {}
+            if operation.get('sequence') == sequence and intent.get('event_id') == row['event_id']:
+                text = intent.get('text') or text
+        title=event_priority.summary({'text':text})['title']
         summary={'building_codes':row['access_scopes'],'building':metadata.get('building') or '相关楼栋',
-            'title':metadata.get('summary') or (row.get('text','').splitlines() or ['事件通告'])[0][:200],
+            'title':title if title!='事件通告' else metadata.get('summary') or '事件通告',
             'occurrence_time':metadata.get('occurrence_time') or '待补充','source':metadata.get('event_source') or '待补充',
-            'level':metadata.get('level') or '待补充','progress':row.get('text','')[:1000]}
+            'level':metadata.get('level') or '待补充','progress':text[:1000]}
         document={'state':'ended' if row['state'] in ('ended','deleted') else 'active','target_record_id':row.get('target_record_id',''),
             'web_event_id':row['event_id'],'summary':summary,'updated_at':time.time()}
+        if row.get('first_uploaded_at'):
+            document['first_uploaded_at']=row['first_uploaded_at']
+        if row.get('first_sent_at') or row.get('first_delivery_at'):
+            document['first_delivered_at']=row.get('first_sent_at') or row['first_delivery_at']
         if row.get('scan_registered_at'):
             document['scan_registered_at']=row['scan_registered_at']
-        else:
-            document['first_delivered_at']=row.get('first_sent_at') or row.get('created_at')
         if key!=webkey:
             previous=self.store.get_document(event_priority.NAMESPACE,key) or {}
             if previous and previous.get('web_event_id')!=row['event_id'] and (operation_created_at is None or previous.get('updated_at',0)>operation_created_at):
@@ -365,10 +376,17 @@ class EventNoticeDelivery:
                 row=self.get(op['intent']['event_id']) or {}
                 if row.get('state')=='deleted':
                     self.store.mark_outbox_event(task['id'],'done',count_attempt=False);return
-                if op['sequence']<row.get('sequence',0) or self._closed_for_delivery(row,op):
+                if op['sequence']<row.get('lifecycle_sequence',0) or self._closed_for_delivery(row,op):
                     with self.lock('event:'+op['intent']['event_id']):
                         current=self.store.get_document(OPS,op['operation_id']);current['state']='superseded';self.store.put_document(OPS,op['operation_id'],current)
                     self.store.mark_outbox_event(task['id'],'done',count_attempt=False);return
+                if op['sequence'] > 1:
+                    previous_id = row['operations'][op['sequence'] - 2]
+                    previous = self.store.get_document(OPS, previous_id) or {}
+                    if previous.get('state') == 'pending':
+                        # Workers can acquire the event lock in a different order from submissions.
+                        self.store.mark_outbox_event(task['id'], 'pending', count_attempt=False)
+                        return
                 if not external_real_write_guard().get('real_write_allowed'):
                     self.store.mark_outbox_event(task['id'],'deferred',error='当前运行环境禁止真实消息发送',count_attempt=False);return
                 actual=[target for target in op['targets'] if target['channel']=='dingtalk']
@@ -649,10 +667,13 @@ class EventNoticeDelivery:
                     if not ok or any(not same((remote.get('fields') or {}).get(k),v) for k,v in fields.items()):raise PortalError('资料写入待回读核验。')
                     with self.lock('event:'+row['event_id']):
                         current=self.get(row['event_id'])
+                        current.setdefault('first_uploaded_at',time.time())
                         dirty=[key for key in current.get('dirty_keys',[]) if key not in snapshot.get('dirty_keys',[]) or current['metadata'].get(key)!=snapshot['metadata'].get(key)]
                         automatic=[key for key in current.get('auto_dirty',[]) if key not in snapshot.get('auto_dirty',[]) or self.system_fields(current).get(key)!=self.system_fields(snapshot).get(key)]
                         current.update(sync_revision=snapshot['metadata_revision'],dirty_keys=dirty,auto_dirty=automatic,synced_fields={**(current.get('synced_fields') or {}),**fields,**preserved},sync_error='',sync_state='synced' if current['metadata_revision']==snapshot['metadata_revision'] else 'pending')
-                        self.store.put_document(NS,row['event_id'],current)
+                        from .event_priority import STATE_LOCK
+                        with STATE_LOCK:self.store.put_documents_atomic({(NS,row['event_id']):current,
+                            **(self._priority_documents(current) if current.get('lifecycle_sequence') or current.get('scan_registered_at') else {})})
                     self._repair_qt_projection(current)
                     self.runtime.service.clear_target_record_cache();self.runtime.clear_payload_cache()
             except Exception as exc:

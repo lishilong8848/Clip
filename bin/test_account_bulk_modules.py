@@ -104,6 +104,23 @@ class AccountBulkModuleTests(_TempDirTestCase):
                          {**before, "modules": [*before["modules"], "daily"]})
         self.assert_rejected_atomically([first], actor, "已变化")
 
+    def test_permission_first_batch_uses_individual_module_deltas_and_audits_effective_grants(self):
+        first = self.change("A", ["daily", "tool_management"])
+        first["add_modules"] = first.pop("modules")
+        second = self.change("B", ["tool_management", "water"])
+        second["add_modules"] = second.pop("modules")
+        self.assert_rejected_atomically([first, {**second, "add_modules": ["zhihang_data"]}], message="系统运维权限")
+        self.assert_rejected_atomically([first, {**second, "add_modules": ["accounts"]}], message="L4")
+        before = {key: self.item(key)["modules"] for key in ("A", "B")}
+        self.assertEqual(self.manager.update({"changes": [first, second]}, self.actor), {"changed": 2})
+        for key, payload in (("A", first), ("B", second)):
+            self.assertEqual(self.item(key)["modules"], [*before[key], *payload["add_modules"]])
+        audits = self.h.login.store.list_business_operation_audits(domain="accounts", limit=100)
+        audit = next(row for row in audits if row["status"] == "success" and len(row["metadata"].get("changes", [])) == 2)
+        for key, change in zip(("A", "B"), audit["metadata"]["changes"]):
+            self.assertEqual(change["before"]["modules"], before[key])
+            self.assertEqual(change["after"]["modules"], self.item(key)["modules"])
+
     def test_tool_access_is_independent_and_revocation_survives_legacy_migration(self):
         import asyncio
         from starlette.requests import Request

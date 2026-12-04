@@ -7,16 +7,20 @@ import {chromium} from 'playwright';
 import {layoutApiFixture} from './layout-api-fixture.mjs';
 const root=fileURLToPath(new URL('..',import.meta.url)),output=path.resolve(root,'../../../output/playwright/account-workflow');
 await mkdir(output,{recursive:true});
-const server=await preview({root,...(process.env.CLIPFLOW_WORKSPACE_BUILD_DIR?{configFile:false,build:{outDir:path.resolve(root,process.env.CLIPFLOW_WORKSPACE_BUILD_DIR,'../..')}}:{}),logLevel:'error',preview:{host:'127.0.0.1',port:0}}),origin='http://127.0.0.1:'+server.httpServer.address().port;
+const server=await preview({root,...(process.env.CLIPFLOW_WORKSPACE_BUILD_DIR?{configFile:path.join(root,'vite.workspace-v2.config.ts')}:{}),logLevel:'error',preview:{host:'127.0.0.1',port:0}}),origin='http://127.0.0.1:'+server.httpServer.address().port;
+const legacyServer=process.env.CLIPFLOW_LEGACY_TEST_DIR
+  ? await preview({root,configFile:false,build:{outDir:process.env.CLIPFLOW_LEGACY_TEST_DIR},logLevel:'error',preview:{host:'127.0.0.1',port:0}})
+  : server;
+const legacyOrigin='http://127.0.0.1:'+legacyServer.httpServer.address().port;
 const browser=await chromium.launch({headless:true}),context=await browser.newContext({viewport:{width:1440,height:900},reducedMotion:'reduce'}),errors=[],writes=[],reads=[],layouts=layoutApiFixture();
 const user={open_id:'accounts-fixture',name:'隔离验收主管',role:'building',level:'L3',category:'supervisor',modules:['accounts','maintenance','learning'],can_manage_accounts:true};
 const scopes=[{value:'A',label:'A楼'},{value:'B',label:'B楼'}],modules=[{value:'maintenance',label:'维保通告',group:'通告办理'},{value:'learning',label:'画像学练',group:'业务管理'}];
 const categories=[{value:'operator',label:'值班员'},{value:'engineer',label:'工程师'}],levels=[{value:'L4',label:'L4 本楼基础'}];
-const account={id:'rec-fixture',record_id:'rec-fixture',open_id:'ou_fixtureA',name:'隔离验收人员',employee_no:'TEST',kind:'external',position:'值班员',category:'operator',home_scope:'A',own_scopes:['A'],scopes:['A'],modules:['learning'],level:'L4',role:'building',enabled:true,can_edit:true,can_edit_access:true,can_set_password:true,can_delete:true,revision:'rev1'};
+const account={id:'rec-fixture',record_id:'rec-fixture',open_id:'ou_fixtureA',name:'隔离验收人员',employee_no:'TEST',kind:'external',position:'值班员',category:'operator',home_scope:'A',own_scopes:['A'],scopes:['A'],modules:['learning'],level:'L4',role:'building',enabled:true,authorized:true,can_edit:true,can_edit_access:true,can_set_password:true,can_delete:true,revision:'rev1'};
 const application=id=>({request_id:id,name:id==='rich'?'完整权限申请人':'楼栋申请人',open_id:'ou_fixtureA',status:'pending',created_at:'2026-10-14 10:00',reason:'隔离验收申请',requested_scopes:['A'],requested_scope_labels:['A楼'],...(id==='rich'?{requested_access:{level:'L4',category:'operator',scopes:['A'],modules:['learning']}}:{})});
 let requests=[application('rich'),application('scope')],saveFailure=0,reviewFailure=0,delayReview,selfRequest=null,approversAvailable=false,approverName='隔离上级';
 await context.route('**/*',async route=>{
- const req=route.request(),url=new URL(req.url());if(url.origin!==origin)return route.abort();if(!url.pathname.startsWith('/api/'))return route.continue();
+ const req=route.request(),url=new URL(req.url());if(![origin,legacyOrigin].includes(url.origin))return route.abort();if(!url.pathname.startsWith('/api/'))return route.continue();
  if(await layouts.handle(route,user.open_id))return;
  const ok=data=>route.fulfill({json:{ok:true,data}}),fail=(status,message)=>route.fulfill({status,json:{ok:false,error:message}});
  if(url.pathname==='/api/usage/events'&&req.method()==='POST')return ok({accepted:req.postDataJSON().events.length});
@@ -69,7 +73,7 @@ try{
   await page.setViewportSize({width,height:width<700?844:900});
   await page.getByRole('button',{name:'按功能授权',exact:true}).click();
   const grant=page.getByRole('dialog',{name:'按功能授权',exact:true});
-  await grant.getByRole('combobox',{name:'选择授权功能'}).selectOption('maintenance');
+  await grant.getByRole('group',{name:'授权功能',exact:true}).getByRole('checkbox',{name:'维保通告',exact:true}).check();
   await grant.getByRole('checkbox',{name:/隔离验收人员/}).check();
   await grant.getByRole('button',{name:'预览调整'}).click();
   assert.equal(await grant.locator('li').count(),1);
@@ -155,7 +159,7 @@ try{
  Object.assign(account,{name:'同级只读人员',level:'L1',role:'admin',category:'manager',can_edit:false,can_edit_access:false,
   can_set_password:false,can_delete:false,can_impersonate:false,can_access_signature:false});
  for(const version of ['legacy','v2']) for(const viewport of [{width:402,height:874},{width:440,height:956},{width:1440,height:900}]){
-  await page.setViewportSize(viewport);await page.goto(version==='v2'?entry+'?__page=/admin/settings':origin+'/admin/settings?frontend=legacy');
+  await page.setViewportSize(viewport);await page.goto(version==='v2'?entry+'?__page=/admin/settings':legacyOrigin+'/admin/settings?frontend=legacy');
   const beforeReads=reads.length,beforeWrites=writes.length;
   if(version==='v2')await page.locator('.account-directory article').filter({hasText:'同级只读人员'}).getByRole('button',{name:'查看账号'}).click();
   else await page.getByRole('button',{name:'管理同级只读人员',exact:true}).click();
@@ -176,4 +180,4 @@ try{
  assert.deepEqual(errors,[]);
  console.log('PASS: scoped supervisor review, complete grants preview, cancel/confirm, busy/unknown result guards, editor dirty protection and failure recovery, no legacy directory fetch, desktop/mobile. All writes mocked.');
 }catch(error){await page.screenshot({path:path.join(output,'failure.png')});console.error(errors);throw error;}
-finally{await context.close();await browser.close();await new Promise(resolve=>server.httpServer.close(resolve));}
+finally{await context.close();await browser.close();await Promise.all([...new Set([server,legacyServer])].map(item=>new Promise(resolve=>item.httpServer.close(resolve))));}

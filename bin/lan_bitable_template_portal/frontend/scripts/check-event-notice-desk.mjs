@@ -43,7 +43,7 @@ async function run(canDelete,width){
       assert.equal(await focused.locator('.evt-record').count(),1);
       assert.equal(await focused.locator('.evt-compose,.evt-index').count(),0);
       await focused.getByRole('button',{name:'更新',exact:true}).click();
-      await focused.locator('.evt-editor-seal').getByText(/隔离封网/).waitFor();
+      assert.equal(await focused.getByLabel('封网提示').count(),0);
       await focused.getByLabel('本次通告原文').fill('【进展】工作台核验备用机组运行状态。');
       await focused.getByRole('button',{name:'重试未送达的群'}).click();
       const nested=page.getByRole('alertdialog',{name:'核对未送达的群'});
@@ -71,7 +71,7 @@ async function run(canDelete,width){
       await item(title).waitFor({state:'detached'});assert(!mock.rows.has(eventId));
       assert.deepEqual(posts('delete').map(b=>b.event_id),[eventId,eventId]);
       await composer.locator('summary').first().click();
-      await page.locator('.evt-editor-seal + .evt-compose').waitFor();
+      await composer.getByLabel('本次通告原文').waitFor();
       const report='【事件通告】状态：新增\n【标题】隔离首发后删除\n【进展】正在核对';
       await composer.getByLabel('本次通告原文').fill(report);
       await composer.getByRole('button',{name:'发送新增'}).click();
@@ -114,8 +114,14 @@ async function run(canDelete,width){
       assert.deepEqual(posts('retry').at(-1),{scope:'A',event_id:secondId,operation_id:'fixture-'+secondId,confirm_uncertain:false});
       await item(title).click();await card.getByRole('button',{name:'结束',exact:true}).click();
       const end='【事件通告】状态：结束\n【标题】冷冻水回水温度偏高\n【进展】回水温度恢复，完成本次跟踪。';
-      await page.locator('.evt-selected .evt-editor-seal').getByText(/隔离封网/).waitFor();
+      mock.options.seal_enabled=true;
       await bodyText.fill(end);await snap('06-结束事件-恢复情况原文',[list.locator('[aria-current=true]'),bodyText,card.getByRole('button',{name:'发送结束'})]);await card.getByRole('button',{name:'发送结束'}).click();
+      const seal=page.getByRole('dialog',{name:'封网发送确认',exact:true});
+      await seal.getByText(/隔离封网/).waitFor();
+      await seal.getByRole('button',{name:'取消发送',exact:true}).click();
+      assert.equal(await bodyText.inputValue(),end);assert.equal(posts('send').filter(body=>body.action==='end').length,0);
+      await card.getByRole('button',{name:'发送结束'}).click();await seal.getByRole('button',{name:'确认发送',exact:true}).click();
+      mock.options.seal_enabled=false;
       await page.waitForFunction(()=>document.querySelector('.evt-segment [aria-pressed=true]')?.textContent.includes('历史事件'));
       assert.equal(mock.rows.get(eventId).state,'ended');assert.equal(await card.getByRole('button',{name:'更新',exact:true}).count(),0);
       if(!await card.getByLabel('告警描述',{exact:true}).isVisible())await card.locator('.evt-meta summary').click();
