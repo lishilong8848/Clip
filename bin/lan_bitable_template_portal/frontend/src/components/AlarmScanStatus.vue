@@ -5,7 +5,7 @@
         <h2>中转状态</h2>
         <p v-if="updatedAt">更新于 <time :datetime="updatedAt.toISOString()">{{ formatter.format(updatedAt) }}</time></p>
       </div>
-      <button type="button" class="relay-refresh" :disabled="loading || saving" @click="load">
+      <button type="button" class="relay-refresh" :disabled="loading || saving || savingKey" @click="load">
         <RefreshCw :size="16" aria-hidden="true" />
         {{ loading ? '读取中…' : '刷新状态' }}
       </button>
@@ -23,12 +23,35 @@
         <div>
           <dt>扫码签名密钥</dt>
           <dd>{{ configLabel(status.signing_key_configured) }}</dd>
+          <dd v-if="status.signing_key_editable && secureKeyEditing" class="relay-key-action">
+            <button v-if="!editingKey" type="button" class="relay-refresh" :disabled="loading || saving || !!error" @click="openKeyEditor">更换密钥</button>
+          </dd>
+          <dd v-else-if="status.signing_key_editable" class="relay-detail">请通过 HTTPS 或在灯塔主机上更换。</dd>
         </div>
         <div>
           <dt>飞书鉴权</dt>
           <dd>{{ status.feishu_configured === true ? '已就绪' : status.feishu_configured === false ? '未就绪' : '无法确认' }}</dd>
         </div>
       </dl>
+      <form v-if="editingKey" class="relay-key-editor" aria-labelledby="relay-key-title" @submit.prevent="saveKey">
+        <h2 id="relay-key-title">更换扫码签名密钥</h2>
+        <p id="relay-key-help">保存后立即生效。请先在二维码生成端准备同一密钥，旧密钥签发的二维码将无法通过飞书中转校验。</p>
+        <label for="relay-new-key">新密钥（32–256 字符）</label>
+        <div class="relay-key-actions">
+          <input id="relay-new-key" ref="keyInput" v-model="newKey" :type="showKey ? 'text' : 'password'"
+            aria-describedby="relay-key-help" autocomplete="off" autocapitalize="off" spellcheck="false"
+            :disabled="savingKey" required />
+          <button type="button" class="relay-refresh" :disabled="savingKey || !newKey" :aria-pressed="showKey" @click="showKey = !showKey">{{ showKey ? '隐藏' : '显示' }}</button>
+          <button type="button" class="relay-refresh" :disabled="savingKey" @click="generateKey">生成随机密钥</button>
+        </div>
+        <label class="relay-key-confirm"><input v-model="confirmKeyChange" type="checkbox" :disabled="savingKey" /> 我已确认旧二维码受影响</label>
+        <p v-if="keyError" class="relay-error" role="alert">{{ keyError }}</p>
+        <div class="relay-key-actions">
+          <button type="submit" class="relay-refresh relay-primary" :disabled="!keyMayBeSaved">{{ savingKey ? '保存中…' : '保存密钥' }}</button>
+          <button type="button" class="relay-refresh" :disabled="savingKey" @click="closeKeyEditor">取消</button>
+        </div>
+      </form>
+      <p v-if="keySaved" class="relay-success" role="status">扫码签名密钥已保存并生效。</p>
       <section class="relay-send" aria-labelledby="relay-send-title">
         <div>
           <h2 id="relay-send-title">发送飞书群</h2>
@@ -36,7 +59,7 @@
         </div>
         <button v-if="sendEnabled !== null" type="button" role="switch" class="relay-refresh"
           :aria-checked="sendEnabled" aria-labelledby="relay-send-title" aria-describedby="relay-send-description"
-          :disabled="loading || saving || !!error" @click="toggleSending">
+          :disabled="loading || saving || savingKey || !!error" @click="toggleSending">
           <ToggleRight v-if="sendEnabled" class="relay-success" :size="21" aria-hidden="true" />
           <ToggleLeft v-else :size="21" aria-hidden="true" />
           {{ saving ? '保存中…' : sendEnabled ? '已开启' : '已关闭' }}
@@ -79,7 +102,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RefreshCw, ToggleLeft, ToggleRight } from 'lucide-vue-next';
 import { ApiError, requestJson } from '../api/client';
 
@@ -87,6 +110,7 @@ type Status = {
   ready: boolean;
   reason: string;
   signing_key_configured: boolean | null;
+  signing_key_editable?: boolean;
   feishu_configured: boolean | null;
   feishu_send_enabled?: boolean | null;
   records_status: 'available' | 'missing' | 'unavailable';
@@ -106,8 +130,23 @@ const loading = ref(false);
 const saving = ref(false);
 const error = ref('');
 const sendError = ref('');
+const editingKey = ref(false);
+const newKey = ref('');
+const showKey = ref(false);
+const confirmKeyChange = ref(false);
+const savingKey = ref(false);
+const keySaved = ref(false);
+const keyError = ref('');
+const keyInput = ref<HTMLInputElement | null>(null);
 const controller = new AbortController();
 const statusPath = '/api/admin/alarm-scan/status';
+const secureKeyEditing = location.protocol === 'https:' || ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
+const keyMayBeSaved = computed(() => {
+  const length = [...newKey.value].length;
+  return secureKeyEditing && !!status.value?.signing_key_editable && !loading.value && !saving.value &&
+    !savingKey.value && !error.value && confirmKeyChange.value && length >= 32 && length <= 256 &&
+    newKey.value === newKey.value.trim();
+});
 const sendEnabled = computed(() => {
   const enabled = status.value?.feishu_send_enabled;
   return typeof enabled === 'boolean' ? enabled : null;
@@ -136,7 +175,7 @@ function configLabel(value: boolean | null) {
 }
 
 async function load() {
-  if (loading.value || saving.value) return;
+  if (loading.value || saving.value || savingKey.value) return;
   loading.value = true;
   error.value = '';
   sendError.value = '';
@@ -152,6 +191,7 @@ async function load() {
   } catch (cause) {
     if (controller.signal.aborted) return;
     if (cause instanceof ApiError && (cause.status === 401 || cause.status === 403)) {
+      closeKeyEditor();
       status.value = null;
       updatedAt.value = null;
     }
@@ -164,7 +204,7 @@ async function load() {
 async function toggleSending() {
   const current = status.value;
   const enabled = sendEnabled.value;
-  if (!current || enabled === null || loading.value || saving.value || error.value) return;
+  if (!current || enabled === null || loading.value || saving.value || savingKey.value || error.value) return;
 
   saving.value = true;
   sendError.value = '';
@@ -181,6 +221,7 @@ async function toggleSending() {
   } catch (cause) {
     if (controller.signal.aborted) return;
     if (cause instanceof ApiError && (cause.status === 401 || cause.status === 403)) {
+      closeKeyEditor();
       status.value = null;
       updatedAt.value = null;
       error.value = cause.message;
@@ -191,6 +232,56 @@ async function toggleSending() {
   } finally {
     saving.value = false;
   }
+}
+
+async function openKeyEditor() {
+  keySaved.value = false;
+  editingKey.value = true;
+  await nextTick();
+  keyInput.value?.focus();
+}
+
+function closeKeyEditor() {
+  editingKey.value = false;
+  newKey.value = '';
+  showKey.value = false;
+  confirmKeyChange.value = false;
+  keyError.value = '';
+}
+
+function generateKey() {
+  const bytes = window.crypto.getRandomValues(new Uint8Array(32));
+  newKey.value = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
+  confirmKeyChange.value = false;
+  keyError.value = '';
+}
+
+async function saveKey() {
+  if (!keyMayBeSaved.value) return;
+  savingKey.value = true;
+  keyError.value = '';
+  try {
+    const data = await requestJson(`${statusPath}/signing-key`, {
+      method: 'PUT', body: JSON.stringify({ signing_key: newKey.value, confirm: true }),
+      cache: 'no-store', timeoutMs: 8000, signal: controller.signal,
+    });
+    if (data?.signing_key_configured !== true) throw new Error('保存结果未确认。');
+    closeKeyEditor();
+    keySaved.value = true;
+  } catch (cause) {
+    if (controller.signal.aborted) return;
+    if (cause instanceof ApiError && (cause.status === 401 || cause.status === 403)) {
+      closeKeyEditor();
+      status.value = null;
+      error.value = '请重新登录或使用 HTTPS 后刷新状态。';
+    } else {
+      keyError.value = cause instanceof ApiError && cause.status < 500
+        ? cause.message : '保存结果未确认，可以使用同一密钥重试。';
+    }
+  } finally {
+    savingKey.value = false;
+  }
+  if (keySaved.value) await load();
 }
 
 onMounted(load);
@@ -216,6 +307,13 @@ time { font-variant-numeric: tabular-nums; }
 .relay-summary > div, .relay-send, .relay-records, .relay-channel { padding: 14px; border: 1px solid var(--v2-border, #d8e5f1); border-radius: 9px; background: var(--cf-surface, #fff); }
 .relay-send .relay-error { flex-basis: 100%; }
 .relay-summary dd:first-of-type { margin-top: 4px; font-weight: 650; }
+.relay-key-action { margin-top: 8px; }
+.relay-key-editor { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--v2-border, #d8e5f1); border-radius: 9px; background: var(--cf-surface, #fff); }
+.relay-key-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.relay-key-actions > input { flex: 1 1 230px; min-width: 0; min-height: 44px; padding: 8px 12px; border: 1px solid var(--v2-border, #c4d2e1); border-radius: 8px; background: var(--cf-surface, #fff); color: inherit; font: inherit; }
+.relay-key-confirm { display: flex; align-items: center; gap: 8px; min-height: 32px; }
+.relay-primary { background: var(--v2-blue, #1858bd); color: white; }
+.relay-primary:hover:not(:disabled) { color: white; }
 .relay-entry a { color: var(--v2-blue, #1858bd); overflow-wrap: anywhere; text-decoration: underline; }
 .relay-records { display: grid; gap: 12px; }
 .relay-ledger-grid section:first-child { border-inline-end: 1px solid var(--v2-border, #d8e5f1); padding-inline-end: 12px; }

@@ -281,6 +281,57 @@ class AlarmScanPublicTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.sent), 1)
         self.assertEqual(self.config_path.read_bytes(), config_before)
 
+    async def test_admin_rotates_only_scan_key_and_new_signatures_work_after_restart(self):
+        path = ADMIN_STATUS_PATH + '/signing-key'
+        self.assertEqual(required_modules(path, method='PUT'), {'alarm_scan_status'})
+        old_key = self.signing_key
+        new_key = 'another-offline-signing-key-' + 'z' * 32
+        old_config = self.config_path.read_bytes()
+        receipts = self.config_path.with_name('delivered.sqlite3')
+        original_receipts = receipts.read_bytes()
+        body = {'signing_key': new_key, 'confirm': True}
+        async with self.admin_client() as client:
+            for headers in (ADMIN_MARKER,
+                            {**ADMIN_HEADERS, 'x-test-actor': 'regular'},
+                            {**ADMIN_HEADERS, 'x-test-actor': 'no-module'},
+                            {**ADMIN_HEADERS, 'Origin': 'https://another.example'}):
+                denied = await client.put(path, headers=headers, json=body)
+                self.assertIn(denied.status_code, {401, 403})
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url='http://scan.local') as lan:
+                insecure = await lan.put(path, headers={**ADMIN_HEADERS, 'Origin': 'http://scan.local'}, json=body)
+                self.assertEqual(insecure.status_code, 403)
+                self.assertIn('HTTPS', insecure.json()['error'])
+            for invalid in ({**body, 'confirm': False}, {**body, 'signing_key': 'short'}, {**body, 'signing_key': None}):
+                self.assertEqual((await client.put(path, headers=ADMIN_HEADERS, json=invalid)).status_code, 400)
+            with patch('openclaw_service.assistant.lighthouse_ai.protect_key', side_effect=RuntimeError('private fixture path')):
+                failed = await client.put(path, headers=ADMIN_HEADERS, json=body)
+                self.assertEqual(failed.status_code, 503)
+                self.assertNotIn('private fixture path', failed.text)
+            self.assertEqual(self.config_path.read_bytes(), old_config)
+
+            off = await client.put(ADMIN_STATUS_PATH, headers=ADMIN_HEADERS, json={'feishu_send_enabled': False})
+            self.assertEqual(off.status_code, 200)
+            self.assertEqual((await self.scan(41)).json()['feishu']['status'], 'disabled')
+            response = await client.put(path, headers=ADMIN_HEADERS, json=body)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {'signing_key_configured': True})
+            self.assertEqual((await self.scan(42)).status_code, 403)
+            self.signing_key = new_key
+            self.assertEqual((await self.scan(42)).json()['feishu']['status'], 'disabled')
+            after = self.config_path.read_bytes()
+            for secret in (old_key, new_key, 'oc_offline_fixture'):
+                self.assertNotIn(secret.encode(), after)
+            self.assertEqual(configuration.read(self.config_path)['FEISHU_CHAT_ID'], 'oc_offline_fixture')
+            self.assertEqual((await client.put(path, headers=ADMIN_HEADERS, json=body)).status_code, 200)
+            self.assertEqual(self.config_path.read_bytes(), after)
+            await self.restart()
+            self.assertEqual((await self.scan(43)).json()['feishu']['status'], 'disabled')
+            report = await client.get(ADMIN_STATUS_PATH, headers=ADMIN_HEADERS)
+            self.assertTrue(report.json()['signing_key_editable'])
+            self.assertNotIn(new_key, report.text)
+        self.assertEqual(receipts.read_bytes(), original_receipts)
+        self.assertFalse(self.calls)
+
     async def test_unavailable_switch_storage_does_not_silently_change_delivery(self):
         async with self.admin_client() as client:
             with patch.object(configuration, 'write_feishu_send_enabled',

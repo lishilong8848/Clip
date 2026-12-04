@@ -28,6 +28,7 @@ REASONS = {
     'ready': '扫码中转已就绪。',
     'module_not_installed': '灯塔未加载扫码中转模块。',
     'config_missing': '未找到灯塔的扫码中转配置。',
+    'config_bootstrap_failed': '无法从更新包恢复扫码配置，请核对正式机公网部署凭据。',
     'config_disabled': '灯塔的扫码中转配置未启用。',
     'config_read_failed': '扫码中转配置无法读取或格式有误。',
     'config_decrypt_failed': '扫码中转配置无法用当前 Windows 账号解密。',
@@ -93,11 +94,12 @@ async def alarm_scan_status(app):
 
 
 def install_alarm_scan_routes(app, config_path=None, transport=None):
+    use_release_bootstrap = config_path is None
     config_path = Path(config_path) if config_path is not None else configuration.data_dir() / 'config.json'
     receipt_path = config_path.parent / 'delivered.sqlite3'
     send_path = config_path.with_name('feishu-send.json')
     idle_state = {'ready': False, 'reason_code': 'receiver_startup_failed', 'receipt_path': receipt_path,
-                  'feishu_send_path': send_path}
+                  'feishu_send_path': send_path, 'config_path': config_path}
     state = idle_state.copy()
     attempts = deque()
     app.state.alarm_scan = state
@@ -109,7 +111,14 @@ def install_alarm_scan_routes(app, config_path=None, transport=None):
         state.update(idle_state)
         state['feishu_send_enabled'] = configuration.read_feishu_send_enabled(send_path)
         try:
-            config = configuration.read(config_path)
+            try:
+                config = configuration.read(config_path)
+            except configuration.ConfigurationError as exc:
+                if exc.code != 'config_missing' or not use_release_bootstrap:
+                    raise
+                from .bootstrap import restore_missing_config
+                await asyncio.to_thread(restore_missing_config, config_path)
+                config = configuration.read(config_path)
         except configuration.ConfigurationError as exc:
             state.update(reason_code=exc.code, signing_key_configured=exc.signing_key_configured)
             yield
@@ -230,6 +239,17 @@ def install_alarm_scan_routes(app, config_path=None, transport=None):
 def install_alarm_scan_admin_routes(app, require_admin):
     from public_access.config import Settings as PublicAccessSettings
 
+    def reply(data, status=200):
+        return JSONResponse(data, status_code=status, headers={'Cache-Control': 'no-store'})
+
+    def same_origin(request):
+        try:
+            source = urlsplit(request.headers.get('origin') or request.headers.get('referer') or '')
+        except ValueError:
+            return False
+        return ((source.scheme, source.netloc.lower()) == (request.url.scheme, request.url.netloc.lower())
+                and request.headers.get('sec-fetch-site') != 'cross-site')
+
     @app.get('/api/admin/alarm-scan/status')
     async def admin_alarm_scan_status(request: Request):
         denied, _ = require_admin(request)
@@ -237,13 +257,14 @@ def install_alarm_scan_admin_routes(app, require_admin):
             return denied
 
         report = await alarm_scan_status(app)
+        report['signing_key_editable'] = 'signing_key' in getattr(app.state, 'alarm_scan', {})
         try:
             settings = await asyncio.to_thread(PublicAccessSettings.read)
             origin = settings.origin if settings.enabled else ''
         except (OSError, ValueError):
             origin = ''
         report['public_scan_url'] = f'{origin}/alarm-scan/scan' if origin else None
-        return JSONResponse(report, headers={'Cache-Control': 'no-store'})
+        return reply(report)
 
     @app.put('/api/admin/alarm-scan/status')
     async def set_feishu_send_enabled(request: Request):
@@ -251,15 +272,7 @@ def install_alarm_scan_admin_routes(app, require_admin):
         if denied is not None:
             return denied
 
-        def reply(data, status=200):
-            return JSONResponse(data, status_code=status, headers={'Cache-Control': 'no-store'})
-
-        try:
-            source = urlsplit(request.headers.get('origin') or request.headers.get('referer') or '')
-        except ValueError:
-            return reply({'error': '操作来源无效。'}, 403)
-        if ((source.scheme, source.netloc.lower()) != (request.url.scheme, request.url.netloc.lower())
-                or request.headers.get('sec-fetch-site') == 'cross-site'):
+        if not same_origin(request):
             return reply({'error': '不允许跨来源修改发送开关。'}, 403)
 
         try:
@@ -282,3 +295,38 @@ def install_alarm_scan_admin_routes(app, require_admin):
             return reply({'error': '无法保存飞书发送开关。'}, 503)
         state['feishu_send_enabled'] = enabled
         return reply({'feishu_send_enabled': enabled})
+
+    @app.put('/api/admin/alarm-scan/status/signing-key')
+    async def set_signing_key(request: Request):
+        denied, _ = require_admin(request)
+        if denied is not None:
+            return denied
+        if not same_origin(request):
+            return reply({'error': '不允许跨来源更换签名密钥。'}, 403)
+        if request.url.scheme != 'https' and request.url.hostname not in {'127.0.0.1', 'localhost', '::1'}:
+            return reply({'error': '请通过 HTTPS 或在灯塔主机上更换签名密钥。'}, 403)
+
+        raw = bytearray()
+        async for part in request.stream():
+            if len(raw) + len(part) > 4096:
+                return reply({'error': '签名密钥请求过长。'}, 413)
+            raw.extend(part)
+        try:
+            body = json.loads(raw)
+        except (ValueError, RecursionError):
+            body = None
+        if not isinstance(body, dict) or set(body) != {'signing_key', 'confirm'} or body['confirm'] is not True:
+            return reply({'error': '请确认更换二维码签名密钥。'}, 400)
+
+        state = getattr(app.state, 'alarm_scan', {})
+        if 'signing_key' not in state:
+            return reply({'error': '请先恢复扫码中转配置，再更换签名密钥。'}, 409)
+        try:
+            configuration.replace_signing_key(state['config_path'], body['signing_key'])
+        except configuration.ConfigurationError as exc:
+            status = 400 if exc.code == 'config_invalid_key' else 409
+            return reply({'error': str(exc)}, status)
+        except (OSError, RuntimeError, ValueError):
+            return reply({'error': '无法保存二维码签名密钥。'}, 503)
+        state['signing_key'] = body['signing_key']
+        return reply({'signing_key_configured': True})

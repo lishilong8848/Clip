@@ -28,6 +28,7 @@ from pathlib import Path
 from functools import lru_cache
 import packaging_preflight
 from bin.frontend_assets import FRONTEND_INDEX, V2_MANIFEST, is_frontend_asset, referenced_assets
+from bin.alarm_scan.bootstrap import SEED_PATH as ALARM_SCAN_SEED_PATH
 from bin.lan_bitable_template_portal.stocktake_history_release import SEED_PATH, prepare_release_seed
 from bin.upload_event_module.services import release_journal
 
@@ -196,6 +197,7 @@ FORCE_PATCH_INCLUDE_FILES = {
     Path("bin/refactored_main.py"),
     Path("bin/alarm_scan/__init__.py"),
     Path("bin/alarm_scan/configuration.py"),
+    Path("bin/alarm_scan/bootstrap.py"),
     Path("bin/alarm_scan/routes.py"),
     Path("bin/alarm_scan/receiver.py"),
     Path("bin/alarm_scan/scan.html"),
@@ -1850,7 +1852,7 @@ def _run_packaging_preflight_tests_once() -> None:
 
     test_groups = [
         [ "bin.test_notice_identity_boundaries"],
-        [ "bin.test_public_access"],
+        [ "bin.test_public_access", "bin.test_alarm_scan_admin_status", "bin.test_alarm_scan_public_integration"],
         [ "bin.test_lighthouse_knowledge_stream_storage"],
         [
          "bin.test_robot_webhook",
@@ -2843,7 +2845,8 @@ def _publish_patch(patch_zip: Path, manifest_path: Path, manifest: dict) -> None
     log("飞书补丁上传、下载及发布清单回读核验通过；后续仅从飞书多维表检查和下载更新。")
 
 
-def copy_project(dist_dir: Path, *, stocktake_history_seed: bytes | None = None) -> None:
+def copy_project(dist_dir: Path, *, stocktake_history_seed: bytes | None = None,
+                 alarm_scan_seed: bytes | None = None) -> None:
 
     if dist_dir.exists():
 
@@ -2882,6 +2885,10 @@ def copy_project(dist_dir: Path, *, stocktake_history_seed: bytes | None = None)
 
     if stocktake_history_seed is not None:
         (dist_dir / SEED_PATH).write_bytes(stocktake_history_seed)
+    if alarm_scan_seed is not None:
+        target = dist_dir / ALARM_SCAN_SEED_PATH
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(alarm_scan_seed)
     _include_assistant_skills(PROJECT_ROOT, dist_dir)
     _assert_no_runtime_data_in_output(dist_dir, "完整构建产物")
     _assert_no_development_files_in_output(dist_dir, "完整构建产物")
@@ -3063,6 +3070,7 @@ def build_patch(
 
     release_journal_bundle: dict | None = None,
     stocktake_history_seed: bytes | None = None,
+    alarm_scan_seed: bytes | None = None,
 
 ) -> tuple[int, int, int]:
 
@@ -3117,12 +3125,19 @@ def build_patch(
 
 
 
-    if stocktake_history_seed is not None:
-        (patch_dir / SEED_PATH).write_bytes(stocktake_history_seed)
-        if SEED_PATH in baseline_files:
+    release_seeds = {path: content for path, content in (
+        (SEED_PATH, stocktake_history_seed), (ALARM_SCAN_SEED_PATH, alarm_scan_seed),
+    ) if content is not None}
+    for path, content in release_seeds.items():
+        target = patch_dir / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+        if path in baseline_files:
             changed += 1
         else:
             added += 1
+    if alarm_scan_seed is not None:
+        public_restart = True
     bundled_frontend_assets = _include_frontend_generation(PROJECT_ROOT, patch_dir)
     if bundled_frontend_assets:
         log(f"已补齐当前前端资源: {bundled_frontend_assets} 个。")
@@ -3144,8 +3159,7 @@ def build_patch(
 
         }
 
-        if stocktake_history_seed is not None:
-            current_set.add(SEED_PATH)
+        current_set.update(release_seeds)
         for rel in baseline_files.keys():
 
             # Installed clients retain the previous entry's hashed resources.
@@ -3286,10 +3300,7 @@ def _ensure_feishu_identity_manifest(python_exe):
         cwd=PROJECT_ROOT, check=True)
 
 
-def _ensure_photo_location_distribution(python_exe, *, publish=True):
-    if not publish:
-        log('已跳过上传：不发布地点解析配置，保留已有下载清单。')
-        return
+def _feishu_packaging_env():
     # Match the attachment downloader's direct TLS route for Feishu metadata
     # and authentication in this packaging child only.
     env = os.environ.copy()
@@ -3297,9 +3308,27 @@ def _ensure_photo_location_distribution(python_exe, *, publish=True):
     if '*' not in exclusions and 'open.feishu.cn' not in {item.lower() for item in exclusions}:
         exclusions.append('open.feishu.cn')
     env['no_proxy'] = env['NO_PROXY'] = ','.join(exclusions)
+    return env
+
+
+def _prepare_alarm_scan_seed(python_exe):
+    with tempfile.TemporaryDirectory(prefix='clipflow-alarm-seed-') as temp:
+        target = Path(temp) / ALARM_SCAN_SEED_PATH.name
+        subprocess.run([str(python_exe), '-c',
+            "import sys; from pathlib import Path; sys.path.insert(0,'bin'); "
+            "from alarm_scan.bootstrap import prepare_release_seed; seed=prepare_release_seed(); "
+            "Path(sys.argv[1]).write_bytes(seed) if seed is not None else None",
+            str(target)], cwd=PROJECT_ROOT, env=_feishu_packaging_env(), check=True, timeout=60)
+        return target.read_bytes() if target.is_file() else None
+
+
+def _ensure_photo_location_distribution(python_exe, *, publish=True):
+    if not publish:
+        log('已跳过上传：不发布地点解析配置，保留已有下载清单。')
+        return
     subprocess.run([str(python_exe), '-c',
         "import sys;sys.path.insert(0,'bin');from lan_bitable_template_portal.pre_shift_location_distribution import publish_location_config;publish_location_config()"],
-        cwd=PROJECT_ROOT, env=env, check=True)
+        cwd=PROJECT_ROOT, env=_feishu_packaging_env(), check=True)
     log('地点解析配置已从飞书回读并校验；补丁仅携带下载清单，不包含地图 Key。')
 
 
@@ -3607,6 +3636,9 @@ def main() -> None:
     stocktake_history_seed = prepare_release_seed()
     if stocktake_history_seed is not None:
         log("已核验全景停写快照，将封装正式灯塔专用的加密盘点历史。")
+    alarm_scan_seed = _prepare_alarm_scan_seed(build_python or sys.executable)
+    if alarm_scan_seed is not None:
+        log("已核验并封装正式灯塔的加密扫码配置。")
 
     current_venv_hash = ""
 
@@ -3640,7 +3672,7 @@ def main() -> None:
 
             shutil.rmtree(dist_dir)
 
-        copy_project(dist_dir, stocktake_history_seed=stocktake_history_seed)
+        copy_project(dist_dir, stocktake_history_seed=stocktake_history_seed, alarm_scan_seed=alarm_scan_seed)
 
         if not skip_runtime_deps:
 
@@ -3891,6 +3923,7 @@ def main() -> None:
 
         dist_name,
         stocktake_history_seed=stocktake_history_seed,
+        alarm_scan_seed=alarm_scan_seed,
 
         exclude_venv=not include_venv,
 

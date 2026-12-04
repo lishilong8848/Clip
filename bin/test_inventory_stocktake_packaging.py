@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import package_portable as pack
 from bin.lan_bitable_template_portal import stocktake_history_release as history
+from bin.alarm_scan import bootstrap as alarm_bootstrap
 
 ENGINE = Path("bin/inventory_stocktake_engine")
 PORTAL = Path("bin/lan_bitable_template_portal/inventory_stocktake_portal.py")
@@ -105,6 +106,27 @@ class StocktakePackagingTests(unittest.TestCase):
                     history.open_history(seed, *invalid)
             with self.assertRaises(ValueError):
                 history.open_history(seed[:-1] + bytes([seed[-1] ^ 1]), *credentials)
+
+    def test_normal_build_ships_scan_envelope_without_bundling_runtime_data(self):
+        settings = {'FEISHU_CHAT_ID': 'oc_mock_scan', 'SCAN_RELAY_SIGNING_KEY': 'fixture-signing-key-' + 'a' * 32}
+        profile = {'deployment_host': '192.168.24.130', 'credential': {'sha256': 'f' * 64}}
+        token = 'fixture-tunnel-token-' + 'b' * 32
+        source = self.project / 'bin/data/alarm_scan/config.json'
+        source.parent.mkdir(parents=True)
+        source.write_text(json.dumps(settings), encoding='utf8')
+        seed = alarm_bootstrap.seal(settings, profile, token)
+        full = self.base / 'full'
+        pack.copy_project(full, alarm_scan_seed=seed)
+        pack.build_patch(full, full, 'fixture', alarm_scan_seed=seed)
+        update = pack.BUILD_DIR / 'fixture_patch_only'
+        for dest in (full, update):
+            envelope = (dest / alarm_bootstrap.SEED_PATH).read_bytes()
+            self.assertEqual(alarm_bootstrap.open_seed(envelope, profile, token), {'enabled': True, **settings})
+            self.assertNotIn(settings['SCAN_RELAY_SIGNING_KEY'].encode(), envelope)
+            self.assertNotIn(token.encode(), envelope)
+            self.assertFalse((dest / source.relative_to(self.project)).exists())
+        self.assertTrue(json.loads((update / 'bin/patch_meta.json').read_text(encoding='utf8'))['restart_required'])
+        self.assertFalse((self.project / alarm_bootstrap.SEED_PATH).exists())
 
 
 if __name__ == "__main__":

@@ -33,23 +33,35 @@ def validate(value):
 
 
 def install(value, destination=None):
-    from openclaw_service.assistant.lighthouse_ai import protect_key
     clean = validate(value)
     path = Path(destination) if destination else data_dir() / 'config.json'
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         raise ValueError('已有扫码配置，未覆盖。请先核对并备份原配置。')
-    temp = path.with_name('.config-' + uuid.uuid4().hex + '.tmp')
-    try:
-        temp.write_text(json.dumps({'version': 1, 'protected': protect_key(json.dumps(clean))}), encoding='utf-8')
-        # Windows rename fails if a concurrent installation already created the target.
-        temp.rename(path)
-    finally:
-        temp.unlink(missing_ok=True)
+    _write_protected(path, clean, replace=False)
     return path
 
 
-def read(path):
+def _write_protected(path, value, *, replace):
+    from openclaw_service.assistant.lighthouse_ai import protect_key
+
+    try:
+        protected = protect_key(json.dumps(value))
+    except Exception:
+        raise OSError('无法使用当前 Windows 账号保护扫码配置。') from None
+    temp = path.with_name('.config-' + uuid.uuid4().hex + '.tmp')
+    try:
+        temp.write_text(json.dumps({'version': 1, 'protected': protected}), encoding='utf-8')
+        if replace:
+            temp.replace(path)
+        else:
+            # Windows rename fails if a concurrent installation already created the target.
+            temp.rename(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _read_value(path):
     try:
         value = json.loads(Path(path).read_text(encoding='utf-8-sig'))
     except FileNotFoundError:
@@ -65,6 +77,24 @@ def read(path):
             raise ConfigurationError('config_decrypt_failed', '扫码配置无法解密。') from None
     if not isinstance(value, dict):
         raise ConfigurationError('config_read_failed', '扫码配置格式有误。')
+    return value, protected
+
+
+def replace_signing_key(path, key):
+    if not _valid_key(key, protected=True) or not key.isprintable() or key != key.strip():
+        raise ConfigurationError('config_invalid_key', '请输入 32–256 个可见字符，首尾不能有空格。')
+    value, protected = _read_value(path)
+    if value.get('enabled') is not True:
+        raise ConfigurationError('config_disabled', '扫码中转当前未启用。')
+    if protected and value.get('SCAN_RELAY_SIGNING_KEY') == key:
+        return
+    value['SCAN_RELAY_SIGNING_KEY'] = key
+    validate(value)
+    _write_protected(path, value, replace=True)
+
+
+def read(path):
+    value, protected = _read_value(path)
     key = value.get('SCAN_RELAY_SIGNING_KEY')
     key_configured = _valid_key(key, protected)
     if value.get('enabled') is not True:

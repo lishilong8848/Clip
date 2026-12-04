@@ -2,19 +2,22 @@
 
 from contextlib import closing
 import hashlib
+import hmac
 import json
 from pathlib import Path
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 
 import httpx
 from fastapi import FastAPI
 
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from alarm_scan import configuration
+from alarm_scan import bootstrap, configuration
 from alarm_scan.routes import alarm_scan_status, install_alarm_scan_routes
 
 
@@ -48,6 +51,63 @@ class AlarmScanAdminStatusTests(unittest.IsolatedAsyncioTestCase):
             'enabled': enabled, 'FEISHU_CHAT_ID': self.chat_id,
             'SCAN_RELAY_SIGNING_KEY': self.signing_key,
         }), encoding='utf-8')
+
+    async def test_ordinary_startup_restores_packaged_config_without_replaying_delivery(self):
+        token = 'fixture-only-public-deployment-token-' + 'a' * 32
+        profile = {'deployment_host': '192.168.24.130', 'credential': {'sha256': 'f' * 64}}
+        seed = self.folder / bootstrap.SEED_NAME
+        old = {'enabled': True, 'FEISHU_CHAT_ID': self.chat_id, 'SCAN_RELAY_SIGNING_KEY': self.signing_key}
+        seed.write_bytes(bootstrap.seal(old, profile, token))
+        switch = self.folder / 'feishu-send.json'
+        switch.write_bytes(b'{"feishu_send_enabled":false}')
+        self.seed_receipts()
+        self.config_path.unlink()
+        history = self.receipt_path.read_bytes()
+        restore = bootstrap.restore_missing_config
+        with patch.dict('os.environ', {'CLIPFLOW_BACKEND_MOCK_EXTERNAL': '0'}), \
+             patch('public_access.provisioning.read_deployment', return_value=(profile, None)), \
+             patch('public_access.provisioning.local_host', return_value=False) as local, \
+             patch.object(bootstrap, '_deployment_token', return_value=token) as lookup, \
+             patch.object(bootstrap, 'restore_missing_config', side_effect=lambda path: restore(path, seed_path=seed)):
+            app = FastAPI()
+            install_alarm_scan_routes(app, transport=httpx.MockTransport(
+                lambda request: self.fail('The restore and disabled scan must never contact Feishu')))
+            async with app.router.lifespan_context(app):
+                self.assertFalse(self.config_path.exists())
+                lookup.assert_not_called()
+            local.return_value = True
+            broken = seed.read_bytes()
+            seed.write_bytes(broken[:-1] + bytes([broken[-1] ^ 1]))
+            async with app.router.lifespan_context(app):
+                self.assertEqual((await alarm_scan_status(app))['reason_code'], 'config_bootstrap_failed')
+                self.assertFalse(self.config_path.exists())
+            seed.write_bytes(broken)
+            async with app.router.lifespan_context(app):
+                self.assertEqual(configuration.read(self.config_path), old)
+                self.assertNotIn(self.signing_key.encode(), self.config_path.read_bytes())
+                status = await alarm_scan_status(app)
+                self.assertTrue(status['signing_key_configured'])
+                self.assertTrue(status['feishu_configured'])
+                self.assertFalse(status['feishu_send_enabled'])
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://fixture') as client:
+                    self.assertEqual((await client.get('/api/alarm-scan/health')).status_code, 200)
+                    content = 'fixture alert'
+                    signed = json.dumps(['A楼', content], ensure_ascii=False, separators=(',', ':')).encode()
+                    signature = hmac.new(self.signing_key.encode(), signed, hashlib.sha256).hexdigest()
+                    payload = {'louhao': 'A楼', 'content': content, 'signature': signature, 'ts': int(time.time())}
+                    response = await client.post('/api/alarm-scan/events', json=payload, headers={'Origin': 'http://fixture'})
+                    self.assertEqual(response.json()['feishu']['status'], 'disabled')
+                    invalid = await client.post('/api/alarm-scan/events', json={**payload, 'content': 'changed'},
+                                                headers={'Origin': 'http://fixture'})
+                    self.assertEqual(invalid.status_code, 403)
+            original = self.config_path.read_bytes()
+            lookup.reset_mock()
+            async with app.router.lifespan_context(app):
+                self.assertTrue((await alarm_scan_status(app))['ready'])
+            lookup.assert_not_called()
+            self.assertEqual(self.config_path.read_bytes(), original)
+        self.assertEqual(self.receipt_path.read_bytes(), history)
+        self.assertEqual(switch.read_bytes(), b'{"feishu_send_enabled":false}')
 
     async def test_missing_and_disabled_config_never_create_receipt_database(self):
         for enabled, reason in ((None, 'config_missing'), (False, 'config_disabled')):
