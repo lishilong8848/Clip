@@ -226,10 +226,9 @@ class Engine:
                 return self.port, self.secret, self.effective_mode
             if self.mode == "readonly" and not self.ledger.is_file():
                 raise StocktakeUnavailable("这台灯塔处于只读模式，尚未安装盘点历史快照")
-            from inventory_stocktake_engine.unpack_runtime import unpack
+            from inventory_stocktake_engine.unpack_runtime import unpack_released_runtime
             proof = json.loads((self.package / "runtime-bundle-proof.json").read_text(encoding="utf8"))
-            runtime = unpack(self.package / "engine-runtime-win64.zip", proof["sha256"],
-                             self.ledger.parent / "stocktake-runtime-cache")
+            runtime = unpack_released_runtime(self.package, self.ledger.parent / "stocktake-runtime-cache", proof)
             secret = secrets.token_hex(32)
             # Only pass settings required by this engine, never the full portal environment.
             env = {k: v for k, v in os.environ.items() if k.upper() in {

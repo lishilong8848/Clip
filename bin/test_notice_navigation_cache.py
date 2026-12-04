@@ -10,7 +10,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lan_bitable_template_portal.portal_service import MaintenancePortalService
@@ -158,6 +158,78 @@ class NoticeStreamResponsivenessTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(pulse, return_exceptions=True)
             await stream.aclose()
         controller._unregister_sse.assert_called_once_with('key', 1)
+
+
+class NoticePageRoundtripTests(unittest.TestCase):
+    def test_batch_permissions_and_compact_editor_for_all_regular_notice_types(self):
+        from fastapi.testclient import TestClient
+        from clipflow_backend.main import FastAPIPortalController, PortalRuntime
+        from lan_bitable_template_portal.workbench_lite import NOTICE_TYPE_BY_WORK_TYPE
+
+        kinds = list(NOTICE_TYPE_BY_WORK_TYPE)
+        rows = [{"active_item_id": f"active-{kind}", "record_id": f"rec-{kind}",
+                 "target_record_id": f"rec-{kind}", "work_type": kind,
+                 "notice_type": NOTICE_TYPE_BY_WORK_TYPE[kind], "building_codes": ["A"],
+                 "title": f"EA118_C01机房A楼{kind}", "status": "开始"} for kind in kinds]
+        controller = FastAPIPortalController(host="127.0.0.1", port=18766)
+        auth = PortalRuntime.auth_manager
+        self.enterContext(patch.object(auth, "account_profile", return_value={"modules": kinds, "can_delete_business": False}))
+        self.enterContext(patch.object(auth, "scope_allowed", side_effect=lambda _, scope: scope in {"A", "B"}))
+        self.enterContext(patch.object(auth, "filter_scope_options", return_value=[]))
+        self.enterContext(patch.object(auth, "is_admin", return_value=False))
+        self.enterContext(patch.object(controller, "_current_session", return_value={"user": {"open_id": "fixture"}}))
+        self.enterContext(patch.object(controller, "_ensure_source_snapshot_background"))
+        self.enterContext(patch.object(controller, "_reconcile_orphan_started_items"))
+        source = self.enterContext(patch.object(controller, "_get_ongoing", return_value=rows))
+        draft = self.enterContext(patch.object(PortalRuntime, "get_workbench_notice_draft", side_effect=lambda **kw: {
+            "scope": "C" if kw["work_type"] == "repair" else "A", "version": 7,
+            "fields": {"progress": kw["target_record_id"]},
+        }))
+
+        def query(**kwargs):
+            scope, kind = kwargs["scope"], kwargs["work_type"]
+            ongoing = [row for row in kwargs["ongoing_items"] if row["work_type"] == kind]
+            planned = [{"record_id": f"plan-{scope}-{kind}", "work_type": kind}]
+            return {"source_snapshot_ready": True, "records": planned, "ongoing": ongoing,
+                    "records_pagination": {"total": len(planned)}, "ongoing_pagination": {"total": len(ongoing)}}
+
+        self.enterContext(patch.object(PortalRuntime.service, "query_records", side_effect=query))
+        self.enterContext(patch.object(controller, "_cached_service_payload", side_effect=lambda _key, builder, **_: builder()))
+        app = controller._build_app()
+        client = TestClient(app)
+        self.addCleanup(client.close)
+        timings = {}
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                params = {"scope": "A", "work_type": kind, "month": "12月", "view": "notice-list", "sections": "records,ongoing"}
+                start = time.perf_counter()
+                response = client.get("/api/workbench", params={**params, "buildings": "A,B"})
+                list_ms = (time.perf_counter() - start) * 1000
+                self.assertEqual(response.status_code, 200, response.text)
+                partitions = response.json()["data"]["partitions"]
+                source.assert_called_with("ALL", require_available=True)
+                self.assertEqual(partitions["A"]["ongoing"][0]["active_item_id"], f"active-{kind}")
+                self.assertEqual(partitions["B"]["ongoing"], [])
+                self.assertEqual(partitions["B"]["records"][0]["record_id"], f"plan-B-{kind}")
+                start = time.perf_counter()
+                response = client.get("/api/workbench/lite-detail", params={"scope": "A", "work_type": kind,
+                                      "active_item_id": f"active-{kind}", "include_draft": "1"})
+                detail_ms = (time.perf_counter() - start) * 1000
+                self.assertEqual(response.status_code, 200, response.text[:400])
+                detail = response.json()["data"]
+                self.assertIn('id="lite-notice-form"', detail["fragments"]["detail"])
+                self.assertNotIn("<script", detail["fragments"]["detail"])
+                saved = detail["draft_read"]["result"]
+                if kind == "repair":
+                    self.assertNotIn("draft", saved)
+                    self.assertEqual(saved["draft_base"]["version"], 7)
+                else:
+                    self.assertEqual(saved["draft"]["fields"]["progress"], f"rec-{kind}")
+                timings[kind] = (round(list_ms), round(detail_ms))
+        self.assertEqual(draft.call_count, len(kinds))
+        denied = client.get("/api/workbench", params={**params, "buildings": "A,C"})
+        self.assertEqual(denied.status_code, 403)
+        print("regular notice fixture milliseconds (list, detail+draft):", timings)
 
 
 if __name__ == '__main__':

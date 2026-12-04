@@ -41,12 +41,13 @@ let recoveryRequest=null, recoveryRetries=0;
 let previewState='', trackHeldPreview, releasePreview, heldPreview=false;
 const previewBodies=[], sendBodies=[];
 let bindingStatus='';
+const maintenanceTitle='EA118_C01机房E楼BA系统资料维护';
 const waitMessage='当前 A楼事件：隔离测试事件\n发生时间：2026-10-16 09:00；事件来源：动环；级别：I3；当前进度：处理中。\n当前通告已排队，将在所有已上传事件结束或删除后自动发送。\n提醒：A楼发生事件，钉钉群中不要发送其它非事件通告，保证钉钉群事件通告可读性。';
 const escape=v=>String(v).replaceAll('&','&amp;').replaceAll('"','&quot;').replaceAll('<','&lt;');
 const form=(ongoing=false)=>`<form id="lite-notice-form" data-action="${ongoing?'update':'start'}">
 ${Object.entries({scope:previewOnly?'A':'E',work_type:previewOnly?'change':'maintenance',notice_type:previewOnly?'变更通告':'维保通告',source_record_id:'plan-E',target_record_id:ongoing?'target-E':'',active_item_id:ongoing?'active-E':'',site_photo_count:0}).map(([k,v])=>`<input type="hidden" name="${k}" value="${v}">`).join('')}
 <input type="checkbox" name="building_codes" checked value="${previewOnly?'A':'E'}">
-${Object.entries({title:'EA118机房E楼BA系统资料维护',content:ongoing?'原有内容':'',reason:'本楼现场原因',impact:'',progress:'现场检查已完成',start_time:'2026-10-14T09:00',end_time:'2026-10-14T18:30'}).map(([k,v])=>`<label><span>${({title:'名称',content:'内容',reason:'原因',impact:'影响',progress:'进度',start_time:'开始时间',end_time:'结束时间'})[k]}</span>${k.endsWith('time')?`<input type="datetime-local" name="${k}" value="${v}" required>`:k==='title'?`<input name="${k}" value="${escape(v)}" required>`:`<textarea name="${k}" required>${v}</textarea>`}</label>`).join('')}
+${Object.entries({title:maintenanceTitle,content:ongoing?'原有内容':'',reason:'本楼现场原因',impact:'',progress:'现场检查已完成',start_time:'2026-10-14T09:00',end_time:'2026-10-14T18:30'}).map(([k,v])=>`<label><span>${({title:'名称',content:'内容',reason:'原因',impact:'影响',progress:'进度',start_time:'开始时间',end_time:'结束时间'})[k]}</span>${k.endsWith('time')?`<input type="datetime-local" name="${k}" value="${v}" required>`:k==='title'?`<input name="${k}" value="${escape(v)}" required>`:`<textarea name="${k}" required>${v}</textarea>`}</label>`).join('')}
 ${photoRequired?'<div data-site-photo-panel data-existing-images="[]"></div>':''}${useSop?'<div data-polling-work-order-select></div>':''}
 ${(ongoing?['update','end']:['start']).map(v=>`<button name="submit_action" value="${v}"></button>`).join('')}</form>`;
 const ok=(route,data)=>route.fulfill({json:{ok:true,data}});
@@ -92,7 +93,7 @@ try{
   }
   if(u.pathname==='/api/workbench/planned-notice-prefill'){
    if(prefillDelay)await new Promise(r=>setTimeout(r,prefillDelay));
-   return ok(route,{selected:{source_record_id:'plan-E'},draft:{title:'EA118机房E楼BA系统资料维护'},recommendations:[{work_type:'maintenance',source_building:'A',source_title:'EA118机房A楼BA系统资料维护',source_updated_at:'2026-10-13 10:00',suggested_values:{content:'E楼BA资料核验',impact:'对IT业务无影响',reason:'A楼原因不可覆盖',progress:'旧进度不可采用',start_time:'旧日期'},needs_site_confirmation:[]}]});
+   return ok(route,{selected:{source_record_id:'plan-E'},draft:{title:maintenanceTitle},recommendations:[{work_type:'maintenance',source_building:'A',source_title:'EA118机房A楼BA系统资料维护',source_updated_at:'2026-10-13 10:00',suggested_values:{content:'E楼BA资料核验',impact:'对IT业务无影响',reason:'A楼原因不可覆盖',progress:'旧进度不可采用',start_time:'旧日期'},needs_site_confirmation:[]}]});
   }
   if(u.pathname==='/api/polling-sops')return ok(route,{items:[{sop_id:'sop-E',name:'E楼标准工单',version:2,steps:[],mode:'normal'}]});
   if(u.pathname==='/api/signatures/people')return ok(route,{people:[{record_id:'operator-E',name:'操作员'},{record_id:'reviewer-E',name:'审核员'}]});
@@ -333,7 +334,8 @@ try{
  await goto();
  await page.getByLabel('计划月份',{exact:true}).click();await page.locator('.n-base-select-option').getByText('11月',{exact:true}).click();
  assert.equal(await page.locator('.v2-notice-heading h1').isVisible(),false,'navigation already names this module');assert.match(await page.locator('[data-list=planned]').innerText(),/10月计划/);
- await page.getByRole('button',{name:'筛选计划通告',exact:true}).click();await page.locator('[data-list=planned]').getByText('11月计划',{exact:true}).waitFor();
+ await page.getByRole('button',{name:'筛选计划通告',exact:true}).click();
+ await page.locator('[data-list=planned] h3').filter({hasText:/11月计划$/}).waitFor();
  await goto();await open();await page.getByRole('button',{name:'采用这组空白项',exact:true}).waitFor();
  await page.screenshot({path:path.join(output,'cross-building-recommendations.png'),fullPage:true});
  assert.equal(await page.locator('.v2-notice-field-grid [data-notice-field]').first().getAttribute('data-notice-field'),'content','missing fields appear before prefilled title');

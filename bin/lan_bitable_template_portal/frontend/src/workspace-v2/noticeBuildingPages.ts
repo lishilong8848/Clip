@@ -1,19 +1,29 @@
 import type {Dict} from './client';
+import {noticeListBatchQuery} from './noticeListQuery';
 
 const lanes=['records','ongoing'] as const;
 type BuildingPage = {rows:Record<string,Dict[]>;more:Record<string,boolean>};
 export async function readNoticeBuildings(query:URLSearchParams,scopes:string[],read:(query:URLSearchParams)=>Promise<Dict>,
-  onPartial?:(data:Dict)=>void):Promise<Dict>{
+  onPartial?:(data:Dict)=>void, batch=false):Promise<Dict>{
   const end=Object.fromEntries(lanes.map(lane=>[lane,Math.max(1,Number(query.get(lane+'_page'))||1)*20]));
+  function pageQuery(scope:string,page:number,active:readonly string[]){
+    const q=new URLSearchParams(query);q.set('scope',scope);q.set('sections',active.join(','));
+    for(const lane of lanes){q.set(lane+'_page',String(page));q.set(lane+'_page_size',String(Math.min(200,end[lane]!+1)));}
+    return q;
+  }
+  let partitions:Record<string,Dict>|undefined;
+  if(batch){
+    const q=noticeListBatchQuery(query,scopes);
+    partitions=(await read(q)).partitions;
+    if(partitions&&scopes.some(scope=>!partitions?.[scope]))throw new Error('通告楼栋资料未完整返回，请重试。');
+  }
   const ready=new Map<string,BuildingPage>();
   const combined=()=>combineBuildings(query,end,scopes.flatMap(scope=>ready.has(scope)?[ready.get(scope)!]:[]));
   const settled=await Promise.allSettled(scopes.map(async scope=>{
     const rows:Record<string,Dict[]>={records:[],ongoing:[]},more={records:true,ongoing:true};
     for(let page=1;lanes.some(lane=>more[lane]&&rows[lane]!.length<=end[lane]!);page++){
       const active=lanes.filter(lane=>more[lane]&&rows[lane]!.length<=end[lane]!);
-      const q=new URLSearchParams(query);q.set('scope',scope);q.set('sections',active.join(','));
-      for(const lane of lanes){q.set(lane+'_page',String(page));q.set(lane+'_page_size',String(Math.min(200,end[lane]!+1)));}
-      const data=await read(q);
+      const data=page===1&&partitions?partitions[scope]!:await read(pageQuery(scope,page,active));
       if(data.source_snapshot_ready===false)throw new Error(scope+'楼通告资料尚未完整读取。');
       for(const lane of active){
         const list=data[lane],total=data[lane+'_pagination']?.total;

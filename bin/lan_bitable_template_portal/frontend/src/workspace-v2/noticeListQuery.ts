@@ -36,4 +36,26 @@ export function noticeListPath(query: URLSearchParams) {
   return '/api/workbench?' + query;
 }
 
+export function noticeListBatchQuery(query: URLSearchParams, buildings: string[]) {
+  const batch=new URLSearchParams(query);
+  batch.set('sections','records,ongoing');
+  batch.set('buildings',buildings.join(','));
+  for(const lane of ['records','ongoing']){
+    batch.set(lane+'_page_size',String(Math.min(200,noticePageNumber(query.get(lane+'_page'))*Number(pageSize)+1)));
+    batch.set(lane+'_page','1');
+  }
+  return batch;
+}
+
+export function noticeListInitialQuery(scope: string, params: URLSearchParams, user: Dict, authorized: readonly Dict[]) {
+  const query=noticeListQuery(scope,noticeListFilters(params,user),noticeListPages(params));
+  if(!params.has('buildings'))return query;
+  const allowed=new Set(authorized.map(option=>String(option.value)).filter(code=>/^(?:110|[ABCDEH])$/.test(code)));
+  const selected=[...new Set((params.get('buildings')||'').split(','))];
+  if(selected.some(code=>!allowed.has(code)))return null;
+  if(selected.length===1)query.set('scope',selected[0]!);
+  if(selected.length===1||scope==='ALL'&&selected.length===allowed.size)return query;
+  return noticeListBatchQuery(query,selected);
+}
+
 export const NOTICE_LIST_TIMEOUT_MS = 16_000;

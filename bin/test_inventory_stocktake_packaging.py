@@ -8,6 +8,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -69,6 +70,63 @@ class StocktakePackagingTests(unittest.TestCase):
             self.assertFalse(any((dest / name).exists() for name in PRIVATE))
         manifest = (update / "patch_manifest.txt").read_text(encoding="utf8").replace("\\", "/")
         self.assertFalse(any(Path(name).as_posix() in manifest for name in PRIVATE))
+
+    def test_portable_patch_reuses_only_a_published_matching_runtime(self):
+        pack.build_patch(self.base / "full", None, "baseline")
+        full = pack.BUILD_DIR / "baseline_patch_only"
+        full_zip = pack._zip_patch_dir(full, recompress=False)
+        manifest_path, manifest = pack._write_latest_patch_manifest(full, full_zip)
+        self.assertIsNone(pack._published_stocktake_archive_source())
+        manifest["feishu_patch"] = {"fixture": True}
+        manifest_path.write_text(json.dumps(manifest), encoding="utf8")
+        source = pack._published_stocktake_archive_source()
+        self.assertEqual(source["target_version"], "baseline")
+        self.assertGreater(source["zip_size"], 30_000_000)
+        pack.build_patch(full, self.project, "compact", stocktake_archive_source=source)
+        compact = pack.BUILD_DIR / "compact_patch_only"
+        archive = ENGINE / "engine-runtime-win64.zip"
+        self.assertFalse((compact / archive).exists())
+        self.assertNotIn(archive.as_posix(), (compact / "patch_manifest.txt").read_text(encoding="utf8").replace("\\", "/"))
+        meta = pack._read_build_meta(compact / "bin/patch_meta.json")
+        self.assertNotIn(archive.as_posix(), meta["file_sha256"])
+        self.assertEqual(pack._read_build_meta(compact / ENGINE / "runtime-bundle-proof.json")["archive_source"], source)
+        compact_zip = pack._zip_patch_dir(compact)
+        self.assertGreater(source["zip_size"] - compact_zip.stat().st_size, 30_000_000)
+        manifest_path, manifest = pack._write_latest_patch_manifest(compact, compact_zip)
+        manifest["feishu_patch"] = {"fixture": True}
+        manifest_path.write_text(json.dumps(manifest), encoding="utf8")
+        self.assertEqual(pack._published_stocktake_archive_source(), source)
+        new_runtime = self.project / archive
+        with zipfile.ZipFile(new_runtime, "a") as runtime:
+            runtime.writestr("isolated-change", "new runtime")
+        proof_path = self.project / ENGINE / "runtime-bundle-proof.json"
+        proof = pack._read_build_meta(proof_path)
+        proof_path.write_text(json.dumps({**proof, "bytes": new_runtime.stat().st_size,
+                                          "sha256": pack._hash_file(new_runtime)}), encoding="utf8")
+        self.assertIsNone(pack._published_stocktake_archive_source())
+
+    def test_compact_runtime_reuses_cache_and_recovers_verified_missing_archive(self):
+        from inventory_stocktake_engine.unpack_runtime import unpack_released_runtime
+
+        package = self.base / "installed"
+        package.mkdir()
+        original = self.base / "runtime.zip"
+        with zipfile.ZipFile(original, "w") as runtime:
+            runtime.writestr("node.exe", b"isolated runtime")
+            runtime.writestr("runtime-proof.json", '{"compiledFiles":{}}')
+        older = self.base / "older.zip"
+        with zipfile.ZipFile(older, "w") as patch_zip:
+            patch_zip.write(original, "previous_patch_only/bin/inventory_stocktake_engine/engine-runtime-win64.zip")
+        proof = {"sha256": pack._hash_file(original), "bytes": original.stat().st_size,
+                 "archive_source": {"target_version": "previous"}}
+        with patch("upload_event_module.services.patch_mirror.download_patch", return_value=older) as download:
+            runtime = unpack_released_runtime(package, self.base / "cache", proof)
+            self.assertEqual((runtime / "node.exe").read_bytes(), b"isolated runtime")
+            self.assertEqual(unpack_released_runtime(package, self.base / "cache", proof), runtime)
+            download.assert_called_once()
+            shutil.copyfile(original, package / "engine-runtime-win64.zip")
+            unpack_released_runtime(package, self.base / "cache-installed", proof)
+            download.assert_called_once()
 
     def test_missing_module_or_mismatched_runtime_stops_packaging(self):
         root = self.project / ENGINE

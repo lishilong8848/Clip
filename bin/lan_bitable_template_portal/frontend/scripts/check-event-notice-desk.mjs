@@ -155,5 +155,49 @@ async function run(canDelete,width){
   }catch(e){console.error((await page.locator('body').innerText()).slice(-1100),errors);throw e}
   finally{await ctx.close();await mock.close();}
 }
-try{for(const width of [1440,393]){await run(false,width);await run(true,width);}}finally{await browser.close();}
+async function checkQuietPoll(){
+  const mock=await fixture(assets,frontend),ctx=await browser.newContext({serviceWorkers:'block'});
+  const page=await ctx.newPage();
+  for(const row of mock.rows.values())row.state='ended';
+  let release;
+  const blocked=new Promise(resolve=>{release=resolve;});
+  try{
+    await page.goto(mock.origin+'/assets/workspace-v2/index.html?__page=/workbench-lite&scope=A&work_type=event');
+    const empty=page.locator('.evt-index .evt-empty');
+    await empty.filter({hasText:/^暂无进行中事件$/}).waitFor();
+    const localRead=url=>url.pathname==='/api/workbench-events'&&url.searchParams.get('local')==='1';
+    await page.route(localRead,async route=>{await blocked;await route.continue().catch(()=>{});});
+    await page.waitForRequest(request=>localRead(new URL(request.url())),{timeout:8000});
+    assert.equal(await empty.innerText(),'暂无进行中事件');
+    assert.equal(await page.locator('.evt-index-rows').getAttribute('aria-busy'),'false');
+    console.log('PASS background polling keeps the empty ongoing list stable');
+  }finally{release();await ctx.close();await mock.close();}
+}
+async function checkRecentHistory(){
+  const mock=await fixture(assets,frontend),ctx=await browser.newContext({serviceWorkers:'block'});
+  try{
+    const sample=mock.rows.get(eventId);
+    mock.rows.clear();
+    for(const [suffix,title,time,state] of [
+      ['1','上月底结束','2026-12-31 23:59:59','ended'],
+      ['2','两个月前结束','2026-11-30 23:59:59','ended'],
+      ['3','本月凌晨结束','2026-12-31T16:00:00Z','ended'],
+      ['4','较早但仍在进行','2026-10-01 09:00','active'],
+      ['5','本月稍晚结束','2027-01-01 00:01:00','ended'],
+    ]){
+      const id='web_'+suffix.repeat(32);
+      mock.rows.set(id,{...sample,event_id:id,state,metadata:{...sample.metadata,summary:title,occurrence_time:time}});
+    }
+    const page=await ctx.newPage();
+    await page.clock.setFixedTime(new Date('2026-12-31T16:02:00Z'));
+    await page.goto(mock.origin+'/assets/workspace-v2/index.html?__page=/workbench-lite&scope=A&work_type=event');
+    const list=page.locator('.evt-index-rows');
+    await list.getByRole('button',{name:/较早但仍在进行/}).waitFor();
+    await page.getByRole('button',{name:'历史事件 3',exact:true}).click();
+    assert.deepEqual(await list.locator('button strong').allTextContents(),['本月稍晚结束','本月凌晨结束','上月底结束']);
+    assert.equal(await page.locator('.evt-index input[type=month]').count(),0);
+    console.log('PASS event history shows only the current and previous Beijing months, newest first');
+  }finally{await ctx.close();await mock.close();}
+}
+try{for(const width of [1440,393]){await run(false,width);await run(true,width);}await checkQuietPoll();await checkRecentHistory();}finally{await browser.close();}
 

@@ -55,7 +55,7 @@
       <section class="relay-send" aria-labelledby="relay-send-title">
         <div>
           <h2 id="relay-send-title">发送飞书群</h2>
-          <p id="relay-send-description">仅控制告警扫码中转的飞书群发送。扫码展示与钉钉照常。</p>
+          <p id="relay-send-description">仅控制扫码中转的飞书群发送。关闭后仍登记灯塔事件、同步多维表，并继续钉钉流程。</p>
         </div>
         <button v-if="sendEnabled !== null" type="button" role="switch" class="relay-refresh"
           :aria-checked="sendEnabled" aria-labelledby="relay-send-title" aria-describedby="relay-send-description"

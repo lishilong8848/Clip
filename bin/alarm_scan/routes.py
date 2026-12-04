@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager, closing
 import hashlib
 import hmac
 import json
+import logging
 import math
 import secrets
 import sqlite3
@@ -93,7 +94,7 @@ async def alarm_scan_status(app):
     return status
 
 
-def install_alarm_scan_routes(app, config_path=None, transport=None):
+def install_alarm_scan_routes(app, config_path=None, transport=None, *, archive_event=None):
     use_release_bootstrap = config_path is None
     config_path = Path(config_path) if config_path is not None else configuration.data_dir() / 'config.json'
     receipt_path = config_path.parent / 'delivered.sqlite3'
@@ -213,11 +214,33 @@ def install_alarm_scan_routes(app, config_path=None, transport=None):
                 return reply({'error': '二维码签名无效，请重新生成'}, 403)
         except (ValueError, TypeError, UnicodeError):
             return reply({'error': '告警数据格式错误'}, 400)
+
+        archive_status=None
+        if archive_event is not None:
+            try:
+                archive_status=await asyncio.to_thread(archive_event,building,content)
+            except ValueError:
+                return reply({'error': '扫码只登记楼栋明确的新增事件通告。'}, 400)
+            except Exception as exc:
+                logging.getLogger(__name__).warning('扫码事件登记待重试: %s',type(exc).__name__)
+                return reply({'error': '灯塔事件暂未登记，请重试中转。'}, 503)
+
+        def accepted(feishu):
+            body={'status':'accepted','feishu':feishu,'dingtalk_managed':False}
+            if archive_status is not None:body['archive']={'status':archive_status}
+            return reply(body)
+
+        def delivery_problem(status,message,code):
+            if archive_status is not None:return accepted({'status':status,'reason':message})
+            return reply({'status':status,'error':message,'dingtalk_managed':False},code)
+
         if state.get('feishu_send_enabled') is not True:
-            return reply({'status': 'accepted', 'feishu': {'status': 'disabled'}, 'dingtalk_managed': False})
+            return accepted({'status':'disabled'})
         if not state['ready']:
+            if archive_status is not None:return delivery_problem('failed','飞书扫码中转尚未就绪。',503)
             return reply({'error': '告警扫码模块尚未配置'}, 503)
         if state['semaphore'].locked():
+            if archive_status is not None:return delivery_problem('failed','飞书扫码投递暂忙，可稍后重试。',429)
             return reply({'error': '正在处理其他扫码，请稍后重试'}, 429)
         async with state['semaphore']:
             try:
@@ -226,14 +249,14 @@ def install_alarm_scan_routes(app, config_path=None, transport=None):
                     headers={'Authorization': 'Bearer ' + state['token']})
                 result = response.json()
                 if response.status_code == 200 and result.get('status') in {'sent', 'duplicate', 'disabled'}:
-                    return reply({'status': 'accepted', 'feishu': result, 'dingtalk_managed': False})
+                    return accepted(result)
                 if result.get('code') == 'delivery_uncertain':
-                    return reply({'status': 'uncertain', 'error': '上次发送结果待核对，未重复发送。', 'dingtalk_managed': False}, 409)
+                    return delivery_problem('uncertain','上次发送结果待核对，未重复发送。',409)
                 if result.get('code') == 'not_configured':
-                    return reply({'status': 'failed', 'error': 'Qt 主飞书应用凭据不可用或已变更，请重试。', 'dingtalk_managed': False}, 503)
+                    return delivery_problem('failed','Qt 主飞书应用凭据不可用或已变更，请重试。',503)
             except (httpx.HTTPError, ValueError):
                 pass
-        return reply({'status': 'failed', 'error': '飞书发送未确认，请核对原消息后重试。', 'dingtalk_managed': False}, 503)
+        return delivery_problem('failed','飞书发送未确认，请核对原消息后重试。',503)
 
 
 def install_alarm_scan_admin_routes(app, require_admin):

@@ -1,5 +1,5 @@
 import type { Dict } from './client';
-import { NOTICE_IDS, noticeListFilters, noticeListPages, noticeListPath, noticeListQuery } from './noticeListQuery';
+import { NOTICE_IDS, noticeListFilters, noticeListInitialQuery, noticeListPath } from './noticeListQuery';
 
 type NoticeStartup = { account: string; path: string; data: Dict };
 export type TakeInitialNotice = () => Promise<NoticeStartup | null> | undefined;
@@ -8,7 +8,7 @@ export function startInitialNoticeRead(url: URL, auth: Promise<Response | null>,
   const params = url.searchParams;
   const scope = params.get('scope');
   if ((params.get('__page') || url.pathname) !== '/workbench-lite' || !scope || document.hidden ||
-      ['buildings','record_id','active_item_id','change_confirmation'].some(key => params.has(key))) return;
+      ['record_id','active_item_id','change_confirmation'].some(key => params.has(key))) return;
   let pending: Promise<NoticeStartup | null> | undefined = auth.then(async response => {
     if (!response?.ok || signal.aborted) return null;
     const envelope = await response.clone().json();
@@ -20,7 +20,10 @@ export function startInitialNoticeRead(url: URL, auth: Promise<Response | null>,
     const filters = noticeListFilters(params, user);
     const types = filters.workType === 'all' ? NOTICE_IDS : NOTICE_IDS.filter(type => type === filters.workType);
     if (!types.some(type => user.modules.includes(type))) return null;
-    const path = noticeListPath(noticeListQuery(scope, filters, noticeListPages(params)));
+    const query=noticeListInitialQuery(scope,params,user,status.scope_options);
+    if(!query)return null;
+    const buildings=query.get('buildings')?.split(',');
+    const path = noticeListPath(query);
     const controller = new AbortController();
     const abort = () => controller.abort();
     signal.addEventListener('abort', abort, { once: true });
@@ -31,8 +34,9 @@ export function startInitialNoticeRead(url: URL, auth: Promise<Response | null>,
       if (!response.ok || response.redirected) return null;
       const payload = await response.json();
       const data = payload.ok === true && payload.data;
-      return data?.source_snapshot_ready !== false && Array.isArray(data?.records) && Array.isArray(data?.ongoing)
-        ? { account: String(user.open_id), path, data } : null;
+      const ready=(part:Dict)=>part?.source_snapshot_ready!==false&&Array.isArray(part?.records)&&Array.isArray(part?.ongoing);
+      const complete=buildings?buildings.every(code=>ready(data?.partitions?.[code])):ready(data);
+      return complete ? { account: String(user.open_id), path, data } : null;
     } finally {
       clearTimeout(timer);
       signal.removeEventListener('abort', abort);

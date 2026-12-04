@@ -46,7 +46,11 @@ export async function fixture(assets,frontend,canDelete=false){
       if(p==='/api/personal-calendar'&&u.searchParams.get('view')==='seals')
         return ok({day:stamp,seal_status:'ready',seal_windows:[{title:'隔离封网',start:stamp+'T00:00:00+08:00',end:new Date(Date.parse(stamp+'T00:00:00+08:00')+86400000).toISOString(),scopes:['A']}]});
       if(p==='/api/workbench-events/options')return ok(options);
-      if(p==='/api/workbench-events')return ok({...options,items:publicRows()});
+      if(p==='/api/workbench-events'){
+        if(u.searchParams.get('sync')==='1')return ok({imported:0,warning:''});
+        const eventId=u.searchParams.get('event_id');
+        return ok({...options,items:publicRows().filter(row=>!eventId||row.event_id===eventId)});
+      }
       if(p.startsWith('/api/workbench-events/') && req.method==='POST'){
         const chunks=[];for await(const c of req)chunks.push(c);
         const b=JSON.parse(Buffer.concat(chunks).toString());writes.push({p,body:structuredClone(b)});

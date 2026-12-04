@@ -41,6 +41,16 @@ const progressive=readNoticeBuildings(new URLSearchParams({work_type:'all'}),['A
 assert.deepEqual((await firstReady).ongoing.map(row=>row._request_scope),['A'],'fast building is visible before the other response');
 release();
 assert.deepEqual((await progressive).ongoing.map(row=>row._request_scope),['A','B']);
+let batches=0;
+const batched=await readNoticeBuildings(new URLSearchParams({scope:'A',work_type:'all'}),['A','B'],async q=>{
+  batches++;
+  assert.equal(q.get('buildings'),'A,B');
+  const partitions={};
+  for(const scope of ['A','B']){const partition=new URLSearchParams(q);partition.set('scope',scope);partitions[scope]=await read(partition);}
+  return {partitions};
+},undefined,true);
+assert.equal(batches,1,'one browser request supplies both first pages');
+assert.deepEqual(batched,await readNoticeBuildings(new URLSearchParams({scope:'A',work_type:'all'}),['A','B'],read));
 for(let page=1;page<=25;page++){
   const result=await readNoticeBuildings(new URLSearchParams({work_type:'all',records_page:String(page),ongoing_page:'1'}),['A','B'],read);
   assert.equal(result.records.length,page===25?5:20);

@@ -390,6 +390,32 @@ class AlarmScanPublicTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.json()['status'], 'uncertain')
         self.assertEqual(sum('/im/v1/messages' in call for call in self.calls), 1)
 
+    async def test_archive_receipt_survives_enabled_feishu_delivery_and_failure(self):
+        app=FastAPI()
+        registered=set()
+        def archive(building,text):
+            registered.add((building,text))
+            return 'pending'
+        install_alarm_scan_routes(app,self.config_path,self.transport,archive_event=archive)
+        origin='https://scan.example'
+        headers={'Origin':origin}
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),base_url=origin,
+        ) as client:
+            first=await client.post('/api/alarm-scan/events',json=self.payload(81),headers=headers)
+            repeated=await client.post('/api/alarm-scan/events',json=self.payload(81),headers=headers)
+            self.assertEqual([r.json()['feishu']['status'] for r in (first,repeated)],['sent','duplicate'])
+            self.timeout_message=True
+            failed=await client.post('/api/alarm-scan/events',json=self.payload(82),headers=headers)
+            uncertain=await client.post('/api/alarm-scan/events',json=self.payload(82),headers=headers)
+            self.assertEqual([r.json()['feishu']['status'] for r in (failed,uncertain)],['failed','uncertain'])
+            for response in (first,repeated,failed,uncertain):
+                self.assertEqual(response.status_code,200)
+                self.assertEqual(response.json()['archive'],{'status':'pending'})
+                self.assertFalse(response.json()['dingtalk_managed'])
+        self.assertEqual(len(registered),1)
+        self.assertEqual(len(self.sent),2)
+
     async def test_qt_rotation_including_secret_only_keeps_original_dedup(self):
         for i, credentials in enumerate((self.current, (self.current[0], 'fixture-next'),
                                          ('cli_fixture_other', 'fixture-next')), 1):

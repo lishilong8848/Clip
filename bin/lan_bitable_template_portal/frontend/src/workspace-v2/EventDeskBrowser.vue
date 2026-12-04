@@ -54,19 +54,18 @@ function delivery(state?:string){
       <div class="evt-index-head">
         <div class="evt-segment" role="group" aria-label="事件状态">
           <button type="button" :aria-pressed="mode==='ongoing'" @click="mode='ongoing'">进行中 <b>{{ongoing.length}}</b></button>
-          <button type="button" :aria-pressed="mode==='history'" @click="mode='history'">历史事件 <b>{{history.length}}</b></button>
+          <button type="button" title="本月及上月" :aria-pressed="mode==='history'" @click="mode='history'">历史事件 <b>{{history.length}}</b></button>
         </div>
-        <slot v-if="mode==='history'" name="month" />
       </div>
       <div class="evt-index-rows" :aria-busy="loading">
         <button v-for="row in rows" :key="row.event_id" type="button" :aria-current="active?.event_id===row.event_id?'true':undefined" @click="choose(row)">
           <span class="evt-index-meta"><span>{{[row.metadata?.building,row.metadata?.specialty,row.metadata?.level].filter(Boolean).join(' · ') || '资料待补充'}}</span>
             <b v-if="delivery(row.delivery?.state)" :data-state="row.delivery.state">{{delivery(row.delivery.state)}}</b></span>
           <strong>{{titleOf(row)}}</strong>
-          <small>{{row.metadata?.occurrence_time || Number(row.created_at)>0 ? dateOf(row) : '时间待补充'}}<span v-if="row.missing?.length"> · 待补 {{row.missing.length}} 项</span></small>
+          <small>{{dateOf(row)}}<span v-if="row.missing?.length"> · 待补 {{row.missing.length}} 项</span></small>
         </button>
       </div>
-      <p v-if="!rows.length" class="evt-empty" role="status">{{loading?'正在读取事件…':failed?'事件列表读取失败':mode==='history'?'所选月份暂无已结束事件':'暂无进行中事件'}}</p>
+      <p v-if="!rows.length" class="evt-empty" role="status">{{loading?'正在读取事件…':failed?'事件列表读取失败':mode==='history'?'本月及上月暂无已结束事件':'暂无进行中事件'}}</p>
     </section>
     <div v-show="active" ref="body" class="evt-selected" tabindex="-1" aria-label="当前事件">
       <div v-for="row in mountedRows" :key="row.event_id" v-show="row.event_id===active?.event_id"><slot name="record" :row="row" /></div>

@@ -10,7 +10,7 @@
   <p v-if="warning" class="evt-warning" role="status">{{warning}}</p>
   <template v-if="focusEventId">
     <EventNoticeRawCard v-if="focused && options.user_id" ref="focusedCard" :key="context+':'+focused.event_id" :row="focused" :scope="scope" :options="options" @changed="changed" />
-    <p v-else-if="!error" role="status">{{loading || !options.user_id?'正在读取这条事件通告…':'当前范围内找不到这条事件通告。'}}</p>
+    <p v-else-if="!error" role="status">{{loading || !sourceSettled?'正在读取这条事件通告…':'当前范围内找不到这条事件通告。'}}</p>
   </template>
   <template v-else>
     <div v-if="!options.user_id" class="evt-pending">
@@ -20,8 +20,7 @@
     </div>
     <template v-else>
       <EventNoticeRawCard :key="context+':new'" creation :initial-text="pendingText" :options="options" :scope="scope" @changed="changed" @accepted="accepted" />
-      <EventDeskBrowser :key="context" :ongoing="ongoing" :accepted-id="acceptedId" :history="history" :loading="loading" :failed="!!error" :title-of="historyTitle" :date-of="historyDate">
-        <template #month><label class="evt-month">历史月份 <input v-model="month" type="month" /></label></template>
+      <EventDeskBrowser :key="context" :ongoing="ongoing" :accepted-id="acceptedId" :history="history" :loading="loading" :failed="!!error" :title-of="historyTitle" :date-of="eventNoticeTimeLabel">
         <template #record="{row}"><EventNoticeRawCard :row="row" :scope="scope" :options="options" @changed="changed" /></template>
       </EventDeskBrowser>
     </template>

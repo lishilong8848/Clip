@@ -76,8 +76,17 @@ function guardNavigation(){
 defineExpose({guardNavigation});
 try{const saved=JSON.parse(sessionStorage.getItem(cacheKey())||'null');if(saved){metadata.value={...empty(),...saved.metadata};base.value={...empty(),...saved.base};text.value=saved.text||'';editingAction.value=saved.editingAction||'';frozen.value=saved.frozen||null;manualFields.value=Array.isArray(saved.manualFields)?saved.manualFields:[];autoFields.value=saved.autoFields||{};}}catch{}
 composerOpen.value=!!frozen.value;
-function merge(value:Dict){const previous=base.value,next={...empty(),...(value.metadata||{})};for(const key of Object.keys(next))if(metadata.value[key]===previous[key])metadata.value[key]=next[key];base.value=next;const issues=Object.fromEntries(Object.entries(value.metadata_issues||{}).filter(([key])=>metadata.value[key]!==next[key]));current.value={...value,metadata_issues:issues};if(!Object.keys(patch()).length&&!Object.keys(issues).length)saveError.value='';persist();}
-watch(()=>props.row,value=>{if(value&&!props.creation)merge(value);},{deep:true});
+function merge(value:Dict){
+  const previous=base.value,next={...empty(),...(value.metadata||{})};
+  const hadDraft=!!(text.value||frozen.value||editingAction.value||Object.keys(patch()).length);
+  for(const key of Object.keys(next))if(metadata.value[key]===previous[key])metadata.value[key]=next[key];
+  base.value=next;
+  const issues=Object.fromEntries(Object.entries(value.metadata_issues||{}).filter(([key])=>metadata.value[key]!==next[key]));
+  current.value={...value,metadata_issues:issues};
+  if(!Object.keys(patch()).length&&!Object.keys(issues).length)saveError.value='';
+  if(hadDraft)persist();
+}
+watch(()=>props.row,value=>{if(value&&!props.creation)merge(value);});
 function patch(){return Object.fromEntries(Object.keys(empty()).filter(key=>metadata.value[key]!==base.value[key]).map(key=>[key,metadata.value[key]]));}
 function queueSave(){persist();clearTimeout(saveTimer);saveTimer=window.setTimeout(saveMetadata,650);}
 function markManual(key:string){if(!manualFields.value.includes(key))manualFields.value.push(key);delete autoFields.value[key];queueSave();}

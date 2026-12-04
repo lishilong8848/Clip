@@ -8750,6 +8750,49 @@ class LanPortalStateStore:
                                 deletions[row["target_record_id"]] = row["status"]
         return receipts, lifecycles, deletions
 
+    def web_event_owners(self, target):
+        if not target or not self.db_path.exists():
+            return []
+        with self._lock, closing(self._connect()) as conn:
+            self._ensure_schema_locked(conn)
+            return [row['key'] for row in conn.execute("""
+                SELECT key FROM json_documents WHERE namespace='web_event_notices'
+                    AND key GLOB 'web_*' AND json_extract(payload_json, '$.target_record_id')=?
+            """, (target,))]
+
+    def latest_event_notice_texts(self, targets):
+        if not targets or not self.db_path.exists():
+            return {}
+        result = {}
+        with self._lock, closing(self._connect()) as conn:
+            self._ensure_schema_locked(conn)
+            for offset in range(0, len(targets), 400):
+                batch = targets[offset:offset+400]
+                slots = ','.join('?' for _ in batch)
+                for row in conn.execute(f"""
+                    SELECT target_record_id, text FROM (
+                        SELECT target_record_id, json_extract(result_json, '$.robot_payload.text') AS text,
+                            ROW_NUMBER() OVER (PARTITION BY target_record_id
+                                ORDER BY created_at DESC, updated_at DESC, operation_id DESC) AS rank
+                        FROM notice_remote_operations WHERE target_record_id IN ({slots})
+                            AND status='completed' AND json_extract(result_json, '$.robot_notice_type')='事件通告'
+                    ) WHERE rank=1
+                """, batch):
+                    if isinstance(row['text'], str) and row['text']:
+                        result[row['target_record_id']] = row['text']
+        return result
+
+    def insert_web_event_history(self, rows):
+        if not rows:
+            return
+        with self._lock, closing(self._connect()) as conn:
+            self._ensure_schema_locked(conn)
+            conn.executemany("""
+                INSERT INTO json_documents(namespace, key, payload_json, updated_at)
+                VALUES('web_event_notices', ?, ?, ?) ON CONFLICT(namespace, key) DO NOTHING
+            """, [(row['event_id'], self._json(row), time.time()) for row in rows])
+            conn.commit()
+
     def list_documents(
         self, namespace: str, *, key_prefix: str = ""
     ) -> list[dict[str, Any]]:
@@ -9133,13 +9176,16 @@ class LanPortalStateStore:
             "deleted_at": float(row["deleted_at"] or 0) if row["deleted_at"] is not None else None,
         }
 
-    def list_qt_active_items(self, *, include_deleted: bool = False) -> list[dict[str, Any]]:
+    def list_qt_active_items(self, *, include_deleted: bool = False, events_only: bool = False) -> list[dict[str, Any]]:
         if not self.db_path.exists():
             return []
         with self._lock:
             with closing(self._connect()) as conn:
                 self._ensure_schema_locked(conn)
-                where = "" if include_deleted else "WHERE deleted_at IS NULL"
+                clauses = [] if include_deleted else ['deleted_at IS NULL']
+                if events_only:
+                    clauses.append("(section='event' OR notice_type='事件通告')")
+                where = ('WHERE ' + ' AND '.join(clauses)) if clauses else ''
                 rows = conn.execute(
                     f"""
                     SELECT active_item_id, record_id, notice_type, section, sort_order,

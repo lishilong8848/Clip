@@ -477,6 +477,7 @@ class QtEventDeliveryTests(unittest.TestCase):
         from alarm_scan import configuration
         from clipflow_backend.main import FastAPIPortalController
         from public_access.config import Settings as PublicAccessSettings
+        from lan_bitable_template_portal import event_notice_delivery as web_delivery
         from upload_event_module.services import feishu_service, robot_webhook
 
         alarm_directory = Path(self.directory) / "alarm_scan"
@@ -491,6 +492,8 @@ class QtEventDeliveryTests(unittest.TestCase):
         self.stack.enter_context(patch.object(configuration, "qt_credentials",
                                               return_value=("cli_fixture_qt", "fixture-only")))
         self.stack.enter_context(patch.object(PublicAccessSettings, "read", return_value=PublicAccessSettings()))
+        self.stack.enter_context(patch.object(web_delivery, "_start_metadata_worker"))
+        self.stack.enter_context(patch.object(controller, "_submit_background", return_value=True))
         self.stack.enter_context(patch.object(controller, "_current_session",
                                               return_value={"user": {"open_id": "ou_fixture"}}))
         self.stack.enter_context(patch.object(self.runtime.auth_manager, "is_admin", return_value=True))
@@ -517,13 +520,16 @@ class QtEventDeliveryTests(unittest.TestCase):
             self.assertEqual(switch.status_code, 200, switch.text)
             self.assertIs(switch.json()["feishu_send_enabled"], False)
 
-            building, text = "A", "隔离扫码告警"
+            building, text = "A", "【事件通告】状态：新增\n【标题】A楼I3扫码隔离告警\n【时间】2026年12月04日 15:00\n【概述】隔离扫码告警"
             body = json.dumps([building, text], ensure_ascii=False, separators=(",", ":")).encode()
             scan = client.post("/api/alarm-scan/events", headers=origin, json={
                 "louhao": building, "content": text, "ts": 1, "signature": hmac.digest(key, body, "sha256").hex(),
             })
             self.assertEqual(scan.status_code, 200, scan.text)
             self.assertEqual(scan.json()["feishu"]["status"], "disabled")
+            self.assertEqual(scan.json()["archive"]["status"], "pending")
+            scan_record, = self.store.list_documents(web_delivery.NS)
+            self.assertEqual(scan_record["payload"]["text"], text)
             alarm_http.assert_not_called()
             delivery.assert_not_called()
 
@@ -549,3 +555,21 @@ class QtEventDeliveryTests(unittest.TestCase):
             self.assertTrue(result["qt_result"]["robot_sent"])
             self.assertEqual(result["qt_result"]["real_record_id"], self.target)
             self.assertIs(client.get("/api/admin/alarm-scan/status").json()["feishu_send_enabled"], False)
+
+            scan_target = "recScanQtFixture"
+            scan_fields = {}
+            def create_scan(_, fields, **kwargs):
+                scan_fields.update(fields)
+                return True, scan_target
+            with patch.object(web_delivery, "external_real_write_guard", return_value={"real_write_allowed": True}), \
+                    patch("upload_event_module.services.service_registry.create_bitable_record_fields", side_effect=create_scan) as create_scan_row, \
+                    patch("upload_event_module.services.service_registry.query_record_by_id", side_effect=lambda *_: (True, {"fields": scan_fields})):
+                web_delivery.EventNoticeDelivery(self.runtime).process_metadata()
+                create_scan_row.assert_called_once()
+            bootstrap = client.get("/api/qt/shell/bootstrap")
+            self.assertEqual(bootstrap.status_code, 200, bootstrap.text)
+            active = bootstrap.json()["data"]["active_items"]
+            scanned, = [item for item in active if item["record_id"] == scan_target]
+            self.assertEqual(scanned["payload"]["web_event_id"], scan_record["key"])
+            self.assertEqual(scanned["payload"]["text"], text)
+            delivery.assert_called_once()

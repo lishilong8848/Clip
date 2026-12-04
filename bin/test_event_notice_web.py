@@ -198,6 +198,46 @@ class WebEventTests(unittest.TestCase):
             self.assertIs(client.post('/api/workbench-events/send',json=request,headers=headers).json()['data']['list_visible'],False)
             self.assertEqual(len(client.get('/api/workbench-events?scope=D&local=1').json()['data']['items']),1)
 
+    def test_focused_and_local_reads_see_qt_event_without_remote_scan(self):
+        from fastapi.testclient import TestClient
+        app,manager,controller=self.event_app()
+        store=manager.store
+        for building in ('D','E','H'):
+            store.upsert_qt_active_item({'active_item_id':'rec'+building,'record_id':'rec'+building,
+                'target_record_id':'rec'+building,'work_type':'event','notice_type':'事件通告',
+                'building_codes':[building],'specialty':'电气','content':building+'楼隔离事件',
+                'text':'【事件通告】状态：新增\n【概述】'+building+'楼隔离事件'},section='event')
+        with TestClient(app) as client, patch.object(store,'list_documents',wraps=store.list_documents) as scan:
+            deep=client.get('/api/workbench-events?local=1&scope=D&event_id=remote_recD')
+            self.assertEqual(deep.status_code,200,deep.text)
+            self.assertEqual([row['target_record_id'] for row in deep.json()['data']['items']],['recD'])
+            self.assertEqual(client.get('/api/workbench-events?local=1&scope=D&event_id=remote_recE').json()['data']['items'],[])
+            scan.assert_not_called()
+            all_items=client.get('/api/workbench-events?local=1&scope=ALL').json()['data']['items']
+            self.assertEqual({row['target_record_id'] for row in all_items},{'recD','recE'})
+        controller._get_ongoing.assert_not_called()
+
+    def test_background_import_batches_complete_history_and_keeps_local_edits(self):
+        from fastapi.testclient import TestClient
+        app,manager,controller=self.event_app()
+        store=manager.store
+        self.service._target_records_for_notice_type=Mock(return_value=[
+            {'record_id':f'rec{i}', 'display_fields':{'机楼':'D楼','告警描述':f'隔离历史 {i}',
+                '专业':'电气','事件发生时间':'2026-12-04 09:00'}} for i in range(402)])
+        with TestClient(app) as client, patch.object(store,'latest_event_notice_texts',wraps=store.latest_event_notice_texts) as batch:
+            result=client.get('/api/workbench-events?scope=D&sync=1').json()['data']
+            self.assertEqual(result,{'imported':402,'warning':''})
+            batch.assert_called_once()
+            row=manager.get('remote_rec0')
+            row['metadata']['summary']='保留人工资料'
+            store.insert_web_event_history([{**row,'metadata':{'summary':'不应覆盖'}}])
+            store.put_document('web_event_notices','remote_rec0',row)
+            self.assertEqual(client.get('/api/workbench-events?scope=D&sync=1').json()['data']['imported'],0)
+            focused=client.get('/api/workbench-events?scope=D&local=1&event_id=remote_rec0').json()['data']['items']
+            self.assertEqual(focused[0]['metadata']['summary'],'保留人工资料')
+            self.assertEqual(len(client.get('/api/workbench-events?scope=D&local=1').json()['data']['items']),402)
+        controller._get_ongoing.assert_not_called()
+
     def test_i3_send_archive_local_list_qt_and_delete_with_real_business_handlers(self):
         from fastapi.testclient import TestClient
         from lan_bitable_template_portal import event_notice_delivery as delivery, server
@@ -262,6 +302,117 @@ class WebEventTests(unittest.TestCase):
         self.assertNotIn(('GET','/api/workbench-events'),ANONYMOUS)
         self.assertNotIn(('GET','/api/dingtalk-notices'),ANONYMOUS)
         self.assertIn('/api/qt/',DENIED)
+
+    def test_signed_scan_is_saved_with_feishu_off_and_pipeline_reconciles_lost_create_reply(self):
+        import hashlib
+        import hmac
+        import json
+        from datetime import datetime
+        from fastapi.testclient import TestClient
+        from alarm_scan import configuration
+        from alarm_scan.routes import install_alarm_scan_routes
+        from lan_bitable_template_portal import event_notice_delivery as delivery
+        from upload_event_module.config import EVENT_NOTICE_FIELDS
+
+        app,manager,_=self.event_app()
+        config_path=Path(self.tmp)/'alarm'/'config.json'
+        config_path.parent.mkdir()
+        key='fixture-key-for-scan-registration'
+        config_path.write_text(json.dumps({'enabled':True,'FEISHU_CHAT_ID':'oc_scan_fixture','SCAN_RELAY_SIGNING_KEY':key}),encoding='utf-8')
+        configuration.write_feishu_send_enabled(config_path.with_name('feishu-send.json'),False)
+        transport=Mock(side_effect=AssertionError('No group calls with switch disabled'))
+        import httpx
+        install_alarm_scan_routes(app,config_path,httpx.MockTransport(transport),archive_event=manager.register_scan)
+        headers={'Origin':'http://testserver'}
+        text=('【事件通告】状态：新增\n【标题】D楼I3扫码告警\n【来源】BMS系统\n【时间】2026年12月03日 15:01\n'
+              '【专业】电气\n【概述】备用泵告警\n【进展】工程师正在前往查看')
+        signed=json.dumps(['D',text],ensure_ascii=False,separators=(',',':')).encode()
+        payload={'louhao':'D','content':text,'ts':1,'signature':hmac.new(key.encode(),signed,hashlib.sha256).hexdigest()}
+        target='recScanFixture'
+        remote={}
+        def create(_,fields,*,client_token,**_kwargs):
+            if remote:
+                self.assertEqual(remote[client_token],fields)
+                return True,target
+            remote[client_token]=dict(fields)
+            return False,'simulated lost create reply'
+        def read(record,_):
+            self.assertEqual(record,target)
+            return True,{'record_id':record,'fields':next(iter(remote.values()))}
+        manager.runtime.clear_payload_cache=Mock()
+        manager.runtime.service.clear_target_record_cache=Mock()
+        with patch.object(configuration,'qt_credentials',return_value=('cli_scan_fixture','fixture-password')), \
+                patch.object(delivery,'external_real_write_guard',return_value={'real_write_allowed':True}), \
+                patch('upload_event_module.services.service_registry.create_bitable_record_fields',side_effect=create) as creates, \
+                patch('upload_event_module.services.service_registry.query_record_by_id',side_effect=read), \
+                patch('upload_event_module.services.service_registry.update_bitable_record_fields',side_effect=AssertionError('unexpected rewrite')):
+            with TestClient(app) as client:
+                invalid=client.post('/api/alarm-scan/events',json={**payload,'louhao':'E'},headers=headers)
+                self.assertEqual(invalid.status_code,403)
+                self.assertEqual(manager.store.list_documents(delivery.NS),[])
+                for stamp in (1,2):
+                    response=client.post('/api/alarm-scan/events',json={**payload,'ts':stamp},headers=headers)
+                    self.assertEqual(response.status_code,200,response.text)
+                    self.assertEqual(response.json()['feishu']['status'],'disabled')
+                    self.assertEqual(response.json()['archive']['status'],'pending')
+                rows=client.get('/api/workbench-events?scope=D&local=1').json()['data']['items']
+                row,=rows
+                event_id=row['event_id']
+                self.assertEqual((row['state'],row['text'],row['delivery']),('active',text,None))
+                self.assertEqual(client.get('/api/workbench-events?scope=E&local=1').json()['data']['items'],[])
+
+                manager.process_metadata()
+                pending=manager.get(event_id)
+                self.assertEqual(pending['sync_state'],'retry')
+                self.assertEqual(manager.store.list_visible_qt_active_items(),[])
+                manager.store.put_document(delivery.NS,event_id,{**pending,'sync_next_at':0})
+            # A fresh manager and relay lifespan pick up the already registered event.
+            restarted=delivery.EventNoticeDelivery(manager.runtime)
+            restarted.process_metadata()
+            with TestClient(app) as client:
+                response=client.post('/api/alarm-scan/events',json={**payload,'ts':3},headers=headers)
+                self.assertEqual(response.json()['archive']['status'],'synced')
+                row,=client.get('/api/workbench-events?scope=D&local=1').json()['data']['items']
+                self.assertEqual((row['event_id'],row['target_record_id'],row['sync_state']),(event_id,target,'synced'))
+                projected,=manager.store.list_visible_qt_active_items()
+                self.assertEqual((projected['record_id'],projected['payload']['web_event_id'],projected['payload']['text']),(target,event_id,text))
+                messages=manager.store.list_outbox_events('qt_action')
+                self.assertEqual([item['payload']['kind'] for item in messages],['active_upsert'])
+                self.assertEqual(manager.store.list_outbox_events(delivery.CHANNEL),[])
+            fields,=remote.values()
+            self.assertEqual(fields[EVENT_NOTICE_FIELDS['building']],'D楼')
+            self.assertEqual(fields[EVENT_NOTICE_FIELDS['alarm_desc']],'备用泵告警')
+            expected_time=int(datetime.fromisoformat('2026-12-03T15:01:00+08:00').timestamp()*1000)
+            self.assertEqual(fields[EVENT_NOTICE_FIELDS['occurrence_time']],expected_time)
+            self.assertEqual(creates.call_count,2)
+            self.assertEqual(creates.call_args_list[0].kwargs['client_token'],creates.call_args_list[1].kwargs['client_token'])
+            transport.assert_not_called()
+
+            robot=restarted.ding.save({'revision':0,'robots':[{'name':'隔离群','enabled':True,'types':[],'scopes':[],
+                'webhook':'https://oapi.dingtalk.com/robot/send?access_token='+'a'*64,'secret':'SEC'+'s'*64}]})['robots'][0]
+            restarted.save_preference('tester',[robot['id']],0)
+            manual_delivery=Mock(return_value={'state':'sent','reason':''})
+            restarted.ding.transport=SimpleNamespace(send=manual_delivery)
+            def update(record,_kind,changes):
+                self.assertEqual(record,target)
+                fields.update(changes)
+                return True,'ok'
+            with patch.object(delivery,'dispatch'), \
+                    patch('upload_event_module.services.service_registry.update_bitable_record_fields',side_effect=update), \
+                    TestClient(app) as client:
+                closed=client.post('/api/workbench-events/send',headers=headers,json={'scope':'D','event_id':event_id,
+                    'operation_id':'e'*32,'action':'end','text':'【事件通告】状态：结束\n【标题】D楼I2扫码告警\n【进展】运行恢复'})
+                self.assertEqual(closed.status_code,200,closed.text)
+                restarted.process_messages()
+                restarted.process_metadata()
+                self.assertTrue(fields[EVENT_NOTICE_FIELDS['end_time']])
+                self.assertEqual(manager.store.list_visible_qt_active_items(),[])
+                client.post('/api/alarm-scan/events',json={**payload,'ts':4},headers=headers)
+                ended,=client.get('/api/workbench-events?scope=D&local=1').json()['data']['items']
+                self.assertEqual((ended['state'],ended['target_record_id']),('ended',target))
+            manual_delivery.assert_called_once()
+            transport.assert_not_called()
+            self.assertEqual(len(remote),1)
 
     def test_receipt_time_readback_retry_never_repeats_confirmed_patch(self):
         from contextlib import nullcontext

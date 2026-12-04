@@ -2289,6 +2289,7 @@ def _detail_form(
     prefill_target_record_id: str = "",
     prefill_action: str = "",
     prefill_context_id: str = "",
+    draft_key: dict[str, str] | None = None,
 ) -> str:
     source = ongoing_item or record or {}
     if (
@@ -2377,6 +2378,8 @@ def _detail_form(
     elif ongoing_item and target_record_id and action == "start":
         # An independent notice keeps its lifecycle after a plan is linked.
         action = "update"
+    if draft_key is not None and target_record_id:
+        draft_key.update(scope=scope, work_type=work, target_record_id=target_record_id)
     active_item_id = (
         str(source.get("active_item_id") or target_record_id or source_record_id or "")
         if ongoing_item
@@ -2610,6 +2613,8 @@ def render_workbench_lite(
     prefill_target_record_id: str = "",
     prefill_action: str = "",
     prefill_context_id: str = "",
+    detail_only: bool = False,
+    detail_draft_key: dict[str, str] | None = None,
 ) -> str:
     from .module_access import MODULE_IDS, NOTICE_MODULES, filter_workbench
     module_grants = set(session.get("allowed_modules", MODULE_IDS))
@@ -2802,6 +2807,16 @@ def render_workbench_lite(
     is_admin_session = bool(session.get("is_admin")) or str(session.get("role") or "").strip().lower() == "admin"
     can_delete_business = bool(session.get("can_delete_business", is_admin_session))
     can_delete_notice = detail_work in NOTICE_MODULES & module_grants
+    detail_form = _detail_form(
+        record=selected_record, ongoing_item=selected_ongoing, scope=scope, work_type=detail_work,
+        manual=manual or bool(parsed_draft), source_month=selected_month, parsed_draft=parsed_draft,
+        parsed_action=parsed_action, source_link_options=source_options, is_admin=is_admin_session,
+        can_delete=can_delete_notice, prefill_draft=prefill_draft,
+        prefill_source_record_id=prefill_source_record_id, prefill_target_record_id=prefill_target_record_id,
+        prefill_action=prefill_action, prefill_context_id=prefill_context_id, draft_key=detail_draft_key,
+    )
+    if detail_only:
+        return detail_form
     can_manage_change_confirmations = bool(
         session.get("can_manage_change_confirmations")
     ) and "change" in module_grants
@@ -3626,7 +3641,7 @@ def render_workbench_lite(
               </div>
             </section>
             <aside id="lite-editor-seals" class="lite-seal-banner" role="status" aria-label="封网提示" hidden></aside>
-            {_detail_form(record=selected_record, ongoing_item=selected_ongoing, scope=scope, work_type=detail_work, manual=manual or bool(parsed_draft), source_month=selected_month, parsed_draft=parsed_draft, parsed_action=parsed_action, source_link_options=source_options, is_admin=is_admin_session, can_delete=can_delete_notice, prefill_draft=prefill_draft, prefill_source_record_id=prefill_source_record_id, prefill_target_record_id=prefill_target_record_id, prefill_action=prefill_action, prefill_context_id=prefill_context_id)}
+            {detail_form}
             <section id="lite-alert-tags" class="notice-alert-tags" aria-live="polite" hidden></section>
           </div>
         </section>

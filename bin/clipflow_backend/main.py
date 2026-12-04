@@ -766,7 +766,8 @@ class FastAPIPortalController:
     def _build_app(self) -> FastAPI:
         app = FastAPI(title="ClipFlow LAN Backend")
         from alarm_scan.routes import install_alarm_scan_admin_routes, install_alarm_scan_routes
-        install_alarm_scan_routes(app)
+        from lan_bitable_template_portal.event_notice_delivery import register_scan
+        install_alarm_scan_routes(app, archive_event=lambda building,text:register_scan(PortalRuntime,building,text))
         install_alarm_scan_admin_routes(app, self._require_admin_response)
 
         @app.middleware('http')
@@ -1016,6 +1017,7 @@ class FastAPIPortalController:
                     or "ALL"
                 )
                 scope = self._authorized_scope_or_error(session, requested_scope)
+                compact_detail = getattr(request.state, "workbench_compact_detail", False)
                 work_type = str(request.query_params.get("work_type") or "all").strip()
                 if work_type != "all" and work_type not in NOTICE_TYPE_BY_WORK_TYPE:
                     work_type = "all"
@@ -1067,11 +1069,9 @@ class FastAPIPortalController:
                 ):
                     raise PortalError('当前专业无权查看该通告。')
                 ongoing = [item for item in ongoing if professional_record_visible(professional_scope.get('professions'), item)]
-                sections = (
-                    ("records", "ongoing", "stats", "zhihang")
-                    if work_type in {"all", "change"}
-                    else ("records", "ongoing", "stats")
-                )
+                sections = ("records", "ongoing")
+                if not compact_detail:
+                    sections += ("stats", "zhihang") if work_type in {"all", "change"} else ("stats",)
                 open_id = str((session.get("user") or {}).get("open_id") or "")
                 payload_task = asyncio.to_thread(
                     # Restrict before pagination, including the native iframe page.
@@ -1087,6 +1087,7 @@ class FastAPIPortalController:
                         search,
                         work_type,
                         sections,
+                        record_id if compact_detail else "",
                         pending_page,
                         str(PENDING_PAGE_SIZE),
                         ongoing_page,
@@ -1107,6 +1108,7 @@ class FastAPIPortalController:
                         ongoing_page_size=ONGOING_PAGE_SIZE,
                         ongoing_items_authoritative=True,
                         allowed_work_types=set(PortalRuntime.auth_manager.account_profile(open_id).get("modules", [])),
+                        **({"notice_record_id": record_id} if compact_detail and record_id else {}),
                         **professional_scope,
                     ),
                 )
@@ -1164,6 +1166,7 @@ class FastAPIPortalController:
                     PortalRuntime.auth_manager.is_admin(session)
                     or open_id == str(BUILDING_OPEN_ID_MAP.get("H") or "")
                 )
+                draft_key: dict[str, str] | None = {} if compact_detail else None
                 stage_started_at = time.perf_counter()
                 html_body = await asyncio.to_thread(
                     render_workbench_lite,
@@ -1196,7 +1199,10 @@ class FastAPIPortalController:
                         repair_notice_prefill.get("action") or "start"
                     ),
                     prefill_context_id=repair_management_record_id,
+                    detail_only=compact_detail,
+                    detail_draft_key=draft_key,
                 )
+                request.state.workbench_detail_draft_key = draft_key
                 render_ms = (time.perf_counter() - stage_started_at) * 1000.0
                 total_ms = (time.perf_counter() - route_started_at) * 1000.0
                 timings = {
@@ -1206,7 +1212,7 @@ class FastAPIPortalController:
                     "total_ms": round(total_ms, 2),
                 }
                 request.state.workbench_timings = timings
-                if request.query_params.get('_assistant_frame') != '1':
+                if not compact_detail and request.query_params.get('_assistant_frame') != '1':
                     from lan_bitable_template_portal.lighthouse_widget import inject_lighthouse_widget
                     html_body = await asyncio.to_thread(inject_lighthouse_widget, html_body, session, portal_index_file())
                 return Response(
@@ -1234,6 +1240,8 @@ class FastAPIPortalController:
                 return self._auth_required_response()
             started = time.perf_counter()
             request.state.workbench_detail_only = detail_only
+            compact_detail = detail_only and request.query_params.get("include_draft") == "1"
+            request.state.workbench_compact_detail = compact_detail
             page_response = await workbench_lite_page(request)
             if int(getattr(page_response, "status_code", 500) or 500) != 200:
                 message = "工作台加载失败"
@@ -1249,7 +1257,7 @@ class FastAPIPortalController:
                 "utf-8",
                 errors="ignore",
             )
-            fragments = await asyncio.to_thread(
+            fragments = {"detail": html_body} if compact_detail else await asyncio.to_thread(
                 extract_workbench_lite_fragments,
                 html_body,
             )
@@ -1275,11 +1283,19 @@ class FastAPIPortalController:
             canonical_params = [
                 (key, value)
                 for key, value in request.query_params.multi_items()
-                if key not in {"fragment", "prefetch"}
+                if key not in {"fragment", "prefetch", "include_draft"}
             ]
             canonical_url = "/workbench-lite"
             if canonical_params:
                 canonical_url += "?" + urlencode(canonical_params, doseq=True)
+            draft_read = None
+            draft_key = getattr(request.state, "workbench_detail_draft_key", None)
+            if draft_key:
+                try:
+                    draft_read = {**draft_key, "result": await workbench_draft_payload(session, **draft_key)}
+                except Exception:
+                    # The editor can retry through the existing draft endpoint.
+                    pass
             elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
             return self._json_response(
                 request,
@@ -1290,6 +1306,7 @@ class FastAPIPortalController:
                         "canonical_url": canonical_url,
                         "payload_version": int(time.time() * 1000),
                         "fragments": fragments,
+                        **({"draft_read": draft_read} if draft_read is not None else {}),
                         "elapsed_ms": elapsed_ms,
                         "timings": dict(
                             getattr(request.state, "workbench_timings", {}) or {}
@@ -2615,11 +2632,6 @@ class FastAPIPortalController:
                     session, request.query_params.get("scope") or "ALL"
                 )
                 note_lookup = request.query_params.get('note_target') == '1'
-                if note_lookup:
-                    ongoing = await asyncio.to_thread(self._get_ongoing, scope, require_available=True)
-                else:
-                    ongoing = await asyncio.to_thread(self._get_ongoing, scope)
-                    self._reconcile_orphan_started_items(scope, ongoing)
                 month = str(request.query_params.get("month") or "")
                 specialty = str(request.query_params.get("specialty") or "")
                 search = str(request.query_params.get("search") or "")
@@ -2652,8 +2664,9 @@ class FastAPIPortalController:
                 }
                 open_id = str((session.get("user") or {}).get("open_id") or "")
                 payload_key = "records" if request.url.path == "/api/records" else "workbench"
-                from lan_bitable_template_portal.module_access import allowed_modules, NOTICE_MODULES
-                granted_work_types = allowed_modules(PortalRuntime.auth_manager, session) & NOTICE_MODULES
+                from lan_bitable_template_portal.module_access import allowed_modules, filter_workbench, NOTICE_MODULES
+                modules = allowed_modules(PortalRuntime.auth_manager, session)
+                granted_work_types = modules & NOTICE_MODULES
                 professional_scope = profession_query(PortalRuntime.auth_manager, session,
                     view=request.query_params.get("profession_view"))
                 if payload_key == "records":
@@ -2661,47 +2674,75 @@ class FastAPIPortalController:
                     sections = ()
                 notice_list = (payload_key == "workbench" and request.query_params.get("view") == "notice-list"
                                and bool(sections) and set(sections) <= {"records", "ongoing"})
-                if sections != ("ongoing",) and not note_lookup:
-                    await asyncio.to_thread(self._ensure_source_snapshot_background)
-                payload = await asyncio.to_thread(
-                    self._cached_service_payload,
-                    (
-                        "workbench-note" if note_lookup else payload_key,
-                        open_id,
-                        tuple(sorted(granted_work_types)),
-                        professional_scope.get('professions'),
-                        scope,
-                        month,
-                        specialty,
-                        search,
-                        work_type,
-                        sections,
-                        records_page,
-                        records_page_size,
-                        ongoing_page,
-                        ongoing_page_size,
-                        notice_list,
-                        PortalRuntime._ongoing_items_marker(ongoing),
-                    ),
-                    lambda: PortalRuntime.service.query_records(
-                        month=month,
-                        specialty=specialty,
-                        search=search,
-                        scope=scope,
-                        ongoing_items=ongoing,
-                        work_type=work_type,
-                        sections=sections,
-                        records_page=records_page,
-                        records_page_size=records_page_size,
-                        ongoing_page=ongoing_page,
-                        ongoing_page_size=ongoing_page_size,
-                        ongoing_items_authoritative=True,
-                        **({"notice_list": True} if notice_list else {}),
-                        **({"allowed_work_types": granted_work_types} if granted_work_types != NOTICE_MODULES else {}),
-                        **professional_scope,
-                    ),
-                    fresh=note_lookup,
-                )
+                buildings = request.query_params.get("buildings") if notice_list else None
+
+                def load_scope(read_scope: str, ongoing: list[dict]) -> dict:
+                    if not note_lookup:
+                        self._reconcile_orphan_started_items(read_scope, ongoing)
+                    return self._cached_service_payload(
+                        (
+                            "workbench-note" if note_lookup else payload_key,
+                            open_id,
+                            tuple(sorted(granted_work_types)),
+                            professional_scope.get('professions'),
+                            read_scope,
+                            month,
+                            specialty,
+                            search,
+                            work_type,
+                            sections,
+                            records_page,
+                            records_page_size,
+                            ongoing_page,
+                            ongoing_page_size,
+                            notice_list,
+                            PortalRuntime._ongoing_items_marker(ongoing),
+                        ),
+                        lambda: PortalRuntime.service.query_records(
+                            month=month,
+                            specialty=specialty,
+                            search=search,
+                            scope=read_scope,
+                            ongoing_items=ongoing,
+                            work_type=work_type,
+                            sections=sections,
+                            records_page=records_page,
+                            records_page_size=records_page_size,
+                            ongoing_page=ongoing_page,
+                            ongoing_page_size=ongoing_page_size,
+                            ongoing_items_authoritative=True,
+                            **({"notice_list": True} if notice_list else {}),
+                            **({"allowed_work_types": granted_work_types} if granted_work_types != NOTICE_MODULES else {}),
+                            **professional_scope,
+                        ),
+                        fresh=note_lookup,
+                    )
+
+                if buildings is not None:
+                    scopes = list(dict.fromkeys(buildings.split(",")))
+                    if any(code not in BUILDING_SCOPE_CODES for code in scopes):
+                        raise PortalError("通告楼栋参数无效。")
+                    for code in scopes:
+                        self._authorized_scope_or_error(session, code)
+
+                    def load_buildings() -> dict:
+                        if "records" in sections:
+                            self._ensure_source_snapshot_background()
+                        ongoing = self._get_ongoing("ALL", require_available=True)
+                        return {code: filter_workbench(load_scope(code, [
+                            item for item in ongoing if PortalRuntime.service._scope_matches_item(code, item)
+                        ]), modules) for code in scopes}
+
+                    partitions = await asyncio.to_thread(load_buildings)
+                    return self._json_ok(request, session, {"partitions": partitions})
+
+                def load_single_scope() -> tuple[dict, list[dict]]:
+                    if sections != ("ongoing",) and not note_lookup:
+                        self._ensure_source_snapshot_background()
+                    ongoing = self._get_ongoing(scope, require_available=True) if note_lookup else self._get_ongoing(scope)
+                    return load_scope(scope, ongoing), ongoing
+
+                payload, ongoing = await asyncio.to_thread(load_single_scope)
                 if payload_key == "workbench" and prefetch_only:
                     return self._json_ok(request, session, {"prefetched": True})
                 if (
@@ -2749,8 +2790,7 @@ class FastAPIPortalController:
                                 or {}
                             )
                     payload = filtered_payload
-                from lan_bitable_template_portal.module_access import allowed_modules, filter_workbench
-                payload = filter_workbench(payload, allowed_modules(PortalRuntime.auth_manager, session))
+                payload = filter_workbench(payload, modules)
                 return self._json_ok(request, session, payload)
             except Exception as exc:
                 return self._portal_error_response(exc, default_status=403)
@@ -6987,6 +7027,24 @@ class FastAPIPortalController:
                 session, auth.normalize_scope(text)
             )
 
+        async def workbench_draft_payload(session: dict, *, scope: str, work_type: str, target_record_id: str) -> dict:
+            draft = await asyncio.to_thread(
+                PortalRuntime.get_workbench_notice_draft,
+                open_id=self._workbench_draft_identity(session),
+                work_type=work_type,
+                target_record_id=target_record_id,
+            )
+            if draft and not workbench_draft_readable(session, scope, draft):
+                return {
+                    "exists": False,
+                    "draft_base": {
+                        "version": int(draft.get("version") or 0),
+                        "client_revision": int(draft.get("client_revision") or 0),
+                    },
+                    "warning": "已有草稿当前不可恢复，已保留；可继续办理当前通告。",
+                }
+            return {"exists": bool(draft), "draft": draft}
+
         @app.get("/api/workbench/draft")
         async def workbench_draft_get(request: Request):
             session = self._current_session(request)
@@ -7001,27 +7059,14 @@ class FastAPIPortalController:
                     request.query_params.get("target_record_id") or ""
                 ).strip()
                 action = str(request.query_params.get("action") or "update").strip()
-                user = session.get("user") if isinstance(session.get("user"), dict) else {}
                 if action == "start":
                     return self._json_ok(request, session, {"exists": False})
-                draft = await asyncio.to_thread(
-                    PortalRuntime.get_workbench_notice_draft,
-                    open_id=self._workbench_draft_identity(session),
+                data = await workbench_draft_payload(
+                    session, scope=scope,
                     work_type=work_type,
                     target_record_id=target_record_id,
                 )
-                if draft and not workbench_draft_readable(session, scope, draft):
-                    return self._json_ok(request, session, {
-                        "exists": False,
-                        "draft_base": {
-                            "version": int(draft.get("version") or 0),
-                            "client_revision": int(draft.get("client_revision") or 0),
-                        },
-                        "warning": "已有草稿当前不可恢复，已保留；可继续办理当前通告。",
-                    })
-                return self._json_ok(
-                    request, session, {"exists": bool(draft), "draft": draft}
-                )
+                return self._json_ok(request, session, data)
             except Exception as exc:
                 return self._portal_error_response(exc, default_status=400)
 

@@ -37266,6 +37266,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         professions: tuple[str, ...] | None = None,
         desk_list: bool = False,
         notice_list: bool = False,
+        notice_record_id: str = "",
     ) -> dict[str, Any]:
         from .module_access import profession_visible, professional_record_visible
 
@@ -37355,7 +37356,8 @@ class MaintenancePortalService(RepairOperationsMixin):
         filtered_records = [
             record
             for record in scoped_records
-            if not requested_work_type or self._record_work_type(record) == requested_work_type
+            if (not requested_work_type or self._record_work_type(record) == requested_work_type)
+            and (not notice_record_id or str(record.get("record_id") or "").strip() == notice_record_id)
         ]
         search_text = str(search or "").strip()
         if search_text:

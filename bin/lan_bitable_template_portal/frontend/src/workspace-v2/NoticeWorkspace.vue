@@ -635,7 +635,7 @@ async function load(fresh=false){
     const partial=!Array.isArray(data.value.records)?(snapshot:Dict)=>{
       if(!c.signal.aborted)data.value={...snapshot,partial_buildings:true};
     }:undefined;
-    const value=buildings&&buildings.length>1&&!aggregate?await readNoticeBuildings(q,buildings,read,partial):await read(q);
+    const value=buildings&&buildings.length>1&&!aggregate?await readNoticeBuildings(q,buildings,read,partial,true):await read(q);
     if(c.signal.aborted)return;
     if(value.source_snapshot_ready===false||!Array.isArray(value.records)||!Array.isArray(value.ongoing))throw new Error('通告资料尚未完整读取，请稍后重试。');data.value=value;
   }
@@ -673,16 +673,12 @@ async function openRecord(row:Dict|null,initial=false,desiredAction='',parsedHtm
     const activeId=row.active_item_id||row.target_record_id;
     q.set(activeId?'active_item_id':'record_id',activeId||rowKey(row));
   }else if(initial){for(const key of ['active_item_id','record_id','prefill_context_id','prefill_source_record_id','prefill_target_record_id','prefill_action'])if(params.value.has(key))q.set(key,params.value.get(key)!);}else q.set('manual','1');
+  q.set('include_draft','1');
   const draftPath=(scope:string,type:string,id:string,operation:string)=>'/api/workbench/draft?'+new URLSearchParams({
     scope,work_type:type,target_record_id:id,action:operation,
   });
-  const knownTarget=row?.target_record_id||(initial&&params.value.get('target_record_id'));
-  const expectedAction=desiredAction||'update';
-  const earlyPath=knownTarget&&NOTICE_IDS.includes(work)&&['update','end'].includes(expectedAction)
-    ? draftPath(q.get('scope')||props.scope,work,knownTarget,expectedAction) : '';
   const readDraft=(path:string)=>requestJson(path,{signal:c.signal,cache:'no-store'});
-  const detailRead=parsedHtml?Promise.resolve({fragments:{detail:parsedHtml}}):requestJson('/api/workbench/lite-detail?'+q,{signal:c.signal,cache:'no-store'});
-  const earlyDraft=earlyPath?readDraft(earlyPath).catch(()=>undefined):undefined;
+  const detailRead:Promise<Dict>=parsedHtml?Promise.resolve({fragments:{detail:parsedHtml}}):requestJson('/api/workbench/lite-detail?'+q,{signal:c.signal,cache:'no-store'});
   const editorReady=editorUi.value??loadResource(()=>import('./noticeEditorUi'));
   try{
     const [result,controls]=await Promise.all([detailRead,editorReady]);if(c.signal.aborted)return;
@@ -693,12 +689,13 @@ async function openRecord(row:Dict|null,initial=false,desiredAction='',parsedHtm
     const preferredAction=desiredAction||next.initialAction;
     const openingAction=next.actions.includes(preferredAction)?preferredAction:desiredAction?'':next.actions[0]||'';
     const verifyExisting=(row?lanes.value[0].rows.includes(row)&&rowStarted(row):initial&&params.value.get('notice_action')==='verify')&&!next.values.target_record_id&&next.actions.includes('start');
-    if(next.values.target_record_id){
-      const path=draftPath(next.values.scope||q.get('scope')||props.scope,next.values.work_type,next.values.target_record_id,openingAction||'start');
+    if(next.values.target_record_id&&['update','end'].includes(openingAction)){
+      const scope=next.values.scope||q.get('scope')||props.scope;
+      const path=draftPath(scope,next.values.work_type,next.values.target_record_id,openingAction);
       try {
-        const prefetched=path===earlyPath?await earlyDraft:undefined;
-        if(c.signal.aborted)return;
-        const draft=prefetched??await readDraft(path);
+        const bundled=result.draft_read;
+        const draft=bundled?.scope===scope&&bundled.work_type===next.values.work_type&&bundled.target_record_id===next.values.target_record_id&&bundled.result
+          ? bundled.result : await readDraft(path);
         if(c.signal.aborted)return;
         draftWarning.value=draft.warning||'';
         draftVersion=Number((draft.draft||draft.draft_base)?.version)||0;

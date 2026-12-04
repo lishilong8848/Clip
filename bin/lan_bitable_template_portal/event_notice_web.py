@@ -9,13 +9,15 @@ from .portal_service import PortalError
 from .module_access import require_module
 from upload_event_module.config import EVENT_LEVEL_OPTIONS, EVENT_SOURCE_OPTIONS, SPECIALTY_OPTIONS
 
+EVENT_ID=re.compile(r'(?:web_[a-f0-9]{32}|remote_rec[A-Za-z0-9_-]+)')
 
-def parse_event_metadata(service, text, scopes, info=None):
+
+def parse_event_metadata(service, text, scopes, info=None, *, max_bytes=15000):
     """Extract only identifiable event details; never invent missing values."""
     from upload_event_module.core.parser import extract_event_info
     from upload_event_module.services.handlers.event_notice import EventNoticeHandler
     from upload_event_module.time_parser import parse_single_datetime
-    if not isinstance(text, str) or len(text.encode('utf-8')) > 15000:
+    if not isinstance(text, str) or len(text.encode('utf-8')) > max_bytes:
         raise PortalError('事件原文过长或格式无效。')
     handler=EventNoticeHandler()
     if info is None:info=extract_event_info(text) or {}
@@ -98,30 +100,43 @@ def install_event_notice_web(app,controller,runtime):
     from . import event_notice_delivery
     manager=EventNoticeDelivery(runtime)
 
-    def legacy_listing(scope,refresh,granted,known):
+    def qt_listing(scope,granted,known,target_id):
         service=runtime.service
         rows={}
-        ongoing=controller._get_ongoing(scope)
-        for item in ongoing:
+        store=runtime.state_store
+        stored=store.find_qt_active_items(record_id=target_id) if target_id else store.list_qt_active_items(events_only=True)
+        for projection in store.project_visible_qt_active_items(stored):
+            item=projection['payload']
             if service._item_work_type(item)!='event':continue
             target=str(item.get('target_record_id') or item.get('record_id') or '')
             if not target.startswith('rec') or target in known:continue
-            rows[target]=dict(item)
+            codes=service._clean_building_codes(item.get('building_codes') or item.get('buildings') or item.get('building'))
+            if not codes or not set(codes)<=granted or not service._scope_matches_buildings(scope,codes):continue
+            rows[target]={**item,'record_id':target,'building_codes':codes,'building':service._building_label_from_codes(codes)}
+        return rows
+
+    def legacy_listing(scope,refresh,granted,known,target_id):
+        service=runtime.service
+        rows=qt_listing(scope,granted,known,target_id)
         from upload_event_module.config import get_field_config
+        from upload_event_module.services.handlers.event_notice import EventNoticeHandler
         field_config=get_field_config('事件通告')
+        records=[]
         for record in service._target_records_for_notice_type('事件通告','event',force_refresh=refresh):
-            if record['record_id'] in known:continue
+            target=record['record_id']
+            if target in known or target_id and target!=target_id:continue
             fields=record.get('display_fields') or {}
             codes=service._target_record_building_codes(fields,field_config)
             if not codes or not service._scope_matches_buildings(scope,codes) or not set(codes)<=granted:continue
-            target=record['record_id'];current=rows.get(target,{})
-            operations=runtime.state_store.list_notice_remote_operations_for_target(target)
-            latest=next((op for op in reversed(operations) if op.get('status')=='completed' and (op.get('result') or {}).get('robot_notice_type')=='事件通告'),{})
-            original=(latest.get('result') or {}).get('robot_payload') or {}
-            if original.get('text'):
-                from upload_event_module.services.handlers.event_notice import EventNoticeHandler
-                parsed={key:EventNoticeHandler()._extract_section(original['text'],label) for key,label in (('title','标题'),('content','概述'),('impact','影响'),('progress','进展'))}
-                current={**parsed,**current,'text':original['text']}
+            records.append((target,record,fields,codes))
+        texts=runtime.state_store.latest_event_notice_texts([target for target,_,_,_ in records])
+        handler=EventNoticeHandler()
+        for target,record,fields,codes in records:
+            current=rows.get(target,{})
+            original=texts.get(target)
+            if original and not current.get('text'):
+                parsed={key:handler._extract_section(original,label) for key,label in (('title','标题'),('content','概述'),('impact','影响'),('progress','进展'))}
+                current={**parsed,**current,'text':original}
             form=service._target_record_form_fields(work_type='event',notice_type='事件通告',target_record=record)
             # Qt projection retains the full original text, including progress.
             merged={**form,**current,'record_id':target,'target_record_id':target,'work_type':'event',
@@ -133,16 +148,13 @@ def install_event_notice_web(app,controller,runtime):
             merged['time_str']=merged.get('time_str') or form.get('start_time','')
             merged['content']=merged.get('content') or merged.get('alarm_desc') or merged.get('title','')
             rows[target]=merged
-        # Recheck even cached Qt rows; this endpoint never broadens building access.
-        items=[]
-        for item in rows.values():
-            codes=service._clean_building_codes(item.get('building_codes') or item.get('buildings') or item.get('building'))
-            if not codes or not service._scope_matches_buildings(scope,codes) or not set(codes)<=granted:continue
-            items.append({key:item.get(key) for key in ('record_id','target_record_id','active_item_id','title','text','content','impact','progress','time_str','start_time','end_time','event_source','source','level','specialty','building','building_codes','ended','transfer_to_overhaul','recover_time','progress_time_base')})
-        return items
+        return rows
 
     def scope_context(session,scope):
-        granted = {c for c in SCOPES if runtime.auth_manager.scope_allowed(session,c)}
+        auth=runtime.auth_manager
+        allowed_options=getattr(auth,'filter_scope_options',None)
+        granted=({option['value'] for option in allowed_options([{'value':code} for code in SCOPES],session)}
+                 if callable(allowed_options) else {code for code in SCOPES if auth.scope_allowed(session,code)})
         if scope not in ('ALL','CAMPUS'):
             scope=controller._authorized_scope_or_error(session,scope)
         allowed=[c for c in SCOPES if c in granted and (scope in ('ALL','CAMPUS') or scope==c)]
@@ -171,37 +183,53 @@ def install_event_notice_web(app,controller,runtime):
         return authorized
 
     def list_visible(row,authorized,scopes):
-        return bool(row and row.get('state')!='deleted' and (row.get('operations') or row.get('target_record_id'))
+        return bool(row and row.get('state')!='deleted' and (row.get('operations') or row.get('target_record_id') or row.get('scan_registered_at'))
                     and authorized(row) and set(row['access_scopes']).intersection(scopes))
 
-    def listing(session,scope,refresh=False,local=False):
+    def existing_rows(event_id):
+        if event_id:
+            identity=manager.canonical_id(event_id) if event_id.startswith('remote_') else event_id
+            row=manager.get(identity)
+            return [row] if row else []
+        return [item['payload'] for item in runtime.state_store.list_documents(NS)]
+
+    def import_legacy(rows,scope,granted,event_id,remote,refresh):
+        if event_id and not event_id.startswith('remote_'):
+            return 0
+        target_id=event_id.removeprefix('remote_')
+        known={row['target_record_id'] for row in rows if row.get('target_record_id')}
+        if target_id and target_id in known:
+            return 0
+        records=(legacy_listing(scope,refresh,granted,known,target_id) if remote
+                 else qt_listing(scope,granted,known,target_id))
+        imported=[]
+        for target,item in records.items():
+            row=manager.new('remote_'+target,'',item['building_codes'])
+            row.update(state='ended' if item.get('ended') else 'active',target_record_id=target,progress_time_base=item.get('progress_time_base') or '',
+                text=item.get('text') or runtime.service.build_event_notice_text(status='结束' if item.get('ended') else '更新',title=item.get('title',''),source=item.get('event_source') or item.get('source',''),time_str=item.get('time_str',''),summary=item.get('content',''),impact=item.get('impact',''),progress=item.get('progress','')),
+                metadata={'summary':item.get('content') or item.get('title',''),'building':item['building_codes'][0] if len(item['building_codes'])==1 else item['building'],'specialty':item.get('specialty') or '',
+                    'level':item.get('level') or '','event_source':item.get('event_source') or item.get('source') or '',
+                    'occurrence_time':item.get('time_str') or item.get('start_time') or '',
+                    'transfer_to_overhaul':bool(item.get('transfer_to_overhaul')),'recover_time':item.get('recover_time') or ''},sync_state='synced')
+            row['synced_fields']=manager.metadata_fields({**row,'target_record_id':''})
+            imported.append(row)
+        runtime.state_store.insert_web_event_history(imported)
+        return len(imported)
+
+    def listing(session,scope,refresh=False,local=False,event_id='',sync=False):
         context=scope_context(session,scope)
-        result=options(session,scope,context);warning=''
-        authorized=access_check(session,context[1])
-        rows=[item['payload'] for item in runtime.state_store.list_documents(NS)]
+        rows=existing_rows(event_id)
+        imported=0
+        warning=''
         try:
-            old=[]
-            if not local:
-                known={r.get('target_record_id') for r in rows if r.get('target_record_id')}
-                old=legacy_listing(scope,refresh,context[1],known)
-            for item in old:
-                target=item['record_id']
-                identity='remote_'+target
-                with manager.lock('event:'+identity):
-                    existing=manager.get(identity)
-                    if existing:continue
-                    row=manager.new(identity,'',item['building_codes'])
-                    row.update(state='ended' if item.get('ended') else 'active',target_record_id=target,progress_time_base=item.get('progress_time_base') or '',
-                        text=item.get('text') or runtime.service.build_event_notice_text(status='结束' if item.get('ended') else '更新',title=item.get('title',''),source=item.get('event_source') or item.get('source',''),time_str=item.get('time_str',''),summary=item.get('content',''),impact=item.get('impact',''),progress=item.get('progress','')),
-                        metadata={'summary':item.get('content') or item.get('title',''),'building':item['building_codes'][0] if len(item['building_codes'])==1 else item['building'],'specialty':item.get('specialty') or '',
-                            'level':item.get('level') or '','event_source':item.get('event_source') or item.get('source') or '',
-                            'occurrence_time':item.get('time_str') or item.get('start_time') or '',
-                            'transfer_to_overhaul':bool(item.get('transfer_to_overhaul')),'recover_time':item.get('recover_time') or ''},sync_state='synced')
-                    row['synced_fields']=manager.metadata_fields({**row,'target_record_id':''})
-                    runtime.state_store.put_document(NS,identity,row)
+            imported=import_legacy(rows,scope,context[1],event_id,not local,refresh)
         except Exception:warning='远端历史事件暂未完整返回，已保留本地记录；发送新消息不受影响。'
-        if not local:
-            rows=[item['payload'] for item in runtime.state_store.list_documents(NS)]
+        if sync:
+            return {'imported':imported,'warning':warning}
+        if imported:
+            rows=existing_rows(event_id)
+        result=options(session,scope,context)
+        authorized=access_check(session,context[1])
         # A remote import can race the first record binding. The durable web identity owns that target.
         web_targets={row['target_record_id'] for row in rows if row.get('target_record_id') and row['event_id'].startswith('web_')}
         visible=[row for row in rows if not (row['event_id'].startswith('remote_') and row.get('target_record_id') in web_targets)
@@ -222,9 +250,14 @@ def install_event_notice_web(app,controller,runtime):
         try:
             reader=options if request.url.path.endswith('/options') else listing
             args=[session,request.query_params.get('scope','ALL')]
-            if reader==listing:args.extend([request.query_params.get('refresh')=='1',request.query_params.get('local')=='1'])
-            data=await asyncio.to_thread(reader,*args)
-            return JSONResponse({'ok':True,'data':data},headers={'Cache-Control':'no-store'})
+            if reader==listing:
+                params=request.query_params
+                event_id=params.get('event_id','')
+                if event_id and not EVENT_ID.fullmatch(event_id):raise PortalError('事件标识无效。')
+                args.extend([params.get('refresh')=='1',params.get('local')=='1',event_id,params.get('sync')=='1'])
+            def respond():
+                return JSONResponse({'ok':True,'data':reader(*args)},headers={'Cache-Control':'no-store'})
+            return await asyncio.to_thread(respond)
         except Exception as exc:
             return JSONResponse({'ok':False,'error':str(exc) if isinstance(exc,PortalError) else '事件资料暂未完整返回，请重试。'},status_code=503)
     app.add_api_route('/api/workbench-events',endpoint,methods=['GET'])
@@ -245,7 +278,6 @@ def install_event_notice_web(app,controller,runtime):
             actor=str((session.get('user') or {}).get('open_id') or '')
             if not actor:raise PortalError('登录身份无效。')
             scopes,granted=await asyncio.to_thread(scope_context,session,body.get('scope') or 'ALL')
-            authorized=await asyncio.to_thread(access_check,session,granted)
             action=request.path_params['action']
             if action=='parse':
                 data=await asyncio.to_thread(parse_event_metadata,runtime.service,body.get('text'),scopes)
@@ -255,8 +287,9 @@ def install_event_notice_web(app,controller,runtime):
                 if not isinstance(ids,list) or not set(ids)<={r['id'] for r in context['robots']}:raise PortalError('默认机器人不在当前可选范围内。')
                 data=await asyncio.to_thread(manager.save_preference,actor,ids,body.get('revision'))
             else:
+                authorized=await asyncio.to_thread(access_check,session,granted)
                 identity=str(body.get('event_id') or '')
-                if not re.fullmatch(r'(?:web_[a-f0-9]{32}|remote_rec[A-Za-z0-9_-]+)',identity):raise PortalError('事件标识无效。')
+                if not EVENT_ID.fullmatch(identity):raise PortalError('事件标识无效。')
                 if identity.startswith('remote_'):
                     identity=await asyncio.to_thread(manager.canonical_id,identity)
                 row=await asyncio.to_thread(manager.get,identity)

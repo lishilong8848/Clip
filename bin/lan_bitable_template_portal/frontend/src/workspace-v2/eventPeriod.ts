@@ -49,6 +49,29 @@ export function eventPeriodRange(period: EventPeriod, month = '', now = Date.now
     caption: `${first.replace(/-/g, '.')} - ${last.replace(/-/g, '.')}`, error };
 }
 export type EventRange = ReturnType<typeof eventPeriodRange>;
+
+function eventNoticeTimestamp(row: LooseDict): number {
+  const occurred = occurrenceTimestamp(row.metadata?.occurrence_time);
+  if (Number.isFinite(occurred)) return occurred;
+  const created = Number(row.created_at) * 1000;
+  return Number.isFinite(created) && created > 0 ? created : NaN;
+}
+
+export function recentEventNoticeHistory(rows: LooseDict[], now = Date.now()): LooseDict[] {
+  const current = eventPeriodRange('month', '', now);
+  const previous = eventPeriodRange('month', '', current.start - 1);
+  return rows.filter(row => row.state === 'ended')
+    .map(row => ({ row, time: eventNoticeTimestamp(row) }))
+    .filter(({ time }) => time >= previous.start && time < current.end)
+    .sort((first, second) => second.time - first.time)
+    .map(({ row }) => row);
+}
+
+export function eventNoticeTimeLabel(row: LooseDict): string {
+  const date = new Date(eventNoticeTimestamp(row) + OFFSET);
+  return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 16).replace('T', ' ') : '时间待补充';
+}
+
 export function eventCalendarRange(period: 'week'|'month'|'year', now = Date.now()) {
   const today=beijingDate(now);
   const first=period==='year'?today.slice(0,4)+'-01-01':beijingDate(eventPeriodRange(period,'',now).start);

@@ -4,6 +4,7 @@ from hashlib import file_digest, sha256
 import json
 from pathlib import Path
 import re
+import shutil
 import stat
 import tempfile
 import zipfile
@@ -64,6 +65,36 @@ def unpack(archive_path, expected, cache):
                 validate((target/"archive-sha256").read_text(encoding="ascii").strip() == expected,
                          "concurrent runtime cache stage did not finish")
     return target
+
+
+def unpack_released_runtime(package: Path, cache: Path, proof: dict) -> Path:
+    archive = package / "engine-runtime-win64.zip"
+    expected = proof["sha256"]
+    validate(re.fullmatch(r"[a-f0-9]{64}", expected), "invalid runtime package SHA-256")
+    source = proof.get("archive_source")
+    if not source or (cache / expected).is_dir():
+        return unpack(archive, expected, cache)
+    if archive.is_file() and archive.stat().st_size == proof["bytes"]:
+        with archive.open("rb") as payload:
+            matches = file_digest(payload, "sha256").hexdigest() == expected
+        if matches:
+            return unpack(archive, expected, cache)
+
+    from upload_event_module.services.patch_mirror import download_patch
+
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    validate(cache.resolve() == cache.absolute(), "runtime cache may not resolve through another path")
+    with tempfile.TemporaryDirectory(prefix="stocktake-release-", dir=cache) as directory:
+        folder = Path(directory)
+        previous = download_patch(source, folder / "previous-patch.zip")
+        member = source["target_version"] + "_patch_only/bin/inventory_stocktake_engine/" + archive.name
+        recovered = folder / archive.name
+        with zipfile.ZipFile(previous) as zipped:
+            entry = zipped.getinfo(member)
+            validate(entry.file_size == proof["bytes"], "wrong runtime package size")
+            with zipped.open(entry) as payload, recovered.open("xb") as output:
+                shutil.copyfileobj(payload, output, 1024 * 1024)
+        return unpack(recovered, expected, cache)
 
 
 if __name__ == "__main__":

@@ -124,7 +124,7 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, p
 import { NAlert, NAvatar, NButton, NConfigProvider, NDialogProvider, NDropdown, NEmpty, NMenu, NMessageProvider, NModal, NPopover, NResult, NSelect, NTag, darkTheme, dateZhCN, zhCN } from 'naive-ui';
 import { Activity, ArrowLeft, Building2, ChevronDown, ChevronRight, ClipboardList, Droplets, Grid2X2, House, KeyRound, LogOut, Menu, MessageCircle, Settings, ShieldCheck, UserRound, Ellipsis } from 'lucide-vue-next';
 import { AUTH_EXPIRED_EVENT, ApiError, requestJson, setReadCacheIdentity, setImpersonationContext, invalidateReadCache, waitWithSignal, type Dict } from './client';
-import { NOTICE_LIST_TIMEOUT_MS, noticeListFilters, noticeListPages, noticeListPath, noticeListQuery } from './noticeListQuery';
+import { NOTICE_LIST_TIMEOUT_MS, noticeListFilters, noticeListInitialQuery, noticeListPath } from './noticeListQuery';
 import { canReadStocktake, setModulePermissions } from '../api/modulePermissions';
 import { modules, moduleIcons, modulePermission, navigationModules, moduleForRoute, moduleUrl, NOTICE_IDS, SOP_IDS, beijingDate, canManageZhihangData, canReviewHandover, zhihangDataModule, usageStatisticsModule, settingsPermissions } from './modules';
 import { canViewInspectionHistory } from '../inspectionAccess';
@@ -298,7 +298,7 @@ function enableAssistant(){assistantLoadIdentity.value=identityKey.value;}
 watch([route,identityKey,loggedIn,checking],(_value,_previous,onCleanup)=>{
   if(!loggedIn.value||checking.value||!granted.value.includes('assistant')||assistantLoadIdentity.value===identityKey.value)return;
   const params=route.value.searchParams;
-  const noticeList=noticeActive.value&&params.get('work_type')!=='event'&&
+  const noticeList=noticeActive.value&&
     !['record_id','active_item_id','change_confirmation'].some(key=>params.has(key));
   if(!noticeList){enableAssistant();return;}
   // The assistant remains a separate download. Give primary business data the connection first.
@@ -314,12 +314,18 @@ watch([route,identityKey,loggedIn,checking],()=>{
 watch(noticeView,(next,previous,onCleanup)=>{
   if(!next||previous?.identity===next.identity||document.hidden||impersonationBlocked.value)return;
   const params=route.value.searchParams;
-  if(['buildings','record_id','active_item_id','change_confirmation'].some(key=>params.has(key)))return;
+  if(['record_id','active_item_id','change_confirmation'].some(key=>params.has(key)))return;
   const filters=noticeListFilters(params,user.value),scope=currentScope.value;
-  if(!scopes.value.some(option=>option.value===scope)||filters.workType==='event')return;
+  if(!scopes.value.some(option=>option.value===scope))return;
+  if(filters.workType==='event'){
+    void import('../components/EventNoticeBoard.vue').catch(()=>{});
+    return;
+  }
+  const query=noticeListInitialQuery(scope,params,user.value,scopes.value);
+  if(!query)return;
   const controller=new AbortController();
   onCleanup(()=>controller.abort());
-  const path=noticeListPath(noticeListQuery(scope,filters,noticeListPages(params)));
+  const path=noticeListPath(query);
   const account=String(user.value.open_id);
   const initialRead=props.initialAuth?.takeNotice?.()?.then(value=>
     value?.path===path&&value.account===account&&!user.value.impersonation ? value.data : null);

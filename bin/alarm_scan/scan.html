@@ -68,6 +68,7 @@
     statusEl.textContent = '正在提交到本地服务…';
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 12000);
+    let failureMessage = '灯塔接收暂未确认，可以重试或先打开原网页。';
     try {
       const response = await fetch('/api/alarm-scan/events', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -75,9 +76,13 @@
       });
       const result = await response.json();
       if (!response.ok || !['accepted', 'duplicate'].includes(result.status)) {
-        throw new Error('本地接收未确认');
+        failureMessage = result.error || failureMessage;
+        throw new Error(failureMessage);
       }
-      document.querySelector('h1').textContent = '本地已接收';
+      const archive = result.archive && result.archive.status;
+      const headline = archive === 'deleted' ? '原事件已删除' : archive ? '灯塔事件已登记' : '本地已接收';
+      const archiveLabel = ({synced:'多维表已同步', pending:'多维表后台同步中', retry:'多维表等待后台重试', deleted:'原事件保持删除'})[archive];
+      document.querySelector('h1').textContent = headline;
       const feishu = result.feishu && result.feishu.status;
       const ding = result.dingtalk && result.dingtalk.status;
       if (result.dingtalk_managed) {
@@ -85,23 +90,22 @@
         target.searchParams.delete('webhook');
         continueLink.href = target.href;
       }
-      const label = (name, status) => ({sent:name + '已发送', duplicate:name + '此前已发送', disabled:name + '未启用', failed:name + '发送未确认'})[status] || name + '状态未知';
+      const label = (name, status) => ({sent:name + '已发送', duplicate:name + '此前已发送', disabled:name + '群推送已关闭', failed:name + '发送未确认', uncertain:name + '回执待核对'})[status] || name + '状态未知';
       const channels = result.dingtalk_managed ? label('钉钉', ding) + '；' + label('飞书', feishu) : label('飞书', feishu);
-      if (feishu === 'failed' || ding === 'failed') {
-        statusEl.textContent = '本地已接收；' + channels + '。可重试，已成功的通道会去重。';
+      statusEl.textContent = [archiveLabel || headline, channels].join('；') + '。';
+      if (feishu === 'failed' || feishu === 'uncertain' || ding === 'failed') {
         statusEl.classList.add('error');
-        retryBtn.hidden = false;
-        hintEl.textContent = '5 秒后仍将打开原网页。点击“停留查看”可暂停并重试。';
+        retryBtn.hidden = feishu === 'uncertain';
+        hintEl.textContent = feishu === 'uncertain' ? '请先核对飞书群消息。5 秒后仍将打开原网页。' : '5 秒后仍将打开原网页。点击“停留查看”可暂停并重试。';
         scheduleNext(5000);
       } else {
-        statusEl.textContent = '本地已接收；' + channels + '。';
         hintEl.textContent = '即将打开原网页，告警内容会一并带入。';
         scheduleNext(1800);
       }
     } catch (error) {
       document.querySelector('h1').textContent = '本地提交未确认';
       statusEl.classList.add('error');
-      statusEl.textContent = '请检查本地服务是否在线。可以重试，或先打开原网页。';
+      statusEl.textContent = failureMessage;
       hintEl.textContent = '5 秒后仍将打开原网页。点击“停留查看”可暂停并重试。';
       retryBtn.hidden = false;
       scheduleNext(5000);

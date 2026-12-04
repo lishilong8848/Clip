@@ -24,6 +24,7 @@ function opensRecord(path: string): boolean {
   if (url.origin !== location.origin) return false;
   if (url.pathname === '/api/personal-calendar' && url.searchParams.get('view') === 'seals') return true;
   if (url.pathname === '/api/workbench' && url.searchParams.get('view') === 'notice-list') return true;
+  if (url.pathname === '/api/workbench-events' && url.searchParams.get('local') === '1') return true;
   return RECORD_READS.some(pattern => pattern.test(url.pathname));
 }
 

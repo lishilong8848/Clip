@@ -5,7 +5,7 @@ import { parse, compileScript } from '@vue/compiler-sfc';
 import { adaptEventPeriodPage } from './workspace-event-adapter.mjs';
 
 const bundle = await build({entryPoints:['src/workspace-v2/eventPeriod.ts'],bundle:true,write:false,format:'esm'});
-const {eventPeriodRange:range,occurrenceTimestamp,mergeEventMonths,eventTrend}=await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].text).toString('base64'));
+const {eventPeriodRange:range,occurrenceTimestamp,mergeEventMonths,eventTrend,recentEventNoticeHistory,eventNoticeTimeLabel}=await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].text).toString('base64'));
 const now=Date.parse('2026-10-15T02:00:00Z');
 const custom=(start,end)=>range('custom','',now,[start,end]);
 assert.deepEqual(custom('2026-01-15','2026-03-15').months,['2026-01','2026-02','2026-03']);
@@ -28,6 +28,19 @@ assert.equal(bins[0].start,year.start);assert.equal(bins.at(-1).end,year.end);
 assert.equal(range('week','',Date.parse('2026-10-01T02:00:00Z')).caption,'2026.09.28 - 2026.10.04');
 assert.equal(range('history','2024-02',now).months[0],'2024-02');
 assert.equal(occurrenceTimestamp('2026-01-15T00:00:00+08:00'),r.start);
+const notice=(id,occurrence_time,created_at,state='ended')=>({event_id:id,state,created_at,metadata:{occurrence_time}});
+const lastDecember=notice('dec-last','2026-12-31 23:59:59');
+const midnight=notice('jan-first','2026-12-31T16:00:00Z');
+const dateFallback=notice('created-in-jan','',Date.parse('2026-12-31T16:30:00Z')/1000);
+const recent=[lastDecember,notice('too-old','2026-11-30 23:59:59'),notice('dec-first','2026-11-30T16:00:00Z'),
+  midnight,notice('still-active','2026-12-22',undefined,'active'),notice('undated','未知'),dateFallback,
+  notice('next-month','2027-02-01 00:00:00')];
+assert.deepEqual(recentEventNoticeHistory(recent,Date.parse('2026-12-31T16:00:01Z')).map(row=>row.event_id),
+  ['created-in-jan','jan-first','dec-last','dec-first']);
+assert.deepEqual(recentEventNoticeHistory(recent,Date.parse('2026-12-31T15:59:59Z')).map(row=>row.event_id),
+  ['dec-last','dec-first','too-old']);
+assert.equal(eventNoticeTimeLabel(midnight),'2027-01-01 00:00');
+assert.equal(eventNoticeTimeLabel(dateFallback),'2027-01-01 00:30');
 const source=await readFile('src/components/EventManagementPage.vue','utf8');
 const adapted=adaptEventPeriodPage(source);
 compileScript(parse(adapted).descriptor,{id:'event-custom'});

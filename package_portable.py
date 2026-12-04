@@ -1686,20 +1686,54 @@ def _assert_no_runtime_data_in_output(root: Path, label: str) -> None:
     log(f"{label}运行数据排除检查通过。")
 
 
-def _assert_stocktake_engine_in_output(root: Path) -> None:
+def _assert_stocktake_engine_in_output(root: Path, *, archive_source: dict | None = None) -> None:
     relative = Path("bin/inventory_stocktake_engine")
     if not ((PROJECT_ROOT / relative).exists() or
             (PROJECT_ROOT / "bin/lan_bitable_template_portal/inventory_stocktake_portal.py").exists()):
         return
     engine = root / relative
-    missing = sorted(name for name in STOCKTAKE_ENGINE_FILES if not (engine / name).is_file())
+    archive = engine / "engine-runtime-win64.zip"
+    missing = sorted(name for name in STOCKTAKE_ENGINE_FILES
+                     if not (engine / name).is_file() and not (archive_source and name == archive.name))
     if missing:
         raise RuntimeError("库存盘点运行文件缺失：" + "、".join(missing))
-    archive = engine / "engine-runtime-win64.zip"
     proof = json.loads((engine / "runtime-bundle-proof.json").read_text(encoding="utf8"))
+    if archive_source:
+        if archive.exists() or proof.get("archive_source") != archive_source:
+            raise RuntimeError("精简补丁的盘点运行包来源不一致。")
+        return
     if (proof.get("archive") != archive.name or proof.get("bytes") != archive.stat().st_size
             or proof.get("sha256") != _hash_file(archive)):
         raise RuntimeError("库存盘点运行包与随包摘要不一致。")
+
+
+def _published_stocktake_archive_source() -> dict | None:
+    """Reuse only byte-identical runtime from a locally verified Feishu release."""
+    engine = Path("bin/inventory_stocktake_engine")
+    member = engine / "engine-runtime-win64.zip"
+    if not (PROJECT_ROOT / member).is_file():
+        return None
+    _assert_stocktake_engine_in_output(PROJECT_ROOT)
+    current = _read_build_meta(PROJECT_ROOT / engine / "runtime-bundle-proof.json")
+    try:
+        previous_zip, _, previous = _load_existing_patch()
+        if previous.get("update_source") != "feishu" or not previous.get("feishu_patch"):
+            return None
+        prefix = previous["target_version"] + "_patch_only/"
+        with zipfile.ZipFile(previous_zip) as archive:
+            proof = json.loads(archive.read(prefix + (engine / "runtime-bundle-proof.json").as_posix()))
+            if any(proof.get(key) != current.get(key) for key in ("archive", "bytes", "sha256")):
+                return None
+            if proof.get("archive_source"):
+                # A preceding compact patch points directly to its full archive.
+                return proof["archive_source"]
+            entry = archive.getinfo(prefix + member.as_posix())
+            with archive.open(entry) as stream:
+                if entry.file_size != current["bytes"] or hashlib.file_digest(stream, "sha256").hexdigest() != current["sha256"]:
+                    return None
+        return {key: previous[key] for key in ("target_version", "zip_size", "zip_sha256", "feishu_patch")}
+    except (OSError, KeyError, ValueError, RuntimeError, zipfile.BadZipFile):
+        return None
 
 
 def _assert_no_development_files_in_output(root: Path, label: str) -> None:
@@ -1852,7 +1886,7 @@ def _run_packaging_preflight_tests_once() -> None:
 
     test_groups = [
         [ "bin.test_notice_identity_boundaries"],
-        [ "bin.test_public_access", "bin.test_alarm_scan_admin_status", "bin.test_alarm_scan_public_integration"],
+        [ "bin.test_public_access", "bin.test_alarm_scan_admin_status", "bin.test_alarm_scan_public_integration", "bin.test_event_notice_web"],
         [ "bin.test_lighthouse_knowledge_stream_storage"],
         [
          "bin.test_robot_webhook",
@@ -2639,7 +2673,7 @@ def _compact_patch_zip(zip_path: Path) -> bool:
             compact_path.unlink(missing_ok=True)
 
 
-def _zip_patch_dir(patch_dir: Path) -> Path:
+def _zip_patch_dir(patch_dir: Path, *, recompress: bool = True) -> Path:
 
     zip_path = BUILD_DIR / f"{patch_dir.name}.zip"
 
@@ -2691,7 +2725,8 @@ def _zip_patch_dir(patch_dir: Path) -> Path:
 
         raise RuntimeError(f"补丁压缩包校验失败: {broken}")
 
-    _compact_patch_zip(zip_path)
+    if recompress:
+        _compact_patch_zip(zip_path)
     return zip_path
 
 
@@ -3071,6 +3106,7 @@ def build_patch(
     release_journal_bundle: dict | None = None,
     stocktake_history_seed: bytes | None = None,
     alarm_scan_seed: bytes | None = None,
+    stocktake_archive_source: dict | None = None,
 
 ) -> tuple[int, int, int]:
 
@@ -3110,6 +3146,8 @@ def build_patch(
         rel = src.relative_to(PROJECT_ROOT)
         if rel.is_relative_to(IMPORTED_SKILLS_DIR):
             continue
+        if stocktake_archive_source and rel == Path("bin/inventory_stocktake_engine/engine-runtime-win64.zip"):
+            continue
         if rel.parts[:2] == ("bin", "public_access") and rel.suffix in {".py", ".json"}:
             # A full patch may reach an older client than this machine's baseline.
             public_restart = True
@@ -3143,7 +3181,12 @@ def build_patch(
         log(f"已补齐当前前端资源: {bundled_frontend_assets} 个。")
 
     _include_assistant_skills(PROJECT_ROOT, patch_dir)
-    _assert_stocktake_engine_in_output(patch_dir)
+    if stocktake_archive_source:
+        proof_path = patch_dir / "bin/inventory_stocktake_engine/runtime-bundle-proof.json"
+        proof = _read_build_meta(proof_path)
+        proof_path.write_text(json.dumps({**proof, "archive_source": stocktake_archive_source}, ensure_ascii=False), encoding="utf-8")
+        log("盘点运行包与已发布版本一致，本补丁复用原运行包；缺失时从原飞书发布获取。")
+    _assert_stocktake_engine_in_output(patch_dir, archive_source=stocktake_archive_source)
 
     deleted = 0
 
@@ -3478,6 +3521,11 @@ def main() -> None:
 
         help="Force include .venv in patch_only (auto by default).",
 
+    )
+
+    parser.add_argument(
+        "--include-stocktake-runtime", action="store_true",
+        help="Include the stocktake runtime even when a byte-identical Feishu release can be reused.",
     )
 
     parser.add_argument(
@@ -3915,6 +3963,10 @@ def main() -> None:
         )
 
     log("本次包含全部运行文件，不依赖用户已安装的补丁版本；保留用户数据与配置。")
+    stocktake_archive_source = (
+        _published_stocktake_archive_source()
+        if AUTO_UPLOAD_FEISHU and not args.skip_upload and not args.include_stocktake_runtime else None
+    )
     added, changed, deleted = build_patch(
 
         dist_dir,
@@ -3979,6 +4031,7 @@ def main() -> None:
 
         release_journal_bundle=journal.bundle(release_draft, dist_name, target_patch_version,
                                               publish=bool(AUTO_UPLOAD_FEISHU and not args.skip_upload)),
+        stocktake_archive_source=stocktake_archive_source,
 
     )
 
@@ -3991,7 +4044,7 @@ def main() -> None:
     _assert_no_runtime_data_in_output(patch_dir, "补丁产物")
     _assert_no_development_files_in_output(patch_dir, "补丁产物")
 
-    patch_zip = _zip_patch_dir(patch_dir)
+    patch_zip = _zip_patch_dir(patch_dir, recompress=not stocktake_archive_source)
 
     log(f"补丁压缩包已生成: {patch_zip.name}")
 

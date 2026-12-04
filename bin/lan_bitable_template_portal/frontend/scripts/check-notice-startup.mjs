@@ -43,6 +43,13 @@ for(const [query,identity] of [
   assert.equal((await take?.())??null,null);
 }
 assert.equal(sent.length,2,'no speculative reads for denied scopes, other routes or delegated sessions');
+globalThis.fetch=async(path)=>{
+  const query=new URL(path,'https://fixture.invalid').searchParams;
+  assert.equal(query.get('buildings'),'A,B');assert.equal(query.get('records_page'),'1');assert.equal(query.get('records_page_size'),'41');
+  return Response.json({ok:true,data:{partitions:{A:{records:[],ongoing:[]},B:{records:[],ongoing:[]}}}});
+};
+const batch=startInitialNoticeRead(url('scope=A&buildings=A,B&records_page=2'),auth({...status,scope_options:[...status.scope_options,{value:'B'}]}),signal());
+assert.deepEqual(Object.keys((await batch()).data.partitions),['A','B']);
 globalThis.fetch=async()=>Response.json({ok:true,data:{records:[],source_snapshot_ready:false}});
 const incomplete=startInitialNoticeRead(url('scope=A'),auth(),signal());
 assert.equal(await incomplete(),null,'incomplete snapshots fall back to the normal read');
