@@ -3,7 +3,7 @@ import { useUsageOverlay } from '../../usageNavigation';
 
 import { computed, inject, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
 import { NModal, NPopover } from 'naive-ui';
-import { ArrowRight, Bell, CalendarDays, ChevronLeft, ChevronRight, CircleCheck, ShieldCheck, X } from 'lucide-vue-next';
+import { ArrowRight, Bell, CalendarDays, ChevronLeft, ChevronRight, CircleCheck, Clock3, ShieldCheck, X } from 'lucide-vue-next';
 import { todoTimestamp } from '../businessTodos';
 import { waitWithSignal } from '../client';
 import { isHomeMaintenanceOrder } from '../../scopeHomeUtils';
@@ -12,10 +12,11 @@ import { readWorkbenchRequest } from './useWorkbenchReads';
 import { cachedRead, invalidateReadKey, readCacheGeneration, readIdentityVersion, saveRead } from '../../api/readCache';
 import { affectsScope, BUSINESS_COMMITTED, type BusinessChange } from '../../api/businessChanges';
 import type { WorkItem } from './sources';
+import type { ScopeOption } from './recipes';
 import RecordViewSwitch from '../../components/RecordViewSwitch.vue';
 import WorkbenchAgendaList from './WorkbenchAgendaList.vue';
 import WorkbenchRoster, { type Handover } from './WorkbenchRoster.vue';
-import { statusTone, taskStatus } from './taskTiles';
+import { statusTone, taskDeadline, taskStatus } from './taskTiles';
 import './workbench.css';
 
 type AgendaEntry = {key:string; item:WorkItem; type:'plan'|'change'|'due'; label:string; time:string; stamp:number};
@@ -32,7 +33,7 @@ type CalendarWeather={warning_ready:boolean;warning_stale?:boolean;guard_ready?:
   alerts:{id?:string;title:string;guard_level?:string}[];guard_level?:string;guard_actions:string[];guard_note?:string};
 const props = defineProps<{toolbar?:HTMLElement; clock:number; tasks:WorkItem[]; unread:WorkItem[]; guest?:boolean;
   impersonating?:boolean;
-  calendarScope?:string; calendarIdentity?:string; queueNote?:string}>();
+  calendarScope?:string; calendarScopes:ScopeOption[]; calendarIdentity?:string; queueNote?:string}>();
 const emit = defineEmits<{open:[url:string]; unread:[]; task:[item:WorkItem]}>();
 
 const mobileNavigation=inject('workspace-mobile-navigation',ref(false));
@@ -82,6 +83,7 @@ const agendaPreviewLimit=ref(2);
 const agendaView=ref<'cards'|'table'>('table');
 function agendaTone(kind:string) {
   if (['events','event','event_notices','事件','事件通告'].includes(kind)) return 'event';
+  if (kind==='封网') return 'seal';
   if (['inspection','daily_inspection','巡检','日常巡检'].includes(kind)) return 'routine';
   return 'default';
 }
@@ -107,7 +109,7 @@ const byDay = computed(()=>{
     const event = task.kind==='events'||task.kind==='event_notices';
     const start = task.kind === 'notices' ? task.noticeWindow?.start || (!task.ongoing ? task.time : '') : task.scheduledAt || (event ? task.time : '');
     const startAt = todoTimestamp(start);
-    const dueAt = task.dueAt ?? todoTimestamp(task.noticeWindow?.end);
+    const dueAt = taskDeadline(task);
     const add = (stamp:number, type:AgendaEntry['type'], label:string, raw?:string) => {
       const day=dayKey(stamp);
       const time=raw && /^\d{4}[-/]\d{1,2}[-/]\d{1,2}$/.test(raw.trim())?'全天':dayTime(stamp);
@@ -161,17 +163,28 @@ let rosterRequest:AbortController|undefined;
 const calendarScope=computed(()=>props.calendarScope||'');
 const sealStatus=ref<SealStatus>();
 const seals=ref<CalendarItem[]>([]);
+const sealBoard=ref<HTMLElement>();
+const buildingLabels=computed(()=>new Map(props.calendarScopes.map(option=>[option.value,option.label])));
+function sealScopeText(scopes?:string[]){
+  return scopes?.length?scopes.map(code=>buildingLabels.value.get(code)||code).join('、'):'全园区';
+}
+function showSeals(){
+  sealBoard.value?.scrollIntoView({block:'nearest'});
+  sealBoard.value?.focus({preventScroll:true});
+}
+const hasSealDetails=(item:CalendarItem)=>Boolean(item.source||item.notes?.length);
 const sealIntervals=computed(()=>seals.value.flatMap(item=>{
   const scope=calendarScope.value;
-  if(item.kind!=='封网'||!scope||item.scopes?.length&&!['ALL','CAMPUS'].includes(scope)&&!item.scopes.includes(scope))return [];
+  if(item.kind!=='封网'||!scope||!Array.isArray(item.scopes))return [];
+  const visibleScope=['ALL','CAMPUS'].includes(scope)?item.scopes.some(code=>buildingLabels.value.has(code)):item.scopes.includes(scope);
+  if(item.scopes.length&&!visibleScope)return [];
   const start=todoTimestamp(item.start),end=todoTimestamp(item.end);
   return start!==undefined&&end!==undefined&&start<end?[{item,start,end}]:[];
 }));
 const activeSeals=computed(()=>sealIntervals.value
-  .filter(({start,end})=>start<=sealClock.value&&sealClock.value<end)
-  .map(({item})=>item));
+  .filter(({start,end})=>start<=sealClock.value&&sealClock.value<end));
 const sealKey=({title,start,end}:SealWindow)=>JSON.stringify([title,start,end]);
-const activeSealKeys=computed(()=>new Set(activeSeals.value.map(sealKey)));
+const activeSealKeys=computed(()=>new Set(activeSeals.value.map(({item})=>sealKey(item))));
 const visibleCalendarItems=(day:string)=>deskCalendarItems(calendarDays.value[day])
   .filter(item=>item.kind!=='封网'||activeSealKeys.value.has(sealKey(item)))
   .filter(item=>item.kind!=='变更'||!calendarItemFinished(item));
@@ -484,13 +497,14 @@ function openNotification(item:WorkItem){
   emit('task',item);
 }
 function itineraryFor(day:string){
+  const isToday=day===today.value;
   const records=visibleCalendarItems(day).map<ItineraryEntry>((record,index)=>{
     const task=record.source_id?props.tasks.find(row=>row.sourceKey==='change:'+record.source_id):undefined;
     const related=task && mergedAgenda.value.get(day)?.find(entry=>entry.item.key===task.key);
     const due=related?.type==='due'?related.time:related?.due;
     const stamp=todoTimestamp(record.start), end=todoTimestamp(record.end);
     const range=record.kind==='封网'&&stamp!==undefined&&end!==undefined&&end>stamp?formatSealTimeRange(stamp,end):undefined;
-    let label=record.kind;
+    let label=record.kind==='今日截止'?'截止':record.kind;
     let notes=record.notes||[];
     if(record.seal_notes?.length){
       const sealTexts=new Set(record.seal_notes.map(note=>note.text));
@@ -500,15 +514,16 @@ function itineraryFor(day:string){
     }
     const finished=calendarItemFinished(record);
     return {key:'schedule:'+index,stamp,time:scheduleTime(record.start),range,label,title:record.title,finished,
-      tone:agendaTone(record.kind),
+      tone:agendaTone(record.kind),dueToday:!finished&&isToday&&(due!==undefined||['截止','今日截止'].includes(record.kind)),
       meta:[record.source,...(record.scopes||[]),...notes,due?'截止 '+due:''].filter(Boolean).join(' · '),task};
   });
   const entries=separateTasks(day).map<ItineraryEntry>(entry=>({key:entry.key,stamp:entry.stamp,time:entry.time,label:entry.label,title:entry.item.title,
-    tone:agendaTone(entry.item.kind),
+    tone:agendaTone(entry.item.kind),dueToday:isToday&&(entry.type==='due'||entry.due!==undefined),
     meta:[entry.item.scope,entry.due?'截止 '+entry.due:''].filter(Boolean).join(' · '),task:entry.item,finished:false}));
   return [...records,...entries].sort((a,b)=>Number(a.finished)-Number(b.finished)||(a.stamp??Infinity)-(b.stamp??Infinity));
 }
 const itinerary=computed(()=>itineraryFor(selected.value));
+const compactItinerary=computed(()=>itinerary.value.filter(entry=>entry.tone!=='seal'));
 function openAgendaTask(item:WorkItem) {
   pendingAgendaTask.value=item;
   agendaExpanded.value=false;
@@ -551,7 +566,7 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
     </Teleport>
 
     <div :class="{'working-grid':!guest,'overview-first':!guest&&$slots.overview}">
-      <div v-if="$slots.overview" ref="overviewBody" class="desk-overview"><slot name="overview" :seals="activeSeals" :seal-status="sealStatus" /></div>
+      <div v-if="$slots.overview" ref="overviewBody" class="desk-overview"><slot name="overview" :seal-count="activeSeals.length" :show-seals="showSeals" /></div>
       <aside v-if="!guest" ref="agendaPanel" class="day-planner" :class="{'compact-rail':compactRail}" tabindex="-1" aria-label="我的日程">
         <div class="planner-module rail-module">
         <header class="planner-head">
@@ -567,28 +582,51 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
                 {{ cell.number }}<i v-if="dayCount(cell.key)" aria-hidden="true" />
               </button></template>
               <section class="day-preview" :aria-label="cell.key+' 日程预览'"><strong>{{ cell.key }} 日程预览</strong>
-                <p v-for="entry in itineraryFor(cell.key)" :key="entry.key" :data-tone="entry.tone"><b>{{ entry.title }}</b>
-                  <small>{{ entry.range||entry.time }} · {{ entry.label }}{{ entry.finished?' · 已完成':'' }}</small></p>
+                <p v-for="entry in itineraryFor(cell.key)" :key="entry.key" class="wb-agenda-entry" :data-tone="entry.tone"
+                  :data-finished="entry.finished||undefined" :data-due-today="entry.dueToday||undefined"><b>{{ entry.title }}</b>
+                  <small>{{ entry.range||entry.time }}<template v-if="!entry.dueToday||entry.label!=='截止'"> · {{ entry.label }}</template>
+                    <span v-if="entry.dueToday" class="wb-agenda-deadline">今日截止</span>{{ entry.finished?' · 已完成':'' }}</small></p>
               </section>
             </NPopover>
           </div>
         </header>
+        <section v-if="activeSeals.length" id="workbench-active-seals" ref="sealBoard" class="active-seal-board wb-agenda-entry"
+          data-tone="seal" tabindex="-1" aria-label="当前封网">
+          <header>
+            <h3><ShieldCheck :size="15" aria-hidden="true"/>当前封网 <span class="active-seal-count">{{ activeSeals.length }}</span></h3>
+            <button v-if="sealStatus==='stale'" type="button" class="text-key" :disabled="calendarBusy" @click="retrySeals">
+              {{ calendarBusy?'核验中…':'核验最新封网' }}
+            </button>
+          </header>
+          <small v-if="sealStatus==='stale'" class="active-seal-stale" role="status">上次核验结果</small>
+          <ul class="active-seal-list" :tabindex="activeSeals.length>2?0:undefined">
+            <li v-for="{item,start,end} in activeSeals" :key="[sealKey(item),item.scopes].join('|')">
+              <component :is="hasSealDetails(item)?'details':'div'">
+                <component :is="hasSealDetails(item)?'summary':'div'" class="seal-row">
+                  <strong>{{ item.title }}</strong><ChevronRight v-if="hasSealDetails(item)" :size="14" aria-hidden="true"/>
+                  <span class="seal-meta"><span class="seal-scope">{{ sealScopeText(item.scopes) }}</span>
+                    <span class="seal-range"><Clock3 :size="12" aria-hidden="true"/>{{ formatSealTimeRange(start,end) }}</span>
+                  </span>
+                </component>
+                <div v-if="hasSealDetails(item)" class="seal-details">
+                  <small v-if="item.source">{{ item.source }}</small><p v-for="(note,index) in item.notes" :key="index">{{ note }}</p>
+                </div>
+              </component>
+            </li>
+          </ul>
+        </section>
         <section class="itinerary" aria-label="所选日期日程">
           <div class="line-head"><h3>{{ Number(selected.slice(5,7)) }}月{{ Number(selected.slice(-2)) }}日 日程</h3>
-            <button v-if="compactRail?itinerary.length:itinerary.length>agendaPreviewLimit" class="text-key" aria-haspopup="dialog" @click="agendaExpanded=true">查看全部 {{ itinerary.length }} 项 <ChevronRight :size="14" aria-hidden="true"/></button>
+            <button v-if="compactRail?compactItinerary.length:compactItinerary.length>agendaPreviewLimit" class="text-key" aria-haspopup="dialog" @click="agendaExpanded=true">查看全部 {{ itinerary.length }} 项 <ChevronRight :size="14" aria-hidden="true"/></button>
           </div>
-          <WorkbenchAgendaList v-if="itinerary.length" :entries="itinerary.slice(0,agendaPreviewLimit)" view="table" compact @task="emit('task',$event)" />
-          <p v-else-if="!calendarNotice" class="muted">{{ calendarBusy?'读取中…':calendarFailed?'日程读取失败':!calendarScope?'暂无授权日程':queueNote?'暂无已读取日程':'当日无安排' }}</p>
+          <WorkbenchAgendaList v-if="compactItinerary.length" :entries="compactItinerary.slice(0,agendaPreviewLimit)" view="table" compact @task="emit('task',$event)" />
+          <p v-else-if="!calendarNotice" class="muted">{{ calendarBusy?'读取中…':calendarFailed?'日程读取失败':!calendarScope?'暂无授权日程':itinerary.length?'当日无其他安排':queueNote?'暂无已读取日程':'当日无安排' }}</p>
           <NModal v-model:show="agendaExpanded" preset="card" class="wb-agenda-dialog" style="width:min(92vw,560px)" :title="selected+' 日程'"
             aria-label="当天全部日程" transform-origin="center" @after-leave="afterAgendaClose">
             <RecordViewSwitch v-if="itinerary.length" v-model="agendaView"/>
             <div class="agenda-scroll"><WorkbenchAgendaList :entries="itinerary" :view="agendaView" @task="openAgendaTask" /></div>
           </NModal>
           <div v-if="calendarNotice" class="retry-note" role="status">{{ calendarNotice }} <button class="text-key" @click="calendarRevision++">重试日程</button></div>
-          <div v-if="activeSeals.length&&sealStatus==='stale'" class="retry-note" role="status">
-            封网待更新 · 显示最近核验结果
-            <button class="text-key" :disabled="calendarBusy" @click="retrySeals">{{ calendarBusy?'核验中…':'重试封网' }}</button>
-          </div>
         </section>
         </div>
         <section class="weather-guard rail-module" aria-label="天气预警与戒备" data-v2-inline-feedback>
@@ -637,13 +675,11 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
   --desk-ink:var(--v2-ink,#20373b); --desk-muted:var(--v2-muted); --desk-line:var(--soft-edge);
   --desk-green:var(--v2-palette-accent-text); --desk-green-wash:var(--v2-palette-selection);
   --desk-blue:#1353ce; --desk-blue-wash:#e9f1ff; --desk-primary:#1254dc; --desk-shadow:var(--soft-key);
-  --desk-event:#b3261e; --desk-event-wash:#fdecea; --desk-routine:var(--v2-muted,#5b6f73);
   display:grid; gap:14px; width:100%; min-width:0; container:daily-desk / inline-size; color:var(--desk-ink);
   font-family:var(--cf-font-family,system-ui,sans-serif);line-height:1.45;
 }
 :global([data-v2-theme="dark"] .daily-desk) {
   --desk-blue:#a9cbff; --desk-blue-wash:#233d62; --desk-primary:#245fcc;
-  --desk-event:#ff938a; --desk-event-wash:#43211f; --desk-routine:#a3b3b6;
 }
 .daily-desk *, .daily-desk *::after { box-sizing:border-box }
 .daily-desk :is(h1,h2,h3,p,ul,ol) { margin:0 }
@@ -702,13 +738,33 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
 .day-cell i { display:block; position:absolute; bottom:2px; left:calc(50% - 2px); border-radius:50%; background:currentColor; width:4px; height:4px }
 .day-preview { max-width:min(280px,80vw); max-height:230px; overflow:auto; overscroll-behavior:contain; font-size:13px }
 .day-preview p { display:grid; margin:6px 0; gap:2px }
-.day-preview p>small { color:var(--desk-muted) }
-.day-preview p[data-tone=event]>b { color:var(--desk-event,var(--cf-danger,#b3261e)); font-weight:700 }
-.day-preview p[data-tone=routine]>b { color:var(--desk-routine,var(--v2-muted)); font-weight:400 }
+.day-preview .wb-agenda-entry>b { color:var(--wb-agenda-ink,inherit);font-weight:var(--wb-agenda-weight,600);overflow-wrap:anywhere }
+.day-preview .wb-agenda-entry>small { color:var(--wb-agenda-ink,var(--v2-muted));overflow-wrap:anywhere }
+.day-preview .wb-agenda-deadline { margin-inline-start:5px }
+.active-seal-board {
+  min-width:0;margin-block-start:8px;padding:6px 9px 3px;border:1px solid color-mix(in srgb,var(--wb-agenda-ink) 28%,var(--desk-line));
+  border-radius:8px;background:color-mix(in srgb,var(--wb-agenda-ink) 8%,var(--desk-paper));scroll-margin-top:72px;
+}
+.active-seal-board:focus-visible { outline:2px solid var(--wb-agenda-ink);outline-offset:2px }
+.active-seal-board>header { display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:3px 8px }
+.active-seal-board h3 { display:flex;align-items:center;gap:6px;color:var(--wb-agenda-ink);font-size:.83rem }
+.active-seal-count { font-size:.7rem;font-variant-numeric:tabular-nums }
+.active-seal-stale { color:var(--desk-muted);font-size:.72rem }
+.active-seal-list { margin:3px 0 0;padding:0;list-style:none;max-block-size:10rem;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin }
+.active-seal-list li { padding:4px 1px;border-top:1px solid color-mix(in srgb,var(--wb-agenda-ink) 18%,var(--desk-line)) }
+.seal-row { display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:2px 6px;list-style:none }
+summary.seal-row { cursor:pointer }
+.seal-row::-webkit-details-marker { display:none }
+.seal-row strong { color:var(--desk-ink);font-size:.82rem;font-weight:600;overflow-wrap:anywhere }
+.seal-row>svg { color:var(--wb-agenda-ink) }
+details[open]>.seal-row>svg { transform:rotate(90deg) }
+.seal-meta { grid-column:1/-1;display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 7px;color:var(--wb-agenda-ink);font-size:.73rem }
+.seal-scope { padding:0 4px;border-radius:3px;background:color-mix(in srgb,var(--wb-agenda-ink) 10%,transparent);overflow-wrap:anywhere }
+.seal-range { display:flex;align-items:center;gap:4px;min-width:0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere }
+.seal-range svg { flex:none }
+.seal-details { padding-block-start:4px;color:var(--desk-muted);font-size:.73rem;white-space:pre-line;overflow-wrap:anywhere }
 .itinerary .muted { margin-top:9px }
-:global(.wb-agenda-dialog) { --desk-blue:var(--v2-palette-accent-text,var(--v2-blue)); --desk-green:var(--desk-blue); --desk-muted:var(--v2-muted); --desk-line:var(--v2-border);
-  --desk-event:#b3261e; --desk-event-wash:#fdecea; --desk-routine:var(--v2-muted,#5b6f73) }
-:global([data-v2-theme="dark"] .wb-agenda-dialog) { --desk-event:#ff938a; --desk-event-wash:#43211f; --desk-routine:#a3b3b6 }
+:global(.wb-agenda-dialog) { --desk-blue:var(--v2-palette-accent-text,var(--v2-blue)); --desk-green:var(--desk-blue); --desk-muted:var(--v2-muted); --desk-line:var(--v2-border) }
 .agenda-scroll { max-height:min(58dvh,480px);overflow:auto;overscroll-behavior:contain }
 .retry-note,.weather-guard { font-size:12px }
 .retry-note,.weather-guard>*+* { margin-top:6px }

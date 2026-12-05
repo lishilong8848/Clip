@@ -98,9 +98,18 @@
                     <select v-model="grantPosition" aria-label="按职位筛选授权人员"><option value="">全部职位</option><optgroup label="岗位分类"><option v-for="opt in categoryOptions" :key="opt.value" :value="`category:${opt.value}`">{{ opt.label }}</option></optgroup><optgroup v-if="grantPositions.length" label="原岗位"><option v-for="position in grantPositions" :key="position" :value="`position:${position}`">{{ position }}</option></optgroup></select></div>
                   <div class="grant-actions"><small role="status">匹配 {{ grantCandidates.length }} 人 · 已选 {{ grantIds.size }} 人<span v-if="hiddenGrantCount">（含筛选外 {{ hiddenGrantCount }} 人）</span></small>
                     <button type="button" :disabled="!canToggleGrantMatches" @click="toggleGrantMatches">{{ allGrantMatchesSelected ? '取消本次全选' : '全选筛选结果' }}</button>
+                    <button v-if="grantSearch || grantScope || grantPosition" type="button" @click="clearGrantFilters">清除筛选</button>
                     <button type="button" :disabled="saving || loading || !grantIds.size" @click="grantIds.clear()">清空人员</button></div>
                   <p v-if="grantLimitExceeded" class="warning">每批最多 300 人，请缩小楼栋或职位范围。</p>
-                  <div class="account-grant-people" role="group" aria-label="可授权人员"><label v-for="item in grantCandidates" :key="item.id" class="check"><input type="checkbox" :checked="grantIds.has(item.id)" :disabled="saving || loading || (!grantIds.has(item.id) && grantIds.size >= 300)" @change="selectGrantAccount(item.id, ($event.target as HTMLInputElement).checked)" />{{ item.name }} · {{ scopesLabel(item.own_scopes) }} · {{ item.position || categoryLabel(item.category) }}</label><p v-if="!grantCandidates.length" class="muted">{{ bulkModules.length ? '没有符合条件且可新增权限的人员。' : '请先选择授权功能。' }}</p></div>
+                  <p v-if="grantCandidates.length && !bulkModules.length" class="muted">选择授权功能后即可勾选人员。</p>
+                  <div class="account-grant-people" role="group" aria-label="可授权人员">
+                    <label v-for="item in grantCandidates" :key="item.id" class="check">
+                      <input type="checkbox" :checked="grantIds.has(item.id)" :disabled="saving || loading || !grantAdditions.has(item.id) || (!grantIds.has(item.id) && grantIds.size >= 300)" @change="selectGrantAccount(item.id, ($event.target as HTMLInputElement).checked)" />
+                      {{ item.name }} · {{ scopesLabel(item.own_scopes) }} · {{ item.position || categoryLabel(item.category) }}
+                      <small v-if="bulkModules.length && !grantAdditions.has(item.id)" class="muted">所选功能无可新增</small>
+                    </label>
+                    <p v-if="!grantCandidates.length" class="muted">没有符合筛选条件的可管理人员。</p>
+                  </div>
                 </div>
               </div>
               <section v-show="!grantByModule || bulkPreview" ref="bulkSummary" class="account-bulk-preview" aria-label="模块操作预览" tabindex="-1">
@@ -182,7 +191,7 @@ import { usePageConfirmation } from '../usePageConfirmation';
 import AccountSignature from './AccountSignature.vue';
 import ConfirmDialog from './ConfirmDialog.vue';
 import { finishImpersonation } from './ImpersonationBanner.vue';
-type Account = { id: string; record_id: string; open_id: string; name: string; employee_no: string; kind: string; account_nature: string; position: string; category: string; own_scopes: string[]; scopes: string[]; role: string; enabled: boolean; authorized: boolean; locked: boolean; blocked_reason: string; can_set_password: boolean; password_set: boolean; revision: string; last_login?: number; level?: string; can_edit?: boolean; can_delete?: boolean; modules?: string[]; can_edit_access?: boolean; can_grant_l0?: boolean; home_scope?: string; can_impersonate?: boolean; can_access_signature?: boolean; is_self?: boolean };
+type Account = { id: string; record_id: string; open_id: string; name: string; employee_no: string; kind: string; account_nature: string; position: string; position_category?: string; category: string; own_scopes: string[]; scopes: string[]; role: string; enabled: boolean; authorized: boolean; locked: boolean; blocked_reason: string; can_set_password: boolean; password_set: boolean; revision: string; last_login?: number; level?: string; can_edit?: boolean; can_delete?: boolean; modules?: string[]; can_edit_access?: boolean; can_grant_l0?: boolean; home_scope?: string; can_impersonate?: boolean; can_access_signature?: boolean; is_self?: boolean };
 type ModuleChange = Pick<Account, 'id' | 'revision' | 'enabled'> & ({ modules: string[] } | { add_modules: string[] });
 type ModuleOption = { value: string; label: string; group?: string; includes?: string; admin_only?: boolean };
 const props = defineProps<{ pendingCount: number; permissions: Dict[] }>();
@@ -270,20 +279,22 @@ const grantAdditions = computed(() => {
 });
 const grantCandidates = computed(() => {
   const query = grantSearch.value.toLowerCase();
-  return grantablePeople.value.filter(item => grantAdditions.value.has(item.id) &&
-    (!grantScope.value || item.own_scopes.includes(grantScope.value)) &&
-    (!grantPosition.value || grantPosition.value === `category:${item.category}` || grantPosition.value === `position:${item.position?.trim()}`) &&
+  return grantablePeople.value.filter(item => (!grantScope.value || item.own_scopes.includes(grantScope.value)) &&
+    (!grantPosition.value || grantPosition.value === `category:${item.category}` ||
+      (item.position_category && grantPosition.value === `category:${item.position_category}`) ||
+      grantPosition.value === `position:${item.position?.trim()}`) &&
     (!query || `${item.name} ${item.employee_no || ''} ${item.position || ''} ${scopesLabel(item.own_scopes)} ${categoryLabel(item.category)}`.toLowerCase().includes(query)));
 });
-const grantMatches = computed(() => grantCandidates.value.filter(item => !grantIds.value.has(item.id)));
-const allGrantMatchesSelected = computed(() => grantCandidates.value.length > 0 && !grantMatches.value.length);
-const hiddenGrantCount = computed(() => grantIds.value.size - (grantCandidates.value.length - grantMatches.value.length));
+const selectableGrantCandidates = computed(() => grantCandidates.value.filter(item => grantAdditions.value.has(item.id)));
+const grantMatches = computed(() => selectableGrantCandidates.value.filter(item => !grantIds.value.has(item.id)));
+const allGrantMatchesSelected = computed(() => selectableGrantCandidates.value.length > 0 && !grantMatches.value.length);
+const hiddenGrantCount = computed(() => grantIds.value.size - (selectableGrantCandidates.value.length - grantMatches.value.length));
 const grantLimitExceeded = computed(() => grantMatches.value.length + grantIds.value.size > 300);
-const canToggleGrantMatches = computed(() => !saving.value && !loading.value && grantCandidates.value.length > 0 && !grantLimitExceeded.value);
+const canToggleGrantMatches = computed(() => !saving.value && !loading.value && selectableGrantCandidates.value.length > 0 && !grantLimitExceeded.value);
 function toggleGrantMatches() {
   if (!canToggleGrantMatches.value) return;
   const next = new Set(grantIds.value);
-  for (const item of grantCandidates.value) {
+  for (const item of selectableGrantCandidates.value) {
     if (allGrantMatchesSelected.value) next.delete(item.id);
     else next.add(item.id);
   }
@@ -330,8 +341,11 @@ function openBulkModules() {
 }
 function openGrantByModule() {
   if (saving.value || loading.value || !items.value.some(canSelectModules)) return;
-  grantByModule.value = true; grantSearch.value = ''; grantScope.value = ''; grantPosition.value = ''; grantIds.value.clear();
+  grantByModule.value = true; clearGrantFilters(); grantIds.value.clear();
   resetBulk();
+}
+function clearGrantFilters() {
+  grantSearch.value = ''; grantScope.value = ''; grantPosition.value = '';
 }
 function resetBulk() {
   bulkMode.value = 'add'; bulkModules.value = []; bulkPreview.value = null; bulkError.value = ''; bulkNeedsRefresh.value = false;

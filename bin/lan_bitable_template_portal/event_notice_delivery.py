@@ -416,7 +416,8 @@ class EventNoticeDelivery:
                     states=[current['receipts'].get(t['channel']+':'+t['id'],{}).get('state','pending') for t in op['targets']]
                     current['state']='pending' if any(s in ('pending','posting') for s in states) else 'failed' if any(s!='sent' for s in states) else 'sent'
                     self.store.put_document(OPS,op['operation_id'],current)
-                self.store.mark_outbox_event(task['id'],'deferred' if current['state']=='pending' else 'done',count_attempt=False)
+                    # A retry must not requeue the task before this worker finishes it.
+                    self.store.mark_outbox_event(task['id'],'deferred' if current['state']=='pending' else 'done',count_attempt=False)
         except Exception:self.store.mark_outbox_event(task['id'],'deferred',error='原消息保留，后台将继续处理',count_attempt=False)
 
     def retry(self,event_id,operation_id,confirm_uncertain=False):
@@ -454,8 +455,7 @@ class EventNoticeDelivery:
                     if not target.get('name'):target['name']=str(config.group_name_event_i3 or '')
                 op['receipts'][key]={'state':'pending',**({'chat_id':receipt['chat_id']} if receipt.get('chat_id') else {})}
             op['state']='pending';documents[(OPS,operation_id)]=op
-            event=self.store.enqueue_outbox_event(CHANNEL,{'operation_id':operation_id,'event_id':event_id,'idempotency_key':operation_id},documents=documents)
-            self.store.mark_outbox_event(event,'pending',count_attempt=False)
+            self.store.enqueue_outbox_event(CHANNEL,{'operation_id':operation_id,'event_id':event_id,'idempotency_key':operation_id},documents=documents,requeue=True)
         return self.public(row)
 
     def delete(self,event_id,actor,*,authorized=None,professions=None):

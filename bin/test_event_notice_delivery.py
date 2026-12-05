@@ -2,7 +2,7 @@ import copy
 import tempfile
 import threading
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -160,6 +160,34 @@ class EventDeliveryTests(unittest.TestCase):
         for r in self.robots:self.store.put_document('dingtalk_notices','rate:'+r['id'],{'next_at':0})
         self.manager.retry(self.event,'1'*32);self.process();self.assertEqual(len(self.calls),2)
         self.assertTrue(self.calls[-1][0].startswith('a'))
+
+    def test_retry_as_failure_becomes_visible_keeps_the_task_queued(self):
+        operation_id='1'*32
+        self.manager.ding.transport.send=lambda token,secret,text:{'state':'failed','reason':'模拟拒绝'} if token.startswith('a') else self.send(token,text)
+        self.accept()
+        restarted=EventNoticeDelivery(self.runtime)
+        lock=self.manager.lock
+        retried=False
+
+        @contextmanager
+        def retry_when_unlocked(key,*args,**kwargs):
+            nonlocal retried
+            with lock(key,*args,**kwargs):
+                yield
+            if key=='event:'+self.event and not retried and self.store.get_document(OPS,operation_id)['state']=='failed':
+                retried=True
+                restarted.retry(self.event,operation_id)
+
+        with patch.object(self.manager,'lock',retry_when_unlocked):
+            self.process()
+        self.assertTrue(retried)
+        self.assertEqual(len(self.store.list_outbox_events(CHANNEL,status='pending')),1)
+        restarted.ding.transport.send=lambda token,secret,text:self.send(token,text)
+        for robot in self.robots:
+            self.store.put_document('dingtalk_notices','rate:'+robot['id'],{'next_at':0})
+        restarted.process_messages()
+        self.assertEqual(self.store.get_document(OPS,operation_id)['state'],'sent')
+        self.assertEqual(sorted(token[0] for token,_ in self.calls),['a','b'])
 
     def test_end_success_releases_only_this_event_even_when_metadata_missing(self):
         self.accept();self.process()

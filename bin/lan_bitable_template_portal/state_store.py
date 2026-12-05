@@ -13577,6 +13577,7 @@ class LanPortalStateStore:
         self, channel: str, payload: dict[str, Any] | None, *,
         documents: dict[tuple[str, str], dict[str, Any]] | None = None,
         require_new_key: bool = False,
+        requeue: bool = False,
     ) -> int:
         channel = self._text(channel) or "default"
         normalized = dict(payload or {})
@@ -13595,6 +13596,11 @@ class LanPortalStateStore:
                     payload=normalized,
                     now=now,
                 )
+                if requeue:
+                    conn.execute(
+                        "UPDATE event_outbox SET status='pending', last_error='', updated_at=? WHERE id=?",
+                        (now, event_id),
+                    )
                 for (namespace, key), document in (documents or {}).items():
                     table = self._document_table_for_namespace(namespace)
                     if table:

@@ -87,7 +87,7 @@ class AccountManagement:
                           "name": person["name"], "employee_no": person.get("employee_no", ""),
                           "kind": "vnet" if nature.upper() == "VNET" else "external" if nature else "unknown",
                           "account_nature": nature, "position": position,
-                          "category": categorize_position(position),
+                          "position_category": categorize_position(position) if position else "",
                           "own_scopes": person.get("scopes", []),
                           "role": cfg.get("role", "building"), "scopes": cfg.get("scopes", []),
                           "directory_scopes": cfg.get("directory_scopes", []),

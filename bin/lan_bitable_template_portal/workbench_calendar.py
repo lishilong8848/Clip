@@ -16,7 +16,7 @@ from upload_event_module.building_normalizer import extract_building_codes
 
 from .cabinet_guest import is_cabinet_guest
 from .module_access import allowed_modules, engineer_professions, professional_record_visible, record_profession
-from .personnel_source import TABLE_ID as PERSONNEL_TABLE, daily_roster, observed_on_day
+from .personnel_source import ROSTER_NAMESPACE, TABLE_ID as PERSONNEL_TABLE, daily_roster, observed_on_day
 from .pre_shift_checks import windows
 
 TZ = dt.timezone(dt.timedelta(hours=8))
@@ -352,15 +352,45 @@ def merge_scheduled_roster(roster, scheduled, profiles):
             return {}
         return {key: matches[0].get(key, '') for key in ('position', 'system_position', 'open_id')}
 
-    result = [row for row in roster if (row['scheduleDate'], row['building'], row['shiftText']) not in scheduled]
+    def identity(person):
+        name = key(person['name'])
+        profiles = by_name.get(name, [])
+        if person.get('open_id'):
+            return ('id', person['open_id'])
+        if len(profiles) == 1:
+            open_id = profiles[0].get('open_id')
+            return ('id', open_id) if open_id else ('name', name)
+        return None
+
+    scheduled_rows = []
+    daytime_assignments = defaultdict(set)
     for (day, scope, shift), assignments in scheduled.items():
         people = {}
         for assignment in assignments:
             name = assignment['name']
             people.setdefault(key(name), {**person_profile(name, scope), **assignment})
-        result.append({'scheduleDate': day, 'building': scope, 'shiftText': shift,
-                       'dutyStaffActual': [person['name'] for person in people.values()], 'people': list(people.values())})
-    return result
+        if shift == '白':
+            for person in people.values():
+                person_id = identity(person)
+                if person_id is not None:
+                    daytime_assignments[day, person_id].add(scope)
+        scheduled_rows.append({'scheduleDate': day, 'building': scope, 'shiftText': shift,
+                               'dutyStaffActual': [person['name'] for person in people.values()], 'people': list(people.values())})
+
+    result = []
+    for row in roster:
+        day, scope, shift = row['scheduleDate'], row['building'], row['shiftText']
+        if (day, scope, shift) in scheduled:
+            continue
+        if shift == '长白' and row.get('people'):
+            # A confirmed assignment on another floor wins over the personnel directory's home-floor entry.
+            people = [person for person in row['people']
+                      if not any(floor != scope for floor in daytime_assignments.get((day, identity(person)), ()))]
+            if not people:
+                continue
+            row = {**row, 'people': people, 'dutyStaffActual': [person['name'] for person in people]}
+        result.append(row)
+    return result + scheduled_rows
 
 
 def handover_roster(scopes, roster, covered, current, *, include_chat_ids=True):
@@ -586,19 +616,21 @@ def install_workbench_calendar(app, controller, runtime):
                     stored, _ = await reads.read(key, loader, timeout=8)
                     if stored and today.isoformat() in stored[1]:
                         roster, covered = stored
+            # Check assignments across floors before projecting the caller's authorized roster.
             scheduled = {key: staff for value, _ in await schedules for key, staff in (value or {}).items()
-                         if key[0] in handover_dates and key[1] in scopes}
+                         if key[0] in handover_dates}
             if scheduled:
                 try:
                     snapshot = await asyncio.to_thread(service._state_store.get_document, ROSTER_NAMESPACE, today.isoformat()) or {}
                     profiles = snapshot.get('calendar_profiles') or []
-                    if (not isinstance(profiles, list) or snapshot.get('source') != PERSONNEL_TABLE
+                    if (not isinstance(profiles, list) or snapshot.get('date') != today.isoformat()
+                            or snapshot.get('complete') is not True or snapshot.get('source') != PERSONNEL_TABLE
                             or snapshot.get('app_id') != config.app_id or not observed_on_day(snapshot.get('observed_at'), today.isoformat())):
                         profiles = []
                 except Exception:
                     profiles = []
                 roster = merge_scheduled_roster(roster, scheduled, profiles)
-                covered = sorted(set(covered) | {key[0] for key in scheduled})
+                covered = sorted(set(covered) | {day for day, floor, _ in scheduled if floor in scopes})
             return JSONResponse({'ok':True,'data':{'month':month,'days':public_schedule(month, scopes, roster, [], [], today),
                 'handover':handover_roster(scopes, roster, covered, current, include_chat_ids=not session.get('impersonation')),
                 'unavailable':[] if today.isoformat() in covered else ['排班'],'roster_dates':covered,

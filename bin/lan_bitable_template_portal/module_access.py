@@ -162,7 +162,7 @@ PREFIXES = (
 
 def required_modules(path, work_type="", *, view="", tab="", method="GET"):
     path = path.rstrip("/") or "/"
-    if path == "/api/workbench/item-note":
+    if path in {"/api/workbench/item-note", "/api/workbench/item-note/previews"}:
         # The note resolver checks the original business route and record.
         return frozenset()
     if path == "/stocktake" or path == "/api/inventory-management/stocktake" or path.startswith("/api/inventory-management/stocktake/"):

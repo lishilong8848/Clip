@@ -258,6 +258,68 @@ class WorkbenchCalendarTests(unittest.IsolatedAsyncioTestCase):
             changes.assert_not_called()
         await app.router.shutdown()
 
+    async def test_roster_endpoint_keeps_a_cross_building_substitute_out_of_home_long_day(self):
+        from lan_bitable_template_portal.personnel_source import ROSTER_NAMESPACE, TABLE_ID
+        from upload_event_module.config import config
+
+        current = dt.datetime(2026, 12, 5, 10, tzinfo=TZ)
+        day = current.date().isoformat()
+
+        class FixedClock(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return current
+
+        profiles = [
+            {'name': '替班员', 'scopes': ['E'], 'open_id': 'ou_substitute'},
+            {'name': '同名人员', 'scopes': ['C'], 'open_id': 'ou_c'},
+            {'name': '同名人员', 'scopes': ['E'], 'open_id': 'ou_e'},
+        ]
+        long_day = [{'name': '替班员', 'open_id': 'ou_substitute'}, {'name': '同名人员', 'open_id': 'ou_e'},
+                    {'name': '正常长白'}]
+        staff = [{'building': 'E', 'scheduleDate': day, 'shiftText': '长白', 'people': long_day,
+                  'dutyStaffActual': [person['name'] for person in long_day]}]
+        snapshot = Mock(return_value={'date': day, 'complete': True, 'source': TABLE_ID, 'app_id': config.app_id,
+                                      'observed_at': current.timestamp(), 'calendar_profiles': profiles})
+        scheduled = {'schedules': [
+            {'scheduleDate': day, 'building': 'building_c', 'shift': 'white',
+             'dutyStaffActual': ['替班员', '同名人员'], 'personText': '原白班人员 同名人员'},
+            {'scheduleDate': day, 'building': 'building_e', 'shift': 'white', 'dutyStaffActual': ['E楼白班']},
+            {'scheduleDate': day, 'building': 'building_e', 'shift': 'night', 'dutyStaffActual': ['E楼夜班']},
+        ]}
+        http = Mock(return_value=scheduled)
+        service = SimpleNamespace(_state_store=SimpleNamespace(get_document=snapshot),
+                                  _critical_guard_weather_http_client=SimpleNamespace(request_json=http))
+        auth = SimpleNamespace(session_scopes=lambda session: session['scopes'],
+                               account_profile=lambda _: {'level': 'L1'})
+        controller = SimpleNamespace(_current_session=lambda request: {'user': {'open_id': 'fixture'},
+            'scopes': ['E'] if request.headers.get('x-fixture-scope') == 'E' else ['C', 'E']})
+        app = FastAPI()
+        install_workbench_calendar(app, controller, SimpleNamespace(auth_manager=auth, service=service))
+
+        def names(data, side, scope):
+            return [person['name'] for row in data['handover'][side]['staff'] if row['scope'] == scope
+                    for person in row['people']]
+
+        try:
+            with patch('lan_bitable_template_portal.workbench_calendar.dt.datetime', FixedClock), \
+                 patch('lan_bitable_template_portal.workbench_calendar.read_roster', return_value=(staff, [day])), \
+                 patch('lan_bitable_template_portal.workbench_calendar.allowed_modules', return_value=set()):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+                    path = '/api/personal-calendar?month=2026-12&view=roster'
+                    aggregate = (await client.get(path)).json()['data']
+                    single = (await client.get(path + '&scope=E', headers={'x-fixture-scope': 'E'})).json()['data']
+            self.assertEqual(names(aggregate, 'current', 'C'), ['替班员', '同名人员'])
+            for data in (aggregate, single):
+                self.assertEqual(names(data, 'current', 'E'), ['同名人员', '正常长白', 'E楼白班'])
+                self.assertEqual(names(data, 'incoming', 'E'), ['E楼夜班'])
+            self.assertEqual(names(single, 'current', 'C'), [])
+            self.assertNotIn('替班员', str(single['days'][day]['staff']))
+            self.assertIn(unittest.mock.call(ROSTER_NAMESPACE, day), snapshot.call_args_list)
+            http.assert_called_once()
+        finally:
+            await app.router.shutdown()
+
     async def test_seals_view_reads_only_current_day_and_authorized_buildings(self):
         today = dt.datetime.now(TZ).date()
         yesterday = today - dt.timedelta(days=1)

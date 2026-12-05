@@ -61,6 +61,11 @@ def portal(tmp_path):
                               params={'kind': 'water', 'scope': scope, 'key': key, **extra},
                               json=body, headers=headers)
 
+    def previews(items, actor='writer'):
+        return client.post('/api/workbench/item-note/previews', json=items,
+                           headers={'cookie': 'test_session=' + actor} if actor else {})
+
+    call.previews = previews
     return call, rows, profiles, store
 
 
@@ -106,6 +111,32 @@ def test_scope_profession_missing_target_and_forgery(portal):
     assert call().status_code == 404
     assert call(body=body).status_code == 404
     assert store.list_documents('work_item_remark') == []
+
+
+def test_preview_batch_reuses_authorized_reads_and_honors_live_record_permissions(portal):
+    call, rows, profiles, _ = portal
+    full = '待复核' * 70
+    assert call(body={'revision': 0, 'text': full}).status_code == 200
+    reads = []
+    rows['on_read'] = lambda: reads.append(True)
+    locator = {'kind': 'water', 'scope': 'D', 'key': 'water:D:w1'}
+    items = [locator, locator, {**locator, 'key': 'water:D:not-saved'},
+             {**locator, 'scope': 'E'}, {**locator, 'key': 'water:E:w1', 'scope': 'ALL'}]
+    response = call.previews(items)
+    assert response.headers['cache-control'] == 'private, no-store'
+    assert response.json()['data']['notes'] == [{'index': i, 'text': full[:120] + '…'} for i in (0, 1)]
+    assert reads == [True]
+    assert call.previews(items, 'impersonated').json()['data']['notes']
+    assert call.previews(items, None).status_code == 401
+    assert call.previews([locator] * 121).status_code == 400
+    profiles['writer']['modules'] = []
+    assert call.previews(items).json()['data']['notes'] == []
+    profiles['writer']['modules'] = ['water']
+    rows['w1']['profession'] = '暖通'
+    assert call.previews(items).json()['data']['notes'] == []
+    rows['w1']['profession'] = '供配电'
+    rows['on_read'] = lambda: profiles['writer'].update(scope_rules=['E'])
+    assert call.previews([locator]).status_code == 403
 
 
 def test_independent_connections_after_clear(tmp_path):

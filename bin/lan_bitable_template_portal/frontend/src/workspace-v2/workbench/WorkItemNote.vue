@@ -3,19 +3,15 @@ import { onBeforeUnmount, onMounted, ref } from 'vue';
 import { NButton, NInput, NModal } from 'naive-ui';
 import { ApiError, requestJson } from '../client';
 import type { WorkItem } from './sources';
+import { workItemNoteLocator } from './workItemNotes';
 
 const props=defineProps<{item:WorkItem;scopeLabel:string}>();
-const emit=defineEmits<{close:[]}>();
+const emit=defineEmits<{close:[];saved:[key:string,text:string]}>();
 type Note={text:string;revision:number;can_edit:boolean;updated_by:string;updated_at:string};
 const note=ref<Note>(), draft=ref(''), conflict=ref(false), busy=ref(false), saving=ref(false), warning=ref('');
 const controller=new AbortController();
 const dateFormat=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',dateStyle:'short',timeStyle:'short'});
-const businessUrl=new URL(props.item.url,location.origin);
-const query=new URLSearchParams({kind:props.item.kind,key:props.item.key,
-  scope:businessUrl.searchParams.get('scope')||props.item.scope});
-const month=businessUrl.searchParams.get('month')||props.item.planMonth;
-if(month)query.set('month',month);
-const path='/api/workbench/item-note?'+query;
+const path='/api/workbench/item-note?'+new URLSearchParams(workItemNoteLocator(props.item));
 
 function accept(data:Record<string,any>,keepDraft:boolean){
   if(typeof data.text!=='string'||!Number.isSafeInteger(data.revision)||typeof data.can_edit!=='boolean')throw new Error('备注返回不完整');
@@ -37,7 +33,7 @@ async function save(){
   try {
     const data=await requestJson(path,{method:'PUT',signal:controller.signal,body:JSON.stringify({text:draft.value.trim(),revision:note.value.revision})});
     if(controller.signal.aborted)return;
-    accept(data,false);emit('close');
+    accept(data,false);emit('saved',props.item.key,data.text);emit('close');
   } catch(error){
     if(controller.signal.aborted)return;
     if(error instanceof ApiError&&error.status===409){

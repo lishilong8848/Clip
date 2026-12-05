@@ -374,6 +374,41 @@ class AccountManagementTests(_TempDirTestCase):
             self.manager.password('recAccount', {'new_password': 'FixturePass123', 'confirm_password': 'FixturePass123'}, self.actor)
         self.assertFalse(self.item()['enabled'])
 
+    def test_first_manager_read_keeps_directory_and_profile_categories(self):
+        # A saved profile category can differ from the trusted directory job.
+        oid = 'ou_fixtureSupervisor'
+        supervisor = {'姓名': '测试主管', '员工工号': 'TEST-002', '机楼/专业': 'B楼',
+                      '员工姓名': _user('测试主管', oid), '账号性质': '外部账号', '体系岗位': '设施主管'}
+        permissions = self.h.auth._load_permissions_locked()
+        permissions['users'][oid] = {
+            'name': '测试主管', 'role': 'building', 'enabled': True, 'access_version': 1,
+            'scopes': ['B'], 'level': 'L3', 'category': 'engineer', 'modules': ['event'],
+        }
+        self.h.auth._save_permissions_locked(permissions)
+        self.h.login.snapshot = {}
+        self.h.service._pages = [_page([
+            {'record_id': 'recAccount', 'fields': self.fields},
+            {'record_id': 'recSupervisor', 'fields': supervisor},
+        ])]
+        controller = SimpleNamespace(_current_session=lambda _: {'user': self.actor})
+        runtime = SimpleNamespace(state_store=self.h.auth._state_store, auth_manager=self.h.auth)
+        app = FastAPI()
+        install_account_management(app, controller, runtime, lambda: self.h.login)
+
+        async def exercise():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://fixture') as client:
+                response = await client.get('/api/auth/accounts')
+            self.assertEqual(response.status_code, 200)
+            rows = {row['id']: row for row in response.json()['data']['items']}
+            person = rows['recSupervisor']
+            self.assertEqual((person['name'], person['employee_no'], person['position'],
+                              person['level'], person['role'], person['category']),
+                             ('测试主管', 'TEST-002', '设施主管', 'L3', 'building', 'engineer'))
+            self.assertEqual(person['position_category'], 'supervisor')
+            self.assertTrue(person['authorized'] and person['can_edit_access'])
+            self.assertIn('体系岗位', self.h.service._last_search_field_names)
+        asyncio.run(exercise())
+
     def test_routes_reject_non_admin_cross_origin_and_unknown_password_fields(self):
         # Real admin (Li, L0) and ordinary building (ou_fixtureAccount, L4)
         # Feishu sessions so the dispatcher's _current_session + runtime.auth_manager

@@ -630,7 +630,8 @@ class PackagingIntegrationTests(unittest.TestCase):
         groups = next(node.value for node in function.body if isinstance(node, ast.Assign)
                       and any(isinstance(target, ast.Name) and target.id == "test_groups" for target in node.targets))
         groups = ast.literal_eval(groups)
-        self.assertEqual(groups[1], ["bin.test_public_access"])
+        self.assertEqual(groups[1], ["bin.test_public_access", "bin.test_alarm_scan_admin_status",
+                                     "bin.test_alarm_scan_public_integration", "bin.test_event_notice_web"])
         self.assertEqual(groups[2], ["bin.test_lighthouse_knowledge_stream_storage"])
         self.assertLessEqual(packaging.PREFLIGHT_WORKERS, 4)
 

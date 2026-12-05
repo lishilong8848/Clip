@@ -3,25 +3,23 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { affectsScope, BUSINESS_COMMITTED, type BusinessChange } from '../../api/businessChanges';
 import { readIdentityVersion } from '../../api/readCache';
 import TeamLearningDetail from './TeamLearningDetail.vue';
-import { BookOpenCheck, ChevronRight, Pencil } from 'lucide-vue-next';
+import { BookOpenCheck, ChevronRight, Pencil, ShieldCheck } from 'lucide-vue-next';
 import RecordViewSwitch from '../../components/RecordViewSwitch.vue';
 import type { Dict } from '../client';
-import { todoTimestamp } from '../businessTodos';
 import { beijingDate } from '../eventPeriod';
 import { readWorkbenchRequest } from './useWorkbenchReads';
 import WorkbenchQuestionReview from './WorkbenchQuestionReview.vue';
 import WorkItemNote from './WorkItemNote.vue';
+import { useWorkItemNotePreviews } from './workItemNotes';
 import type { Role, ScopeOption } from './recipes';
 import type { WorkItem } from './sources';
-import type { CalendarItem, SealStatus } from './WorkbenchDailyLayout.vue';
-import { formatSealTimeRange } from '../noticeSeal';
 import { visibleInWorkStatus, noticeTileLabel, statusTone, taskDeadline, taskIsRunning, taskPeriodRange, taskStart, taskStatus, taskTileKey, taskTilePriority, taskTileStyle, type TaskPeriod } from './taskTiles';
 
 const props=defineProps<{user:Dict;scope:string;scopeLabel:string;scopes:ScopeOption[];role:Role;clock:number;tasks:WorkItem[];
-  planState?:'loading'|'ok'|'stale'|'down'|'deny';sealStatus?:SealStatus;seals:CalendarItem[];partial:boolean;learningRevision:number;
+  planState?:'loading'|'ok'|'stale'|'down'|'deny';sealCount:number;partial:boolean;learningRevision:number;
   action:(item:WorkItem)=>string}>();
 export type OverviewMetric='today'|'late'|'soon'|'running'|'repairs';
-const emit=defineEmits<{task:[item:WorkItem];retry:[];metrics:[counts:Record<OverviewMetric,number>]}>();
+const emit=defineEmits<{task:[item:WorkItem];retry:[];metrics:[counts:Record<OverviewMetric,number>];showSeals:[]}>();
 const period=defineModel<TaskPeriod>('period',{required:true});
 const view=ref<'cards'|'table'>('table');
 const periods=[{id:'day',label:'今日'},{id:'week',label:'本周'},{id:'month',label:'本月'}] as const;
@@ -94,11 +92,6 @@ const cards=computed(()=>[
   ...(canSeeBuilding.value?[{id:'building',title:'楼栋',rows:buildingRows.value}]:[]),
   ...(canSeePersonal.value?[{id:'personal',title:'个人',rows:personalRows.value}]:[]),
 ]);
-const sealRows=computed(()=>props.seals.filter(item=>{
-  const composite=['ALL','CAMPUS'].includes(props.scope);
-  return item.kind==='封网'&&Array.isArray(item.scopes)&&(!item.scopes.length||item.scopes.some(code=>
-    composite?props.scopes.some(option=>option.value===code):code===props.scope));
-}));
 const matchesFilter=(item:WorkItem,value:OverviewFilter)=>{
   switch(value){
     case 'today':return true;
@@ -120,7 +113,6 @@ const counts=computed<Record<OverviewMetric,number>>(()=>{
   }
   return result;
 });
-const visibleSeals=computed(()=>!category.value||category.value==='seal'?sealRows.value:[]);
 const sealCard=computed(()=>canSeeCampus.value?'campus':'building');
 const visibleCards=computed(()=>categoryCards.value.map(card=>({...card,
   rows:card.rows.filter(item=>matchesFilter(item,filter.value)),
@@ -156,17 +148,13 @@ const workRows=computed(()=>visibleCards.value.flatMap(card=>card.rows).sort(sor
 const visibleModules=computed(()=>view.value==='cards'?periodModules.value:periodModules.value.filter(block=>!block.rows.length));
 const categories=computed(()=>{
   const entries=new Map<string,{key:string;label:string;count:number;icon:ReturnType<typeof taskTileStyle>[0];hue:number}>();
-  if(sealRows.value.length){
-    const [icon,hue]=taskTileStyle('seal');
-    entries.set('seal',{key:'seal',label:'封网',count:sealRows.value.length,icon,hue});
-  }
   for(const item of cards.value.flatMap(card=>card.rows).filter(item=>matchesFilter(item,filter.value))){
     const key=taskTileKey(item),found=entries.get(key);
     if(found){found.count++;continue;}
     const [icon,hue]=taskTileStyle(key);
     entries.set(key,{key,label:item.kind==='tool_external'?'送检':item.kind==='repair_management'?'维修':label(item),count:1,icon,hue});
   }
-  return [...entries.values()].sort((a,b)=>Number(b.key==='seal')-Number(a.key==='seal')||(taskTilePriority[a.key]??businessPriority[a.key]??(a.key.startsWith('notices:')?4:20))
+  return [...entries.values()].sort((a,b)=>(taskTilePriority[a.key]??businessPriority[a.key]??(a.key.startsWith('notices:')?4:20))
     -(taskTilePriority[b.key]??businessPriority[b.key]??(b.key.startsWith('notices:')?4:20)));
 });
 function tableStatus(item:WorkItem){
@@ -285,6 +273,7 @@ watch([()=>props.scope,period,today,canReadTeam,canReadPersonalLearning,canSeePe
   }).catch(cause=>{if(!signal.aborted)teamError.value=[401,403].includes(cause?.status)?'当前账号无权查看学练汇总':'学练汇总读取失败';}));
   await Promise.allSettled(requests);
 },{immediate:true});
+const {previews,updatePreview}=useWorkItemNotePreviews(workRows,computed(()=>JSON.stringify([props.scope,learningIdentity.value])));
 watch(counts,value=>emit('metrics',value),{immediate:true});
 </script>
 
@@ -299,45 +288,42 @@ watch(counts,value=>emit('metrics',value),{immediate:true});
       </div>
       <RecordViewSwitch v-model="view"/>
     </header>
-    <div v-if="categories.length" class="overview-categories" role="group" aria-label="事项类别">
+    <div v-if="sealCount||categories.length" class="overview-categories" role="group" aria-label="事项类别">
+      <button v-if="sealCount" type="button" class="seal-key" data-category="seal" data-alert="true"
+        aria-controls="workbench-active-seals" @click="emit('showSeals')">
+        <ShieldCheck :size="16" aria-hidden="true"/><span>封网中</span><b>{{ sealCount }}</b><ChevronRight :size="13" aria-hidden="true"/>
+      </button>
       <button v-for="entry in categories" :key="entry.key" type="button" :aria-pressed="category===entry.key"
-        :data-category="entry.key" :data-alert="entry.key==='seal'" :style="{'--category-hue':entry.hue}" @click="selectCategory(entry.key)">
+        :data-category="entry.key" :style="{'--category-hue':entry.hue}" @click="selectCategory(entry.key)">
         <component :is="entry.icon" :size="17" aria-hidden="true"/><span>{{ entry.label }}</span><b>{{ entry.count }}</b>
       </button>
     </div>
     <div ref="body" class="period-body" role="region" aria-label="事项列表" tabindex="0">
-    <article v-if="visibleSeals.length" class="seal-alert" data-alert="true" aria-label="当前封网">
-      <h3><component :is="taskTileStyle('seal')[0]" :size="18"/>封网 <small v-if="sealStatus==='stale'">上次核验</small></h3>
-      <details v-for="item in visibleSeals" :key="[item.title,item.start,item.end,item.scopes].join('|')">
-        <summary class="seal-row"><span class="period-title" :title="item.title">{{ item.title }}</span>
-          <small class="seal-state">封网中</small>
-          <small class="seal-range">{{ formatSealTimeRange(todoTimestamp(item.start)!, todoTimestamp(item.end)!) }}</small>
-        </summary>
-        <small class="seal-details">{{ [item.source,...(item.scopes||[]).map(scopeName),...(item.notes||[])].filter(Boolean).join(' · ') || '适用范围 '+scopeLabel }}</small>
-      </details>
-    </article>
     <p v-if="planState==='down'||planState==='stale'" class="period-muted" role="status">计划通告待更新 <button type="button" @click="$emit('retry')">重试</button></p>
     <p v-else-if="incomplete" class="period-muted" role="status">{{ planState==='loading'?'正在读取计划通告…':'部分数据待更新' }}</p>
-    <p v-if="!periodModules.length&&!visibleSeals.length&&!incomplete" class="period-empty" role="status">
+    <p v-if="!periodModules.length&&!incomplete" class="period-empty" role="status">
       本周期暂无此类事项
     </p>
     <div v-if="view==='table'&&workRows.length" class="desk-record-list" aria-label="工作状态明细">
-      <div class="record-with-note record-titles" aria-hidden="true"><div class="desk-record-head"><span>事项</span><span>类别</span><span>楼栋</span><span>状态</span><span/></div><span>备注</span></div>
+      <div class="desk-record-head" aria-hidden="true"><span>事项</span><span>备注</span><span class="record-kind">类别</span><span>楼栋</span><span>状态</span><span/></div>
       <template v-for="{item,status,heading} in tableRows" :key="item.key">
       <h3 v-if="heading" class="desk-record-heading" :data-tone="status.tone">{{ status.text }} <span>{{ heading }}</span></h3>
-      <div class="record-with-note">
+      <div class="desk-record-row">
       <button type="button" class="period-entry desk-record"
         :data-urgent="needsAttention(item)" :data-tone="status.tone"
         :title="[item.title,rowMeta(item),timing(item)].filter(Boolean).join('\n')"
         :aria-label="[action(item),item.title,label(item),rowScope(item),status.text].filter(Boolean).join(' ')"
         @click="$emit('task',item)">
         <span class="record-title"><i aria-hidden="true"/><span>{{ item.title }}</span></span>
+        <span aria-hidden="true"/>
         <span class="record-kind">{{ label(item) }}</span>
         <span class="record-scope" :title="rowScope(item)">{{ rowScope(item) }}</span>
         <span class="record-status" :data-tone="status.tone">{{ status.text }}</span>
         <ChevronRight :size="16" aria-hidden="true"/>
       </button>
-      <button type="button" class="note-key" :aria-label="'查看备注 '+item.title" title="事项备注" @click="noteKey=item.key"><Pencil :size="15" aria-hidden="true"/></button>
+      <button type="button" class="note-key" :aria-label="'查看备注 '+item.title" :title="previews[item.key]||'事项备注'" @click="noteKey=item.key">
+        <span v-if="previews[item.key]" class="note-preview">{{ previews[item.key] }}</span><Pencil v-else :size="14" aria-hidden="true"/>
+      </button>
       </div>
       </template>
     </div>
@@ -363,7 +349,9 @@ watch(counts,value=>emit('metrics',value),{immediate:true});
                   <span class="entry-status" :data-wb-state="statusTone(taskStatus(item))">{{ taskStatus(item) }}</span></small>
                 <small v-if="timing(item)" class="period-time">{{ timing(item) }}</small><ChevronRight :size="13" aria-hidden="true"/>
               </button>
-              <button type="button" class="note-key" :aria-label="'查看备注 '+item.title" title="事项备注" @click="noteKey=item.key"><Pencil :size="15" aria-hidden="true"/></button>
+              <button type="button" class="note-key" :aria-label="'查看备注 '+item.title" :title="previews[item.key]||'事项备注'" @click="noteKey=item.key">
+                <span v-if="previews[item.key]" class="note-preview">{{ previews[item.key] }}</span><Pencil v-else :size="14" aria-hidden="true"/>
+              </button>
             </li>
           </ul>
         </section>
@@ -395,7 +383,7 @@ watch(counts,value=>emit('metrics',value),{immediate:true});
     <TeamLearningDetail v-if="teamOpen && canReadTeam" :from="dateStart" :to="today"
       :allowed="issuerScopes" @close="teamOpen=false" @summary="applyTeamSummary" />
   </section>
-  <WorkItemNote v-if="noteItem" :key="noteItem.key" :item="noteItem" :scope-label="rowScope(noteItem)" @close="noteKey=''"/>
+  <WorkItemNote v-if="noteItem" :key="noteItem.key" :item="noteItem" :scope-label="rowScope(noteItem)" @saved="updatePreview" @close="noteKey=''"/>
   <WorkbenchQuestionReview v-if="reviewOpen" :show="reviewOpen" :queue="reviewQueue" @close="reviewOpen=false"
     @refresh="page=>reviewPage=page" @saved="onEditorSaved" />
 </template>
@@ -434,8 +422,6 @@ watch(counts,value=>emit('metrics',value),{immediate:true});
 .learning-summary .learning-open{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-items:center;gap:6px;width:100%;min-height:27px;
   border:0;border-radius:6px;background:transparent;color:var(--tile-accent);padding:0;text-align:start;font:inherit;font-weight:400}
 .learning-summary .learning-open:hover{background:var(--desk-paper)}
-.seal-row{cursor:pointer}
-.seal-details{display:block;padding:2px 8px 8px;overflow-wrap:anywhere}
 @media(max-width:600px){.learning-summary .learning-open{min-height:44px}}
 .personal-duty{display:grid;gap:4px}
 .personal-duty-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-items:center;gap:6px;text-align:start;
@@ -445,7 +431,7 @@ button.personal-duty-row{cursor:pointer}
 .personal-duty-row button{color:var(--desk-green)}
 .period-entries{display:grid;gap:2px;list-style:none;margin:0;padding:0;min-width:0}
 .period-group{display:grid;gap:4px;min-width:0}
-.period-entry,.seal-row{width:100%;min-width:0;display:grid;gap:3px 7px;align-items:center;text-align:left;
+.period-entry{width:100%;min-width:0;display:grid;gap:3px 7px;align-items:center;text-align:left;
   border:0;border-radius:6px;background:var(--desk-paper);padding:5px 6px;min-height:32px;color:var(--desk-ink);font:inherit;font-size:var(--cf-font-body)}
 .period-entry{grid-template-columns:minmax(0,1fr) auto auto;cursor:pointer}
 .period-entry:hover,.period-entry:focus-visible{background:var(--desk-green-wash)}
@@ -454,7 +440,7 @@ button.personal-duty-row{cursor:pointer}
   min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .period-title{font-weight:400}
 .period-meta,.period-time{color:var(--desk-muted)}
-.period-meta,.period-time,.seal-state{font-size:var(--cf-font-meta);line-height:1.35}
+.period-meta,.period-time{font-size:var(--cf-font-meta);line-height:1.35}
 .period-meta{display:flex;align-items:center;gap:4px}
 .entry-scope,.entry-status{overflow:hidden;text-overflow:ellipsis}
 .entry-scope{max-width:4em}
@@ -473,9 +459,6 @@ button.personal-duty-row{cursor:pointer}
 }
 @keyframes period-urgent-breath{0%,100%{opacity:.28}50%{opacity:1}}
 @media(prefers-reduced-motion:reduce){.period-card [data-urgent=true]::before{animation:none;opacity:.55}}
-.seal-row{grid-template-columns:minmax(0,1fr) auto}
-.seal-row .seal-state{white-space:nowrap}
-.seal-range{grid-column:1/-1;font-size:var(--cf-font-meta);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .period-empty{padding:10px 12px;border:1px solid var(--desk-line);border-radius:8px;color:var(--desk-muted);font-size:.8rem}
 @container period-card (min-width:400px){
   .period-entry{grid-template-columns:minmax(0,1fr) auto auto auto}
@@ -496,33 +479,32 @@ button.personal-duty-row{cursor:pointer}
 .period-switch button[aria-pressed=true]{background:var(--desk-blue-wash);color:var(--desk-blue);box-shadow:inset 0 0 0 1px var(--desk-blue)}
 .overview-categories{display:flex;align-items:center;flex-wrap:wrap;gap:0;border-top:1px solid var(--desk-line)}
 .overview-categories button{display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:0 12px;border:0;border-radius:0;background:transparent;color:var(--desk-ink);font-size:.875rem;white-space:nowrap}
-.overview-categories button[data-alert=true],.seal-alert[data-alert=true]{color:var(--cf-warning,#8a4d11);background:var(--desk-amber-wash,#fff4dc);border:1px solid currentColor;border-inline-start-width:4px}
-.overview-categories button[data-category=seal] svg{color:inherit}
-.overview-categories button[data-category=seal][aria-pressed=true]{box-shadow:inset 0 -3px currentColor}
-.seal-alert{padding:8px 12px;border-radius:8px;min-width:0;border:1px solid var(--desk-line)}
-.seal-alert h3{display:flex;align-items:center;gap:6px;margin:0 0 4px}
-.seal-alert .seal-row{color:inherit;background:transparent}
-:global([data-v2-theme="dark"]) .seal-alert[data-alert=true],:global([data-v2-theme="dark"]) .overview-categories button[data-alert=true]{color:#ffd58a;background:#392f20}
 .overview-categories svg{color:hsl(var(--category-hue) 65% 37%)}
 :global([data-v2-theme="dark"]) .overview-categories svg{color:hsl(var(--category-hue) 65% 70%)}
 .overview-categories button[aria-pressed=true],.overview-categories button:hover{background:var(--desk-blue-wash);color:var(--desk-blue)}
 .overview-categories b{font-variant-numeric:tabular-nums}
 .overview-categories{gap:6px;padding:9px 0}
 .overview-categories button{min-height:32px;padding-inline:8px;border-radius:6px;background:var(--desk-well);color:var(--desk-muted)}
+.overview-categories .seal-key{color:var(--cf-warning,#8a4d11);background:var(--desk-amber-wash,#fff4dc);border-color:color-mix(in srgb,currentColor 28%,transparent)}
+.overview-categories .seal-key svg{color:inherit}
+:global([data-v2-theme="dark"]) .overview-categories .seal-key{color:#ffd58a;background:#392f20}
 .desk-record-list{min-width:0}
-.record-with-note{display:grid;grid-template-columns:minmax(0,1fr) 36px;align-items:stretch}
-.record-titles{position:sticky;inset-block-start:0;z-index:2;background:var(--desk-well);color:var(--desk-muted);font-size:.77rem}
-.record-titles>span{align-self:center;text-align:center}
-.note-key{display:grid;place-items:center;width:100%;border:0;border-block-end:1px solid var(--desk-line);color:var(--desk-muted);background:transparent;cursor:pointer}
+.period-entries .record-with-note{display:grid;grid-template-columns:minmax(0,1fr) minmax(36px,25%);align-items:stretch}
+.note-key{display:flex;align-items:center;min-width:0;min-height:32px;padding:4px 5px;border:0;border-radius:4px;color:var(--desk-muted);background:transparent;cursor:pointer;text-align:left;font:inherit;font-size:.76rem}
 .note-key:hover,.note-key:focus-visible{color:var(--desk-blue);background:var(--desk-blue-wash)}
-.period-entries .record-with-note{display:grid}
-@media(pointer:coarse){.record-with-note{grid-template-columns:minmax(0,1fr) 44px}.note-key{min-height:44px}}
-.desk-record-head,.desk-record.period-entry{display:grid;grid-template-columns:minmax(0,1fr) minmax(56px,12%) minmax(42px,8%) minmax(60px,10%) 16px;gap:8px;align-items:center;padding:0 10px}
-.desk-record-head{position:sticky;inset-block-start:0;z-index:1;min-height:31px;border-radius:5px;background:var(--desk-well);font-size:.77rem;color:var(--desk-muted)}
+.note-preview{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media(pointer:coarse){.note-key,.overview-categories .seal-key{min-height:44px}}
+.desk-record-list{--desk-columns:minmax(0,1fr) [note] minmax(60px,21%) minmax(53px,11%) minmax(42px,8%) minmax(60px,10%) 16px;--desk-column-gap:8px;--desk-row-edge:10px}
+.desk-record-head,.desk-record-row,.desk-record.period-entry{display:grid;grid-template-columns:var(--desk-columns);column-gap:var(--desk-column-gap);align-items:center}
+.desk-record-head,.desk-record-row{padding-inline:var(--desk-row-edge)}
+.desk-record-row{border-bottom:1px solid var(--desk-line)}
+.desk-record-row .desk-record.period-entry{grid-column:1/-1;grid-row:1;padding:0}
+.desk-record-row .note-key{grid-column:note;grid-row:1;z-index:1}
+.desk-record-head{position:sticky;inset-block-start:0;z-index:2;min-height:31px;border-radius:5px;background:var(--desk-well);font-size:.77rem;color:var(--desk-muted)}
 .desk-record-heading{display:flex;align-items:center;gap:8px;margin:0;padding:5px 10px;color:var(--cf-danger,#a24440);background:color-mix(in srgb,currentColor 7%,var(--desk-paper));font-size:.78rem;font-weight:650}
 .desk-record-heading::before{content:"";inline-size:3px;block-size:.8em;border-radius:2px;background:currentColor}
 .desk-record-heading[data-tone=soon]{color:var(--cf-warning,#916623)}
-.desk-record.period-entry{width:100%;min-height:42px;border:0;border-bottom:1px solid var(--desk-line);border-radius:0;background:transparent;box-shadow:none;color:var(--desk-ink);font:inherit;font-size:.875rem;text-align:left}
+.desk-record.period-entry{width:100%;min-height:42px;border:0;border-radius:0;background:transparent;box-shadow:none;color:var(--desk-ink);font:inherit;font-size:.875rem;text-align:left}
 .desk-record.period-entry:hover,.desk-record.period-entry:focus-visible{background:var(--desk-blue-wash)}
 .desk-record.period-entry[data-tone=soon]:hover{background:color-mix(in srgb,var(--cf-warning,#b96b17) 9%,transparent)}
 .desk-record.period-entry[data-urgent=true] .record-title{font-weight:650}
@@ -548,8 +530,8 @@ button.personal-duty-row{cursor:pointer}
 }
 @container work-state (max-width:520px){
   .overview-categories button{min-height:42px;padding:0 8px;font-size:.78rem}
-  .desk-record-head,.desk-record.period-entry{grid-template-columns:minmax(0,1fr) 42px minmax(58px,22%) 13px;gap:5px;padding:0 4px}
-  .desk-record-head>:nth-child(2),.desk-record .record-kind{display:none}
+  .desk-record-list{--desk-columns:minmax(0,1fr) [note] minmax(48px,23%) 36px minmax(49px,18%) 13px;--desk-column-gap:5px;--desk-row-edge:4px}
+  .desk-record-head .record-kind,.desk-record .record-kind{display:none}
   .desk-record.period-entry{font-size:.81rem}
   .desk-record.period-entry{min-height:44px}
   .record-title{gap:4px}

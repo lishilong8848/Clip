@@ -288,7 +288,7 @@ class NoticeConnectionTests(unittest.TestCase):
              patch.object(service, "_ensure_lark_sdk_loaded", side_effect=AssertionError("no SDK import")):
             for notice in ("事件通告", "维保通告", "变更通告", "设备检修", "设备轮巡", "设备调整", "上电通告", "下电通告"):
                 checkpoint, guard = Mock(), Mock()
-                payload = NoticePayload(text="test", operation_id="same-operation")
+                payload = NoticePayload(text="【名称】EA118_C01机房A楼隔离测试", buildings=["A"], operation_id="same-operation")
                 payload._clipflow_create_checkpoint = checkpoint
                 payload._clipflow_write_guard = guard
                 self.assertEqual(service.create_bitable_record_by_payload(notice, payload), (True, "rec-original"))

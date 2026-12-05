@@ -591,7 +591,7 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
 <template>
   <div class="wb-home task-desk">
     <WorkbenchDailyLayout :toolbar="toolbar" :clock="clock"
-      :tasks="periodTasks" :unread="unreadTasks" :calendar-scope="dataScope" :impersonating="!!user.impersonation"
+      :tasks="periodTasks" :unread="unreadTasks" :calendar-scope="dataScope" :calendar-scopes="concreteScopes" :impersonating="!!user.impersonation"
       :calendar-identity="accessKey" :queue-note="queueNote" @open="emit('open',$event)" @task="openItem" @unread="showQueue('unread')">
       <template #scope>
         <select v-if="scopeOptions.length>1" class="scope-choice" data-native-select :value="selectedScope" aria-label="工作台楼栋" @change="switchScope">
@@ -671,12 +671,12 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
         <WorkbenchPlanReport :scope="dataScope" :scope-label="currentScopeLabel" :period="overviewPeriod" :clock="clock"
           :plans="periodPlans" :plan-state="states.notice_plans?.status" :plans-restricted="states.notice_plans?.result?.restricted"/>
       </details>
-      <template #overview="{seals,sealStatus}"><PeriodOverview :key="accessKey" :user="user" :scope="dataScope" :scope-label="currentScopeLabel"
+      <template #overview="{sealCount,showSeals}"><PeriodOverview :key="accessKey" :user="user" :scope="dataScope" :scope-label="currentScopeLabel"
         :scopes="concreteScopes" :role="role" :clock="clock" :tasks="periodTasks"
         :plan-state="states.notice_plans?.status"
-        :seal-status="sealStatus" :seals="seals" :partial="!!queueNote && queueNote!=='暂无待办'" :action="actionLabel"
+        :seal-count="sealCount" :partial="!!queueNote && queueNote!=='暂无待办'" :action="actionLabel"
         v-model:filter="overviewFilter" v-model:period="overviewPeriod" :learning-revision="learningRevision"
-        @metrics="overviewCounts=$event" @task="openItem" @retry="load('notice_plans',true)">
+        @metrics="overviewCounts=$event" @task="openItem" @retry="load('notice_plans',true)" @show-seals="showSeals">
         <template #metrics>
           <div class="work-metrics" role="group" aria-label="待办概览" :aria-busy="overviewReadNote.startsWith('统计中')">
             <button v-for="metric in metricItems" :key="metric.id" type="button" class="work-metric" :data-metric="metric.id"

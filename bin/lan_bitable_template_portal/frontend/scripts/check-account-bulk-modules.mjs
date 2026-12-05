@@ -100,7 +100,7 @@ app.component('LoadingIndicator', LoadingIndicator).component('UiTransition', Ui
           if (state.readDelay) await new Promise(resolve => setTimeout(resolve, state.readDelay));
           if (state.readFail) return send('隔离目录读取失败', 503);
           return send({ items: state.people, policy: state.policy, scope_options: scopeOptions,
-            category_options: [{ value: 'operator', label: '值班员' }, { value: 'shift_leader', label: '值班长' }], module_options: modules,
+            category_options: [{ value: 'operator', label: '值班员' }, { value: 'shift_leader', label: '值班长' }, { value: 'supervisor', label: '主管' }], module_options: modules,
             level_options: ['L1', 'L2', 'L3', 'L4'].map(value => ({ value, label: value })), loaded_at: 1700000000 });
         }
         if (url.pathname === '/api/repair-management/people') {
@@ -186,6 +186,43 @@ try {
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
     const page = await context.newPage();
     page.on('pageerror', error => pageErrors.push(error.message));
+    Object.assign(state.people[0], { position: '设施主管', position_category: 'supervisor', level: 'L3' });
+    Object.assign(state.people[1], { category: 'supervisor', level: 'L3' });
+    Object.assign(state.people[2], { level: 'L3' });
+    Object.assign(state.people[3], { can_edit_access: false });
+    await page.goto(origin + '/__account-bulk-fixture');
+    await page.getByRole('button', { name: '按功能授权', exact: true }).click();
+    const picker = page.getByRole('dialog', { name: '按功能授权', exact: true });
+    const pickerPeople = picker.getByRole('group', { name: '可授权人员', exact: true });
+    const pickerRows = pickerPeople.getByRole('checkbox');
+    const position = picker.getByRole('combobox', { name: '按职位筛选授权人员' });
+    const scope = picker.getByRole('combobox', { name: '按楼栋筛选授权人员' });
+    const query = picker.getByRole('searchbox', { name: '筛选授权人员' });
+    const first = pickerPeople.getByRole('checkbox', { name: /隔离人员0\s/ });
+    await pickerPeople.waitFor();
+    assert.equal(state.reads, 1, 'initial authorization uses the first accounts response');
+    assert.equal(await pickerRows.count(), 33, 'show manageable accounts before selecting modules');
+    assert.equal(await pickerPeople.getByRole('checkbox', { name: /隔离人员3\s/ }).count(), 0);
+    assert(await first.isDisabled(), 'selection requires a module to add');
+    await position.selectOption('category:supervisor');
+    assert.equal(await pickerRows.count(), 2, 'match directory supervisors and explicit profile categories');
+    await query.fill('  隔离人员0  ');
+    assert.equal(await pickerRows.count(), 1);
+    await scope.selectOption('B');
+    assert.equal(await pickerRows.count(), 0, 'combine name, building and position');
+    await picker.getByRole('button', { name: '清除筛选', exact: true }).click();
+    assert.equal(await pickerRows.count(), 33);
+    await query.fill('test-0');
+    assert.equal(await pickerRows.count(), 1);
+    await picker.getByRole('checkbox', { name: '事件管理', exact: true }).check();
+    assert(await first.isDisabled(), 'existing module leaves the matching person visible');
+    await picker.getByRole('checkbox', { name: '水耗管理', exact: true }).check();
+    await first.check();
+    assert.equal(state.reads, 1, 'filters do not reread the directory');
+    assert.equal(state.posts.length, 0);
+    await page.keyboard.press('Escape');
+    await picker.waitFor({ state: 'hidden' });
+    state = fixture();
     if (v2) {
       await page.goto(origin + '/__account-bulk-fixture?test_cache');
       const initialRows = page.locator('.account-directory article');

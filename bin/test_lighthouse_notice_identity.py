@@ -693,10 +693,10 @@ class ReproduceDefectTests(unittest.TestCase):
             "active_item_id": "act-1",
         })
         fields = binding_fields(ACTOR, op, {"q1": {"ongoing": [record]}}, 0)
-        self.assertEqual(op["body"]["title"], "EA118机房A楼设备调整")
+        self.assertEqual(op["body"]["title"], "EA118_C01机房A楼设备调整")
         self.assertEqual(op["body"]["start_time"], "2026-10-03T09:00")
         self.assertEqual(op["body"]["reason"], "更换备件")
-        self.assertEqual(fields[0]["_anchor"]["title"], "EA118机房A楼设备调整")
+        self.assertEqual(fields[0]["_anchor"]["title"], "EA118_C01机房A楼设备调整")
 
     def test_original_type_mismatch_rejected(self):
         # Defect: a maintenance original bound as "repair" must be rejected, not silently rebound.

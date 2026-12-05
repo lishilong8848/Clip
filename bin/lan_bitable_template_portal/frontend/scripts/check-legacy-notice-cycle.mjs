@@ -29,8 +29,8 @@ try {
     assert(availability);
     await page.setContent(html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ''));
     await page.addScriptTag({ content: `function previewValue(form,key){return String(form.querySelector('[name="'+key+'"]')?.value||'');}
-    function setActionReason(text){window.cycleReason=text;}function syncRepairTitleValidity(){return '';}function manualBindingIssue(){return '';}
-    function missingRequiredFields(){return [];}function noticeDurationIssue(){return '';}function updatePollingSelectionSummary(){}
+    function setActionReason(text){window.cycleReason=text;}function titleIssue(){return '';}function manualBindingIssue(){return '';}
+    function missingRequiredFields(){return [];}function noticeDurationIssue(){return '';}function updatePollingSelectionSummary(){}function schedulePlanMatch(){}
     ${logic}\n${availability}` });
     const result = await page.evaluate(kind => {
       const form = document.querySelector('#lite-notice-form');

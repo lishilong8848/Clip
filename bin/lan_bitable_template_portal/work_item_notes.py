@@ -1,5 +1,6 @@
 """Shared workbench notes. WorkItem keys locate business records, never grant access."""
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -293,12 +294,116 @@ class Target:
 
 def install_work_item_notes(app, controller, runtime):
     headers = {'Cache-Control': 'private, no-store'}
+    query_fields = {'kind', 'scope', 'key', 'month'}
+
+    @asynccontextmanager
+    async def business_reader(request):
+        # Reuse each authorized business read within this request only.
+        forwarded = {k: request.headers[k] for k in ('cookie', 'x-clipflow-impersonation') if k in request.headers}
+        peer = request.scope.get('client') or ('0.0.0.0', 0)
+        reads = {}
+        slots = asyncio.Semaphore(4)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=peer),
+                                     base_url='http://work-item.local', headers=forwarded, trust_env=False) as client:
+            async def fetch(path, params):
+                async with slots:
+                    response = await client.get(path, params=params)
+                if response.status_code in {401, 403, 404}:
+                    raise NoteError(response.status_code, '无法读取该业务事项。')
+                if 400 <= response.status_code < 500 and response.status_code != 429:
+                    raise NoteError(404, '无法定位有权查看的业务事项。')
+                response.raise_for_status()
+                message = response.json()
+                if message.get('ok') is not True or not isinstance(message.get('data'), dict):
+                    raise NoteError(503, '业务记录暂未核验。')
+                return message['data']
+
+            async def read(path, **params):
+                key = (path, tuple(sorted(params.items())))
+                if key not in reads:
+                    reads[key] = asyncio.create_task(fetch(path, params))
+                return await reads[key]
+
+            try:
+                yield read
+            finally:
+                for task in reads.values():
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*reads.values(), return_exceptions=True)
+
+    @app.post('/api/workbench/item-note/previews')
+    async def note_previews(request: Request):
+        try:
+            access = await asyncio.to_thread(access_snapshot, controller, runtime, request)
+            try:
+                items = await controller._read_json_request(request, max_bytes=131072)
+            except (UnicodeError, ValueError) as exc:
+                raise NoteError(400, '备注定位参数无效。') from exc
+            if (not isinstance(items, list) or len(items) > 120
+                    or any(not isinstance(item, dict) or set(item) - query_fields
+                           or any(not isinstance(value, str) for value in item.values()) for item in items)):
+                raise NoteError(400, '备注定位参数无效。')
+
+            documents = await asyncio.to_thread(runtime.state_store.list_documents, 'work_item_remark') if items else []
+            live = {}
+            identifiers = {}
+            for document in documents:
+                text = document['payload'].get('text')
+                if not text:
+                    continue
+                try:
+                    identity = json.loads(document['key'])
+                except ValueError:
+                    continue
+                if not isinstance(identity, list) or not identity or not isinstance(identity[0], str):
+                    continue
+                identifiers.setdefault(identity[0], set()).update(part for part in identity[1:] if isinstance(part, str))
+                live[document['key']] = text
+
+            async with business_reader(request) as read:
+                async def preview(index, item):
+                    try:
+                        target = Target(item, access, read)
+                        kind = 'notices' if target.kind == 'notice_plans' else target.kind
+                        known = identifiers.get(kind)
+                        if known is None:
+                            return None
+                        # Possible matches only. The original routes below decide visibility and identity.
+                        hint = target.id
+                        if kind == 'notices':
+                            hint = hint.partition(':')[0]
+                        elif kind == 'signatures':
+                            hint = access[0]
+                        elif kind in {'tool_management', 'tool_external'} and ':' in hint:
+                            hint = hint.partition(':')[2]
+                        if kind not in {'drills', 'inspection'} and hint not in known:
+                            return None
+                        identity, _ = await target.resolve()
+                        text = live.get(json.dumps(identity, ensure_ascii=False, separators=(',', ':')))
+                        if text:
+                            return {'index': index, 'text': text[:120] + ('…' if len(text) > 120 else '')}
+                    except NoteError:
+                        return None
+                    except (httpx.HTTPError, IndexError, KeyError, TypeError, ValueError):
+                        return None
+                    return None
+
+                previews = await asyncio.gather(*(preview(index, item) for index, item in enumerate(items)))
+            if access != await asyncio.to_thread(access_snapshot, controller, runtime, request):
+                raise NoteError(403, '账号权限已变化，请重新读取。')
+            return JSONResponse({'ok': True, 'data': {'notes': [note for note in previews if note]}}, headers=headers)
+        except NoteError as exc:
+            return JSONResponse({'ok': False, 'error': str(exc)}, status_code=exc.status, headers=headers)
+        except Exception:
+            logging.exception('Work item note previews failed')
+            return JSONResponse({'ok': False, 'error': '备注预览暂未读取。'}, status_code=503, headers=headers)
 
     @app.api_route('/api/workbench/item-note', methods=['GET', 'PUT'])
     async def item_note(request: Request):
         try:
             query = request.query_params
-            if set(query) - {'kind', 'scope', 'key', 'month'} or len(query.multi_items()) != len(query):
+            if set(query) - query_fields or len(query.multi_items()) != len(query):
                 raise NoteError(400, '备注定位参数无效。')
             access = await asyncio.to_thread(access_snapshot, controller, runtime, request)
             writing = request.method == 'PUT'
@@ -316,24 +421,7 @@ def install_work_item_notes(app, controller, runtime):
                         or len(body['text']) > 2000 or type(body['revision']) is not int
                         or not 0 <= body['revision'] < 2**53):
                     raise NoteError(400, '请提交有效版本和不超过 2000 字的备注。')
-            # Re-enter the original authenticated GET in process. No user-provided URL,
-            # identity header, redirect, network transport, or synthesized privileged session.
-            forwarded = {k: request.headers[k] for k in ('cookie', 'x-clipflow-impersonation') if k in request.headers}
-            peer = request.scope.get('client') or ('0.0.0.0', 0)
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=peer),
-                                         base_url='http://work-item.local', headers=forwarded, trust_env=False) as client:
-                async def read(path, **params):
-                    response = await client.get(path, params=params)
-                    if response.status_code in {401, 403, 404}:
-                        raise NoteError(response.status_code, '无法读取该业务事项。')
-                    if response.status_code >= 400 and response.status_code < 500 and response.status_code != 429:
-                        raise NoteError(404, '无法定位有权查看的业务事项。')
-                    response.raise_for_status()
-                    message = response.json()
-                    if message.get('ok') is not True or not isinstance(message.get('data'), dict):
-                        raise NoteError(503, '业务记录暂未核验。')
-                    return message['data']
-
+            async with business_reader(request) as read:
                 identity, can_edit = await Target(query, access, read).resolve()
             if access != await asyncio.to_thread(access_snapshot, controller, runtime, request):
                 raise NoteError(403, '账号权限已变化，请重新读取。')
