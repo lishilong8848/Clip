@@ -37,6 +37,20 @@
 .ins-workbook.compact-editor-view > :is(.ins-controls,.ins-bar,.ins-foot){display:none}.ins-editbar input,.ins-editbar select{max-width:45%;min-width:4em}
 
 .ins-toolbar{display:contents}
+.ins-workbook.full-height .ins-bar{
+  display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;padding:0 6px;background:var(--ins-face);
+}
+.ins-workbook.full-height .ins-title strong{
+  display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.86rem;line-height:1.25;
+}
+.ins-workbook.full-height .ins-bar .ins-actions{flex-wrap:nowrap;gap:8px}
+.ins-workbook.full-height .ins-bar button{min-height:42px;padding:0 6px;white-space:nowrap;font-size:.8rem}
+.ins-workbook.full-height .ins-sheet-info{
+  justify-content:space-between;padding-top:4px;border-top:1px solid var(--ins-edge);
+}
+.ins-workbook.full-height .ins-sheet-info small{font-size:.75rem}
+.ins-workbook.full-height .ins-sheet-info button{min-width:40px;min-height:40px;padding:0}
+.ins-round-status{flex:none;margin:0;padding:4px 8px;background:var(--v2-palette-selection,#e0eef9);font-size:.8rem}
 .ins-workbook:not(.full-height)>.ins-toolbar{
   display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;
   gap:.45rem 1rem;padding:.5rem .8rem;flex:none;border-bottom:1px solid var(--ins-edge)

@@ -3,7 +3,7 @@ import asyncio
 import logging
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from . import account_impersonation as impersonation
 from fastapi.responses import JSONResponse
@@ -18,6 +18,37 @@ class NoticeImpersonationPending(Exception):
 
 class NoticeJobPermissionDenied(Exception):
     """Do not turn a revoked execution grant into a retryable remote failure."""
+
+
+def _receipt_ready(job):
+    if not job or job.get('phase') in ('failed', 'cancelled', 'event_waiting', 'archive_pending'):
+        return True
+    if job.get('phase') != 'success':
+        return False
+    settled = ('sent', 'done', 'skipped', 'failed', 'blocked', 'blocked_permission',
+               'verification_required', 'uncertain', 'superseded')
+    return not job.get('message_first') or (
+        job.get('archive_state') in (None, 'synced')
+        and all(job.get(key) in settled for key in ('feishu_group_state', 'dingtalk_state'))
+    )
+
+
+async def wait_notice_receipt(service, job_id):
+    loop = asyncio.get_running_loop()
+    ready = asyncio.Event()
+
+    def notify(job):
+        if _receipt_ready(job):
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(ready.set)
+
+    with service.watch_job_receipt(job_id, notify):
+        if _receipt_ready(service.get_job(job_id)):
+            return False
+        # A bounded read stays open only for the final persisted outcome.
+        with suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(ready.wait(), timeout=1.2)
+        return True
 
 
 def trusted_notice_request(payload):
@@ -242,13 +273,11 @@ async def prepare_notice_submission(controller, runtime, session, payload):
                              and bool(payload.get('active_item_id') or payload.get('target_record_id')))
         # The expander re-reads exact active identities from SQLite. The worker
         # still verifies the selected target before performing the cloud write.
-        ongoing = [] if standalone_start or identified_update else await asyncio.to_thread(controller._get_ongoing, scope)
-        payload = await asyncio.to_thread(
-            runtime.service.expand_workbench_action_command,
-            payload,
-            scope=scope,
-            ongoing_items=ongoing,
-        )
+        def expand():
+            ongoing = [] if standalone_start or identified_update else controller._get_ongoing(scope)
+            return runtime.service.expand_workbench_action_command(payload, scope=scope, ongoing_items=ongoing)
+
+        payload = await asyncio.to_thread(expand)
         payload["scope"] = scope
         payload["_auth_open_id"] = str(user.get("open_id") or "")
         payload["_auth_user_name"] = str(
@@ -271,9 +300,10 @@ async def preview_notice_convergence(controller, runtime, session, payload):
     from .planned_notices import validate_source_scope
     from .portal_service import PortalError
 
-    if (payload.get('action') != 'start' or payload.get('work_type') not in {'repair', 'change'}
+    action = payload.get('action')
+    if (action not in {'start', 'update', 'end'} or payload.get('work_type') not in {'repair', 'change'}
             or payload.get('command_format') != 'notice_command'):
-        raise PortalError('请选择变更或检修的开始通告再核对。')
+        raise PortalError('请选择要发送的变更或检修通告再核对。')
     require_module(runtime.auth_manager, session, payload['work_type'])
     payload, _ = await prepare_notice_submission(controller, runtime, session, payload)
 
@@ -281,7 +311,7 @@ async def preview_notice_convergence(controller, runtime, session, payload):
         normalized = trusted_notice_request(normalize_notice_identity_payload(payload))
         runtime.service.validate_manual_notice_type_consistency(normalized)
         normalized = runtime.service._normalize_request_notice_type(normalized)
-        if normalized['work_type'] not in {'repair', 'change'} or normalized['action'] != 'start':
+        if normalized['work_type'] not in {'repair', 'change'} or normalized['action'] != action:
             raise PortalError('通告类型或动作已变化，请重新预览。')
         require_module(runtime.auth_manager, session, normalized['work_type'])
         validate_source_scope(runtime.service, normalized)
@@ -311,15 +341,16 @@ async def submit_notice_action(controller, runtime, session, payload, *, card_su
     if card_submission:
         payload["_notice_card_submission"] = True
     job_id, should_start = await asyncio.to_thread(runtime.service.create_action_job, payload, **admission)
-    binding_pending = False
-    try:
-        await asyncio.to_thread(bind_notice_job, runtime, job_id)
-    except (OSError, sqlite3.Error, NoticeImpersonationPending):
-        accepted = await asyncio.to_thread(runtime.service.get_job, job_id) or {}
-        if not (accepted.get('request') or {}).get('_admin_impersonation_id'):
-            raise
-        binding_pending = True
     job = await asyncio.to_thread(runtime.service.get_job, job_id) or {}
+    binding_pending = False
+    if impersonation.CURRENT_IMPERSONATION.get() or (job.get('request') or {}).get('_admin_impersonation_id'):
+        try:
+            await asyncio.to_thread(bind_notice_job, runtime, job_id)
+        except (OSError, sqlite3.Error, NoticeImpersonationPending):
+            if not (job.get('request') or {}).get('_admin_impersonation_id'):
+                raise
+            binding_pending = True
+        job = await asyncio.to_thread(runtime.service.get_job, job_id) or job
     audit_id = str(job.get("business_audit_id") or "").strip()
     if (should_start or not audit_id) and not (job.get('request') or {}).get('_admin_impersonation_id'):
         audit_id = await asyncio.to_thread(
@@ -388,9 +419,9 @@ async def submit_notice_action(controller, runtime, session, payload, *, card_su
         token = impersonation.CURRENT_IMPERSONATION.set(None) if binding_pending else None
         try:
             if admission:
-                runtime.enqueue_action_job(job_id, if_missing=True)
+                await asyncio.to_thread(runtime.enqueue_action_job, job_id, if_missing=True)
             else:
-                runtime.enqueue_initial_message_or_upload_job(job_id)
+                await asyncio.to_thread(runtime.enqueue_initial_message_or_upload_job, job_id)
         finally:
             if token is not None:
                 impersonation.CURRENT_IMPERSONATION.reset(token)

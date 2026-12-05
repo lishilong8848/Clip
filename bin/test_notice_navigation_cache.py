@@ -108,6 +108,60 @@ class NoticeNavigationCacheTests(unittest.TestCase):
 
 
 class NoticeStreamResponsivenessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_receipt_read_wakes_after_persistence_and_rechecks_access(self):
+        import tempfile
+        import httpx
+        from clipflow_backend.main import FastAPIPortalController, PortalRuntime
+        from lan_bitable_template_portal.state_store import LanPortalStateStore
+
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        service = NoticeNavigationCacheTests().service()
+        service._state_store = LanPortalStateStore(Path(folder) / 'receipts.sqlite3')
+        controller = FastAPIPortalController(host='127.0.0.1', port=18766)
+        allowed = self.enterContext(patch.object(controller, '_job_visible_to_session', return_value=True))
+        self.enterContext(patch.object(controller, '_current_session', return_value={'user': {'open_id': 'isolated'}}))
+        self.enterContext(patch.object(PortalRuntime.auth_manager, 'account_profile', return_value={'modules': ['adjust']}))
+        self.enterContext(patch.object(PortalRuntime.auth_manager, 'is_admin', return_value=False))
+        self.enterContext(patch.object(controller, '_describe_notice_retry'))
+        self.enterContext(patch.object(PortalRuntime, 'service', service))
+        client = await self.enterAsyncContext(httpx.AsyncClient(transport=httpx.ASGITransport(app=controller._build_app()), base_url='http://test'))
+
+        async def read_pending(job_id):
+            service._jobs[job_id] = {'job_id': job_id, 'request': {'action': 'end'}, 'phase': 'remote_written',
+                                     'message_first': True, 'archive_state': 'pending',
+                                     'feishu_group_state': 'sent', 'dingtalk_state': 'sent',
+                                     'message_delivery_state': 'pending'}
+            read = asyncio.create_task(client.get(f'/api/jobs/{job_id}?wait=notice-receipt'))
+            deadline = time.monotonic() + 0.6
+            while job_id not in getattr(service, '_job_receipt_watchers', {}) and time.monotonic() < deadline:
+                await asyncio.sleep(0.005)
+            self.assertFalse(read.done(), (await read).text if read.done() else '')
+            self.assertIn(job_id, service._job_receipt_watchers)
+            return read
+
+        read = await read_pending('job-first')
+        service.mark_job('job-first', phase='success', _persist=False)
+        await asyncio.sleep(0.02)
+        self.assertFalse(read.done())
+        service.mark_job('job-first', detail='projection still running')
+        await asyncio.sleep(0.02)
+        self.assertFalse(read.done())
+        service.mark_job('job-first', archive_state='synced')
+        response = await asyncio.wait_for(read, 0.5)
+        self.assertEqual(response.headers['cache-control'], 'private, no-store')
+        result = response.json()['data']
+        self.assertEqual(result['phase'], 'success')
+        self.assertEqual(result['message_delivery_state'], 'pending')
+        self.assertTrue(result['notice_receipt_waited'])
+        self.assertEqual(service._job_receipt_watchers, {})
+        self.assertNotIn('notice_receipt_waited', (await client.get('/api/jobs/job-first')).json()['data'])
+
+        read = await read_pending('job-revoked')
+        allowed.return_value = False
+        service.mark_job('job-revoked', phase='success', archive_state='synced')
+        self.assertEqual((await asyncio.wait_for(read, 0.5)).status_code, 403)
+        self.assertEqual(service._job_receipt_watchers, {})
+
     async def test_slow_sqlite_reads_do_not_block_page_or_health_requests(self):
         tree = ast.parse((Path(__file__).parent / 'clipflow_backend/main.py').read_text(encoding='utf-8-sig'))
         method = next(node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.name == '_qt_active_items_stream')
@@ -161,6 +215,31 @@ class NoticeStreamResponsivenessTests(unittest.IsolatedAsyncioTestCase):
 
 
 class NoticePageRoundtripTests(unittest.TestCase):
+    def test_ongoing_list_loads_only_relevant_bindings_and_keeps_detail_attachments(self):
+        import tempfile
+        from pathlib import Path
+        from clipflow_backend.main import FastAPIPortalController, PortalRuntime
+        from lan_bitable_template_portal.state_store import LanPortalStateStore
+
+        with tempfile.TemporaryDirectory() as folder:
+            store = LanPortalStateStore(Path(folder) / 'state.sqlite3')
+            item = {'active_item_id': 'active-a', 'notice_type': '维保通告', 'work_type': 'maintenance',
+                    'title': 'EA118_C01机房A楼隔离维保', 'building_codes': ['A'], 'status': '开始'}
+            store.upsert_qt_active_item(item, section='other')
+            store.upsert_notice_identity({**item, 'target_record_id': 'rec-active-a'})
+            store.upsert_notice_identity({**item, 'active_item_id': 'active-b', 'target_record_id': 'rec-other'})
+            with patch.object(PortalRuntime, 'state_store', store), \
+                 patch.object(store, 'list_notice_identities', side_effect=AssertionError('must not scan history')), \
+                 patch.object(PortalRuntime, '_with_local_notice_images', side_effect=lambda row: {**row, 'local_site_images': ['fixture']}) as images:
+                indexed = store.index_active_notice_identities([item])
+                self.assertEqual(set(indexed['active_item_id']), {'active-a'})
+                compact = FastAPIPortalController._get_ongoing('A', include_images=False)
+                images.assert_not_called()
+                detail = FastAPIPortalController._get_ongoing('A')
+                self.assertEqual(len(compact), 1)
+                self.assertEqual(compact[0]['target_record_id'], 'rec-active-a')
+                self.assertEqual(detail, [{**compact[0], 'local_site_images': ['fixture']}])
+
     def test_batch_permissions_and_compact_editor_for_all_regular_notice_types(self):
         from fastapi.testclient import TestClient
         from clipflow_backend.main import FastAPIPortalController, PortalRuntime
@@ -207,7 +286,7 @@ class NoticePageRoundtripTests(unittest.TestCase):
                 list_ms = (time.perf_counter() - start) * 1000
                 self.assertEqual(response.status_code, 200, response.text)
                 partitions = response.json()["data"]["partitions"]
-                source.assert_called_with("ALL", require_available=True)
+                source.assert_called_with("ALL", require_available=True, include_images=False)
                 self.assertEqual(partitions["A"]["ongoing"][0]["active_item_id"], f"active-{kind}")
                 self.assertEqual(partitions["B"]["ongoing"], [])
                 self.assertEqual(partitions["B"]["records"][0]["record_id"], f"plan-B-{kind}")

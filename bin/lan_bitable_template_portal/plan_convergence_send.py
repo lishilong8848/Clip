@@ -9,7 +9,7 @@ from .plan_convergence_maintenance import ongoing_records, business_fingerprint
 from .portal_service import PortalConfirmationRequiredError
 
 NS = 'plan_convergence_send'
-START_CONTENT_FIELDS = (
+NOTICE_CONTENT_FIELDS = (
     'notice_type', 'building', 'building_codes', 'specialty', 'title', 'name', 'location',
     'content', 'reason', 'impact', 'progress', 'start_time', 'end_time', 'expected_time',
     'fault_time', 'execution_party', 'level', 'device', 'repair_device', 'repair_fault', 'fault_type', 'repair_mode',
@@ -45,9 +45,8 @@ class NoticeConvergenceGuard:
         record = ongoing_records([source], work_type=kind)[0]
         owner = str(payload.get('_auth_open_id') or 'qt-local')
         fingerprint = [owner, action, business_fingerprint(record), source.get('text', ''),
-                       source.get('source_record_id', ''), source.get('target_record_id', '')]
-        if action == 'start':
-            fingerprint.append({key: payload.get(key) for key in START_CONTENT_FIELDS})
+                       source.get('source_record_id', ''), source.get('target_record_id', ''),
+                       {key: payload.get(key) for key in NOTICE_CONTENT_FIELDS}]
         digest = hashlib.sha256(json.dumps(fingerprint, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         ticket = str(payload.get('plan_convergence_confirmation') or '')
         approved = self.store.get_document(NS, 'ticket:' + ticket) if len(ticket) == 48 else None

@@ -1298,6 +1298,39 @@ class NoticeDeliverySourceRecoveryTests(unittest.TestCase):
             executor.run()
             process.assert_called_once_with(limit=1, recipient_limit=1)
 
+    def test_group_receipt_survives_page_state_write_failure_and_restart(self):
+        operation_id = 'notice_action:job-end'
+        self.store.begin_notice_remote_operation(operation_id=operation_id, operation_type='end', request={})
+        self.store.mark_notice_remote_operation(operation_id, status='completed', result={
+            'robot_background': True, 'robot_delivery_state': 'pending',
+            'robot_notice_type': '维保通告', 'robot_payload': {'text': 'isolated'},
+            'robot_message_uuid': 'original-group-receipt',
+        })
+        original_save = self.store.put_document
+
+        def fail_job_receipt(namespace, key, payload):
+            if namespace == portal.STATE_NS_ACTION_JOB and payload.get('feishu_group_state') == 'sent':
+                raise OSError('isolated page-state write failure')
+            return original_save(namespace, key, payload)
+
+        with (patch.object(self.runtime, 'dispatch_notice_personal_messages'),
+              patch('lan_bitable_template_portal.event_notice_delivery.dispatch'),
+              patch('lan_bitable_template_portal.dingtalk_notices.dispatch'),
+              patch.object(server, 'send_robot_message_by_payload', return_value={'robot_sent': True}) as send):
+            with patch.object(self.store, 'put_document', side_effect=fail_job_receipt):
+                self.runtime.process_notice_robot_messages()
+            self.assertEqual(self.store.get_notice_remote_operation(operation_id)['result']['robot_delivery_state'], 'sent')
+            self.assertNotIn('feishu_group_state', self.service.get_job('job-end'))
+            task, = self.store.list_outbox_events('notice_robot', status='pending')
+            self.assertEqual(task['attempts'], 0)
+            self.store.mark_outbox_event(task['id'], 'pending', count_attempt=False, retry_at=0)
+            self.runtime.service = self.new_service()
+            self.runtime.process_notice_robot_messages()
+        send.assert_called_once()
+        stored = self.store.get_document(portal.STATE_NS_ACTION_JOB, 'job-end')
+        self.assertEqual(stored['feishu_group_state'], 'sent')
+        self.assertEqual(len(self.store.list_outbox_events('notice_robot', status='done')), 1)
+
     def test_dispatch_reuses_executor_and_never_starts_one_when_unavailable(self):
         self.runtime.action_executor = None
         self.runtime.action_worker_stop = False
@@ -1448,6 +1481,32 @@ class ChangeEndConfirmationTests(unittest.TestCase):
         self.assertFalse(fields['H楼确认'])
         self.assertEqual(fields['变更状态'], '结束')
         self.query.assert_not_called()
+
+    def test_change_end_reuses_exact_target_evidence_and_still_requires_its_screenshot(self):
+        evidence = {'record_id': 'rec-target', 'fields': {'变更状态': '开始'}}
+        self.payload._clipflow_locked_target = evidence
+        self.payload._clipflow_locked_target_until = time.monotonic() + 60
+        self.assertFalse(self.api.update_bitable_record_by_payload('rec-target', '变更通告', self.payload)[0])
+        self.write.assert_not_called()
+        self.sender.assert_not_called()
+
+        evidence['fields']['阿里确认截图'] = [{'file_token': 'ali-existing'}]
+        self.assertTrue(self.api.update_bitable_record_by_payload('rec-target', '变更通告', self.payload)[0])
+        self.query.assert_not_called()
+        self.assertNotIn('阿里确认截图', self.payload._clipflow_written_fields)
+        self.write.assert_called_once()
+
+        evidence['record_id'] = 'rec-other'
+        self.query.return_value = (False, 'not found')
+        self.assertFalse(self.api.update_bitable_record_by_payload('rec-target', '变更通告', self.payload)[0])
+        self.query.assert_called_once_with('rec-target', '变更通告')
+        self.write.assert_called_once()
+
+        evidence['record_id'] = 'rec-target'
+        self.payload._clipflow_locked_target_until = 0
+        self.assertFalse(self.api.update_bitable_record_by_payload('rec-target', '变更通告', self.payload)[0])
+        self.assertEqual(self.query.call_count, 2)
+        self.write.assert_called_once()
 
     def test_unreadable_or_wrong_target_is_not_reported_as_success(self):
         for response in ((False, 'offline'), (True, {}), (True, {'fields': {}}), (True, {

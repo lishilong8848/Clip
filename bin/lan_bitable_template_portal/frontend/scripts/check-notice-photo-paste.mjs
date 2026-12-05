@@ -23,6 +23,7 @@ try{
    const req=route.request(),url=new URL(req.url());
    if(url.origin!==origin)return route.abort();
    if(!url.pathname.startsWith('/api/'))return route.continue();
+   if(url.pathname==='/api/usage/events'&&req.method()==='POST')return route.fulfill({json:{ok:true,data:{}}});
    if(url.pathname==='/api/notice-attachments'){
     if(url.searchParams.has('target_record_id')){
      return route.fulfill({status:403,json:{ok:false,error:'普通值班账号无法使用确认面板的暂存入口'}});

@@ -1140,14 +1140,17 @@ def update_bitable_record(
             )
 
 
-def _change_end_confirmation_error(record_id: str, notice_type: str, fields: dict) -> str:
+def _change_end_confirmation_error(record_id: str, notice_type: str, fields: dict, *, locked_target=None) -> str:
     if notice_type != "变更通告" or fields.get(CHANGE_NOTICE_FIELDS["status"]) != STATUS_END:
         return ""
     field_name = CHANGE_NOTICE_FIELDS["ali_confirmation_snapshot"]
     images = fields.get(field_name)
     if images is None and record_id:
-        # Only the exact target's current attachments count, not cached UI counts.
-        ok, record = query_record_by_id(record_id, notice_type)
+        # The caller may already hold the exact target's live read and its write lock.
+        if isinstance(locked_target, dict) and locked_target.get('record_id') == record_id:
+            ok, record = True, locked_target
+        else:
+            ok, record = query_record_by_id(record_id, notice_type)
         if (
             not ok or not isinstance(record, dict)
             or not isinstance(record.get("fields"), dict) or not record["fields"]
@@ -1182,7 +1185,9 @@ def update_bitable_record_by_payload(record_id: str, notice_type: str, payload: 
         return False, err
 
     fields = _filter_missing_optional_fields(notice_type, handler.build_update_fields(payload))
-    confirmation_error = _change_end_confirmation_error(record_id, notice_type, fields)
+    locked_target = (getattr(payload, '_clipflow_locked_target', None)
+                     if time.monotonic() <= getattr(payload, '_clipflow_locked_target_until', 0) else None)
+    confirmation_error = _change_end_confirmation_error(record_id, notice_type, fields, locked_target=locked_target)
     if confirmation_error:
         return False, confirmation_error
     setattr(payload, "_clipflow_written_fields", dict(fields or {}))

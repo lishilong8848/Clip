@@ -3,6 +3,7 @@ import asyncio
 import copy
 import threading
 import time
+from contextlib import ExitStack
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -92,6 +93,49 @@ class NoticeMessageFirstTests(unittest.TestCase):
         read.assert_called_once_with('rec-target', self.prepared['notice_type'])
         write.assert_called_once()
 
+    def test_end_prefetch_holds_exact_target_lock_and_preserves_attachment_checks(self):
+        from lan_bitable_template_portal import server
+
+        request = {**self.prepared, 'action': 'end', 'work_type': 'change', 'notice_type': '变更通告',
+                   '_web_action_request': True, '_auth_open_id': 'isolated-owner'}
+        self.fixture.auth.account_profile.return_value = {'modules': ['change']}
+        started, let_read_finish = threading.Event(), threading.Event()
+
+        def query(record_id, notice_type):
+            self.assertEqual((record_id, notice_type), ('rec-target', '变更通告'))
+            started.set()
+            self.assertTrue(let_read_finish.wait(2))
+            return True, {'record_id': record_id, 'record_version': 'current',
+                          'fields': {'变更状态': '开始', '过程现场图片': [{'file_token': 'site'}]}}
+
+        with (patch.object(server, 'query_record_by_id', side_effect=query) as fetch,
+              patch.object(server, 'update_bitable_record_by_payload') as write,
+              patch.object(self.runtime, '_has_cumulative_site_photo_for_notice', return_value=False),
+              ExitStack() as stack):
+            identity, read, check = self.runtime._prefetch_web_end_target({'request': request}, stack)
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertEqual(identity, ('change', '变更通告', 'rec-target'))
+                _key, owner, error = self.runtime._acquire_event_operation_lock(request, action_type='undo')
+                self.assertFalse(owner)
+                self.assertTrue(error)
+            finally:
+                let_read_finish.set()
+            stage = Mock()
+            result = self.runtime._execute_backend_prepared_upload(request, on_target_verified=stage,
+                read_locked_target=read, check_target_lock=check)
+            self.assertFalse(result[0])
+            self.assertIn('阿里确认截图', result[1])
+            fetch.assert_called_once()
+            stage.assert_not_called()
+            write.assert_not_called()
+        lock_key, owner, error = self.runtime._acquire_event_operation_lock(request, action_type='undo')
+        try:
+            self.assertTrue(owner)
+            self.assertFalse(error)
+        finally:
+            self.runtime._release_event_operation_lock(lock_key, owner)
+
     def test_bound_start_validates_once_and_cannot_create_a_duplicate(self):
         from lan_bitable_template_portal import server
 
@@ -157,6 +201,15 @@ class NoticeMessageFirstTests(unittest.TestCase):
         self.store.queue_accepted_notice_if_missing('job-end')
         self.assertFalse(self.runtime._dequeue_runtime_job('qt_action'))
 
+    def test_action_enqueued_during_an_empty_lease_keeps_its_wakeup(self):
+        def empty_lease(*args, **kwargs):
+            self.runtime.action_queue_event.set()
+            return []
+
+        with patch.object(self.store, 'lease_runtime_queue_items', side_effect=empty_lease):
+            self.assertFalse(self.runtime._dequeue_runtime_job('qt_action'))
+        self.assertTrue(self.runtime.action_queue_event.is_set())
+
     def test_atomic_submission_keeps_original_per_account_draft_retention(self):
         from lan_bitable_template_portal import server
 
@@ -195,7 +248,7 @@ class NoticeMessageFirstTests(unittest.TestCase):
         self.assertFalse(self.runtime.delete_workbench_notice_draft(**expected)['deleted'])
         self.assertEqual(self.store.get_document(namespace, key)['fields']['progress'], '另一窗口的新草稿')
 
-    def test_real_preview_expands_same_start_as_send_without_creating_a_job(self):
+    def test_real_preview_reuses_matching_content_for_all_notice_actions_without_creating_a_job(self):
         from lan_bitable_template_portal.notice_actions import prepare_notice_submission, preview_notice_convergence
         from lan_bitable_template_portal.plan_convergence_send import NoticeConvergenceGuard
         from lan_bitable_template_portal.portal_service import PortalError
@@ -208,24 +261,31 @@ class NoticeMessageFirstTests(unittest.TestCase):
         session = {'user': {'open_id': 'isolated-preview-user'}}
         self.fixture.auth.account_profile.return_value = {'modules': ['repair', 'change']}
         before = self.store.list_documents(STATE_NS_ACTION_JOB)
-        for work, title in (('change', 'A楼隔离变更'), ('repair', 'EA118_C01机房A楼隔离空调检修')):
-            request = {'command_format': 'notice_command', 'action': 'start', 'work_type': work, 'scope': 'A',
-                       'operation_id': 'preview-test-' + work, 'manual': True, 'manual_binding_choice': 'unbound',
-                       'patch': {'title': title, 'content': '隔离检查', 'building_codes': ['A'], 'location': 'A楼',
-                                 'execution_party': '厂维', 'repair_device': 'A-201空调'}}
-            result = asyncio.run(preview_notice_convergence(controller, self.runtime, session, request))
-            self.assertEqual(result['state'], 'matched')
-            actual, _ = asyncio.run(prepare_notice_submission(controller, self.runtime, session, request))
-            normalized = self.service._normalize_request_notice_type(actual)
-            self.service._notice_plan_guard(normalized)
-        self.assertEqual(matcher.call_count, 2)
+        for work, title in (('change', 'EA118_C01机房A楼隔离变更'), ('repair', 'EA118_C01机房A楼隔离空调检修')):
+            for action in ('start', 'update', 'end'):
+                request = {'command_format': 'notice_command', 'action': action, 'work_type': work, 'scope': 'A',
+                           'operation_id': f'preview-test-{work}-{action}', 'manual': True, 'manual_binding_choice': 'unbound',
+                           'patch': {'title': title, 'content': '隔离检查', 'building_codes': ['A'], 'location': 'A楼',
+                                     'execution_party': '厂维', 'repair_device': 'A-201空调'}}
+                if action != 'start':
+                    request.update(target_record_id=f'rec-{work}', active_item_id=f'rec-{work}')
+                result = asyncio.run(preview_notice_convergence(controller, self.runtime, session, request))
+                self.assertEqual(result['state'], 'matched')
+                actual, _ = asyncio.run(prepare_notice_submission(controller, self.runtime, session, request))
+                normalized = self.service._normalize_request_notice_type(actual)
+                checked = matcher.call_count
+                self.service._notice_plan_guard(normalized)
+                self.assertEqual(matcher.call_count, checked)
+                self.service._notice_plan_guard({**normalized, 'solution': '预览后改过的内容'})
+                self.assertEqual(matcher.call_count, checked + 1)
+        self.assertEqual(matcher.call_count, 12)
         self.assertEqual(self.store.list_documents(STATE_NS_ACTION_JOB), before)
         self.runtime.enqueue_action_job.assert_not_called()
         self.runtime.enqueue_message_job.assert_not_called()
         self.fixture.auth.account_profile.return_value = {'modules': ['adjust']}
         with self.assertRaises(PortalError):
             asyncio.run(preview_notice_convergence(controller, self.runtime, session, request))
-        self.assertEqual(matcher.call_count, 2)
+        self.assertEqual(matcher.call_count, 12)
 
     def test_personal_send_precedes_archive_and_restart_does_not_resend(self):
         executor = fixtures.ManualExecutor()

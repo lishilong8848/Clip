@@ -23,7 +23,7 @@ async function setup(page,{slow=false,lose=false,actual=false}={}){
  for(const s of ['D','E']){
   const duty={scope:s,date:'2026-11-04',shift:'白'};
   const device={id:s+':dev',scope:s,name:s+'楼配电柜',profession:'电气',sections:[{location:s+'-245配电间',form:'电气',integrity:'完整',missing:'',note:''}],points:[],parameters:[{id:'v',name:'电压',reference:s==='D'?220:380,section:0}]};
-  states[s]={template_version:'fixture-layout-v1',duty,view_scope:s,view_scopes:['D','E'],can_edit:true,history_scopes:['D','E'],history:[],completed_rounds:0,round_limit:2,active:{id:s+'round',duty,round:2,pending:false,source_locked:true,draft_key:s+'draft',reviews:{},review_version:1,batch:{batch:1,count:1,devices:[device]},professions:['电气']}};
+  states[s]={template_version:'fixture-layout-v1',duty,view_scope:s,view_scopes:['D','E'],can_edit:true,history_scopes:['D','E'],history:[],completed_rounds:0,round_limit:2,active:{id:s+'round',duty,round:2,pending:false,source_locked:true,draft_key:s+'draft',reviews:{},review_version:1,batch:{batch:1,count:1,source_time:Date.UTC(2026,10,4,8),devices:[device]},professions:['电气']}};
   const name=s+'.xlsx';
   device.points=[['v','B3'],['a','C3']].map(([id,cell])=>({id,point_id:id,enabled:true,template:name,sheet:'配电间巡检表',round_cells:{白2:cell}}));
   device.parameters=device.points.map(point=>({id:'p:'+point.id,point:point.id,name:point.id==='v'?'电压':'电流'}));
@@ -40,7 +40,7 @@ async function setup(page,{slow=false,lose=false,actual=false}={}){
   const req=route.request(),url=new URL(req.url());const ok=data=>route.fulfill({json:{ok:true,data}});
   if(url.origin!==origin)return route.abort();
   if(!url.pathname.startsWith('/api/'))return route.continue();
-  if(url.pathname==='/api/auth/status')return ok({logged_in:true,user:{open_id:'fixture-person',name:'隔离预览',role:'admin',category:'engineer',level:'L0',modules:['daily']},allowed_scopes:['D','E'],scope_options:[{value:'D',label:'D楼'},{value:'E',label:'E楼'}],default_scope:'D'});
+  if(url.pathname==='/api/auth/status')return ok({logged_in:true,user:{open_id:'fixture-person',name:'隔离预览',role:'admin',category:'engineer',level:'L0',modules:['daily','daily_inspection']},allowed_scopes:['D','E'],scope_options:[{value:'D',label:'D楼'},{value:'E',label:'E楼'}],default_scope:'D'});
   if(url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'inspection-fixture'}});
   if(url.pathname.startsWith('/api/workspace-layouts/'))return ok({revision:0,value:null});
   if(url.pathname==='/api/daily-inspection')return ok(states[url.searchParams.get('view_scope')||'D']);
@@ -131,7 +131,7 @@ async function validateGrid(page,templates,rounds){
  const [template,sheetName]=JSON.parse(await page.locator('.ins-sheet-choice select').inputValue());
  const sheet=templates.find(t=>t.name===template)?.sheets.find(s=>s.name===sheetName);
  assert.ok(sheet,sheetName);
- await page.locator('.ins-foot').getByText(/工作表已载入/).waitFor();
+ await page.locator('.ins-workbook[data-sheet-loaded="true"]').waitFor();
  const coord=a=>{const m=/^([A-Z]+)(\d+)$/.exec(a);let col=0;for(const c of m[1])col=col*26+c.charCodeAt(0)-64;return [Number(m[2])-1,col-1];};
  const address=(r,c)=>{let s='';for(c++;c;c=Math.floor((c-1)/26))s=String.fromCharCode(65+(c-1)%26)+s;return s+(r+1);};
  const hidden=new Set(),spans=new Map();for(const range of sheet.merges){const [a,b=a]=range.split(':');const [r,c]=coord(a),[rr,cc]=coord(b);spans.set(a,[rr-r+1,cc-c+1]);for(let y=r;y<=rr;y++)for(let x=c;x<=cc;x++)if(y!==r||x!==c)hidden.add(address(y,x));}
@@ -155,14 +155,23 @@ async function validateGrid(page,templates,rounds){
  widths.forEach((w,i)=>assert.ok(Math.abs(w-sheet.column_widths[i]*scale)<1.1,`${sheet.name} 第${i+1}列实际${w}，模板缩放后${sheet.column_widths[i]*scale}`));
 }
 try{
- for(const [name,width,height,mobile] of [['phone',402,874,true],['small',360,640,true],['landscape',874,402,true],['desktop',1440,900,false],['legacy',402,874,true]]){
+ for(const [name,width,height,mobile] of [['phone',402,874,true],['small',360,640,true],['portrait',360,640,true],['landscape',874,402,true],['desktop',1440,900,false],['legacy',402,874,true]]){
   if(process.env.INSPECTION_VIEWPORT&&name!==process.env.INSPECTION_VIEWPORT)continue;
   const legacy=name==='legacy';
   const context=await browser.newContext({viewport:{width,height},isMobile:mobile,hasTouch:mobile});const page=await context.newPage();page.setDefaultTimeout(15000);
+  if(name==='portrait')await page.addInitScript(()=>sessionStorage.setItem('inspection-screen-layout','portrait'));
   const f=await setup(page,{slow:true,lose:name==='phone'});
   await page.goto(legacy?origin+'/daily-inspection?frontend=legacy':origin+'/assets/workspace-v2/index.html?__page=%2Fdaily-inspection&scope=D');
   const root=page.locator('.inspection-workbook');
-  await root.getByRole('cell',{name:'B3 220',exact:true}).waitFor();
+  await root.getByRole('cell',{name:'B3 220',exact:true}).waitFor().catch(async error=>{
+    console.error(name,f.errors,(await page.locator('body').innerText()).slice(0,900));
+    throw error;
+  });
+  if(mobile&&!legacy){
+   assert.equal(await root.locator('.ins-foot').count(),0,'手机端无常驻巡检表页脚');
+   assert.equal(await root.locator('[data-inspection-source-time]').isVisible(),false);
+   assert.ok(await root.locator('.ins-bar').evaluate(el=>el.offsetHeight<=46),'手机巡检工具栏保持一行');
+  }
   const readsBeforeSave=f.reads.D;
   const storageKey='inspection-sheet-edits:D-owner-date';
   const first=root.getByRole('cell',{name:'B3 220',exact:true});await first.click();const input=root.getByRole('textbox',{name:'编辑 B3'});await input.fill('226');await input.click();assert.equal(await input.inputValue(),'226','再次点击不能重置输入');
@@ -204,7 +213,8 @@ try{
   assert.equal(f.reports.E.rounds[1].original_cells[0].value,'381');
   assert.equal(f.reports.D.rounds[1].original_cells[0].value,'226');
   if(mobile){
-   if(legacy)await openMenu(page);
+   await openMenu(page);
+   if(!legacy)assert.equal(await root.locator('[data-inspection-source-time]').isVisible(),true);
    const table=scroll.locator('table');
    // Phones can render the workbook rotated, so measure its layout width before the transform.
    const tableWidth=()=>table.evaluate(el=>el.offsetWidth);
@@ -216,10 +226,10 @@ try{
    const heightWithControls=await scroll.evaluate(el=>el.clientHeight);
    await openMenu(page,false);
    assert.equal(await tableWidth(),original);
-   assert.ok(await scroll.evaluate(el=>{
+   assert.ok(await scroll.evaluate((el,minimum)=>{
     const workbook=el.closest('.inspection-workbook');
-    return el.clientHeight>workbook.clientHeight/2;
-   }),'收起操作后表格占据工作簿主要区域');
+    return el.clientHeight>workbook.clientHeight*minimum;
+   },legacy ? .5 : .82),'收起操作后表格占据工作簿主要区域');
    assert.ok(await scroll.evaluate(el=>el.clientHeight)>heightWithControls,'收起菜单会还原表格可用空间');
    const hit=await scroll.evaluate(el=>{
     const box=el.getBoundingClientRect();
@@ -243,10 +253,24 @@ try{
    assert.equal(await root.getByRole('textbox',{name:/^编辑 /}).count(),0,'缩放不误触单元格编辑');
   }
   await page.screenshot({path:path.join(output,'audit-'+name+'.png')});assert.deepEqual(f.errors,[]);
-  const metrics=await page.evaluate(()=>({overflow:document.documentElement.scrollWidth-innerWidth,tableHeight:document.querySelector('.book-scroll').clientHeight}));assert.equal(metrics.overflow,0);
+  const metrics=await page.evaluate(()=>({overflow:document.documentElement.scrollWidth-innerWidth,tableHeight:document.querySelector('.book-scroll').clientHeight,workbookHeight:document.querySelector('.inspection-workbook').clientHeight,toolbarHeight:document.querySelector('.ins-bar')?.offsetHeight}));assert.equal(metrics.overflow,0);
   console.log(JSON.stringify({name,...metrics,saves:f.writes.length,reads:f.reads,storedBytes:stored.length,errors:f.errors}));await context.close();
  }
  if(!process.env.INSPECTION_VIEWPORT){
+ const startPage=await browser.newPage({viewport:{width:320,height:620},isMobile:true,hasTouch:true});
+ await startPage.addInitScript(()=>sessionStorage.setItem('inspection-screen-layout','portrait'));
+ const startFixture=await setup(startPage);startFixture.states.D.active=null;
+ await startPage.goto(origin+'/assets/workspace-v2/index.html?__page=%2Fdaily-inspection&scope=D');
+ const startToolbar=startPage.locator('.ins-bar');
+ const roundStart=startToolbar.getByRole('button',{name:'开始本轮巡检',exact:true});
+ const sheetMenu=startToolbar.getByRole('button',{name:'轮次与选表',exact:true});
+ await roundStart.waitFor();
+ const [startBox,menuBox]=await Promise.all([roundStart.boundingBox(),sheetMenu.boundingBox()]);
+ assert.ok(startBox&&menuBox&&Math.abs(startBox.y-menuBox.y)<1&&startBox.x+startBox.width<menuBox.x);
+ await roundStart.click();
+ await startPage.getByRole('dialog',{name:'开始巡检',exact:true}).waitFor();
+ await startPage.screenshot({path:path.join(output,'audit-compact-start.png')});
+ await startPage.close();
  const page=await browser.newPage({viewport:{width:402,height:874}});page.setDefaultTimeout(15000);
  const f=await setup(page,{actual:true});await page.goto(origin+'/assets/workspace-v2/index.html?__page=%2Fdaily-inspection&scope=D');await page.locator('.book-scroll td').first().waitFor();
  const measurements=[];
@@ -273,8 +297,8 @@ try{
  await settings.getByRole('button',{name:'关闭',exact:true}).click();await settings.waitFor({state:'hidden'});
  await openMenu(page);
  await page.getByRole('combobox',{name:'楼栋',exact:true}).selectOption('E');
- await page.locator('.ins-title').getByText(/^E楼/).waitFor();
- await page.locator('.ins-foot').getByText(/工作表已载入/).waitFor();
+ await page.locator('.ins-sheet-info').getByText(/^E楼/).waitFor({state:'attached'});
+ await page.locator('.ins-workbook[data-sheet-loaded="true"]').waitFor();
  await verifySheets('E');
  await page.screenshot({path:path.join(output,'audit-real-template.png')});console.log(JSON.stringify({name:'real-template',switchMs:measurements,errors:f.errors}));assert.deepEqual(f.errors,[]);
  await page.evaluate(()=>localStorage.setItem('clipflow:workspace-night-mode:fixture-person','dark'));await page.reload();await page.locator('.book-scroll td').first().waitFor();await page.screenshot({path:path.join(output,'audit-dark.png')});

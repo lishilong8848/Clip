@@ -16,6 +16,7 @@ export function formatSealTimeRange(start: number, end: number) {
 }
 
 export type SealWindow = { title: string; start: number; end: number; buildings: string[] };
+const previewFreshMs = 2000;
 
 async function readNoticeSeals(scopes: string[], day: string, signal: AbortSignal) {
   const params = new URLSearchParams({ scope: scopes.length === 1 ? scopes[0] : 'ALL', month: day.slice(0, 7), view: 'seals' });
@@ -36,17 +37,25 @@ export function useNoticeSealConfirmation() {
   const {confirmation, requestConfirmation, resolveConfirmation} = usePageConfirmation();
   const controller = new AbortController();
   onScopeDispose(() => controller.abort());
+  let previewRead: { key: string; started: number; result: ReturnType<typeof readNoticeSeals> } | undefined;
+  const allowedScopes = (scopes: string[]) => [...new Set(scopes.filter(Boolean))].sort();
+  const read = (allowed: string[], day: string) => readNoticeSeals(allowed.length ? allowed : ['ALL'], day, controller.signal)
+    .catch(() => ({ windows: [] as SealWindow[], uncertain: true }));
+
+  function primeNoticeSeal(scopes: string[]) {
+    const day = beijingDate(), allowed = allowedScopes(scopes);
+    previewRead = { key: JSON.stringify([day, allowed]), started: performance.now(), result: read(allowed, day) };
+  }
 
   async function confirmNoticeSeal(scopes: string[]) {
-    const allowed = [...new Set(scopes.filter(Boolean))];
-    if (!allowed.length) allowed.push('ALL');
-    const read = (day: string) => readNoticeSeals(allowed, day, controller.signal)
-      .catch(() => ({ windows: [] as SealWindow[], uncertain: true }));
-    const day = beijingDate();
-    let snapshot = await read(day);
+    const day = beijingDate(), allowed = allowedScopes(scopes);
+    const preview = previewRead;
+    previewRead = undefined;
+    let snapshot = await (preview?.key === JSON.stringify([day, allowed]) && performance.now() - preview.started < previewFreshMs
+      ? preview.result : read(allowed, day));
     if (controller.signal.aborted) return false;
     const today = beijingDate();
-    if (today !== day) snapshot = await read(today);
+    if (today !== day) snapshot = await read(allowed, today);
     if (controller.signal.aborted) return false;
     const now = Date.now();
     const active = snapshot.windows.filter(row => row.start <= now && now < row.end);
@@ -58,5 +67,5 @@ export function useNoticeSealConfirmation() {
     });
   }
 
-  return { confirmation, confirmNoticeSeal, requestConfirmation, resolveConfirmation };
+  return { confirmation, primeNoticeSeal, confirmNoticeSeal, requestConfirmation, resolveConfirmation };
 }

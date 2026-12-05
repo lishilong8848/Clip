@@ -141,7 +141,7 @@ import TopNavigation from './TopNavigation.vue';
 import FeatureDirectory from './FeatureDirectory.vue';
 import {useAuthVersionGuard} from './authVersionGuard';
 import { pageContext } from './pageLayout';
-import {moduleScope,scopeFamily,scopeOwner,readScopeMemory,saveScopeMemory} from './scopeMemory';
+import {defaultNoticeScope,moduleScope,scopeFamily,scopeOwner,readScopeMemory,saveScopeMemory} from './scopeMemory';
 const {busy:versionBusy,confirming:confirmVersion,request:requestVersion,confirm:finishVersion}=useAuthVersionGuard();
 function animateMobilePage(direction:number){
   if(!window.matchMedia('(max-width:760px)').matches||window.matchMedia('(prefers-reduced-motion: reduce)').matches)return;
@@ -281,7 +281,7 @@ onBeforeUnmount(()=>document.documentElement.classList.remove('inspection-mobile
 const rememberedScopes=ref<Record<string,string>>({});
 watch(()=>scopeOwner(user.value),()=>{rememberedScopes.value=readScopeMemory(user.value);},{immediate:true,flush:'sync'});
 const authDefaultScope=ref('');
-const noticeDefaultScope=computed(()=>scopes.value.some(s=>s.value==='ALL')?'ALL':scopes.value.some(s=>s.value===authDefaultScope.value)?authDefaultScope.value:scopes.value[0]?.value||'');
+const noticeDefaultScope=computed(()=>defaultNoticeScope(scopes.value,authDefaultScope.value));
 function scopeFor(module:string){return moduleScope(module,module==='engineer_mop'?mopBuildingOptions(scopes.value):scopes.value,rememberedScopes.value[scopeFamily(module)]||'',scopeFamily(module)==='notices'?noticeDefaultScope.value:authDefaultScope.value);}
 const currentScope = computed(() => activeModule.value==='inventory_stocktake' ? '' : route.value.pathname === '/cabinet-power' && route.value.searchParams.get('view') === 'overview' && !route.value.searchParams.has('scope') ? '' : route.value.searchParams.get('scope') || scopeFor(activeModule.value));
 const workbenchReturn = computed(() => {

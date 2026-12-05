@@ -66,6 +66,7 @@ try {
     const ok = data => route.fulfill({ json: { ok: true, data } });
     if (url.pathname === '/api/auth/status') return ok({ logged_in: true, user: { open_id: 'ou_notice_fixture', name: '测试值班员', role: 'building', level: 'L4', category: 'operator', can_delete_business: false, modules: [...Object.keys(fixtures),'event'] }, scope_options: [{ value: 'A', label: 'A楼' }] });
     if (url.pathname === '/api/auth/logout') return failLogout ? route.fulfill({ status: 503, json: { ok: false, error: '退出暂时失败，请重试' } }) : ok({});
+    if (url.pathname === '/api/usage/events' && req.method() === 'POST') return ok({});
     if (url.pathname === '/api/health') return route.fulfill({ json: { ok: true, service: 'clipflow_backend', instance_id: 'isolated-notice-ui' } });
     if (url.pathname === '/api/workbench-events/parse') return ok({}); // Read-only parsing, not a business write.
     if (url.pathname === '/api/workbench-events'||url.pathname === '/api/workbench-events/options') return ok({user_id:'ou_notice_fixture',scopes:['A'],levels:['I3'],sources:['巡检发现'],specialties:['电气'],can_delete:false,defaults:{robot_ids:[],revision:0},robots:[],items:[]});
@@ -160,6 +161,7 @@ try {
   assert.match(contracts.missingRobot,/钉钉/);
   assert.equal(contracts.executed,false,'HTML metadata never executes scripts');assert.match(contracts.missing,/名称/);
   for(const key of contracts.keys)assert.notEqual(key,contracts.key,'independent notices must not share pending tasks');
+  const expectedTitle=text=>text.replace(/^EA118机房A楼/,'EA118_C01机房A楼');
   for(const {kind,view,command,expected,preview,fields,photoRequired} of contracts.items){
     assert.equal(command.operation_id,'fixture-idempotency');assert.equal(command.work_type,kind);
     assert.equal(command.record_id,view==='plan'?(expected.source_record_id||expected.manual_id||expected.record_id||''):(expected.target_record_id||expected.record_id||''));
@@ -170,7 +172,11 @@ try {
     assert(fields.includes('title'));
     const literal=fixtures[kind].html.match(/const previewTemplates = (\{[\s\S]*?\n    \});/)[1];
     const template=runInNewContext('('+literal+')',{}, {timeout:1000})[kind];
-    const value=key=>{const text=String(expected[key]??'').trim();return ['start_time','end_time','actual_action_time','response_time'].includes(key)?text.replace('T',' '):text;};
+    const value=key=>{
+      const text=String(expected[key]??'').trim();
+      if(key==='title')return expectedTitle(text);
+      return ['start_time','end_time','actual_action_time','response_time'].includes(key)?text.replace('T',' '):text;
+    };
     const heading=kind==='power'&&['上电通告','下电通告'].includes(expected.notice_type)?expected.notice_type:template.heading;
     const expectedPreview=[`【${heading}】状态：${view==='plan'?'开始':'更新'}`,...template.fields.map(([label,key])=>`【${label}】${key==='__range'?[value('start_time'),value('end_time')].filter(Boolean).join('~'):value(key)}`)].join('\n');
     assert.equal(preview,expectedPreview,kind+' preview preserves existing labels, order and time formatting');
@@ -180,8 +186,8 @@ try {
     const category={maintenance:/维保/,change:/变更/,repair:/检修/,power:/上下电/,polling:/轮巡/,adjust:/调整/}[kind];
     if(index)await types.getByRole('button',{name:category}).click();
     await page.waitForURL(url=>url.searchParams.get('work_type')===kind);
-    const planTitle=fixtures[kind].payload.records[0].title;
-    const ongoingTitle=fixtures[kind].payload.ongoing[0].title;
+    const planTitle=expectedTitle(fixtures[kind].payload.records[0].title);
+    const ongoingTitle=expectedTitle(fixtures[kind].payload.ongoing[0].title);
     const plan=plannedLane.getByRole('article').filter({has:page.getByRole('button',{name:planTitle,exact:true})});
     const entryCard=ongoingLane.getByRole('article').filter({has:page.getByRole('button',{name:ongoingTitle,exact:true})});
     await plan.waitFor();
@@ -210,6 +216,7 @@ try {
     if(index===0){
       await page.setViewportSize({width:1920,height:1000});
       await page.getByRole('button',{name:'自定义通告办理布局',exact:true}).click();
+      await page.waitForFunction(()=>!!document.querySelector('[data-list="planned"]')?.closest('.grid-stack')?.gridstack);
       for(const [list,width] of [['planned',4],['ongoing',6],['planned',12],['ongoing',12],['planned',6],['ongoing',4]]){
         const lane=page.locator(`[data-list="${list}"]`);
         await lane.evaluate((el,w)=>{const item=el.closest('.grid-stack-item');item.closest('.grid-stack').gridstack.update(item,{w});},width);
@@ -253,7 +260,14 @@ try {
           const viewport=page.viewportSize();
           for(const [width,height] of [[402,874],[440,956],[1440,900]]){
             await page.setViewportSize({width,height});await warnings.first().scrollIntoViewIfNeeded();
-            assert(!await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1));
+            const overflow=await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1?{
+              viewport:innerWidth, document:document.documentElement.scrollWidth,
+              items:[...document.querySelectorAll('body *')].map(el=>[el,el.getBoundingClientRect()])
+                .filter(([,rect])=>rect.width&&rect.height&&rect.right>innerWidth+1)
+                .sort((a,b)=>b[1].right-a[1].right).slice(0,8)
+                .map(([el,rect])=>[el.tagName,el.getAttribute('class'),Math.round(rect.left),Math.round(rect.right)]),
+            }:null);
+            assert.equal(overflow,null,JSON.stringify(overflow));
             await page.screenshot({path:path.join(output,`cycle-warning-${width}.png`)});
           }
           await page.setViewportSize(viewport);

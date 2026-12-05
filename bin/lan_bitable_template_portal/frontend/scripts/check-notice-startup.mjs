@@ -34,7 +34,7 @@ for(const scope of ['A','ALL']){
 assert.equal(sent.length,2);
 for(const [query,identity] of [
   ['scope=E',status],['scope=ALL&work_type=event',status],['scope=A&work_type=repair',status],
-  ['scope=ALL&buildings=A,B',status],['scope=A&record_id=existing',status],['work_type=all',status],
+  ['scope=ALL&buildings=A,B',status],['scope=A&record_id=existing',status],
   ['scope=A',{...status,logged_in:false}],['scope=A',{...status,user:{...user,modules:[]}}],
   ['scope=A',{...status,user:{...user,impersonation:{id:'fixture-delegation'}}}],
   ['scope=A',{...status,user:{...user,role:'guest'}}],
@@ -43,6 +43,12 @@ for(const [query,identity] of [
   assert.equal((await take?.())??null,null);
 }
 assert.equal(sent.length,2,'no speculative reads for denied scopes, other routes or delegated sessions');
+const defaultCampus=startInitialNoticeRead(url('work_type=all'),auth(status),signal());
+assert.equal(new URL((await defaultCampus()).path,'https://fixture.invalid').searchParams.get('scope'),'ALL');
+globalThis.localStorage={getItem:()=>JSON.stringify({notices:'A'})};
+const remembered=startInitialNoticeRead(url('work_type=maintenance'),auth(status),signal());
+assert.equal(new URL((await remembered()).path,'https://fixture.invalid').searchParams.get('scope'),'A');
+delete globalThis.localStorage;
 globalThis.fetch=async(path)=>{
   const query=new URL(path,'https://fixture.invalid').searchParams;
   assert.equal(query.get('buildings'),'A,B');assert.equal(query.get('records_page'),'1');assert.equal(query.get('records_page_size'),'41');

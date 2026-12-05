@@ -19,8 +19,11 @@
     <template v-if="state.history.length" #archive-trigger="{target}">
       <InspectionDeskArchive compact :target="target" :records="state.history" :duty-label="dutyLabel" :time="time"/>
     </template>
-    <template #round-start="{current,target,locked}">
-      <span v-if="collectionStatus || error" role="status">{{ collectionStatus || error }}</span>
+    <template #round-status>
+      <p v-if="collectionStatus || error" class="ins-round-status" role="status">{{ collectionStatus || error }}</p>
+    </template>
+    <template #round-start="{current,target,locked,compact}">
+      <span v-if="!compact && (collectionStatus || error)" role="status">{{ collectionStatus || error }}</span>
       <template v-if="current && duty && (!active || active.source_locked===false) && !readOnly && !active?.pending">
         <small v-if="waitingForSlot">{{ time(state.opens_at) }} 开放</small>
         <InspectionDeskStart v-if="canStartRound || active" v-model="selectedProfessions" :duty="dutyLabel(duty)" :round="active?.round || nextRound" :options="inspectionProfessions"

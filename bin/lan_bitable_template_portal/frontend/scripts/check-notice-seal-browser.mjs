@@ -93,14 +93,17 @@ try{
     await page.evaluate(()=>sessionStorage.clear());
     await page.goto(url+'?inline');
     await page.getByRole('checkbox',{name:'隔离钉钉群'}).check();
+    const read=page.waitForResponse(res=>new URL(res.url()).pathname==='/api/personal-calendar');
     await page.getByRole('button',{name:'预览并确认开始',exact:true}).click();
-    await confirm.waitFor();
+    await Promise.all([confirm.waitFor(),read]);
   }
   await prepare();
-  assert.equal(reads.length,0,'editing and preview never check or show the seal');
+  assert.deepEqual(reads,['A'],'preview starts one read without requiring confirmation yet');
+  assert.equal(await seal.count(),0);
   assert.equal(await page.getByLabel('封网提示').count(),0);
   await confirm.click();
   await seal.waitFor();
+  assert.deepEqual(reads,['A'],'first confirmation reuses the recent preview read');
   assert.equal(await seal.locator('li').count(),2);
   assert.match(await seal.innerText(),/12月4日 08:00 至 12月5日 23:59/);
   assert.match(await seal.innerText(),/全园区/);

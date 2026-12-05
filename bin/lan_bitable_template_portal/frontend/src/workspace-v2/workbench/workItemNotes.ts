@@ -28,7 +28,7 @@ export function useWorkItemNotePreviews(rows: Ref<WorkItem[]>, identity: Ref<str
           for (const item of batch) if (!savedDuringLoad.has(item.key)) delete next[item.key];
           for (const note of Array.isArray(data.notes)?data.notes:[]) {
             const item=batch[note.index];
-            if (item && typeof note.text==='string' && !savedDuringLoad.has(item.key)) next[item.key]=note.text;
+            if (item && typeof note.text==='string' && note.text.trim() && !savedDuringLoad.has(item.key)) next[item.key]=note.text.trim();
           }
           previews.value=next;
         } catch (error) {
@@ -41,7 +41,11 @@ export function useWorkItemNotePreviews(rows: Ref<WorkItem[]>, identity: Ref<str
   }, {immediate:true});
   function updatePreview(key:string,text:string) {
     savedDuringLoad.add(key);
-    previews.value={...previews.value,[key]:text};
+    const next={...previews.value};
+    const preview=text.trim();
+    if (preview) next[key]=preview;
+    else delete next[key];
+    previews.value=next;
   }
   return {previews,updatePreview};
 }

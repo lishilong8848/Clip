@@ -108,6 +108,8 @@ function consume(flight:Flight,signal?:AbortSignal|null):Promise<Dict>{
 export function requestJson(path: string, {background = false, queueTimeoutMs, initialRead, ...options}: WorkspaceRequestOptions = {}, hooks: ApiClientHooks = {}): Promise<Dict> {
   if (options.method && !['GET', 'HEAD'].includes(options.method.toUpperCase()) || path.startsWith('/api/assistant/') || path.startsWith('/api/auth/')) return trackButtonRequest(checkedRequest(path, options, hooks),options.method||'GET');
   if(options.signal?.aborted)return Promise.reject(new DOMException('请求已取消。','AbortError'));
+  // A short receipt wait holds its own connection, outside the list/detail queue.
+  if (/^\/api\/jobs\/[^/?]+\?wait=notice-receipt$/.test(path)) return trackButtonRequest(checkedRequest(path, options, hooks),'GET');
   const send=(request:ApiRequestOptions)=>queued(path,request,hooks,background,queueTimeoutMs);
   const direct=()=>trackButtonRequest(send(options),options.method||'GET');
   const refresh=options.fresh||options.cache==='reload';

@@ -321,7 +321,7 @@ watch(counts,value=>emit('metrics',value),{immediate:true});
         <span class="record-status" :data-tone="status.tone">{{ status.text }}</span>
         <ChevronRight :size="16" aria-hidden="true"/>
       </button>
-      <button type="button" class="note-key" :aria-label="'查看备注 '+item.title" :title="previews[item.key]||'事项备注'" @click="noteKey=item.key">
+      <button type="button" class="note-key" :class="{'has-note':!!previews[item.key]}" :aria-label="(previews[item.key]?'查看备注 ':'添加备注 ')+item.title" :title="previews[item.key]||'添加备注'" @click="noteKey=item.key">
         <span v-if="previews[item.key]" class="note-preview">{{ previews[item.key] }}</span><Pencil v-else :size="14" aria-hidden="true"/>
       </button>
       </div>
@@ -349,7 +349,7 @@ watch(counts,value=>emit('metrics',value),{immediate:true});
                   <span class="entry-status" :data-wb-state="statusTone(taskStatus(item))">{{ taskStatus(item) }}</span></small>
                 <small v-if="timing(item)" class="period-time">{{ timing(item) }}</small><ChevronRight :size="13" aria-hidden="true"/>
               </button>
-              <button type="button" class="note-key" :aria-label="'查看备注 '+item.title" :title="previews[item.key]||'事项备注'" @click="noteKey=item.key">
+              <button type="button" class="note-key" :class="{'has-note':!!previews[item.key]}" :aria-label="(previews[item.key]?'查看备注 ':'添加备注 ')+item.title" :title="previews[item.key]||'添加备注'" @click="noteKey=item.key">
                 <span v-if="previews[item.key]" class="note-preview">{{ previews[item.key] }}</span><Pencil v-else :size="14" aria-hidden="true"/>
               </button>
             </li>
@@ -489,12 +489,17 @@ button.personal-duty-row{cursor:pointer}
 .overview-categories .seal-key svg{color:inherit}
 :global([data-v2-theme="dark"]) .overview-categories .seal-key{color:#ffd58a;background:#392f20}
 .desk-record-list{min-width:0}
-.period-entries .record-with-note{display:grid;grid-template-columns:minmax(0,1fr) minmax(36px,25%);align-items:stretch}
-.note-key{display:flex;align-items:center;min-width:0;min-height:32px;padding:4px 5px;border:0;border-radius:4px;color:var(--desk-muted);background:transparent;cursor:pointer;text-align:left;font:inherit;font-size:.76rem}
+.period-entries .record-with-note{display:grid;grid-template-columns:minmax(0,1fr) minmax(36px,min(10rem,32%));align-items:stretch}
+.note-key{display:flex;align-items:center;min-width:0;min-height:32px;padding:4px 5px;border:0;border-radius:4px;color:var(--desk-muted);background:transparent;cursor:pointer;text-align:left;font:inherit;font-size:.8rem}
+.note-key.has-note{color:var(--desk-ink)}
+.note-key:not(.has-note){justify-self:start;min-width:32px;justify-content:center}
 .note-key:hover,.note-key:focus-visible{color:var(--desk-blue);background:var(--desk-blue-wash)}
-.note-preview{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.note-preview{display:block;min-width:0;max-inline-size:12em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media(hover:hover){
+  :is(.desk-record-row,.record-with-note):not(:hover) .note-key:not(.has-note):not(:focus-visible){opacity:0}
+}
 @media(pointer:coarse){.note-key,.overview-categories .seal-key{min-height:44px}}
-.desk-record-list{--desk-columns:minmax(0,1fr) [note] minmax(60px,21%) minmax(53px,11%) minmax(42px,8%) minmax(60px,10%) 16px;--desk-column-gap:8px;--desk-row-edge:10px}
+.desk-record-list{--desk-columns:minmax(0,1fr) [note] minmax(60px,min(10rem,21%)) minmax(53px,11%) minmax(42px,8%) minmax(60px,10%) 16px;--desk-column-gap:8px;--desk-row-edge:10px}
 .desk-record-head,.desk-record-row,.desk-record.period-entry{display:grid;grid-template-columns:var(--desk-columns);column-gap:var(--desk-column-gap);align-items:center}
 .desk-record-head,.desk-record-row{padding-inline:var(--desk-row-edge)}
 .desk-record-row{border-bottom:1px solid var(--desk-line)}
@@ -530,7 +535,7 @@ button.personal-duty-row{cursor:pointer}
 }
 @container work-state (max-width:520px){
   .overview-categories button{min-height:42px;padding:0 8px;font-size:.78rem}
-  .desk-record-list{--desk-columns:minmax(0,1fr) [note] minmax(48px,23%) 36px minmax(49px,18%) 13px;--desk-column-gap:5px;--desk-row-edge:4px}
+  .desk-record-list{--desk-columns:minmax(0,1fr) [note] minmax(48px,min(8rem,23%)) 36px minmax(49px,18%) 13px;--desk-column-gap:5px;--desk-row-edge:4px}
   .desk-record-head .record-kind,.desk-record .record-kind{display:none}
   .desk-record.period-entry{font-size:.81rem}
   .desk-record.period-entry{min-height:44px}

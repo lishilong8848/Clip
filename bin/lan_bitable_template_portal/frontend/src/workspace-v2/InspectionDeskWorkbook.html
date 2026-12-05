@@ -1,10 +1,11 @@
 <section ref="rootElement" class="inspection-workbook inspection-theme ins-workbook" aria-label="巡检电子工作簿"
+  :data-sheet-loaded="sheetLoaded"
   :class="{'full-height':mobileSheet,'rotate-landscape':rotation==='landscape','rotate-portrait':rotation==='portrait','compact-editor-view':mobileSheet && editing && (availableHeight<260 || rotatedWidth<300)}"
   :style="{'--available-height':availableHeight+'px','--rotated-width':rotatedWidth+'px'}">
   <div class="ins-toolbar"><header class="ins-bar ins-head">
-    <div class="ins-title"><strong>{{ currentPage?.name || '巡检工作簿' }}</strong><small>{{ scope }}楼 · {{ mobilePhase || day }}</small></div>
+    <div class="ins-title"><strong :title="currentPage?.name">{{ currentPage?.name || '巡检工作簿' }}</strong><small v-if="!mobileSheet">{{ scope }}楼 · {{ mobilePhase || day }}</small></div>
     <div class="ins-actions">
-      <slot v-if="!browseProfessions" name="round-start" :current="isCurrentDate" :target="dialogRoot" :locked="actionLocked"/>
+      <slot v-if="!browseProfessions" name="round-start" :current="isCurrentDate" :target="dialogRoot" :locked="actionLocked" :compact="mobileSheet"/>
       <button v-if="mobileSheet" :aria-expanded="compactMenu" @click="compactMenu=!compactMenu">{{ compactMenu?'收起操作':'轮次与选表' }}</button>
       
       <button v-if="!mobileSheet" @click="openSettings()" :disabled="!!abnormal || exemptionSaving">表格设置</button>
@@ -37,7 +38,16 @@
       <button v-for="p in joinableProfessions" :key="p" :disabled="actionLocked || props.readOnly || currentActive.pending" @click="joinProfession(p)">加入{{ p }}</button>
       <button class="ins-primary" :disabled="actionLocked || props.readOnly || !canSubmit" :title="submitReason" @click="confirmSubmit=true">{{ currentActive.pending?'重试归档':'确认归档' }}</button>
     </div>
+    <div v-if="mobileSheet" class="ins-line ins-sheet-info">
+      <small>{{ scope }}楼 · {{ mobilePhase || day }}<template v-if="currentPage?.profession"> · {{ frozenProfession || currentPage.profession }}</template><template v-if="props.readOnly"> · 只读</template>
+        <span v-if="props.sourceTime" data-inspection-source-time> · 采集 {{ new Date(props.sourceTime).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}) }}</span>
+      </small>
+      <div class="ins-actions" role="group" aria-label="工作表缩放">
+        <button aria-label="缩小工作表" :disabled="zoom<=7" @click="resizeSheet(-1)">−</button><small>{{ Math.round(scale*100) }}%</small><button aria-label="放大工作表" :disabled="zoom>=28" @click="resizeSheet(1)">＋</button>
+      </div>
+    </div>
   </div></div>
+  <slot v-if="mobileSheet && !browseProfessions" name="round-status"/>
   <div v-if="loading || error || preferencesError || report?.archive_warning || invalidationText || needsFreeRound || exemptionPicking || dirty" class="ins-line ins-status" role="status">
     <span v-if="loading">正在读取工作表…</span><span v-if="dirty">{{ saving?'正在保存单元格':'有待保存单元格' }}</span>
     <span v-if="error">{{ error }}</span><span v-if="preferencesError">{{ preferencesError }}</span><span v-if="report?.archive_warning">{{ report.archive_warning }}</span>
@@ -53,7 +63,7 @@
   </div>
   <!-- worksheet -->
   <p v-if="!currentPage && !loading" class="ins-empty">当前楼栋、日期和专业下暂无工作表。</p>
-  <footer class="ins-foot ins-head"><small><span v-if="props.sourceTime" data-inspection-source-time>采集 {{ new Date(props.sourceTime).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}) }} · </span>{{ frozenProfession || currentPage?.profession }} · {{ sheetLoaded?'工作表已载入':'等待工作表数据' }} {{ props.readOnly?'· 当前楼栋只读':'' }}</small>
+  <footer v-if="!mobileSheet" class="ins-foot ins-head"><small><span v-if="props.sourceTime" data-inspection-source-time>采集 {{ new Date(props.sourceTime).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}) }} · </span>{{ frozenProfession || currentPage?.profession }} · {{ sheetLoaded?'工作表已载入':'等待工作表数据' }} {{ props.readOnly?'· 当前楼栋只读':'' }}</small>
     <div class="ins-actions"><small v-if="presence.length">{{ presence.map(p=>p.actor).join('、') }} 在线</small>
       <button aria-label="缩小工作表" :disabled="zoom<=7" @click="resizeSheet(-1)">−</button><small>{{ Math.round(scale*100) }}%</small><button aria-label="放大工作表" :disabled="zoom>=28" @click="resizeSheet(1)">＋</button>
     </div>

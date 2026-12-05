@@ -97,7 +97,8 @@
         <NAlert v-else-if="!form.actions.length" type="warning" :bordered="false">此通告当前只可查看。</NAlert>
         <NAlert v-if="(confirming||job||ambiguous)&&cycleWarnings.length" type="warning" :bordered="false" data-cycle-warning-summary><p v-for="warning in cycleWarnings" :key="warning">{{ warning }}</p></NAlert>
         <NoticeDeskReceipt v-if="job||ambiguous" :job="job" :title="taskTitle" :ambiguous="ambiguous" :succeeded="succeeded"
-          :terminal="terminal" :event-waiting="eventWaiting" :delivery-label="deliveryLabel">
+          :completed="succeeded&&groupDeliveryConfirmed" :terminal="terminal&&!groupDeliveryPending"
+          :event-waiting="eventWaiting" :delivery-label="deliveryLabel">
           <div class="v2-notice-tools">
             <NButton v-if="job?.phase==='failed'&&job.error_retryable&&job.can_retry!==false" type="primary" :loading="busy" data-v2-submit @click="retryJob">重试原任务</NButton>
             <NButton v-else-if="job?.phase==='failed'&&job.error_category==='field_or_payload'" type="primary" :disabled="busy" @click="resetRejected">返回填写</NButton>
@@ -240,7 +241,7 @@ import { noticeCycleWarnings } from '../noticeCycleWarnings';
 import NoticeCandidatePicker from './NoticeCandidatePicker.vue';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
 import {useNoticeSealConfirmation} from './noticeSeal';
-const {confirmation:sealConfirmation,confirmNoticeSeal,requestConfirmation,resolveConfirmation:resolveSealConfirmation}=useNoticeSealConfirmation();
+const {confirmation:sealConfirmation,primeNoticeSeal,confirmNoticeSeal,requestConfirmation,resolveConfirmation:resolveSealConfirmation}=useNoticeSealConfirmation();
 import { noticeListStatus } from './noticeListMeta';
 import { NOTICE_LIST_TIMEOUT_MS, noticeCurrentMonth, noticeListFilters, noticeListPages, noticeListPath, noticeListQuery, noticePageNumber } from './noticeListQuery';
 import type NoticePhotoUpload from './NoticePhotoUpload.vue';
@@ -524,11 +525,15 @@ const primaryFields=computed(()=>{
 const secondaryFields=computed(()=>form.value?.fields.filter(f=>!primaryFields.value.includes(f))||[]);
 const editingFields=computed(()=>[...primaryFields.value,...secondaryFields.value]);
 const changedFields=computed(()=>form.value?.fields.filter(f=>String(form.value!.values[f.key]??'')!==String(originalFields.value[f.key]??''))||[]);
-const terminal=computed(()=>!!job.value&&['success','succeeded','completed','failed','cancelled'].includes(job.value.phase));
-const succeeded=computed(()=>!!job.value&&['success','succeeded','completed'].includes(job.value.phase));
+const hasCompletedArchive=(value:Dict|null)=>!!value&&['success','succeeded','completed'].includes(value.phase)
+  &&(!value.message_first||!value.archive_state||value.archive_state==='synced');
+const succeeded=computed(()=>hasCompletedArchive(job.value));
+const terminal=computed(()=>succeeded.value||['failed','cancelled'].includes(job.value?.phase));
 const eventWaiting=computed(()=>job.value?.phase==='event_waiting');
 const channelStates=computed(()=>job.value?.message_first?[job.value.feishu_group_state,job.value.dingtalk_state,job.value.message_delivery_state]:[]);
 const deliverySettled=(state:string)=>['sent','done','skipped','failed','blocked','blocked_permission','verification_required','uncertain','superseded'].includes(state);
+const groupDeliveryPending=computed(()=>channelStates.value.slice(0,2).some(state=>!deliverySettled(state)));
+const groupDeliveryConfirmed=computed(()=>channelStates.value.slice(0,2).every(state=>['sent','done','skipped'].includes(state)));
 const deliveryPending=computed(()=>job.value?.phase!=='cancelled'&&channelStates.value.some(state=>!deliverySettled(state)));
 const deliveryNeedsReview=computed(()=>channelStates.value.some(state=>deliverySettled(state)&&!['sent','done','skipped','superseded'].includes(state)));
 const groupsDelivered=computed(()=>{
@@ -538,8 +543,9 @@ const groupsDelivered=computed(()=>{
 const taskTitle=computed(()=>{
   if(eventWaiting.value)return '已排队，等待事件结束';
   if(ambiguous.value)return '提交结果待核验';
-  if(succeeded.value&&deliveryPending.value)return '多维已同步，消息投递中';
-  if(succeeded.value&&deliveryNeedsReview.value)return '多维已同步，消息回执待核验';
+  if(succeeded.value&&groupDeliveryPending.value)return '多维已同步，群消息投递中';
+  if(succeeded.value&&(!groupDeliveryConfirmed.value||deliveryNeedsReview.value))return '多维已同步，消息回执待核验';
+  if(succeeded.value&&deliveryPending.value)return '通告办理完成 · 个人消息投递中';
   if(succeeded.value)return '通告办理完成';
   if(groupsDelivered.value)return job.value?.phase==='failed'?'群消息已送达，多维同步待处理':'群消息已送达，多维后台同步中';
   if(job.value?.phase==='failed')return '本次未完成';
@@ -559,7 +565,7 @@ const locked=computed(()=>busy.value||saving.value||uploading.value||detailLoadi
 const saved=ref('');
 let draftVersion=0,operationId='',frozen:Dict|null=null,formKey='',originalProgress='',progressBeforeEnd='';
 const planPreview=ref(''),planPreviewReason=ref('');
-const planPreviewKey=computed(()=>editing.value&&confirming.value&&action.value==='start'
+const planPreviewKey=computed(()=>editing.value&&confirming.value
   &&form.value&&['change','repair'].includes(form.value.values.work_type)
   ?JSON.stringify(noticeCommand(form.value,action.value,'',draftVersion,sop.value,photos.value,aliPhotos.value)):'');
 let planPreviewOperationId='';
@@ -583,7 +589,7 @@ watch(planPreviewKey,async(key,_previous,onCleanup)=>{
     if(!controller.signal.aborted&&planPreviewKey.value===key)planPreview.value='unavailable';
   }
 },{flush:'sync'});
-let jobPoll:AbortController|undefined,fastPollUntil=0;
+let jobPoll:AbortController|undefined,fastPollUntil=0,rapidPollUntil=0;
 let personalPollJobId='',personalPollUntil=0;
 function stopJobPolling(){
   window.clearTimeout(timer);
@@ -814,6 +820,10 @@ async function saveDraft(){
   }catch(e){detailError.value=e instanceof Error?e.message:'草稿保存失败';return false;}
   finally{saving.value=false;}
 }
+function noticeSendScopes(current:NoticeForm){
+  const buildings=current.values.building_codes;
+  return Array.isArray(buildings)&&buildings.length?buildings:[current.values.scope||props.scope];
+}
 function preview(){
   if(!form.value||locked.value)return;
   form.value.values.title=editableNoticeTitle(form.value.values);
@@ -832,6 +842,7 @@ function preview(){
     focusIssue();
     return;
   }
+  primeNoticeSeal(noticeSendScopes(form.value));
   issueTarget.value=null;confirming.value=true;void nextTick(()=>document.querySelector('.v2-notice-editor>.n-card-content')?.scrollTo({top:0}));
 }
 function locateOriginal(){
@@ -859,9 +870,7 @@ async function submit(){
       const issue=bindingIssue()||validateNotice(current,action.value,sop.value,photos.value);
       if(issue)throw new Error(issue);
     }
-    const buildings=current.values.building_codes;
-    const scopes=Array.isArray(buildings)&&buildings.length?buildings:[current.values.scope||props.scope];
-    if(!await confirmNoticeSeal(scopes)||disposed||!editing.value||form.value!==current)return {ok:false};
+    if(!await confirmNoticeSeal(noticeSendScopes(current))||disposed||!editing.value||form.value!==current)return {ok:false};
     if(!frozen){
       operationId=planPreviewOperationId||createRepairOperationId('v2-notice');
       frozen=noticeCommand(form.value,action.value,operationId,draftVersion,sop.value,photos.value,aliPhotos.value);
@@ -876,7 +885,7 @@ async function submit(){
       catch(e){
         const payload=e instanceof ApiError?e.payload:{};
         if(payload.error_code==='confirmation_required'&&payload.details?.kind==='active_events'){
-          const submission=frozen;
+          const submission:Dict|null=frozen;
           const mark=payload.details.confirmation;
           if(!submission||!mark||submission.active_event_confirmation===mark)throw e;
           const approved=await requestConfirmation({
@@ -908,7 +917,7 @@ async function submit(){
     }
     if(!response.job_id)throw new Error('未收到任务编号，保留原提交等待核验。');
     if(Number(response.draft_version)>0)draftVersion=Number(response.draft_version);
-    job.value={...response,phase:response.phase||response.initial_phase||'queued'};ambiguous.value=false;confirming.value=false;saved.value=snapshot();draftWarning.value='';persist();showEventWait(job.value);fastPollUntil=Date.now()+8000;void pollJob();
+    job.value={...response,phase:response.phase||response.initial_phase||'queued'};ambiguous.value=false;confirming.value=false;saved.value=snapshot();draftWarning.value='';persist();showEventWait(job.value);pollFreshJob();
     rememberNoticeTask(props.user.open_id,response,form.value.values);
     return response;
   }catch(e){
@@ -917,15 +926,20 @@ async function submit(){
   }finally{busy.value=false;}
 }
 function send(){return trackButtonRequest(submit());}
+function pollFreshJob(){rapidPollUntil=Date.now()+1800;fastPollUntil=rapidPollUntil+6200;void pollJob();}
 function applyJobReceipt(value:Dict,identity:number){
   if(identity!==readIdentityVersion()||!job.value?.job_id||value.job_id!==job.value.job_id)return;
-  const wasSuccessful=job.value?.phase==='success';
-  if(wasSuccessful && value.phase!=='success')return;
+  const wasSuccessful=succeeded.value;
+  if(wasSuccessful&&!hasCompletedArchive(value))return;
   job.value=value;persist();showEventWait(value);
-  if(value.phase==='success'&&(frozen||!wasSuccessful)){
+  if(value.phase==='success'&&succeeded.value&&(frozen||!wasSuccessful)){
     frozen=null;saved.value=snapshot();
     try{sessionStorage.removeItem(formKey);}catch{/* Submission success does not depend on browser storage. */}
-    noticeReceipt(value,{...form.value?.values,...value.request},identity);void load(true);
+    const receiptContext={...form.value?.values,...value.request};
+    void nextTick(()=>{
+      noticeReceipt(value,receiptContext,identity);
+      if(!disposed&&readIdentityVersion()===identity)void load(true);
+    });
   }
 }
 async function pollJob(){
@@ -936,10 +950,13 @@ async function pollJob(){
   jobPoll=controller;
   const current=()=>!controller.signal.aborted&&identity===readIdentityVersion()
     &&job.value?.job_id===id&&!disposed&&props.active&&editing.value&&!document.hidden;
-  let readFailed=false;
+  const waitForReceipt=Date.now()<fastPollUntil&&!eventWaiting.value&&(!terminal.value||groupDeliveryPending.value);
+  let readFailed=false,receiptWaited=false;
   try{
-    const value=await requestJson('/api/jobs/'+encodeURIComponent(id),{cache:'no-store',signal:controller.signal});
+    const path='/api/jobs/'+encodeURIComponent(id)+(waitForReceipt?'?wait=notice-receipt':'');
+    const value=await requestJson(path,{cache:'no-store',signal:controller.signal,...(waitForReceipt?{timeoutMs:3000}:{})});
     if(!current())return;
+    receiptWaited=value.notice_receipt_waited===true;
     applyJobReceipt(value,identity);
   }catch{
     if(!current())return;
@@ -948,18 +965,18 @@ async function pollJob(){
   }finally{if(jobPoll===controller)jobPoll=undefined;}
   if(!current()||terminal.value&&!deliveryPending.value)return;
   const now=Date.now();
-  let interval=eventWaiting.value?15000:readFailed||now>=fastPollUntil?4000:1250;
+  let interval=eventWaiting.value?15000:readFailed||now>=fastPollUntil?4000:receiptWaited?25:now<rapidPollUntil?220:1250;
   if(!eventWaiting.value&&!readFailed&&job.value?.message_first&&job.value.message_delivery_state==='pending'){
     if(personalPollJobId!==id){
       personalPollJobId=id;
       personalPollUntil=now+2400;
     }
     // Only a short burst while the visible job is waiting for personal delivery.
-    if(now<personalPollUntil)interval=320;
+    if(now<personalPollUntil)interval=Math.min(interval,320);
   }
   timer=window.setTimeout(()=>{if(current())void pollJob();},interval);
 }
-async function retryJob(){if(!job.value||busy.value)return;const identity=readIdentityVersion();busy.value=true;detailError.value='';try{applyJobReceipt(await requestJson('/api/jobs/'+encodeURIComponent(job.value.job_id)+'/retry',{method:'POST',body:'{}'}),identity);fastPollUntil=Date.now()+8000;void pollJob();}catch(e){detailError.value=String((e as Error).message);}finally{busy.value=false;}}
+async function retryJob(){if(!job.value||busy.value)return;const identity=readIdentityVersion();busy.value=true;detailError.value='';try{applyJobReceipt(await requestJson('/api/jobs/'+encodeURIComponent(job.value.job_id)+'/retry',{method:'POST',body:'{}'}),identity);pollFreshJob();}catch(e){detailError.value=String((e as Error).message);}finally{busy.value=false;}}
 let sopDirectorySequence=0;
 async function loadSops(q=''){
   if(!form.value)return;

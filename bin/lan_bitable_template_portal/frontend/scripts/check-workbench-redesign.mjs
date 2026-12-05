@@ -669,6 +669,17 @@ try {
     await editor.fill('保存后立即可见');
     await page.getByRole('button',{name:'保存备注',exact:true}).click();
     await note.getByText('保存后立即可见',{exact:true}).waitFor();
+    await note.click();
+    await editor.fill('');
+    await page.getByRole('button',{name:'清空备注',exact:true}).click();
+    const emptyNote=overview.getByRole('button',{name:'添加备注 配电柜保护定值复核',exact:true});
+    await emptyNote.waitFor();
+    assert.equal(await emptyNote.locator('.note-preview').count(),0);
+    await emptyNote.click();
+    assert.equal(await editor.inputValue(),'');
+    await editor.fill('保存后立即可见');
+    await page.getByRole('button',{name:'保存备注',exact:true}).click();
+    await note.getByText('保存后立即可见',{exact:true}).waitFor();
     await page.getByLabel('工作台楼栋',{exact:true}).selectOption('B');
     await seal.waitFor({state:'detached'});
     await sealPanel.waitFor({state:'detached'});

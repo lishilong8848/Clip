@@ -25,7 +25,7 @@ import uuid
 import copy
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from contextvars import copy_context
 from dataclasses import dataclass, field as dataclass_field
 from http.client import HTTPConnection
@@ -37305,7 +37305,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         desk_list = desk_list and requested_sections in ({"records"}, {"ongoing"})
         notice_list = notice_list and bool(requested_sections) and requested_sections <= {"records", "ongoing"}
         ongoing_only = requested_sections == {"ongoing"}
-        if not ongoing_only:
+        if not ongoing_only and not notice_list:
             self.ensure_snapshot_loaded()
         requested_work_type = str(work_type or "").strip()
         if requested_work_type not in {
@@ -37343,6 +37343,8 @@ class MaintenancePortalService(RepairOperationsMixin):
             if warning not in self._load_warnings:
                 self._load_warnings.append(warning)
             scope_snapshot = {}
+        if notice_list and not ongoing_only and not scope_snapshot.get('exists'):
+            self.ensure_snapshot_loaded()
         # The service hydrates the complete ALL snapshot at startup and refreshes
         # it together with SQLite. Reuse that memory for the scope-independent
         # specialty options instead of opening four more SQLite readers.
@@ -44644,6 +44646,23 @@ class MaintenancePortalService(RepairOperationsMixin):
             self._state_store.put_action_job_with_queue(job)
         else:
             self._state_store.put_document(STATE_NS_ACTION_JOB, job_id, job)
+        for notify in getattr(self, '_job_receipt_watchers', {}).get(job_id, ()):
+            notify(job)
+
+    @contextmanager
+    def watch_job_receipt(self, job_id: str, notify):
+        with self._jobs_lock:
+            if not hasattr(self, '_job_receipt_watchers'):
+                self._job_receipt_watchers = {}
+            self._job_receipt_watchers.setdefault(job_id, set()).add(notify)
+        try:
+            yield
+        finally:
+            with self._jobs_lock:
+                watchers = self._job_receipt_watchers[job_id]
+                watchers.remove(notify)
+                if not watchers:
+                    self._job_receipt_watchers.pop(job_id)
 
     def hold_action_job_for_event(self, job_id: str, events=None) -> bool:
         from .event_priority import blockers, is_event
@@ -45845,8 +45864,8 @@ class MaintenancePortalService(RepairOperationsMixin):
             "remote_written": bool(job.get("remote_written")),
             "remote_record_id": str(job.get("remote_record_id") or ""),
         }
-        self._jobs[job_id] = compacted
         self._persist_action_job_locked(compacted)
+        self._jobs[job_id] = compacted
 
     def _compact_failed_job_locked(self, job_id: str) -> None:
         job = self._jobs.get(job_id)
@@ -46035,6 +46054,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             changed = any(job.get(key) != value for key, value in patch.items())
             if not changed:
                 return
+            before = job.copy() if persist else None
             job.update(patch)
             if phase == "success" and prior_phase != "success" and "planned_memory" in (job.get("prepared") or {}):
                 successful_memory_job = copy.deepcopy(job)
@@ -46045,7 +46065,12 @@ class MaintenancePortalService(RepairOperationsMixin):
             ):
                 failed_audit_job = copy.deepcopy(job)
             if persist:
-                self._persist_action_job_locked(job)
+                try:
+                    self._persist_action_job_locked(job)
+                except Exception:
+                    job.clear()
+                    job.update(before)
+                    raise
                 if str(job.get("phase") or "") == "failed":
                     self._compact_failed_job_locked(job_id)
         if successful_memory_job:

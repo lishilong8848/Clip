@@ -7572,8 +7572,6 @@ class PortalRuntime:
             except Exception:
                 leased = []
             if not leased:
-                if queue_name == "qt_action":
-                    cls.action_queue_event.clear()
                 return ""
             job_id = str((leased[0] or {}).get("job_id") or "").strip()
             if cls._runtime_queue_job_processable(queue_name, job_id):
@@ -9380,17 +9378,17 @@ class PortalRuntime:
         payload.operation_id = operation_id
         payload._clipflow_defer_robot_message = True
         payload._clipflow_robot_background = True
-        if 'dingtalk_targets' not in (operation.get('result') or {}):
+        previous = operation.get('result') or {}
+        fields = {}
+        if 'dingtalk_targets' not in previous:
             from .dingtalk_notices import DingTalkNotices
-            cls._mark_notice_remote_operation(operation_id,status=None,
-                result={'dingtalk_targets':DingTalkNotices(cls.state_store).snapshot(notice_type,asdict(payload))})
-        if not (operation.get("result") or {}).get("robot_delivery_state"):
-            cls._mark_notice_remote_operation(
-                operation_id, status=None,
-                result={"robot_background": True, "robot_delivery_state": "pending",
-                        "robot_message_uuid": cls._event_robot_message_uuid(operation_id),
-                        "robot_payload": asdict(payload), "robot_notice_type": notice_type},
-            )
+            fields['dingtalk_targets'] = DingTalkNotices(cls.state_store).snapshot(notice_type, asdict(payload))
+        if not previous.get('robot_delivery_state'):
+            fields.update(robot_background=True, robot_delivery_state='pending',
+                          robot_message_uuid=cls._event_robot_message_uuid(operation_id),
+                          robot_payload=asdict(payload), robot_notice_type=notice_type)
+        if fields:
+            cls._mark_notice_remote_operation(operation_id, status=None, result=fields)
 
     @classmethod
     def _validate_message_first_notice(cls, prepared, *, archive_record=None):
@@ -9536,6 +9534,7 @@ class PortalRuntime:
             if not acquired:
                 continue
             operation = {}
+            receipt_saved = False
             try:
                 operation = cls._get_notice_remote_operation(operation_id) or {}
                 previous = operation.get("result") or {}
@@ -9552,7 +9551,16 @@ class PortalRuntime:
                             result={"robot_delivery_state": "superseded"})
                         cls.state_store.mark_outbox_event(task["id"], "done")
                         continue
-                if previous.get("robot_delivery_state") in {"sent", "skipped", "superseded"}:
+                delivery_state = previous.get("robot_delivery_state")
+                if delivery_state == "superseded":
+                    cls.state_store.mark_outbox_event(task["id"], "done")
+                    continue
+                if delivery_state in {"sent", "skipped"} or previous.get("robot_sent") or previous.get("robot_skipped"):
+                    receipt_saved = True
+                    if operation_id.startswith('notice_action:'):
+                        confirmed = delivery_state if delivery_state in {"sent", "skipped"} else (
+                            "sent" if previous.get("robot_sent") else "skipped")
+                        cls.service.set_notice_followup(operation_id.removeprefix('notice_action:'), 'feishu_group', confirmed, '')
                     cls.state_store.mark_outbox_event(task["id"], "done")
                     continue
                 if operation.get("status") != "completed" and not previous.get('message_first'):
@@ -9578,6 +9586,7 @@ class PortalRuntime:
                         result={**result, "robot_delivery_state": "sent" if result.get("robot_sent") else "skipped",
                                 **({"robot_sent_at": time.time()} if result.get("robot_sent") else {})},
                     )
+                    receipt_saved = True
                     if operation_id.startswith('notice_action:'):
                         cls.service.set_notice_followup(operation_id.removeprefix('notice_action:'),
                             'feishu_group', 'sent' if result.get('robot_sent') else 'skipped', '')
@@ -9594,6 +9603,11 @@ class PortalRuntime:
                         if operation_id.startswith('notice_action:'):
                             cls.service.set_notice_followup(operation_id.removeprefix('notice_action:'),
                                 'feishu_group', 'blocked_permission', '飞书群消息权限待核验。')
+                    continue
+                if receipt_saved:
+                    cls.state_store.mark_outbox_event(task["id"], "pending", error=str(exc),
+                        count_attempt=False, retry_at=time.time() + 5)
+                    log_warning(f"飞书群已返回回执，页面状态稍后同步: {operation_id}: {exc}")
                     continue
                 marked = cls.state_store.mark_outbox_event(task["id"], "pending", error=str(exc), max_attempts=8) or {}
                 state = "failed" if marked.get("status") == "failed" else "pending"
@@ -12636,7 +12650,7 @@ class PortalRuntime:
 
     @classmethod
     def _execute_backend_prepared_upload(
-        cls, prepared: dict, *, on_target_verified=None
+        cls, prepared: dict, *, on_target_verified=None, read_locked_target=None, check_target_lock=None
     ) -> tuple[bool, str, str]:
         prepared = prepared if isinstance(prepared, dict) else {}
         notice_type = str(prepared.get("notice_type") or "").strip()
@@ -13020,8 +13034,13 @@ class PortalRuntime:
                 ok, result = create_bitable_record_by_payload(notice_type, payload)
             record_id = str(result or "").strip() if ok else ""
             if ok and record_id and remote_operation_id:
+                reuse_checkpoint = on_target_verified is not None and notice_type != "事件通告"
                 cls._mark_notice_remote_operation(remote_operation_id, status="remote_written",
-                    target_record_id=record_id, result={"record_id": record_id, "written_fields": dict(getattr(payload, "_clipflow_written_fields", {}) or {})})
+                    target_record_id=record_id, observed_record_version="" if reuse_checkpoint else None,
+                    result={"record_id": record_id, "written_fields": dict(getattr(payload, "_clipflow_written_fields", {}) or {}),
+                            **({"message": str(result or "")} if reuse_checkpoint else {})})
+                if reuse_checkpoint:
+                    prepared["_backend_write_checkpoint"] = (remote_operation_id, record_id)
             if not ok and start_undo_id:
                 cls.state_store.mark_notice_undo_action(
                     start_undo_id,
@@ -13078,7 +13097,11 @@ class PortalRuntime:
         ).strip()
         if not record_id:
             return False, "缺少目标多维 record_id。", ""
-        ok_query, query_result = query_record_by_id(record_id, notice_type)
+        if read_locked_target is not None:
+            target_read_at, (ok_query, query_result) = read_locked_target()
+        else:
+            ok_query, query_result = query_record_by_id(record_id, notice_type)
+            target_read_at = time.monotonic()
         if (not ok_query and notice_type != "事件通告" and on_target_verified is None
                 and cls._remote_record_not_found(query_result)):
             rebound_record_id, rebound_error = cls._rebind_missing_target_record(
@@ -13158,6 +13181,8 @@ class PortalRuntime:
                 )
         if notice_type == NOTICE_TYPE_REPAIR and not external_real_write_guard()["mock_external"]:
             cls.service.verify_repair_notice_before_write(prepared, record_id, action=action)
+        if check_target_lock is not None:
+            check_target_lock()
         if on_target_verified is not None and on_target_verified(query_result) is False:
             return False, "等待事件结束后继续办理", record_id
         checkpoint_id = cls._create_backend_undo_checkpoint(
@@ -13194,6 +13219,8 @@ class PortalRuntime:
             prepared["ali_confirmation_expected_tokens"] = list(ali_tokens)
             prepared["ali_confirmation_remote_pending"] = True
             try:
+                if check_target_lock is not None:
+                    check_target_lock()
                 cls._repair_pending_change_confirmation_remote_fields(
                     prepared,
                     target_record_id=record_id,
@@ -13213,6 +13240,11 @@ class PortalRuntime:
         remote_operation_id = str(prepared.get("_remote_operation_id") or "")
         cls._stage_notice_robot_delivery(remote_operation_id, notice_type, payload)
         cls._check_current_notice_actor()
+        if check_target_lock is not None:
+            payload._clipflow_write_guard = check_target_lock
+            if notice_type == NOTICE_TYPE_CHANGE and action == 'end' and not ali_tokens:
+                payload._clipflow_locked_target = query_result
+                payload._clipflow_locked_target_until = target_read_at + .5
         ok, result = update_bitable_record_by_payload(record_id, notice_type, payload)
         if ok:
             written = dict(getattr(payload, "_clipflow_written_fields", {}) or {})
@@ -13224,8 +13256,13 @@ class PortalRuntime:
                         checkpoint_id, "available", payload_patch={"target_written_fields": written},
                     )
             if remote_operation_id:
+                reuse_checkpoint = on_target_verified is not None and notice_type != "事件通告"
                 cls._mark_notice_remote_operation(remote_operation_id, status="remote_written",
-                    target_record_id=record_id, result={"record_id": record_id, "written_fields": written})
+                    target_record_id=record_id, observed_record_version="" if reuse_checkpoint else None,
+                    result={"record_id": record_id, "written_fields": written,
+                            **({"message": str(result or "")} if reuse_checkpoint else {})})
+                if reuse_checkpoint:
+                    prepared["_backend_write_checkpoint"] = (remote_operation_id, record_id)
             cls._mark_local_notice_images_target_written(prepared)
         if not ok and checkpoint_id:
             cls.state_store.mark_notice_undo_action(
@@ -16753,7 +16790,13 @@ class PortalRuntime:
                         raise NoticeImpersonationPending('Qt 通告结果已保存，原结果回执待恢复。')
                 cls.state_store.mark_runtime_queue_item('qt_action', job_id, 'done' if job['phase'] == 'success' else 'failed')
                 return
-            with notice_job_impersonation(cls, job_id):
+            request = job.get('request') or {}
+            use_idle_connection = (isinstance(cls.state_store, LanPortalStateStore)
+                and request.get('_web_action_request') and request.get('work_type') != WORK_TYPE_EVENT
+                and request.get('action') in {'start', 'update', 'end'})
+            with notice_job_impersonation(cls, job_id), (
+                cls.state_store.keep_wal_open() if use_idle_connection else nullcontext()
+            ):
                 cls._process_maintenance_action_job_impl(job_id)
                 finish_notice_job_audit(cls, job_id)
         except NoticeImpersonationPending as exc:
@@ -16782,9 +16825,61 @@ class PortalRuntime:
                         available_at=time.time() + 5, error=str(audit_error))
 
     @classmethod
+    def _prefetch_web_end_target(cls, job, stack):
+        request = job.get('request') or {}
+        target = canonical_target_record_id(request)
+        notice_type = request.get('notice_type')
+        actor = request.get('_auth_open_id')
+        if (not isinstance(cls.state_store, LanPortalStateStore)
+                or not target or is_local_record_id(target) or not actor
+                or request.get('action') != 'end' or not request.get('_web_action_request')
+                or request.get('work_type') not in {WORK_TYPE_MAINTENANCE, WORK_TYPE_CHANGE, WORK_TYPE_REPAIR}
+                or notice_type not in {NOTICE_TYPE_MAINTENANCE, NOTICE_TYPE_CHANGE, NOTICE_TYPE_REPAIR}
+                or job.get('remote_intent') or job.get('message_first') or job.get('restart_recovered')
+                or job.get('execution_origin') == 'qt_local' or job.get('was_event_waiting')
+                or request.get('_admin_impersonation_id') or request.get('_topic_delegation_id')):
+            return None
+        guard = external_real_write_guard()
+        if guard['mock_external'] or not guard['real_write_allowed']:
+            return None
+        from .module_access import require_module
+        session = {'user': {'open_id': actor}}
+        require_module(cls.auth_manager, session, request['work_type'])
+        if not cls.auth_manager.scope_allowed(session, request.get('scope') or 'ALL'):
+            raise PortalError('当前楼栋权限已变化，未投递通告。')
+        key, owner, error = cls._acquire_event_operation_lock(
+            request, action_type='end', target_record_id=target, record_id=target,
+        )
+        if error or not key or not owner:
+            return None
+        stack.callback(cls._release_event_operation_lock, key, owner)
+
+        def fetch():
+            result = query_record_by_id(target, notice_type)
+            return time.monotonic(), result
+
+        # The action queue bounds concurrent jobs, with one target read per job.
+        executor = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix='NoticeEndTarget'))
+        future = executor.submit(fetch)
+
+        def check_lock():
+            if not cls.state_store.renew_notice_operation_lock(key, owner):
+                raise PortalError('通告操作锁已过期，未使用旧数据写入，请重新提交。')
+
+        def read():
+            finished_at, result = future.result()
+            # Slow local preparation can outlive the usefulness of the response.
+            return (finished_at, result) if time.monotonic() - finished_at <= .5 else fetch()
+
+        return (request['work_type'], notice_type, target), read, check_lock
+
+    @classmethod
     def _process_maintenance_action_job_impl(cls, job_id: str) -> None:
         remote_operation_id = f"notice_action:{job_id}"
         topic_token, topic_check_pending = None, False
+        end_target = ExitStack()
+        prefetched_end = None
+        use_prefetched_end = False
         try:
             current_job = cls.service.get_job(job_id) or {}
             queued_request = current_job.get('request') or {}
@@ -16906,6 +17001,7 @@ class PortalRuntime:
                 )
                 ok = True
             else:
+                prefetched_end = cls._prefetch_web_end_target(current_job, end_target)
                 prepared = (copy.deepcopy(current_job['prepared'])
                             if current_job.get('message_first') and current_job.get('prepared')
                             else cls.service.prepare_action_job(job_id))
@@ -16979,6 +17075,10 @@ class PortalRuntime:
                     raise RuntimeError(
                         str(operation.get("message") or "通告操作编号冲突。")
                     )
+                use_prefetched_end = bool(prefetched_end and operation.get('created') and prepared.get('action') == 'end'
+                    and prefetched_end[0] == (prepared.get('work_type'), prepared.get('notice_type'), canonical_target_record_id(prepared)))
+                if not use_prefetched_end:
+                    end_target.close()
                 if prepared.get("skip_personal_message"):
                     cls.service.mark_job(
                         job_id,
@@ -16987,6 +17087,7 @@ class PortalRuntime:
                         queue_position=0,
                         message_sent=True,
                         message_signature=str(prepared.get("message_signature") or ""),
+                        _persist=not use_prefetched_end,
                     )
                 else:
                     cls.service.mark_job(
@@ -16994,6 +17095,7 @@ class PortalRuntime:
                         phase="qt_queued",
                         qt_phase="queued",
                         queue_position=0,
+                        _persist=not use_prefetched_end,
                     )
                 if not prepared.get("skip_personal_message"):
                     cls.service.mark_job(
@@ -17002,6 +17104,7 @@ class PortalRuntime:
                         qt_phase="backend_upload",
                         message_sent=bool(prepared.get("message_sent")),
                         message_signature=str(prepared.get("message_signature") or ""),
+                        _persist=not use_prefetched_end,
                     )
                 cls.service.mark_job(
                     job_id,
@@ -17018,15 +17121,12 @@ class PortalRuntime:
                 )
                 verified_target_id = canonical_target_record_id(prepared)
                 action = prepared.get('action')
-                bound_start = (
-                    action == 'start' and not prepared.get('replacement_create_operation_id')
-                    and (verified_target_id or canonical_source_record_id(prepared) or prepared.get('active_item_id'))
-                )
+                verify_start_before_send = action == 'start' and not prepared.get('replacement_create_operation_id')
                 share_target_read = (
                     operation.get('created') and queued_request.get('_web_action_request')
                     and queued_request.get('execution_origin') != 'qt_local'
                     and prepared.get('work_type') != WORK_TYPE_EVENT
-                    and (bound_start or (
+                    and (verify_start_before_send or (
                         action in {'update', 'end'} and verified_target_id and not is_local_record_id(verified_target_id)
                     ))
                 )
@@ -17116,18 +17216,19 @@ class PortalRuntime:
                             qt_phase="backend_upload",
                         )
                         cls.track_upload_wait_job(job_id)
-                        (
-                            operation_lock_key,
-                            operation_lock_owner,
-                            operation_lock_error,
-                        ) = cls._acquire_event_operation_lock(
-                            prepared,
-                            action_type=str(prepared.get("action") or ""),
-                            target_record_id=str(
-                                prepared.get("target_record_id") or ""
-                            ),
-                            record_id=str(prepared.get("record_id") or ""),
-                        )
+                        if use_prefetched_end:
+                            operation_lock_key, operation_lock_owner, operation_lock_error = '', '', ''
+                        else:
+                            (
+                                operation_lock_key,
+                                operation_lock_owner,
+                                operation_lock_error,
+                            ) = cls._acquire_event_operation_lock(
+                                prepared,
+                                action_type=str(prepared.get("action") or ""),
+                                target_record_id=str(prepared.get("target_record_id") or ""),
+                                record_id=str(prepared.get("record_id") or ""),
+                            )
                         if operation_lock_error:
                             ok = False
                             result_message = operation_lock_error
@@ -17141,11 +17242,15 @@ class PortalRuntime:
                                 from .notice_actions import check_notice_job_impersonation
                                 check_notice_job_impersonation(cls, job_id)
                                 prepared["_remote_operation_id"] = remote_operation_id
+                                prepared.pop("_backend_write_checkpoint", None)
                                 if share_target_read:
                                     # Stage delivery after the same locked target read used by archive.
+                                    target_read_args = ({'read_locked_target': prefetched_end[1],
+                                                         'check_target_lock': prefetched_end[2]} if use_prefetched_end else {})
                                     ok, result_message, remote_record_id = cls._execute_backend_prepared_upload(
                                         prepared, on_target_verified=lambda record: cls._stage_message_first_notice(
-                                            job_id, prepared, operation, archive_record=record, start_verified=bool(bound_start)))
+                                            job_id, prepared, operation, archive_record=record, start_verified=verify_start_before_send),
+                                        **target_read_args)
                                 else:
                                     ok, result_message, remote_record_id = cls._execute_backend_prepared_upload(prepared)
                             finally:
@@ -17155,7 +17260,11 @@ class PortalRuntime:
                                 )
                         if share_target_read and (cls.service.get_job(job_id) or {}).get('phase') == 'event_waiting':
                             return
-                        if ok:
+                        if not ok:
+                            end_target.close()
+                            use_prefetched_end = False
+                        saved_checkpoint = prepared.pop("_backend_write_checkpoint", None)
+                        if ok and saved_checkpoint != (remote_operation_id, str(remote_record_id or "").strip()):
                             cls._mark_notice_remote_operation(
                                 remote_operation_id,
                                 status="remote_written",
@@ -17168,7 +17277,7 @@ class PortalRuntime:
                                     "message": str(result_message or ""),
                                 },
                             )
-                        else:
+                        elif not ok:
                             cls._mark_notice_remote_operation(
                                 remote_operation_id,
                                 status="failed",
@@ -17725,21 +17834,26 @@ class PortalRuntime:
                 projection_pending=False,
                 projection_retry_count=0,
                 message_warning="；".join(result_warnings),
+                _persist=not use_prefetched_end,
             )
             finalize_lock_key = ""
             finalize_lock_owner = ""
             try:
                 if action == "end":
-                    (
-                        finalize_lock_key,
-                        finalize_lock_owner,
-                        finalize_lock_error,
-                    ) = cls._acquire_event_operation_lock(
-                        prepared,
-                        action_type="end_finalize",
-                        target_record_id=resolved_remote_record_id,
-                        record_id=resolved_remote_record_id,
-                    )
+                    finalize_lock_error = ""
+                    if use_prefetched_end:
+                        prefetched_end[2]()
+                    else:
+                        (
+                            finalize_lock_key,
+                            finalize_lock_owner,
+                            finalize_lock_error,
+                        ) = cls._acquire_event_operation_lock(
+                            prepared,
+                            action_type="end_finalize",
+                            target_record_id=resolved_remote_record_id,
+                            record_id=resolved_remote_record_id,
+                        )
                     terminal_warning = ""
                     source_fallback_active = False
                     if finalize_lock_error:
@@ -17843,6 +17957,7 @@ class PortalRuntime:
                     active_item_id=str(prepared.get("active_item_id") or ""),
                 )
             finally:
+                end_target.close()
                 cls._release_event_operation_lock(
                     finalize_lock_key,
                     finalize_lock_owner,
@@ -18011,6 +18126,7 @@ class PortalRuntime:
                 pass
 
         finally:
+            end_target.close()
             if topic_token is not None:
                 TOPIC_EXECUTION.reset(topic_token)
 

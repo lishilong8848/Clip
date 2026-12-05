@@ -1,8 +1,11 @@
+import sqlite3
 import sys
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 
 BIN_DIR = Path(__file__).resolve().parent
@@ -13,6 +16,31 @@ from lan_bitable_template_portal.state_store import LanPortalStateStore  # noqa:
 
 
 class StateStoreLightweightMetaTests(unittest.TestCase):
+    def test_idle_wal_connection_does_not_block_commits_and_closes(self):
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=1) as executor:
+            store = LanPortalStateStore(Path(tmp) / "state.sqlite3")
+            store.put_document("fixture", "receipt", {"state": "pending"})
+            connect = store._connect
+            connections = []
+
+            def record_connection():
+                connection = connect()
+                connections.append(connection)
+                return connection
+
+            with patch.object(store, "_connect", side_effect=record_connection), store.keep_wal_open():
+                keeper = connections[0]
+                self.assertFalse(keeper.in_transaction)
+                executor.submit(store.put_document, "fixture", "receipt", {"state": "sent"}).result(timeout=3)
+                self.assertEqual(store.get_document("fixture", "receipt"), {"state": "sent"})
+            with self.assertRaises(sqlite3.ProgrammingError):
+                keeper.execute("SELECT 1")
+
+            with patch.object(store, "_connect", side_effect=sqlite3.OperationalError("keeper unavailable")):
+                with store.keep_wal_open():
+                    pass
+            self.assertEqual(store.get_document("fixture", "receipt"), {"state": "sent"})
+
     def test_ongoing_snapshot_meta_tracks_replace_without_loading_items(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = LanPortalStateStore(Path(tmp) / "state.sqlite3")

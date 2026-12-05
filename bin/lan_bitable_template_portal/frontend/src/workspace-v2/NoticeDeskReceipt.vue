@@ -18,6 +18,7 @@ interface Props {
   title: string
   ambiguous: boolean
   succeeded: boolean
+  completed: boolean
   terminal: boolean
   eventWaiting: boolean
   deliveryLabel: (state: string) => string
@@ -30,6 +31,7 @@ const receiptMessage = computed<string>(() => {
     return '已保存本次正文、时间和附件；事件结束或删除后自动发送，可返回列表继续办理其它通告。'
   }
   const job = props.job
+  if (props.succeeded && !props.completed) return job?.message_warning || '多维记录已保存，群消息回执见下方。'
   const fromJob = job?.error || job?.upload_message || job?.message
   if (fromJob) return String(fromJob)
   if (props.ambiguous) return '提交响应未确认，已保留原操作标识，请勿重新创建。'
@@ -41,7 +43,7 @@ type LeadingTone = 'waiting' | 'pending' | 'success' | 'alert'
 const leadingTone = computed<LeadingTone>(() => {
   if (props.eventWaiting) return 'waiting'
   if (props.job && !props.terminal) return 'pending'
-  if (props.succeeded) return 'success'
+  if (props.completed) return 'success'
   return 'alert'
 })
 

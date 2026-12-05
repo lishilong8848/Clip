@@ -1,13 +1,13 @@
 import type { Dict } from './client';
 import { NOTICE_IDS, noticeListFilters, noticeListInitialQuery, noticeListPath } from './noticeListQuery';
+import { defaultNoticeScope, moduleScope, readScopeMemory } from './scopeMemory';
 
 type NoticeStartup = { account: string; path: string; data: Dict };
 export type TakeInitialNotice = () => Promise<NoticeStartup | null> | undefined;
 
 export function startInitialNoticeRead(url: URL, auth: Promise<Response | null>, signal: AbortSignal): TakeInitialNotice | undefined {
   const params = url.searchParams;
-  const scope = params.get('scope');
-  if ((params.get('__page') || url.pathname) !== '/workbench-lite' || !scope || document.hidden ||
+  if ((params.get('__page') || url.pathname) !== '/workbench-lite' || document.hidden ||
       ['record_id','active_item_id','change_confirmation'].some(key => params.has(key))) return;
   let pending: Promise<NoticeStartup | null> | undefined = auth.then(async response => {
     if (!response?.ok || signal.aborted) return null;
@@ -15,8 +15,11 @@ export function startInitialNoticeRead(url: URL, auth: Promise<Response | null>,
     const status = envelope.ok === true && envelope.data;
     const user = status?.user;
     if (!status?.logged_in || !user?.open_id || user.impersonation || user.role === 'guest' ||
-        !Array.isArray(user.modules) || !Array.isArray(status.scope_options) ||
-        !status.scope_options.some((option: Dict) => option.value === scope)) return null;
+        !Array.isArray(user.modules) || !Array.isArray(status.scope_options)) return null;
+    const scopes = status.scope_options;
+    const scope = params.get('scope') || moduleScope('notices', scopes, readScopeMemory(user).notices || '',
+      defaultNoticeScope(scopes, String(status.default_scope || '')));
+    if (!scope || !scopes.some((option: Dict) => option.value === scope)) return null;
     const filters = noticeListFilters(params, user);
     const types = filters.workType === 'all' ? NOTICE_IDS : NOTICE_IDS.filter(type => type === filters.workType);
     if (!types.some(type => user.modules.includes(type))) return null;

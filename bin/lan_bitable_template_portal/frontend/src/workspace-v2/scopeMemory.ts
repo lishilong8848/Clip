@@ -6,6 +6,9 @@ export function moduleScope(module:string,options:{value:string}[],remembered:st
  const choices=supported.length?supported:options;
  return [remembered,preferred,'ALL',choices[0]?.value].find(value=>!!value&&choices.some(s=>s.value===value))||'';
 }
+export function defaultNoticeScope(options:{value:string}[],preferred:string){
+ return options.some(option=>option.value==='ALL')?'ALL':moduleScope('notices',options,'',preferred);
+}
 export function readScopeMemory(user:Dict):Record<string,string>{
  if(!scopeOwner(user))return {};
  try{const value=JSON.parse(localStorage.getItem('clipflow:module-scopes:v1:'+scopeOwner(user))||'{}');return Object.fromEntries(Object.entries(value).filter(([key,value])=>key.length<60&&typeof value==='string'&&value.length<20)) as Record<string,string>;}catch{return {};}

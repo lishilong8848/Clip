@@ -2358,11 +2358,12 @@ class FastAPIPortalController:
             }
 
         @app.get("/api/jobs/{job_id}")
-        async def get_job(job_id: str, request: Request):
+        async def get_job(job_id: str, request: Request, response: Response):
             session = self._current_session(request)
             if session is None:
                 return self._auth_required_response()
-            job = PortalRuntime.service.get_job(str(job_id or "").strip())
+            job_id = str(job_id or "").strip()
+            job = PortalRuntime.service.get_job(job_id)
             if not job:
                 return JSONResponse(
                     {"ok": False, "error": "任务状态已丢失，请核对多维后重试。"},
@@ -2373,11 +2374,29 @@ class FastAPIPortalController:
                     {"ok": False, "error": "无权查看该任务。"},
                     status_code=403,
                 )
+            waited = False
+            if (request.query_params.get('wait') == 'notice-receipt'
+                    and (job.get('request') or {}).get('action') in {'start', 'update', 'end'}):
+                from lan_bitable_template_portal.notice_actions import wait_notice_receipt
+                waited = await wait_notice_receipt(PortalRuntime.service, job_id)
+                # Re-read authorization and the current snapshot after the wait.
+                session = self._current_session(request)
+                if session is None:
+                    return self._auth_required_response()
+                job = PortalRuntime.service.get_job(job_id)
+                if not job:
+                    return JSONResponse({"ok": False, "error": "任务状态已丢失，请核对多维后重试。"}, status_code=404)
+                if not self._job_visible_to_session(job, session):
+                    return JSONResponse({"ok": False, "error": "无权查看该任务。"}, status_code=403)
             job = dict(job)
             from lan_bitable_template_portal.event_priority import public_job
             job = public_job(job, PortalRuntime.auth_manager, session)
             self._describe_notice_retry(job, session)
             job["job_id"] = str(job.get("job_id") or job_id)
+            if waited:
+                job['notice_receipt_waited'] = True
+            if request.query_params.get('wait') == 'notice-receipt':
+                response.headers['Cache-Control'] = 'private, no-store'
             return {"ok": True, "data": job}
 
         @app.get("/api/bootstrap")
@@ -2728,7 +2747,7 @@ class FastAPIPortalController:
                     def load_buildings() -> dict:
                         if "records" in sections:
                             self._ensure_source_snapshot_background()
-                        ongoing = self._get_ongoing("ALL", require_available=True)
+                        ongoing = self._get_ongoing("ALL", require_available=True, include_images=False)
                         return {code: filter_workbench(load_scope(code, [
                             item for item in ongoing if PortalRuntime.service._scope_matches_item(code, item)
                         ]), modules) for code in scopes}
@@ -2739,7 +2758,8 @@ class FastAPIPortalController:
                 def load_single_scope() -> tuple[dict, list[dict]]:
                     if sections != ("ongoing",) and not note_lookup:
                         self._ensure_source_snapshot_background()
-                    ongoing = self._get_ongoing(scope, require_available=True) if note_lookup else self._get_ongoing(scope)
+                    ongoing = (self._get_ongoing(scope, require_available=True, include_images=not notice_list)
+                               if note_lookup or notice_list else self._get_ongoing(scope))
                     return load_scope(scope, ongoing), ongoing
 
                 payload, ongoing = await asyncio.to_thread(load_single_scope)
@@ -12434,7 +12454,7 @@ class FastAPIPortalController:
         }
 
     @staticmethod
-    def _get_ongoing(scope: str, *, require_available: bool = False) -> list[dict]:
+    def _get_ongoing(scope: str, *, require_available: bool = False, include_images: bool = True) -> list[dict]:
         active_rows: list[dict] = []
         active_rows_loaded = False
         active_qt_identity_keys: set[str] = set()
@@ -12478,25 +12498,6 @@ class FastAPIPortalController:
             return item
 
         identity_indexes: dict[str, dict[str, list[dict]]] | None = None
-        try:
-            identity_indexes = {
-                "target_record_id": {},
-                "source_record_id": {},
-                "active_item_id": {},
-            }
-            for identity in PortalRuntime.state_store.list_notice_identities(
-                include_deleted=False,
-                limit=5000,
-            ):
-                for field_name in identity_indexes:
-                    value = str(identity.get(field_name) or "").strip()
-                    if value:
-                        identity_indexes[field_name].setdefault(value, []).append(
-                            identity
-                        )
-        except Exception:
-            identity_indexes = None
-
         def _resolve_identity(item: dict) -> dict | None:
             work_type = str(item.get("work_type") or "").strip()
             if identity_indexes is not None:
@@ -12548,11 +12549,8 @@ class FastAPIPortalController:
             # row; deleted identity keys are only used by the legacy snapshot fallback.
             if not PortalRuntime.service._scope_matches_item(scope, item):
                 return
-            qt_projected_items.append(
-                PortalRuntime._with_local_notice_images(
-                    normalize_notice_identity_payload(dict(item))
-                )
-            )
+            normalized = normalize_notice_identity_payload(dict(item))
+            qt_projected_items.append(PortalRuntime._with_local_notice_images(normalized) if include_images else normalized)
 
         try:
             active_rows = PortalRuntime.state_store.list_visible_qt_active_items()
@@ -12568,8 +12566,12 @@ class FastAPIPortalController:
             if not active_rows_loaded:
                 active_rows = PortalRuntime.state_store.list_visible_qt_active_items()
                 active_rows_loaded = True
-            for active_item in active_rows:
-                payload = _row_payload(active_item)
+            active_payloads = [_row_payload(row) for row in active_rows]
+            try:
+                identity_indexes = PortalRuntime.state_store.index_active_notice_identities(active_payloads)
+            except Exception:
+                identity_indexes = None
+            for active_item, payload in zip(active_rows, active_payloads):
                 if not payload:
                     continue
                 text = str(payload.get("text") or "").strip()
@@ -12661,10 +12663,9 @@ class FastAPIPortalController:
             snapshot = PortalRuntime.state_store.get_ongoing_snapshot()
             if snapshot.get("exists"):
                 PortalRuntime.last_ongoing_error = ""
+                decorate = PortalRuntime._with_local_notice_images if include_images else dict
                 return [
-                    PortalRuntime._with_local_notice_images(
-                        normalize_notice_identity_payload(dict(item))
-                    )
+                    decorate(normalize_notice_identity_payload(dict(item)))
                     for item in snapshot.get("items", [])
                     if isinstance(item, dict)
                     and not _item_is_event(item)

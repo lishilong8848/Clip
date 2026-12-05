@@ -12,7 +12,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -253,6 +253,26 @@ class LanPortalStateStore:
             self._wal_initialized = True
         conn.execute("PRAGMA synchronous = NORMAL")
         return conn
+
+    @contextmanager
+    def keep_wal_open(self):
+        """Keep short-lived connections from closing the WAL between steps."""
+        connection = None
+        try:
+            try:
+                with self._lock:
+                    connection = self._connect()
+                    # Closing the cursor leaves no open read transaction across network calls.
+                    with closing(connection.execute("SELECT name FROM sqlite_schema LIMIT 1")) as cursor:
+                        cursor.fetchone()
+            except (sqlite3.Error, OSError):
+                # This connection is optional. Normal reads and writes still report their errors.
+                pass
+            yield
+        finally:
+            if connection is not None:
+                with suppress(sqlite3.Error):
+                    connection.close()
 
     @staticmethod
     def _write_worker_enabled() -> bool:
@@ -10422,6 +10442,25 @@ class LanPortalStateStore:
                 self._ensure_schema_locked(conn)
                 rows = conn.execute(sql, (limit,)).fetchall()
         return [self._notice_identity_from_row(row) for row in rows]
+
+    def index_active_notice_identities(self, items: list[dict]) -> dict[str, dict[str, list[dict]]]:
+        columns = ('target_record_id', 'source_record_id', 'active_item_id')
+        indexes: dict[str, dict[str, list[dict]]] = {column: {} for column in columns}
+        if not items or not self.db_path.exists():
+            return indexes
+        with self._lock, closing(self._connect()) as conn:
+            self._ensure_schema_locked(conn)
+            for column in columns:
+                values = list({self._text(item.get(column)) for item in items} - {''})
+                for offset in range(0, len(values), 300):
+                    batch = values[offset:offset + 300]
+                    placeholders = ','.join('?' for _ in batch)
+                    for row in conn.execute(f'''SELECT work_type, target_record_id, source_record_id, active_item_id
+                            FROM notice_identity_map
+                            WHERE {column} IN ({placeholders}) AND deleted_at IS NULL
+                            ORDER BY updated_at DESC''', batch):
+                        indexes[column].setdefault(row[column], []).append(dict(row))
+        return indexes
 
     def mark_notice_identity_deleted(
         self,
