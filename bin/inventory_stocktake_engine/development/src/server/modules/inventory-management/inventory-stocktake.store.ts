@@ -85,6 +85,11 @@ export interface StocktakeLedger {
   reminderBatches?: StocktakeReminderBatch[];
 }
 const MAX_BYTES = 32 * 1024 * 1024;
+interface StocktakeCheckpoint {
+  verify: (original: Buffer | null) => void;
+  stage: (serialized: Buffer) => void;
+  committed: () => void;
+}
 const unreadable = () => new ServiceUnavailableException('盘点记录读取失败，已停止写入，请联系管理员核查台账');
 function validPhotos(photos: StocktakePhoto[] | undefined, allIds: Set<string>): boolean {
   if (photos === undefined) return true;
@@ -115,6 +120,7 @@ function validSync(line: {
       Number.isSafeInteger(sync.attempts) &&
       sync.attempts >= 0 &&
       sync.attempts <= 3 &&
+      (sync.verifyBeforeWrite === undefined || sync.verifyBeforeWrite === true) &&
       typeof sync.error === 'string' &&
       (sync.retryAt === null || Number.isFinite(Date.parse(sync.retryAt))) &&
       (sync.syncedAt === null || Number.isFinite(Date.parse(sync.syncedAt))))
@@ -134,18 +140,26 @@ export class InventoryStocktakeStore {
   }
 
   read(): StocktakeLedger {
-    if (!existsSync(this.path))
-      return {
+    return this.readSnapshot().state;
+  }
+
+  private readSnapshot(): { state: StocktakeLedger; original: Buffer | null } {
+    if (!existsSync(this.path)) {
+      return { original: null, state: {
         version: 1,
         historyStartedAt: null,
         sheets: [],
         receipts: [],
         generationJobs: [],
-      };
-    return this.readValidated(() => {
+      } };
+    }
+    let original: Buffer | null = null;
+    const state = this.readValidated(() => {
       if (statSync(this.path).size > MAX_BYTES) throw new Error('size');
-      return readFileSync(this.path, 'utf8');
+      original = readFileSync(this.path);
+      return original.toString('utf8');
     });
+    return { state, original };
   }
 
   protected readValidated(readText: () => string): StocktakeLedger {
@@ -334,6 +348,7 @@ export class InventoryStocktakeStore {
               (l) =>
                 !l.inventory?.recordId ||
                 selected.has(l.inventory.recordId) ||
+                !validPhotos(l.photos, photoIds) ||
                 !Number.isSafeInteger(l.version) ||
                 !validSync(l) ||
                 !['draft', 'confirmed'].includes(l.status),
@@ -377,28 +392,39 @@ export class InventoryStocktakeStore {
   }
 
   update<T>(action: (state: StocktakeLedger) => T): T {
+    return this.writeTransaction(action);
+  }
+
+  updateWithCheckpoint<T>(action: (state: StocktakeLedger) => T, checkpoint: StocktakeCheckpoint): T {
+    return this.writeTransaction(action, checkpoint);
+  }
+
+  private writeTransaction<T>(action: (state: StocktakeLedger) => T, checkpoint?: StocktakeCheckpoint): T {
     mkdirSync(dirname(this.path), { recursive: true });
     const lock = `${this.path}.lock`;
     const token = randomUUID();
     this.acquire(lock, token);
     try {
-      const state = this.read();
+      const snapshot = checkpoint ? this.readSnapshot() : { state: this.read(), original: null };
+      checkpoint?.verify(snapshot.original);
+      const { state } = snapshot;
       const result = action(state);
       if (
         result === undefined ||
         (result && typeof (result as { then?: unknown }).then === 'function')
       )
         throw new Error('盘点事务必须同步返回结果');
-      const bytes = JSON.stringify(state);
-      if (Buffer.byteLength(bytes) > MAX_BYTES)
+      const bytes = Buffer.from(JSON.stringify(state), 'utf8');
+      if (bytes.length > MAX_BYTES)
         throw new ServiceUnavailableException(
           '盘点记录容量已达上限，请联系管理员归档',
         );
       const temp = `${this.path}.${token}.tmp`;
+      checkpoint?.stage(bytes);
       try {
         const fd = openSync(temp, 'wx', 0o600);
         try {
-          writeFileSync(fd, bytes, 'utf8');
+          writeFileSync(fd, bytes);
           fsyncSync(fd);
         } finally {
           closeSync(fd);
@@ -410,6 +436,7 @@ export class InventoryStocktakeStore {
           '盘点记录保存失败，请保留草稿后重试',
         );
       }
+      checkpoint?.committed();
       return result;
     } finally {
       // Only this owner may release the lock; never remove another process's lock.
@@ -531,6 +558,10 @@ export class ReadonlyInventoryStocktakeStore extends InventoryStocktakeStore {
   }
 
   override update<T>(_action: (state: StocktakeLedger) => T): T {
+    throw new ForbiddenException('盘点历史以只读方式挂载');
+  }
+
+  override updateWithCheckpoint<T>(_action: (state: StocktakeLedger) => T, _checkpoint: StocktakeCheckpoint): T {
     throw new ForbiddenException('盘点历史以只读方式挂载');
   }
 }

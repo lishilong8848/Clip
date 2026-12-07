@@ -1,6 +1,7 @@
 import { observedCardPost } from '../../common/feishu-card-copy/transport';
 import { HttpService } from '@nestjs/axios';
 import { Injectable, Logger } from '@nestjs/common';
+import { setTimeout as delayWithSignal } from 'node:timers/promises';
 import { getFeishuAuthPayload } from '@server/common/config/external-services.config';
 import {
   invalidateBitableRecordCache,
@@ -62,6 +63,11 @@ interface RecordListResponse {
 interface TenantTokenState {
   value: string;
   expiresAt: number;
+}
+interface BatchReadOptions {
+  allowMissing?: boolean;
+  allowForbidden?: boolean;
+  signal?: AbortSignal;
 }
 
 const TEXT_FIELD_FILTER_READY_TOTAL_TIMEOUT_MS = 10_000;
@@ -290,7 +296,7 @@ export class InventoryWorkflowGateway {
     tableId: string,
     recordIds: readonly string[],
     tableName: string,
-    options?: { allowMissing?: boolean },
+    options?: BatchReadOptions,
   ): Promise<BitableRecordItem[]> {
     assertTableConfig(tableName, appToken, tableId);
     if (!Array.isArray(recordIds) || recordIds.some(id => !clean(id) || clean(id) !== id))
@@ -298,8 +304,10 @@ export class InventoryWorkflowGateway {
     const ids = [...new Set(recordIds)];
     const records: BitableRecordItem[] = [];
     // Feishu batch_get accepts at most 100 IDs; each batch has its own retry budget.
-    for (let index = 0; index < ids.length; index += 100)
-      records.push(...await this.readRecordBatch(appToken, tableId, ids.slice(index, index + 100), tableName, options?.allowMissing));
+    for (let index = 0; index < ids.length; index += 100) {
+      options?.signal?.throwIfAborted();
+      records.push(...await this.readRecordBatch(appToken, tableId, ids.slice(index, index + 100), tableName, options));
+    }
     return records;
   }
 
@@ -308,7 +316,7 @@ export class InventoryWorkflowGateway {
     tableId: string,
     recordIds: readonly string[],
     tableName: string,
-    allowMissing = false,
+    { allowMissing = false, allowForbidden = false, signal }: BatchReadOptions = {},
   ): Promise<BitableRecordItem[]> {
     assertTableConfig(tableName, appToken, tableId);
     const token = await this.getTenantAccessToken();
@@ -317,6 +325,7 @@ export class InventoryWorkflowGateway {
     let retryIndex = 0;
     let lastError: unknown;
     while (true) {
+      signal?.throwIfAborted();
       const requestRemainingTime = deadline - Date.now();
       if (requestRemainingTime <= 0) {
         throw (
@@ -332,6 +341,7 @@ export class InventoryWorkflowGateway {
           { record_ids: recordIds },
           {
             headers: authorizationHeader(token),
+            signal,
             timeout: Math.max(
               1,
               Math.min(RECORD_QUERY_ATTEMPT_TIMEOUT_MS, requestRemainingTime),
@@ -341,6 +351,7 @@ export class InventoryWorkflowGateway {
         assertFeishuSuccess(response.data, `读取${tableName}记录失败`);
         break;
       } catch (error) {
+        signal?.throwIfAborted();
         if (!isTransientRecordQueryError(error)) throw error;
         lastError = error;
         const remainingTime = deadline - Date.now();
@@ -352,7 +363,7 @@ export class InventoryWorkflowGateway {
           remainingTime,
         );
         retryIndex += 1;
-        await delay(retryDelay);
+        await delayWithSignal(retryDelay, undefined, { signal });
       }
     }
     const data = (
@@ -371,18 +382,18 @@ export class InventoryWorkflowGateway {
     if (!Array.isArray(absent) || !Array.isArray(forbidden)) {
       throw new Error(`读取${tableName}记录失败：响应记录状态无效`);
     }
-    if (forbidden.length) {
+    if (forbidden.length && !allowForbidden) {
       throw new Error(`读取${tableName}记录失败：无权读取目标记录`);
     }
     const pending = new Set(recordIds);
-    if (absent.some(id => typeof id !== 'string' || !pending.delete(id))) {
+    if ([...absent, ...forbidden].some(id => typeof id !== 'string' || !pending.delete(id))) {
       throw new Error(`读取${tableName}记录失败：响应记录状态无效`);
     }
     if (!allowMissing && absent.length) {
       throw new InventoryWorkflowRecordNotFoundError(tableName, absent[0]);
     }
-    // A batch with only explicitly absent IDs may omit the records array.
-    const returnedRecords = data?.records === undefined && pending.size === 0 && absent.length ? [] : data?.records;
+    // A batch with no readable IDs may omit the records array.
+    const returnedRecords = data?.records === undefined && pending.size === 0 ? [] : data?.records;
     if (!Array.isArray(returnedRecords)) {
       throw new Error(`读取${tableName}记录失败：响应缺少 records`);
     }

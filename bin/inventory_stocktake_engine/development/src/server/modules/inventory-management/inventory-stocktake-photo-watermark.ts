@@ -1,6 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import type { Page } from 'playwright-core';
-import type { StocktakePhotoSource } from '../../../shared/inventory-stocktake.interface';
+import type { StocktakePhotoSource, StocktakeScope } from '../../../shared/inventory-stocktake.interface';
 
 export interface StocktakePhotoStamp {
   month: string;
@@ -10,6 +10,7 @@ export interface StocktakePhotoStamp {
   uploadedBy: string;
   uploadedAt: string;
   source: StocktakePhotoSource;
+  scope: StocktakeScope;
 }
 
 const sources: Record<StocktakePhotoSource, string> = {
@@ -22,11 +23,12 @@ const timeFormat = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
   hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
 });
+const scopeLabels = { sample: '重点抽盘', review: '库存核盘' } as const;
 
 export function stocktakeWatermarkLines(stamp: StocktakePhotoStamp): string[] {
   const clean = (s: string) => s.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 140);
   return [
-    `重点抽盘　${clean(stamp.month)}　${clean(stamp.building)}　${sources[stamp.source]}`,
+    `${scopeLabels[stamp.scope]}　${clean(stamp.month)}　${clean(stamp.building)}　${sources[stamp.source]}`,
     `${clean(stamp.sku)}　${clean(stamp.itemName)}`.trim(),
     `上传人　${clean(stamp.uploadedBy)}`,
     `上传时间　${timeFormat.format(new Date(stamp.uploadedAt))}（北京时间）`,
@@ -35,7 +37,7 @@ export function stocktakeWatermarkLines(stamp: StocktakePhotoStamp): string[] {
 
 /** Runs inside the already isolated browser context used for inventory images. */
 export async function watermarkStocktakePhoto(page: Page, stamp: StocktakePhotoStamp) {
-  const result = await page.evaluate(async lines => {
+  const result = await page.evaluate(async ({ lines, title }) => {
     const file = document.querySelector('input')?.files?.[0];
     if (!file) return null;
     const image = await createImageBitmap(file, { imageOrientation: 'from-image' }).catch(() => null);
@@ -62,7 +64,6 @@ export async function watermarkStocktakePhoto(page: Page, stamp: StocktakePhotoS
       draw.fillRect(0, height, canvas.width, canvas.height - height);
       draw.font = `600 ${font}px "Microsoft YaHei", sans-serif`;
       draw.textBaseline = 'middle';
-      const title = '重点抽盘核验';
       const badgeHeight = Math.min(height, lineHeight + pad);
       draw.fillStyle = 'rgba(15, 42, 69, 0.82)';
       draw.fillRect(0, height - badgeHeight, Math.ceil(draw.measureText(title).width) + pad * 2, badgeHeight);
@@ -90,7 +91,7 @@ export async function watermarkStocktakePhoto(page: Page, stamp: StocktakePhotoS
     } finally {
       image.close();
     }
-  }, stocktakeWatermarkLines(stamp));
+  }, { lines: stocktakeWatermarkLines(stamp), title: `${scopeLabels[stamp.scope]}核验` });
   if (!result) throw new BadRequestException('照片内容无法解码，请重新选择 JPEG、PNG 或 WebP 图片');
   const decode = (data: string, maxBytes: number) => {
     const prefix = 'data:image/jpeg;base64,';

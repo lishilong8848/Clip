@@ -44,7 +44,7 @@ async function verify(root) {
   const month = new Date(Date.now() + 8 * 3600000).toISOString().slice(0,7);
   const ledger = join(root, 'original', 'inventory-stocktake-ledger.json');
   const getLedger = path => JSON.parse(fs.readFileSync(path, 'utf8'));
-  const principal = building => ({role:'inventory_admin', accountId:'fixture-owner-' + building,
+  const principal = building => ({role:'building_admin', accountId:'fixture-owner-' + building,
     authorizationVersion:7, purchaseBuilding:building, buildings:[building]});
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
     ['PATH','SYSTEMROOT','WINDIR','SYSTEMDRIVE','TEMP','TMP','TMPDIR'].includes(k.toUpperCase())));
@@ -93,7 +93,7 @@ async function verify(root) {
         'X-Stocktake-Principal':Buffer.from(JSON.stringify({principal:principal(building)})).toString('base64url')},
       body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(5000),
     });
-    assert.equal(response.status,status,path);
+    assert.equal(response.status,status,building+': '+path);
     return response.json();
   }
   const params = (building,scope) => new URLSearchParams({month,building,scope});
@@ -226,23 +226,37 @@ async function verify(root) {
       assert.equal(enrolled.generationJobs.some(j => ['queued','running'].includes(j.status)||j.retryAt),false);
       assert.equal(enrolled.bulkJobs.some(j => ['queued','running'].includes(j.status)),false);
       assert.deepEqual(fs.readFileSync(join(dirname(accepted),'inventory-stocktake-frozen-reference.json')),fs.readFileSync(frozenFixture));
-      for(const month of archivalMonths) {
-        for(const [scope,index] of [['sample',0],['review',1]]) {
-          const overview=await request('overview?month='+month,'A楼');
-          const project=overview.buildings.find(row=>row.building==='A楼');
-          const metric=index===0?project:project.review;
-          assert(metric.total>0&&metric.confirmed===metric.total&&metric.matched===metric.total);
-          const query=new URLSearchParams({month,building:'A楼',scope});
-          const sheet=await request('sheet?'+query,'A楼');
+      let checkedLists=0;
+      for (const snapshot of enrolled.sheets) {
+        const {month,building}=snapshot;
+        const overview=await request('overview?month='+month,building);
+        assert.equal(overview.buildings.length,1);
+        const [project]=overview.buildings;
+        assert.equal(project.building,building);
+        for(const scope of ['sample','review']) {
+          const section=scope==='sample'?snapshot:snapshot.review;
+          const metric=scope==='sample'?project:project.review;
+          const query=new URLSearchParams({month,building,scope});
+          const sheet=await request('sheet?'+query,building);
+          assert.deepEqual(sheet.lines,section.lines);
           assert.equal(sheet.lines.length,metric.total);
-          assert(sheet.lines.every(line=>line.status==='confirmed'&&line.actualQuantity===line.inventory.quantity));
-          const exportData=await request('export?'+query,'A楼');
+          assert.equal(metric.confirmed,sheet.lines.filter(line=>line.status==='confirmed').length);
+          const exportData=await request('export?'+query,building);
           assert.deepEqual(exportData.lines,sheet.lines);
-          assert.equal((await request('sync-status?'+query,'A楼')).success,metric.total);
-          await request('sheet?'+query,'B楼',403);
-          await request('retry-sync','A楼',403,{month,building:'A楼',scope,clientMutationId:'old-sync-a'});
+          const delivery=await request('sync-status?'+query,building);
+          assert.equal(delivery.pending+delivery.syncing+delivery.success+delivery.error+delivery.historical,metric.total);
+          assert.equal(delivery.error,0);
+          if(archivalMonths.includes(month)) {
+            assert.equal(metric.confirmed,metric.total);
+            assert.equal(metric.matched,metric.total);
+            assert.equal(delivery.success,metric.total);
+          }
+          if(scope==='sample') await request('sheet?'+query,building==='A楼'?'B楼':'A楼',403);
+          checkedLists++;
         }
       }
+      assert.equal(checkedLists,42);
+      await request('retry-sync','A楼',403,{month:'2026-10',building:'A楼',scope:'sample',clientMutationId:'old-sync-a'});
       const firstDraft=pending.lines.find(line=>line.status==='draft');
       const oldPendingLine=enrolled.sheets.find(s=>s.month==='2026-10'&&s.building==='A楼').lines
         .find(line=>line.inventory.recordId===firstDraft.inventory.recordId);
@@ -290,7 +304,7 @@ async function verify(root) {
       assert.equal((await start(accepted)).effectiveMode,'active');
       await stop();
       assert.deepEqual(fs.readFileSync(accepted),afterUpgrade);
-      console.log(JSON.stringify({trustedSheets:enrolled.sheets.length,officialHistory:expected,confirmed,
+      console.log(JSON.stringify({trustedSheets:checkedLists,officialHistory:expected,confirmed,
         currentRecordsPreserved:true,repeatRestartWrites:0}));
     }
     assert(!fs.existsSync(join(root,'unexpected-outbound-attempt')));

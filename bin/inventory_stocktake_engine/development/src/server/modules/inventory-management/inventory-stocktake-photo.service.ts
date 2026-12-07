@@ -9,7 +9,7 @@ import { canManageProfessionalRecord } from '../../../shared/professional-access
 import type { InventoryManagementItem, WarehouseBuilding } from '../../../shared/inventory-management.interface';
 import {
   STOCKTAKE_PHOTO_LIMIT, STOCKTAKE_PHOTO_MAX_BYTES,
-  type StocktakePhoto, type StocktakePhotoSource, type StocktakeLine, type StocktakeSheet,
+  type StocktakePhoto, type StocktakePhotoSource, type StocktakeLine, type StocktakeScope, type StocktakeSheet,
 } from '../../../shared/inventory-stocktake.interface';
 import { InventoryInboundPhotoService } from './inventory-inbound-photo.service';
 import { assertStocktakeScope, stocktakeMonth, validateStocktakeMonth } from './inventory-stocktake.rules';
@@ -27,7 +27,7 @@ export interface StocktakePhotoUpload extends StocktakePhotoTarget {
   clientMutationId: string;
 }
 type UploadFile = { mimetype: string; buffer: Buffer };
-type PhotoOwner = { month: string; inventory: InventoryManagementItem };
+type PhotoOwner = { month: string; scope: StocktakeScope; inventory: InventoryManagementItem };
 const sources: StocktakePhotoSource[] = ['camera', 'album', 'paste', 'drop'];
 const safeMutationId = /^[a-zA-Z0-9_-]{8,128}$/;
 const safePhotoId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
@@ -54,12 +54,15 @@ export class InventoryStocktakePhotoService {
     if (!sources.includes(request.source) || typeof request.clientMutationId !== 'string' || !safeMutationId.test(request.clientMutationId))
       throw new BadRequestException('照片来源或上传请求标识无效');
     const key = 'photo:' + hash(JSON.stringify([principal.accountId || actor, request.clientMutationId]));
-    const fingerprint = hash(JSON.stringify([request.month, request.building, request.recordId, request.source, hash(file.buffer)]));
+    const identity = [request.month, request.building, request.recordId, request.source, hash(file.buffer)];
+    // Existing sample upload receipts must still replay with or without an explicit scope.
+    if (request.scope === 'review') identity.push(request.scope);
+    const fingerprint = hash(JSON.stringify(identity));
     const state = this.store.read();
     const initial = this.targetLine(state, request, scoped);
     const replay = this.store.replay<StocktakePhoto>(key, fingerprint, state);
     if (replay) return replay;
-    this.assertOpen(request.month, initial.sheet, initial.line);
+    this.assertOpen(request, state, initial.sheet, initial.line);
     const active = this.inFlight.get(key);
     if (active) {
       if (active.fingerprint !== fingerprint) throw new ConflictException('同一上传请求的照片内容已变化');
@@ -84,13 +87,13 @@ export class InventoryStocktakePhotoService {
     const photo: StocktakePhoto = { id: randomUUID(), source: request.source, uploadedAt, uploadedBy };
     const bytes = await this.renderer.renderStocktakePhoto(file, {
       month: request.month, building: request.building, itemName: inventory.name, sku: inventory.sku,
-      uploadedAt, uploadedBy, source: request.source,
+      uploadedAt, uploadedBy, source: request.source, scope: request.scope === 'review' ? 'review' : 'sample',
     });
     const created: string[] = [];
     try {
       return this.store.mutate(key, fingerprint, state => {
         const { sheet, line } = this.targetLine(state, request, principal);
-        this.assertOpen(request.month, sheet, line);
+        this.assertOpen(request, state, sheet, line);
         if (line.inventory.name !== inventory.name || line.inventory.sku !== inventory.sku)
           throw new ConflictException('物品资料已变更，请重新上传核验照片');
         mkdirSync(this.photoDir, { recursive: true, mode: 0o700 });
@@ -123,8 +126,9 @@ export class InventoryStocktakePhotoService {
     if (typeof id !== 'string' || !safePhotoId.test(id) || (variant !== 'original' && variant !== 'thumbnail'))
       throw new BadRequestException('核验照片标识无效');
     const owner = this.owners().get(id);
-    if (!owner || owner.month !== target.month || owner.inventory.building !== target.building || owner.inventory.recordId !== target.recordId)
-      throw new NotFoundException('该抽盘记录没有这张照片');
+    if (!owner || owner.scope !== (target.scope ?? 'sample') || owner.month !== target.month ||
+        owner.inventory.building !== target.building || owner.inventory.recordId !== target.recordId)
+      throw new NotFoundException('该盘点记录没有这张照片');
     this.authorizeItem(scoped, owner.inventory);
     try { return await readFile(this.path(id, variant)); }
     catch { throw new ServiceUnavailableException('核验照片文件暂时无法读取'); }
@@ -145,16 +149,20 @@ export class InventoryStocktakePhotoService {
       if (this.photoIndex?.revision === revision) return this.photoIndex.owners;
     }
     const owners = new Map<string, PhotoOwner>();
-    for (const sheet of (ledger ?? this.store.read()).sheets)
-      for (const { inventory, photos } of sheet.lines)
-        for (const photo of photos || [])
-          if (inventory.building === sheet.building) owners.set(photo.id, { month: sheet.month, inventory });
+    for (const sheet of (ledger ?? this.store.read()).sheets) {
+      const sections = [['sample', sheet.lines], ['review', sheet.review?.lines ?? []]] as const;
+      for (const [scope, lines] of sections)
+        for (const { inventory, photos } of lines)
+          for (const photo of photos || [])
+            if (inventory.building === sheet.building) owners.set(photo.id, { month: sheet.month, scope, inventory });
+    }
     this.photoIndex = { revision, owners };
     return owners;
   }
 
   private authorize(target: StocktakePhotoTarget, principal: AccessPrincipal, action: 'read' | 'update') {
-    if (!target || (target.scope !== undefined && target.scope !== 'sample')) throw new BadRequestException('仅支持重点抽盘核验照片');
+    if (!target || (target.scope !== undefined && target.scope !== 'sample' && target.scope !== 'review'))
+      throw new BadRequestException('盘点类型无效');
     validateStocktakeMonth(target.month);
     if (typeof target.recordId !== 'string' || !target.recordId.trim() || target.recordId.length > 128)
       throw new BadRequestException('盘点条目标识无效');
@@ -164,9 +172,10 @@ export class InventoryStocktakePhotoService {
   }
 
   private targetLine(state: StocktakeLedger, target: StocktakePhotoTarget, principal: AccessPrincipal) {
-    const sheet = state.sheets.find(s => s.month === target.month && s.building === target.building);
+    const parent = state.sheets.find(s => s.month === target.month && s.building === target.building);
+    const sheet = target.scope === 'review' ? parent?.review : parent;
     const line = sheet?.lines.find(l => l.inventory.recordId === target.recordId);
-    if (!sheet || !line || line.inventory.building !== target.building) throw new NotFoundException('找不到重点抽盘条目');
+    if (!sheet || !line || line.inventory.building !== target.building) throw new NotFoundException('找不到盘点条目');
     this.authorizeItem(principal, line.inventory);
     return { sheet, line };
   }
@@ -174,14 +183,17 @@ export class InventoryStocktakePhotoService {
   private authorizeItem(principal: AccessPrincipal, inventory: InventoryManagementItem) {
     if ((principal.effectiveAuthorization || isProfessionalBusinessPrincipal(principal)) &&
         !canManageProfessionalRecord(principal, inventory.specialty, inventory.building))
-      throw new ForbiddenException('无此抽盘条目的照片操作权限');
+      throw new ForbiddenException('无此盘点条目的照片操作权限');
   }
 
-  private assertOpen(month: string, sheet: StocktakeSheet, line: StocktakeLine) {
-    if (month !== stocktakeMonth() || sheet.status !== 'open' || line.status !== 'draft')
-      throw new ConflictException('仅可为本月待盘的重点抽盘条目上传核验照片');
+  private assertOpen(target: StocktakePhotoTarget, state: StocktakeLedger, sheet: Pick<StocktakeSheet, 'status'>, line: StocktakeLine) {
+    if (target.month !== stocktakeMonth() || sheet.status !== 'open' || line.status !== 'draft')
+      throw new ConflictException('仅可为本月待盘条目上传核验照片');
+    if (target.scope === 'review' && state.bulkJobs?.some(job => job.month === target.month &&
+        job.building === target.building && ['queued', 'running'].includes(job.status)))
+      throw new ConflictException('本楼批量确认处理中，请先查询处理结果');
     if ((line.photos?.length ?? 0) >= STOCKTAKE_PHOTO_LIMIT)
-      throw new ConflictException(`每条重点抽盘记录最多上传 ${STOCKTAKE_PHOTO_LIMIT} 张核验照片`);
+      throw new ConflictException(`每条盘点记录最多上传 ${STOCKTAKE_PHOTO_LIMIT} 张核验照片`);
   }
 
   private path(id: string, variant: 'original' | 'thumbnail') {

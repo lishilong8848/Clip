@@ -924,6 +924,107 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('直接回复', (await self.channel.answer({**message, 'parent_id': '', 'root_id': ''}))['text'])
         read.assert_not_called()
 
+    async def test_maintenance_completion_feedback_replies_in_original_topic_without_writing(self):
+        from datetime import datetime
+        from lan_bitable_template_portal.feishu_workpartner import message_projection
+        from lan_bitable_template_portal.learning_group_digest import render_digest
+        from lan_bitable_template_portal.planned_notice_deadlines import ZONE, maintenance_deadline_card
+
+        payload = event(chat_type='group', content='@_user_1 @_user_2 E楼反馈这个维保今日完成')
+        raw = payload['event']['message']
+        raw.update(parent_id='om_Card', root_id='om_Card')
+        raw['mentions'].append({'key': '@_user_2', 'id': {'open_id': 'ou_Colleague'}, 'name': '测试同事'})
+        message = parse_message(payload, 'cliTest', 'ouBot')
+        self.assertEqual(message['question'], 'E楼反馈这个维保今日完成')
+        date = datetime(2026, 12, 7, 9, tzinfo=ZONE)
+        e_title = 'EA118_C01机房E楼BA系统时钟校对维护'
+        items = {code: {'id': code, 'title': e_title if code == 'E' else 'A楼另一项维保（联络E楼值班室）',
+                        'scopes': [code], 'end': date.replace(hour=0).isoformat()} for code in ('A', 'E')}
+        card = render_digest({'date': '2026-12-07', 'url': 'https://example.invalid', 'maintenance': {
+            'snapshot': items, 'attempted_at': date.timestamp(), 'token': 'fixture',
+            'links': dict.fromkeys(items, 'https://example.invalid/notice')}})
+        text = message_projection(json.dumps(card))['text']
+        request = SimpleNamespace(state=SimpleNamespace(feishu_message_route=message))
+        actor = {'id': 'ou_Person', 'channel': 'feishu:oc_Chat', 'scopes': list('ABCDEH'), 'modules': ['assistant', 'maintenance'],
+                 '_topic_capabilities': [{'scopes': ['E'], 'modules': ['assistant']}]}
+        self.channel._request_context = AsyncMock(return_value=(request, actor))
+        self.channel._reference_reader = SimpleNamespace(reference_text=AsyncMock(return_value=('interactive', text)))
+        self.channel._call = AsyncMock(return_value={'conversation_id': 'fixture', 'turns': []})
+        self.channel.inbox.add(message)
+        delivered = []
+
+        async def send(message, reply, *, authorize, checkpoint):
+            await authorize()
+            self.assertEqual(message['root_id'], 'om_Card')
+            delivered.append(reply['text'])
+            await checkpoint()
+
+        self.channel.messenger = SimpleNamespace(send=AsyncMock(side_effect=send))
+        self.channel._react = AsyncMock()
+        await self.channel._drain(message['union_id'])
+        self.assertEqual(len(delivered), 1)
+        self.assertIn(e_title, delivered[0])
+        self.assertIn('今天完成的反馈', delivered[0])
+        self.assertIn('本月将停止提醒', delivered[0])
+        self.assertNotIn('另一项维保', delivered[0])
+        self.assertNotIn('测试同事', delivered[0])
+        self.assertTrue(all(call.args[2] in {'conversation', 'channel-replies'} for call in self.channel._call.await_args_list))
+        self.assertFalse(any(namespace.startswith('planned_notice_deadlines') for namespace, _ in self.store.docs))
+
+        missing = await self.channel.answer({**message, 'question': '维保今天已完成'})
+        self.assertIn('补充对应的维保名称', missing['text'])
+        reader = self.channel._reference_reader.reference_text
+        standalone = maintenance_deadline_card([items['E']], date, token='fixture', links={'E': 'https://example.invalid'})
+        reader.return_value = ('interactive', message_projection(json.dumps(standalone))['text'])
+        self.assertIn(e_title, (await self.channel.answer(message))['text'])
+        reader.return_value = ('interactive', text.replace('>2 项</font>', '>3 项</font>'))
+        self.assertNotIn(e_title, (await self.channel.answer(message))['text'])
+        request.state.feishu_message_route = {**message, 'parent_id': 'om_PreviousReply'}
+        reader.side_effect = [('text', '请核对业务状态。'), ('interactive', text)]
+        self.assertIn(e_title, (await self.channel.answer(message))['text'])
+        self.assertEqual(reader.await_args.args[1]['parent_id'], '')
+        reader.side_effect = AssistantError('无读取权限', 403)
+        fallback = await self.channel.answer(message)
+        self.assertIn('暂时读不到原提醒', fallback['text'])
+        self.assertNotIn(e_title, fallback['text'])
+
+    async def test_group_progress_does_not_require_shared_read_grants_but_result_does(self):
+        payload = event(chat_type='group', content='@_user_1 帮我查E楼还有哪些通告')
+        payload['event']['message'].update(root_id='om_Card')
+        message = parse_message(payload, 'cliTest', 'ouBot')
+        request = SimpleNamespace(state=SimpleNamespace(feishu_message_route=message))
+        actor = {'id': 'ou_Person', 'scopes': list('ABCDEH'), 'modules': ['assistant', 'maintenance'],
+                 '_topic_capabilities': [{'scopes': ['E'], 'modules': ['assistant']}]}
+        self.channel._request_context = AsyncMock(return_value=(request, actor))
+        progress_sent = asyncio.Event()
+
+        async def call(request, actor, path, body=None, *, params=None):
+            if path == 'chat':
+                await asyncio.wait_for(progress_sent.wait(), 3)
+                return {'turns': [{'operation_id': body['operation_id'], 'status': 'completed',
+                                   'answer': '需要维修权限的模拟结果', 'topic_access': [capability]}]}
+            return {'conversation_id': 'fixture', 'turns': []}
+
+        capability = {'module': 'maintenance', 'scopes': ['E'], 'action': 'read'}
+        self.channel._call = AsyncMock(side_effect=call)
+
+        async def send(message, reply, *, checkpoint, authorize):
+            self.assertTrue(reply['awaiting_turn'])
+            await authorize()
+            progress_sent.set()
+
+        self.channel.messenger = SimpleNamespace(send=AsyncMock(side_effect=send))
+        with self.assertRaisesRegex(AssistantError, '原回复权限已变化'):
+            await self.channel._validate_delivery(message, {'actor_id': actor['id'], 'conversation_id': 'fixture',
+                'delivery_access': self.channel._delivery_access(actor)})
+        with patch('lan_bitable_template_portal.feishu_assistant._LIVE_REPLY_INTERVAL', .03):
+            result = await self.channel.answer(message)
+        self.assertTrue(progress_sent.is_set())
+        with self.assertRaisesRegex(AssistantError, '原回复权限已变化'):
+            await self.channel._validate_delivery(message, result)
+        actor['_topic_capabilities'][0]['modules'].append('maintenance')
+        await self.channel._validate_delivery(message, result)
+
     async def test_confirmation_preview_includes_values(self):
         text = self.channel.plan_text({"title": "更新通告", "status": "awaiting_confirmation", "operations": [{"body": {"name": "设备维护", "progress": "已检查"}}]})
         self.assertIn("已检查", text)
@@ -1061,24 +1162,32 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
             await messenger.react(message)
         self.assertEqual(client.post.await_count, 2)
 
-    async def test_reaction_precedes_answer_once_and_failure_does_not_block(self):
+    async def test_reaction_is_attempted_once_without_blocking_answer(self):
         for kind in ('group', 'p2p'):
             with self.subTest(kind=kind):
                 message = parse_message(event(chat_type=kind, message_id=kind), 'cliTest', 'ouBot')
                 self.channel.inbox.add(message)
                 order = []
+                entered, release = asyncio.Event(), asyncio.Event()
                 async def react(_):
                     order.append('reaction')
+                    entered.set()
+                    await release.wait()
                     if kind == 'group': raise TimeoutError()
                 async def answer(_):
+                    await entered.wait()
                     order.append('answer')
                     return {'text':'answer'}
                 self.channel.answer = AsyncMock(side_effect=answer)
                 self.channel.messenger = SimpleNamespace(react=AsyncMock(side_effect=react), send=AsyncMock())
-                await self.channel._drain(message['union_id'])
+                await asyncio.wait_for(self.channel._drain(message['union_id']), 1)
                 self.assertEqual(order, ['reaction', 'answer'])
                 self.channel.messenger.send.assert_awaited_once()
-                await self.channel._react(message)
+                pending = self.channel.reactions[message['message_id']]
+                self.assertFalse(pending.done())
+                release.set()
+                await pending
+                self.assertIsNone(await self.channel._queue_reaction(message))
                 recovered = Inbox(self.channel.inbox.path)
                 self.assertFalse(recovered.claim_reaction(message['message_id']))
                 self.assertEqual(self.channel.messenger.react.await_count, 1)

@@ -64,6 +64,31 @@ class CalculationTests(unittest.TestCase):
 
 
 class GeneralModelTests(unittest.IsolatedAsyncioTestCase):
+    async def test_maintenance_completion_feedback_without_quote_is_acknowledged(self):
+        from openclaw_service.assistant.lighthouse_context import MAINTENANCE_COMPLETION_FEEDBACK
+
+        @asynccontextmanager
+        async def forbidden(*_):
+            raise AssertionError('A completion report does not require a model or a write plan')
+            yield
+
+        engine = LighthouseModel(self.portal, model_factory=forbidden)
+        for question, wording in (('E楼反馈这个维保今日完成', '今天完成的反馈'),
+                                  ('这项维保今天已完成', '今天已完成的反馈'),
+                                  ('E楼维保今天预计完成', '计划今天完成的反馈')):
+            emit = AsyncMock()
+            authorize = AsyncMock(return_value=self.actor)
+            result = await engine.answer(self.actor, {'question': question}, [], self.request, emit, authorize, {})
+            self.assertIn(wording, result['answer'])
+            self.assertIn('请提供维保名称', result['answer'])
+            self.assertNotIn('plan', result)
+            emit.assert_awaited_once_with('text', {'delta': result['answer']})
+            authorize.assert_awaited_once()
+        for question in ('E楼维保今天完成了吗？', '这条维保今天未完成', '帮我把维保标记为已完成',
+                         'E楼反馈这个维保今日完成，请发结束通告'):
+            self.assertIsNone(MAINTENANCE_COMPLETION_FEEDBACK.fullmatch(question))
+        self.assertEqual(self.reads, [])
+
     async def test_capability_intro_is_fast_permission_aware_and_safe_for_feishu(self):
         from lan_bitable_template_portal.feishu_assistant import _reply_text
         @asynccontextmanager

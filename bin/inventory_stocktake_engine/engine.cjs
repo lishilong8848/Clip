@@ -171,6 +171,9 @@ function instantiate(options, authority) {
   const sheets = new InventoryStocktakeService(store, source, people);
   const bulk = new InventoryStocktakeBulkService(store, sheets);
   const sync = new InventoryStocktakeResultsSync(store, new InventoryStocktakeResultsGateway(http, gateway));
+  if (options.sync) sheets.onResultsQueued = () => setImmediate(() => {
+    if (!options.stopping) sync.kick();
+  });
   const renderer = new InventoryInboundPhotoService(http, gateway);
   const photos = new InventoryStocktakePhotoService(store, source, renderer);
   let reminders;
@@ -293,13 +296,18 @@ function routes(app, options, services, inflight) {
   const read = ['read'];
   get('overview', read, ({ month }, p) => ({ ...sheets.overview(month, p), generation: generation.status(month, p) }));
   get('sheet', read, ({ month, building, scope }, p) => sheets.get(month, building, p, scope));
+  get('pending-quantities', read, ({ month, building, scope, refresh }, p) =>
+    options.mode === 'readonly' ? { rows: [], unavailable: 0 } : sheets.pendingQuantities(month, building, p, scope, refresh === '1'));
   get('export', ['export'], ({ month, building, scope }, p) => sheets.get(month, building, p, scope));
   get('people', ['read', 'update', 'confirm'], ({ query = '', limit = '30' }, p) => sheets.searchPeople(query, Number(limit), p));
   get('photo', read, (query, p) => photos.read(query, query.id, query.variant || 'original', p));
   get('bulk-status', ['confirm', 'read'], ({ month, building, id }, p) => bulk.status(month, building, id, p));
   get('sync-status', read, ({ month, building, scope = 'sample' }, p) => {
-    sheets.get(month, building, p, scope);
-    return { ...sync.summary(month, building, scope, p), workerEnabled: options.sync };
+    const sheet = sheets.get(month, building, p, scope);
+    // During a staged update an older cached engine may still supply the original API.
+    const summary = typeof sync.summarize === 'function' && month >= '2026-10'
+      ? sync.summarize(sheet?.lines || []) : sync.summary(month, building, scope, p);
+    return { ...summary, workerEnabled: options.sync };
   });
   post('generate', 'create', (input, p, actor) => {
     const receipt = generation.request(input, p, actor);

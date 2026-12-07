@@ -40,6 +40,7 @@ export function queueStocktakeResult(
   line: StocktakeLine,
   clientMutationId?: string,
 ) {
+  const prior = line.sync;
   line.sync = {
     clientMutationId:
       clientMutationId ||
@@ -51,6 +52,7 @@ export function queueStocktakeResult(
     retryAt: null,
     error: '',
     syncedAt: null,
+    ...(prior?.version === line.version && (prior.attempts > 0 || prior.verifyBeforeWrite) ? { verifyBeforeWrite: true } : {}),
   };
 }
 function localTime(value: string | null | undefined) {

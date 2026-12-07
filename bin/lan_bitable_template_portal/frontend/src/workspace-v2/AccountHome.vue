@@ -40,7 +40,7 @@ const permissions=computed(()=>props.groups.filter(group=>group.key!=='home').ma
 const permissionCount=computed(()=>permissions.value.reduce((total, group)=>total+group.labels.length,0));
 </script>
 <style scoped>
-.identity-desk{width:min(100%,1180px);margin-inline:auto;padding:0}
+.identity-desk.v2-my{width:100%;max-width:none;min-width:0;margin-inline:auto;padding:0}
 .identity-cover{display:flex;align-items:center;gap:12px;padding:13px 16px;border:1px solid var(--soft-edge);border-radius:12px;background:var(--soft-title-line)}
 .identity-monogram{width:46px;height:46px;flex:none;display:grid;place-items:center;font-size:18px;font-weight:700;border-radius:11px;color:var(--v2-blue);background:var(--soft-face);border:1px solid var(--soft-edge)}
 .identity-name{min-width:0}.identity-cover h1,.identity-body h2{margin:0}.identity-cover h1{font-size:22px;overflow-wrap:anywhere}

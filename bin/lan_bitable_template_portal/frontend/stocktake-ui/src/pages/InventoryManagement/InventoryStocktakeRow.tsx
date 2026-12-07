@@ -1,6 +1,6 @@
 import { stocktakeMutationId } from '../../runtime';
 import { StocktakeDraftJournal, prepareStocktakeLineRetry, settleStocktakeLineDraft, discardEditableStocktakeDraft } from './stocktake-draft-journal';
-import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { useAccess } from '@/access/AccessProvider';
 import { canUseStocktakeAction } from './stocktake-action-access';
 import { Button } from '@/components/ui/button';
@@ -11,7 +11,9 @@ import type {
   StocktakeLineRequest,
   StocktakePhoto,
   StocktakeScope,
+  StocktakeLineSyncStatus,
 } from '@shared/inventory-stocktake.interface';
+import { stocktakeLineSyncStatus } from '@shared/inventory-stocktake.interface';
 import type { PurchaseApplicationApplicant } from '@shared/purchase-application.interface';
 import {
   StocktakeEmployeePicker,
@@ -40,6 +42,7 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
   month,
   scope = 'sample',
   readOnly,
+  syncState,
   syncWorkerEnabled,
   searchPeople,
   onSaved,
@@ -51,6 +54,7 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
   month: string;
   scope?: StocktakeScope;
   readOnly: boolean;
+  syncState?: StocktakeLineSyncStatus;
   syncWorkerEnabled: boolean;
   searchPeople: StocktakePeopleSearch;
   onSaved: (line: StocktakeLine, sheetVersion: number) => void;
@@ -58,10 +62,12 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
   onBusy: (recordId: string, busy: boolean) => void;
   drafts: Map<string, StocktakeLocalDraft>;
 }) {
+  const resultSync = syncState ?? stocktakeLineSyncStatus(line);
   const principal = useAccess();
   const canUpdate = canUseStocktakeAction(principal, 'update', line.inventory);
   const canConfirm = canUseStocktakeAction(principal, 'confirm', line.inventory);
   const draftKey = `${scope}:${month}:${line.inventory.building}:${line.inventory.recordId}`;
+  const photoBusyId = useId();
   const stored = line.status === 'confirmed' || readOnly || (!canUpdate && !canConfirm) ? undefined : drafts.get(draftKey);
   const unit = line.inventory.unit;
   const cached = stored && !stored.retry && stocktakeDraftUnitChanged(line, stored)
@@ -175,6 +181,7 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
       building: line.inventory.building as StocktakeLineRequest['building'],
       recordId: line.inventory.recordId,
       expectedVersion: line.version,
+      ...(mode === 'confirm' ? { expectedBookQuantity: line.inventory.quantity } : {}),
       actualQuantity,
       confirmer: person,
       note,
@@ -223,12 +230,10 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
       onBusy(line.inventory.recordId, false);
     }
   }
-  const content = (photoControls?: ReactNode) => (
+  const content = (photoControls: ReactNode, photoPreviews: ReactNode) => (
     <>
       <div className="stocktake-item">
-        <div className={photoControls ? 'stocktake-item-top' : undefined}>
-          <strong title={line.inventory.name}>{line.inventory.name}</strong>{photoControls}
-        </div>
+        <strong title={line.inventory.name}>{line.inventory.name}</strong>
         <small>
           {[line.inventory.sku, line.inventory.specification]
             .filter(Boolean)
@@ -237,6 +242,7 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
         <span className="stocktake-mobile-location">
           {line.inventory.location}
         </span>
+        {photoPreviews}
       </div>
       <span className="stocktake-location">
         {line.inventory.location || '—'}
@@ -261,21 +267,24 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
         {line.inventory.quantity}
         <small>{line.inventory.unit}</small>
       </div>
-      <label>
-        <span className="stocktake-mobile-label">实盘</span>
-        {line.quantityReviewRequired && <small>单位已变更，请按{unit || '新单位'}重新填写数量</small>}
-        <Input
-          aria-label={`${line.inventory.name}实际数量`}
-          inputMode="decimal"
-          value={quantity}
-          placeholder="数量"
-          disabled={locked}
-          onChange={(e) => {
-            setQuantity(e.target.value);
-            edit();
-          }}
-        />
-      </label>
+      <div className="stocktake-actual">
+        <label>
+          <span className="stocktake-mobile-label">实盘</span>
+          {line.quantityReviewRequired && <small>单位已变更，请按{unit || '新单位'}重新填写数量</small>}
+          <Input
+            aria-label={`${line.inventory.name}实际数量`}
+            inputMode="decimal"
+            value={quantity}
+            placeholder="数量"
+            disabled={locked}
+            onChange={(e) => {
+              setQuantity(e.target.value);
+              edit();
+            }}
+          />
+        </label>
+        {photoControls}
+      </div>
       <div
         className={`stocktake-number ${difference ? 'stocktake-difference' : ''}`}
       >
@@ -318,7 +327,7 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
       </div>
       <div className="stocktake-row-actions">
         {line.status === 'confirmed' ? (
-          syncWorkerEnabled && line.sync?.status === 'error' ? (
+          syncWorkerEnabled && resultSync === 'error' ? (
             <Badge
               variant="outline"
               role="alert"
@@ -326,7 +335,7 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
             >
               已确认 · 结果待核对
             </Badge>
-          ) : syncWorkerEnabled && line.sync && line.sync.status !== 'success' ? (
+          ) : syncWorkerEnabled && (resultSync === 'pending' || resultSync === 'syncing') ? (
             <Badge
               variant="outline"
               role="status"
@@ -423,13 +432,10 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
         )}
     </>
   );
-  if (scope === 'sample') {
-    return <StocktakePhotoRow
-      target={{ month, building: line.inventory.building, recordId: line.inventory.recordId }}
-      name={line.inventory.name} photos={line.photos} canUpload={!locked && canUpdate}
-      onBusy={busy => { setPhotosBusy(busy); onBusy(`photo:${draftKey}`, busy); }}
-      onPhotoSaved={onPhotoSaved}
-    >{content}</StocktakePhotoRow>;
-  }
-  return <article className="stocktake-row" aria-label={`${line.inventory.name}盘点`}>{content()}</article>;
+  return <StocktakePhotoRow
+    target={{ month, building: line.inventory.building, recordId: line.inventory.recordId, scope }}
+    name={line.inventory.name} photos={line.photos} canUpload={!locked && canUpdate}
+    onBusy={busy => { setPhotosBusy(busy); onBusy(`photo:${draftKey}:${photoBusyId}`, busy); }}
+    onPhotoSaved={onPhotoSaved}
+  >{content}</StocktakePhotoRow>;
 });

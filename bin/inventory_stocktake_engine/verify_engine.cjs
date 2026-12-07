@@ -105,7 +105,7 @@ async function request(action, status, { p = admin, method = 'GET', body, auth =
   const type = result.headers.get('content-type') || '';
   const data = type.startsWith('image/') ? Buffer.from(await result.arrayBuffer())
     : type.includes('json') ? await result.json() : await result.text();
-  assert.equal(result.status, status, action + ' ' + JSON.stringify(data));
+  assert.equal(result.status, status, action + ' ' + (Buffer.isBuffer(data) ? `${data.length} image bytes` : JSON.stringify(data)));
   return data;
 }
 
@@ -172,20 +172,37 @@ async function main() {
   assert.ok(review.lines.every(line => line.inventory.recordId !== sample.lines[0].inventory.recordId));
 
   const sampleLine = sample.lines[0];
-  const photo = () => {
+  const photoQueries = [];
+  const photo = ({ scope, recordId, clientMutationId, source }) => {
     const form = new FormData();
-    for (const [name, value] of Object.entries({ month, building: 'A楼', recordId: sampleLine.inventory.recordId,
-      scope: 'sample', clientMutationId: 'fixture-photo-id', source: 'camera' })) form.set(name, value);
+    for (const [name, value] of Object.entries({ month, building: 'A楼', recordId, scope, clientMutationId, source }))
+      if (value !== undefined) form.set(name, value);
     form.set('file', new Blob([png()], { type: 'image/png' }), 'synthetic.png');
     return form;
   };
-  const image = await request('photo', 201, { p: aOnly, method: 'POST', body: photo() });
-  assert.equal((await request('photo', 201, { p: aOnly, method: 'POST', body: photo() })).id, image.id);
-  const imageParams = params({ scope: 'sample', recordId: sampleLine.inventory.recordId, id: image.id, variant: 'thumbnail' });
-  assert.equal((await request('photo?' + imageParams, 200, { p: aOnly })).subarray(0, 2).toString('hex'), 'ffd8');
-  assert.equal((await request('photo?' + imageParams.replace('thumbnail','original'), 200)).subarray(0, 2).toString('hex'), 'ffd8');
-  await request('photo?' + imageParams.replace('scope=sample','scope=review'), 400);
-  checks.push('camera fixture, same upload result, paired images, and review photo exclusion');
+  for (const [scope, line, source] of [['sample', sampleLine, 'camera'], ['review', review.lines[0], 'album']]) {
+    const recordId = line.inventory.recordId;
+    const input = { scope, recordId, clientMutationId: 'fixture-photo-' + scope, source };
+    const upload = (body, status = 201) => request('photo', status, { p: aOnly, method: 'POST', body: photo(body) });
+    const image = await upload(scope === 'sample' ? { ...input, scope: undefined } : input);
+    assert.equal((await upload(input)).id, image.id);
+    const target = { scope, recordId, id: image.id };
+    photoQueries.push(params({ ...target, variant: 'thumbnail' }));
+    for (const variant of ['thumbnail', 'original'])
+      assert.equal((await request('photo?' + params({ ...target, variant }), 200, { p: aOnly })).subarray(0, 2).toString('hex'), 'ffd8');
+    await request('photo?' + params({ ...target, scope: scope === 'sample' ? 'review' : 'sample' }), 404);
+    await request('photo?' + params(target), 403, {
+      p: { ...aOnly, purchaseBuilding: 'B楼', buildings: ['B楼'] },
+    });
+    const saved = await request('sheet?' + params({ scope }), 200, { p: aOnly });
+    const savedLine = saved.lines.find(entry => entry.inventory.recordId === recordId);
+    assert.deepEqual(savedLine.photos, [image]);
+    assert.equal(savedLine.version, line.version);
+  }
+  const invalidPhoto = photo({ scope: 'invalid', recordId: sampleLine.inventory.recordId,
+    clientMutationId: 'fixture-invalid-photo', source: 'album' });
+  assert.equal((await request('photo', 400, {p:aOnly, method:'POST', body:invalidPhoto})).message,'盘点类型无效');
+  checks.push('camera and album uploads, legacy scope, replay, paired images, and scope isolation');
 
   const row = {
     scope: 'sample', month, building: 'A楼', recordId: sampleLine.inventory.recordId,
@@ -240,7 +257,8 @@ async function main() {
   await start('readonly');
   assert.equal((await request('sheet?' + params({ scope: 'sample' }), 200, { p: aOnly })).status, 'completed');
   assert.equal((await request('export?' + params({ scope: 'review' }), 200)).lines.length, 2);
-  assert.equal((await request('photo?' + imageParams, 200)).subarray(0, 2).toString('hex'), 'ffd8');
+  for (const query of photoQueries)
+    assert.equal((await request('photo?' + query, 200)).subarray(0, 2).toString('hex'), 'ffd8');
   await request('generate', 403, { method: 'POST', body: generate });
   assert.deepEqual(readFileSync(ledger), beforeRestart);
   checks.push('persisted history and photo after restart, full export, readonly rejects writes');

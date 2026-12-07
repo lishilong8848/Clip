@@ -254,6 +254,27 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(AssistantError):
             await self.runtime.conversation(self.actor, operation=operation)
 
+    async def test_operation_lookup_only_projects_one_turn_and_accepts_web_retry_id(self):
+        from openclaw_service.assistant.lighthouse_ai import NAMESPACE
+
+        for channel, operation in (('', '1dbbc772-823f-4ef7-9c36-600ba24fc7cf'),
+                                   ('feishu:oc_Fixture', 'feishu_' + 'd' * 40)):
+            actor = {**self.actor, **({'channel': channel} if channel else {})}
+            state = self.assistant._state(actor)
+            turn = {'operation_id': operation, 'status': 'failed', 'question': '回到原问题', 'scopes': ['D']}
+            state['turns'] = [*({'operation_id': f'other_{i:016d}', 'question': '旧资料', 'status': 'completed',
+                                 'scopes': ['D']} for i in range(40)), turn]
+            self.store.put_document(NAMESPACE, self.assistant._key(actor), state)
+            self.model.settings.reset_mock()
+            with patch.object(self.runtime, '_knowledge_turn', wraps=self.runtime._knowledge_turn) as check:
+                result = await self.runtime.conversation(actor, operation=operation)
+            self.assertEqual([t['operation_id'] for t in result['turns']], [operation])
+            self.assertEqual(check.call_count, 1)
+            if channel:
+                self.model.settings.assert_not_called()
+            else:
+                self.assertTrue(result['configured'] and result['enabled'])
+
     async def test_operation_recovery_reads_its_live_progress_outside_recent_turns(self):
         operation = 'feishu_' + 'c' * 40
         state = self.assistant._state(self.actor)

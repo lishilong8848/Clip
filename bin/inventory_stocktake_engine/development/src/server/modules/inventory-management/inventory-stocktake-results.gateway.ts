@@ -144,28 +144,39 @@ export class InventoryStocktakeResultsGateway {
     if (!Array.isArray(data?.records) || data.records.length !== ids.length)
       throw new Error('盘点同步：创建结果待核对');
   }
-  async update(records: StocktakeRemoteRecord[]) {
-    await this.request(
-      'post',
-      'records/batch_update',
-      { records },
-      { user_id_type: 'open_id' },
-    );
+  private async readback(records: StocktakeRemoteRecord[]) {
     const data = await this.request(
       'post',
       'records/batch_get',
       { record_ids: records.map((r) => r.record_id), automatic_fields: false },
       { user_id_type: 'open_id' },
     );
-    if (!Array.isArray(data?.records))
+    if (!Array.isArray(data?.records) || data.records.some((record: StocktakeRemoteRecord) =>
+      !record?.record_id || !record.fields || typeof record.fields !== 'object' || Array.isArray(record.fields)))
       throw new Error('盘点同步：回读格式异常');
     const returned = new Map<string, StocktakeRemoteRecord>(
       data.records.map((r: StocktakeRemoteRecord) => [r.record_id, r]),
     );
-    for (const record of records) {
-      const actual = returned.get(record.record_id);
-      if (!actual) throw new Error('盘点同步：回读记录缺失');
-      verifyStocktakeResult(record.fields, actual.fields);
+    if (returned.size !== data.records.length || records.some(record => !returned.has(record.record_id)))
+      throw new Error('盘点同步：回读记录缺失或重复');
+    return returned;
+  }
+
+  async update(records: StocktakeRemoteRecord[], verifyFirst: ReadonlySet<string> = new Set()) {
+    const uncertain = records.filter(record => verifyFirst.has(record.record_id));
+    if (uncertain.length) {
+      const existing = await this.readback(uncertain);
+      records = records.filter(record => {
+        const actual = existing.get(record.record_id);
+        if (!actual) return true;
+        try { verifyStocktakeResult(record.fields, actual.fields); return false; }
+        catch { return true; }
+      });
     }
+    if (!records.length) return;
+    await this.request('post', 'records/batch_update', { records }, { user_id_type: 'open_id' });
+    const received = await this.readback(records);
+    for (const record of records)
+      verifyStocktakeResult(record.fields, received.get(record.record_id)!.fields);
   }
 }

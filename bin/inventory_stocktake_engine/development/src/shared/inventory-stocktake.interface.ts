@@ -6,6 +6,10 @@ import type { PurchaseApplicationApplicant } from './purchase-application.interf
 
 export type StocktakeReason = 'random' | 'movement';
 export type StocktakeScope = 'sample' | 'review';
+export interface StocktakePendingQuantities {
+  rows: { recordId: string; stockFingerprint: string; quantity: number }[];
+  unavailable: number;
+}
 export const STOCKTAKE_PHOTO_LIMIT = 6;
 export const STOCKTAKE_PHOTO_MAX_BYTES = 10 * 1024 * 1024;
 export type StocktakePhotoSource = 'camera' | 'album' | 'paste' | 'drop';
@@ -23,6 +27,17 @@ export interface StocktakeSyncState {
   retryAt: string | null;
   error: string;
   syncedAt: string | null;
+  verifyBeforeWrite?: true;
+}
+export type StocktakeLineSyncStatus = StocktakeSyncState['status'] | 'historical';
+
+export function isHistoricalStocktakeReceipt(sync?: StocktakeSyncState): boolean {
+  return sync?.status === 'error' && sync.error === '历史回执待核对，未加入灯塔同步队列';
+}
+
+export function stocktakeLineSyncStatus(line: StocktakeLine): StocktakeLineSyncStatus {
+  if (isHistoricalStocktakeReceipt(line.sync)) return 'historical';
+  return line.sync?.version === line.version ? line.sync.status : 'pending';
 }
 export interface StocktakeBulkFailure {
   recordId: string;
@@ -46,6 +61,8 @@ export interface StocktakeSyncSummary {
   syncing: number;
   success: number;
   error: number;
+  historical?: number;
+  lineStates?: [recordId: string, version: number, status: StocktakeLineSyncStatus][];
   message: string;
 }
 export interface StocktakeDraft {
@@ -151,7 +168,7 @@ export interface StocktakeWriteRequest {
 export interface StocktakeBulkRequest extends StocktakeCompleteRequest {
   scope: 'review';
   confirmer: PurchaseApplicationApplicant | null;
-  lines: Array<StocktakeDraft & { recordId: string; expectedVersion: number }>;
+  lines: Array<StocktakeDraft & { recordId: string; expectedVersion: number; expectedBookQuantity?: number }>;
 }
 export interface StocktakeBulkTask {
   confirmer?: PurchaseApplicationApplicant | null;
@@ -173,6 +190,7 @@ export interface StocktakeLineRequest
   extends StocktakeWriteRequest, StocktakeDraft {
   recordId: string;
   expectedVersion: number;
+  expectedBookQuantity?: number;
 }
 export interface StocktakeCompleteRequest extends StocktakeWriteRequest {
   expectedVersion: number;

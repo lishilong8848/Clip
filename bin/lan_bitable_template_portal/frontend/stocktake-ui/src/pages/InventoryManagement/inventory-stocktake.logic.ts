@@ -34,7 +34,6 @@ export function reconcileStocktakeSheet(loaded: StocktakeSheet | null, cached?: 
       return prior && prior.inventory.building === line.inventory.building && prior.inventory.specialty === line.inventory.specialty;
     });
   // The server response determines visible membership even if a local write is newer.
-  if (loaded.scope === 'review') return useCachedVersion ? cached : loaded;
   const lines = loaded.lines.map(line => {
     const previous = byId.get(line.inventory.recordId);
     if (previous && useCachedVersion && previous.version >= line.version)
@@ -237,6 +236,7 @@ export function buildStocktakeBulkLines(
       return {
         recordId: line.inventory.recordId,
         expectedVersion: line.version,
+        expectedBookQuantity: line.inventory.quantity,
         actualQuantity,
         confirmer: draft ? draft.person : line.confirmer,
         note,
@@ -289,7 +289,7 @@ export function filterStocktakeLines(
 }
 export function stocktakeError(error: unknown): string {
   const value = (error || {}) as {
-    response?: { data?: { message?: unknown } };
+    response?: { status?: number; data?: { message?: unknown; detail?: unknown } };
     message?: string;
     code?: string;
     name?: string;
@@ -297,6 +297,9 @@ export function stocktakeError(error: unknown): string {
   const message = value.response?.data?.message;
   if (typeof message === 'string') return message;
   if (Array.isArray(message)) return message.join('；');
+  const detail = value.response?.data?.detail;
+  if (typeof detail === 'string' && detail !== 'Bad Request') return detail;
+  if (value.response?.status === 400) return '盘点请求格式未被接收，请刷新清单后重试';
   if (
     ['ECONNABORTED', 'ETIMEDOUT'].includes(value.code || '') ||
     value.name === 'TimeoutError'

@@ -36,6 +36,7 @@ import type {
   StocktakeGeneration,
   StocktakeScope,
   StocktakeSyncSummary,
+  StocktakePendingQuantities,
 } from '@shared/inventory-stocktake.interface';
 import {
   searchStocktakePeople,
@@ -43,6 +44,7 @@ import {
   getStocktakeOverview,
   getStocktakeExport,
   getStocktakeSheet,
+  getStocktakePendingQuantities,
   generateStocktake,
   getStocktakeSync,
   retryStocktakeSync,
@@ -155,34 +157,74 @@ export default function InventoryStocktakePage({
   const requestIds = useRef(new Map<string, string>());
   const [bulkOpen, setBulkOpen] = useState(false);
   const [undoOpen, setUndoOpen] = useState(false);
-  const [syncStatus, setSyncStatus] = useState<StocktakeSyncSummary | null>(
+  const [scopedSync, setScopedSync] = useState<{ key: string; version: number; status: StocktakeSyncSummary } | null>(
     null,
   );
   const [syncError, setSyncError] = useState('');
   const [syncRetrying, setSyncRetrying] = useState(false);
   const [syncEpoch, setSyncEpoch] = useState(0);
+  const [inventoryEpoch, setInventoryEpoch] = useState(0);
+  const manualInventoryKey = useRef('');
+  const [inventory, setInventory] = useState<{ key: string; value: StocktakePendingQuantities | null; unavailable: boolean }>();
+  const fastSyncUntil = useRef(0);
   const syncRetryLock = useRef(false);
   const syncRetryId = useRef<{ key: string; id: string } | null>(null);
   const syncSelection = useRef('');
-  const snapshotReceipts = useMemo(() => {
-    if (!snapshotOnly || !sheet) return null;
-    const counts = { success: 0, error: 0, unconfirmed: 0 };
-    for (const line of sheet.lines) {
-      const state = line.sync?.version === line.version ? line.sync.status : undefined;
-      if (state === 'error' || state === 'success') counts[state]++;
-      else counts.unconfirmed++;
-    }
-    return counts;
-  }, [snapshotOnly, sheet]);
   const cacheKey = `${scope}:${month}:${building}`;
+  const syncStatus = scopedSync?.key === cacheKey && scopedSync.version === sheet?.version ? scopedSync.status : null;
+  const lineStates = useMemo(() => new Map(syncStatus?.lineStates?.map(row => [row[0], row])), [syncStatus]);
+  const syncTotal = syncStatus ? syncStatus.pending + syncStatus.syncing + syncStatus.success + syncStatus.error : 0;
   const sheetIdentity = stocktakeSheetIdentity(sheet);
+  const inventoryKey = JSON.stringify([principal.accountId, sheetIdentity, cacheKey]);
+  const canReadPendingInventory = !snapshotOnly && !!sheet && sheet.status === 'open' &&
+    sheet.month === month && sheet.building === building && sheet.scope === scope &&
+    month === currentMonth() && sheet.lines.some(line => line.status === 'draft');
+  const liveInventory = canReadPendingInventory && inventory?.key === inventoryKey ? inventory : undefined;
+  const displayedSheet = useMemo(() => {
+    if (!sheet || !liveInventory?.value?.rows.length) return sheet;
+    const byId = new Map(liveInventory.value.rows.map(row => [row.recordId, row]));
+    return { ...sheet, lines: sheet.lines.map(line => {
+      const live = byId.get(line.inventory.recordId);
+      return line.status === 'draft' && live && live.stockFingerprint === line.stockFingerprint &&
+        Number.isFinite(live.quantity) && live.quantity >= 0 && live.quantity !== line.inventory.quantity
+        ? { ...line, inventory: { ...line.inventory, quantity: live.quantity } } : line;
+    }) };
+  }, [sheet, liveInventory?.value]);
   syncSelection.current = cacheKey;
   useEffect(() => setExportFeedback(null), [cacheKey]);
   useEffect(() => {
+    if (!canReadPendingInventory) return;
+    const request = new AbortController();
+    let reading = false;
+    async function refreshInventory() {
+      if (reading || request.signal.aborted || document.visibilityState === 'hidden') return;
+      reading = true;
+      const force = manualInventoryKey.current === inventoryKey;
+      manualInventoryKey.current = '';
+      try {
+        const result = await getStocktakePendingQuantities(month, building, scope, request.signal, force);
+        if (!request.signal.aborted) setInventory({ key: inventoryKey, value: result, unavailable: false });
+      } catch {
+        if (!request.signal.aborted) setInventory(previous => ({
+          key: inventoryKey, value: previous?.key === inventoryKey ? previous.value : null, unavailable: true,
+        }));
+      } finally {
+        reading = false;
+      }
+    }
+    void refreshInventory();
+    const timer = setInterval(() => void refreshInventory(), 30_000);
+    document.addEventListener('visibilitychange', refreshInventory);
+    return () => {
+      request.abort();
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshInventory);
+    };
+  }, [canReadPendingInventory, inventoryKey, inventoryEpoch, month, building, scope]);
+  useEffect(() => {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = Date.now() + 120000;
-    setSyncStatus(null);
+    const started = Date.now();
     setSyncError('');
     if (
       snapshotOnly || !sheet ||
@@ -192,17 +234,24 @@ export default function InventoryStocktakePage({
       month < '2026-10'
     )
       return;
+    const sheetVersion = sheet.version;
     async function poll() {
       try {
         const value = await getStocktakeSync(month, building, scope);
         if (cancelled) return;
-        setSyncStatus(value);
+        setScopedSync({ key: cacheKey, version: sheetVersion, status: value });
         setSyncError('');
-        const initialPoll = Date.now() < deadline;
-        if (value.workerEnabled !== false && (value.pending + value.syncing > 0 || (initialPoll && value.error > 0)))
-          timer = setTimeout(() => void poll(), initialPoll ? 5000 : 30000);
+        const elapsed = Date.now() - started;
+        const active = value.pending + value.syncing > 0;
+        if (value.workerEnabled !== false && (active || (elapsed < 120000 && value.error > 0))) {
+          const delay = active && Date.now() < fastSyncUntil.current ? 250 :
+            active && elapsed < 12000 ? 1200 : elapsed < 120000 ? 5000 : 30000;
+          timer = setTimeout(() => void poll(), delay);
+        }
       } catch (caught) {
-        if (!cancelled) setSyncError(stocktakeError(caught));
+        if (cancelled) return;
+        setSyncError(stocktakeError(caught));
+        if (Date.now() - started < 120000) timer = setTimeout(() => void poll(), 5000);
       }
     }
     void poll();
@@ -212,7 +261,7 @@ export default function InventoryStocktakePage({
     };
   }, [month, building, scope, sheet?.month, sheet?.building, sheet?.scope, sheet?.version, syncEpoch, snapshotOnly]);
   async function retrySync() {
-    if (snapshotOnly || !canUpdate || syncStatus?.workerEnabled === false || syncRetryLock.current) return;
+    if (snapshotOnly || !canUpdate || !sheet || !syncStatus?.error || syncStatus.workerEnabled === false || syncRetryLock.current) return;
     syncRetryLock.current = true;
     const selectedKey = cacheKey;
     if (syncRetryId.current?.key !== selectedKey)
@@ -228,7 +277,8 @@ export default function InventoryStocktakePage({
       });
       syncRetryId.current = null;
       if (syncSelection.current === selectedKey) {
-        setSyncStatus(result);
+        fastSyncUntil.current = Date.now() + 3000;
+        setScopedSync({ key: selectedKey, version: sheet.version, status: result });
         setSyncEpoch((v) => v + 1);
       }
     } catch (caught) {
@@ -247,6 +297,7 @@ export default function InventoryStocktakePage({
       if (force) {
         setGenerationPollEpoch((value) => value + 1);
         setSyncEpoch((value) => value + 1);
+        setInventoryEpoch((value) => value + 1);
       }
       setError('');
       const key = `${scope}:${month}:${building}`;
@@ -421,15 +472,21 @@ export default function InventoryStocktakePage({
         if (previous.inventory.recordId !== line.inventory.recordId ||
             previous.inventory.building !== line.inventory.building ||
             previous.inventory.specialty !== line.inventory.specialty) return previous;
-        if (previous.version > line.version) return scope === 'sample' ? retainStocktakePhotos(previous, line) : previous;
-        return scope === 'sample' ? retainStocktakePhotos(line, previous) : line;
+        if (previous.version > line.version) return retainStocktakePhotos(previous, line);
+        return retainStocktakePhotos(line, previous);
       }),
     };
     sheets.current.set(cacheKey, next);
-    if (syncSelection.current === cacheKey) setSheet(next);
-  }, [cacheKey, sheetIdentity, scope]);
+    if (syncSelection.current === cacheKey) {
+      if (line.status === 'confirmed') fastSyncUntil.current = Date.now() + 3000;
+      if (line.status === 'draft' && current.lines.some(previous =>
+        previous.inventory.recordId === line.inventory.recordId && previous.stockFingerprint !== line.stockFingerprint))
+        setInventoryEpoch(value => value + 1);
+      setSheet(next);
+    }
+  }, [cacheKey, sheetIdentity]);
   const onPhotoSaved = useCallback((target: StocktakePhotoTarget, photo: StocktakePhoto) => {
-    const key = `sample:${target.month}:${target.building}`;
+    const key = `${target.scope}:${target.month}:${target.building}`;
     const previous = sheets.current.get(key);
     if (key !== cacheKey || !previous || stocktakeSheetIdentity(previous) !== sheetIdentity) return;
     const next = { ...previous, lines: previous.lines.map(line =>
@@ -455,11 +512,11 @@ export default function InventoryStocktakePage({
   const visible = useMemo(
     () =>
       filterStocktakeLines(
-        sheet?.lines || [],
+        displayedSheet?.lines || [],
         appliedFilter.filter,
         appliedFilter.search,
       ),
-    [sheet, appliedFilter],
+    [displayedSheet, appliedFilter],
   );
   const totalPages = Math.max(1, Math.ceil(visible.length / PAGE_SIZE)),
     activePage = Math.min(page, totalPages);
@@ -574,7 +631,7 @@ export default function InventoryStocktakePage({
       ? generation.buildings.filter((b) => b.status === 'error') || []
       : [];
   const differences =
-    sheet?.lines.filter(
+    displayedSheet?.lines.filter(
       (l) =>
         l.actualQuantity !== null && l.actualQuantity !== l.inventory.quantity,
     ).length || 0;
@@ -674,6 +731,10 @@ export default function InventoryStocktakePage({
                   disabled={navigationDisabled || phase === 'loading'}
                   onClick={() => {
                     setSyncEpoch((v) => v + 1);
+                    if (canReadPendingInventory) {
+                      manualInventoryKey.current = inventoryKey;
+                      setInventoryEpoch((v) => v + 1);
+                    }
                     void refresh(true);
                   }}
                   aria-label="刷新盘点状态"
@@ -841,13 +902,7 @@ export default function InventoryStocktakePage({
                       : '批量确认处理中，草稿已保留'}
                   </div>
                 )}
-                {snapshotReceipts && (
-                  <details className="stocktake-generation">
-                    <summary>只读快照 · 查看历史同步回执</summary>
-                    <p>快照保存时，飞书同步成功 {snapshotReceipts.success} 项，失败 {snapshotReceipts.error} 项，其余 {snapshotReceipts.unconfirmed} 项待核对。</p>
-                  </details>
-                )}
-                {!snapshotOnly && (syncStatus || syncError) && (
+                {!snapshotOnly && (syncError || syncTotal > 0) && (
                   <div
                     className="stocktake-generation"
                     role={syncError || syncStatus?.error ? 'alert' : 'status'}
@@ -858,10 +913,10 @@ export default function InventoryStocktakePage({
                           ? `飞书同步失败 ${syncStatus.error} 项 · ${syncStatus.message}`
                           : syncStatus &&
                               syncStatus.pending + syncStatus.syncing > 0
-                            ? `飞书同步中 · 已同步 ${syncStatus.success}/${sheet.lines.length}`
+                            ? `飞书同步中 · 已同步 ${syncStatus.success}/${syncTotal}`
                             : '飞书已同步')}
                     </span>
-                    {canUpdate && syncStatus?.workerEnabled !== false && (syncError || !!syncStatus?.error) && (
+                    {canUpdate && syncStatus?.workerEnabled !== false && !!syncStatus?.error && (
                       <Button
                         size="sm"
                         variant="outline"
@@ -871,6 +926,8 @@ export default function InventoryStocktakePage({
                         {syncRetrying ? '提交中…' : '重试同步'}
                       </Button>
                     )}
+                    {syncError && !syncStatus?.error && <Button size="sm" variant="outline"
+                      onClick={() => setSyncEpoch(v => v + 1)}>重新查询同步状态</Button>}
                   </div>
                 )}
                 <div className="stocktake-list-header border-b border-blue-100 bg-slate-50/50">
@@ -972,9 +1029,12 @@ export default function InventoryStocktakePage({
                     随机候选不足 {sheet.shortfall} 项，近期已盘条目未重复抽取。
                   </p>
                 )}
-                {scope === 'sample' && editable && sheet.status !== 'completed' &&
+                {editable && sheet.status !== 'completed' &&
                   canUseStocktakeAction(principal, 'update') &&
                   <p className="stocktake-photo-hint">可将照片拖到对应记录，或选中记录后按 Ctrl+V 粘贴。</p>}
+                {liveInventory?.unavailable && <p className="stocktake-shortfall" role="status">台账暂未更新，显示最近可用的数量。</p>}
+                {!liveInventory?.unavailable && !!liveInventory?.value?.unavailable &&
+                  <p className="stocktake-shortfall" role="status">{liveInventory.value.unavailable} 项暂未取得可用的剩余库存，请核对库存条目或单位。</p>}
                 <div
                   className="stocktake-row stocktake-column-head"
                   aria-hidden="true"
@@ -999,12 +1059,14 @@ export default function InventoryStocktakePage({
                         已盘 {group.confirmed} / {group.total}
                       </small>
                     </h3>
-                    {group.lines.map((line) => (
-                      <InventoryStocktakeRow
+                    {group.lines.map((line) => {
+                      const receipt = lineStates.get(line.inventory.recordId);
+                      return <InventoryStocktakeRow
                         key={`${scope}:${sheet.month}:${sheet.building}:${line.inventory.recordId}:${line.inventory.unit}:${line.lastUndoneAt || ''}`}
                         line={line}
                         scope={scope}
                         month={month}
+                        syncState={receipt?.[1] === line.version ? receipt[2] : undefined}
                         syncWorkerEnabled={syncStatus?.workerEnabled !== false && !snapshotOnly}
                         readOnly={
                           !editable ||
@@ -1022,8 +1084,8 @@ export default function InventoryStocktakePage({
                         onPhotoSaved={onPhotoSaved}
                         onBusy={onBusy}
                         drafts={drafts}
-                      />
-                    ))}
+                      />;
+                    })}
                   </section>
                 ))}
                 {!visible.length && (
@@ -1083,7 +1145,7 @@ export default function InventoryStocktakePage({
             key={cacheKey}
             open={bulkOpen}
             onOpenChange={setBulkOpen}
-            sheet={sheet}
+            sheet={displayedSheet || sheet}
             drafts={drafts}
             searchPeople={searchPeople}
             onSubmitting={(value) => { if (syncSelection.current === cacheKey) setPhase(value ? 'submitting' : 'ready'); }}
@@ -1094,7 +1156,10 @@ export default function InventoryStocktakePage({
             }}
             onSaved={(next) => {
               sheets.current.set(cacheKey, next);
-              if (syncSelection.current === cacheKey) { setSheet(next); setError(''); }
+              if (syncSelection.current === cacheKey) {
+                fastSyncUntil.current = Date.now() + 3000;
+                setSheet(next); setError('');
+              }
             }}
           />
         )}

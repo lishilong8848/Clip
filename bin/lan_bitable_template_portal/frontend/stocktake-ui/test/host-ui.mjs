@@ -39,6 +39,11 @@ export function fixture() {
       if(action==='overview')return send(200,{month:q.get('month'),historyStartedAt:at,buildings:state.buildings.map(building=>({
         building,total:1,confirmed:0,differences:0,status:'open',shortfall:0,review:{total:1,confirmed:0,differences:0,status:'open',shortfall:0}}))});
       if(action==='sheet'||action==='export')return state.sheetDenied?send(403,{}):send(200,state.unstarted?null:sheet(q.get('building'),q.get('scope'),q.get('month')));
+      if(action==='pending-quantities')return send(200,{unavailable:0,rows:
+        sheet(q.get('building'),q.get('scope'),q.get('month')).lines.filter(line=>line.status==='draft').map(line=>({
+          recordId:line.inventory.recordId,stockFingerprint:line.stockFingerprint,
+          quantity:state.liveQuantities?.[q.get('scope')] ?? line.inventory.quantity,
+        }))});
       if(action==='sync-status')return send(200,state.syncSummary||{pending:0,syncing:0,success:1,error:0,message:'测试同步完成'});
       if(action==='people')return send(200,[person]);
       if(action==='photo'){res.writeHead(200,{'Content-Type':'image/png'});return res.end(pixel);}
@@ -46,9 +51,10 @@ export function fixture() {
       const body=Buffer.concat(await Array.fromAsync(req));
       if(action==='photo'){
         const fd=await new Response(body,{headers:{'Content-Type':req.headers['content-type']}}).formData();
-        state.writes.push({action,id:fd.get('clientMutationId'),source:fd.get('source')});
-        const photo={id:'fixture-photo',source:fd.get('source'),uploadedAt:at,uploadedBy:state.account};
-        sheet(fd.get('building'),'sample',fd.get('month')).lines[0].photos.push(photo);
+        const scope=fd.get('scope')||'sample';
+        state.writes.push({action,id:fd.get('clientMutationId'),scope,source:fd.get('source')});
+        const photo={id:'fixture-photo-'+scope+'-'+state.writes.length,source:fd.get('source'),uploadedAt:at,uploadedBy:state.account};
+        sheet(fd.get('building'),scope,fd.get('month')).lines.find(line=>line.inventory.recordId===fd.get('recordId')).photos.push(photo);
         return send(200,photo);
       }
       const payload=JSON.parse(body.toString());state.writes.push({action,id:payload.clientMutationId,body:payload});
@@ -146,13 +152,24 @@ for(const mode of ['legacy','workspace']){
     assert(state.reads.some(r=>r.join('|')==='sheet|sample|110站'));
     await page.getByRole('button',{name:/^A楼/}).click();
     const name='A楼测试工具';const amount=page.getByRole('textbox',{name:name+'实际数量'});
+    async function checkPhotoPlacement(){
+      const controls=page.getByRole('group',{name:name+'核验照片上传'});
+      const [input, camera, album]=await Promise.all([
+        amount.boundingBox(),controls.getByRole('button',{name:'拍照',exact:true}).boundingBox(),
+        controls.getByRole('button',{name:'选择相册',exact:true}).boundingBox(),
+      ]);
+      assert(input&&camera&&album&&input.width>=30&&input.x+input.width<=camera.x&&camera.x+camera.width<=album.x,
+        `${mode} photo inputs follow the quantity in the same row`);
+      assert(Math.abs((input.y+input.height)-(camera.y+camera.height))<=2);
+    }
     await amount.waitFor();assert.equal(new URL(page.url()).searchParams.get('scope'),'focus');
     assert.equal(new URL(page.url()).searchParams.get('building'),'A楼');
     if(mode==='workspace')assert.equal(new URL(page.url()).searchParams.get('__page'),'/stocktake');
-    for (const width of [393,820,1440]) {
+    for (const width of [320,393,820,1440]) {
       await page.setViewportSize({width,height:940});await page.waitForTimeout(70);
       const metrics=await page.evaluate(()=>({client:document.documentElement.clientWidth,width:document.documentElement.scrollWidth}));
       assert(metrics.width<=metrics.client+1,mode+' viewport '+width+': '+JSON.stringify(metrics));
+      await checkPhotoPlacement();
       if(output&&mode==='legacy')await page.screenshot({path:path.join(output,'stocktake-'+width+'.png')});
     }
     await amount.fill('7');await page.reload();await amount.waitFor();assert.equal(await amount.inputValue(),'7');
@@ -161,7 +178,7 @@ for(const mode of ['legacy','workspace']){
     await page.getByLabel('选择'+name+'核验照片').setInputFiles({name:'fixture.png',mimeType:'image/png',buffer:pixel});
     await page.getByRole('button',{name:'查看'+name+'第 1 张核验照片'}).click();
     assert(await page.getByRole('dialog').isVisible());await page.keyboard.press('Escape');
-    assert.equal(state.writes.filter(w=>w.action==='photo').length,1);
+    assert.deepEqual(state.writes.filter(w=>w.action==='photo').map(({scope,source})=>[scope,source]),[['sample','album']]);
     await amount.fill('2');await page.getByRole('combobox',{name:name+'确认人'}).fill('核盘');
     await page.getByRole('option',{name:/核盘测试员/}).click();
     const confirm=page.getByRole('button',{name:'确认',exact:true});
@@ -188,7 +205,7 @@ for(const mode of ['legacy','workspace']){
     assert.match(state.writes.at(-1).id,/^[0-9a-f-]{36}$/i);
     await page.getByRole('button',{name:'库存核盘',exact:true}).click();
     await amount.waitFor();assert(state.reads.some(r=>r.join('|')==='sheet|review|A楼'));
-    assert.equal(await page.getByLabel('选择'+name+'核验照片').count(),0);
+    assert.equal(await page.getByLabel('选择'+name+'核验照片').count(),1);
     const download=page.waitForEvent('download');await page.getByRole('button',{name:/导出A楼全部记录/}).click();
     const file=await download;assert.match(file.suggestedFilename(),/A楼.*库存核盘.*\.xlsx$/);
     assert.equal((await fs.readFile(await file.path())).subarray(0,2).toString(),'PK');
@@ -205,6 +222,12 @@ for(const mode of ['legacy','workspace']){
     // A partial batch can leave unrelated rows pending. Undo must preserve their local edits.
     const review=state.sheets.get(['A楼','review',month].join('/'));
     const reviewLine=review.lines[0];
+    await checkPhotoPlacement();
+    assert.equal(await page.getByRole('button',{name:'查看'+name+'第 1 张核验照片'}).count(),0);
+    await page.getByLabel('拍摄'+name+'核验照片').setInputFiles({name:'fixture.png',mimeType:'image/png',buffer:pixel});
+    await page.getByRole('button',{name:'查看'+name+'第 1 张核验照片'}).click();
+    assert(await page.getByRole('dialog').isVisible());await page.keyboard.press('Escape');
+    assert.deepEqual(state.writes.filter(w=>w.action==='photo').map(({scope,source})=>[scope,source]),[['sample','album'],['review','camera']]);
     const note=page.getByRole('textbox',{name:name+'差异说明'});
     const refresh=page.getByRole('button',{name:'刷新盘点状态'});
     const employee=page.getByRole('combobox',{name:name+'确认人'});
@@ -232,7 +255,7 @@ for(const mode of ['legacy','workspace']){
     assert.equal(await employee.inputValue(),'');
     const member=structuredClone(review.lines[0]);
     Object.assign(member.inventory,{recordId:'fixture-batch-member',name:'已批量确认的工具'});
-    Object.assign(member,{status:'confirmed',actualQuantity:2,confirmer:person,confirmedAt:at});
+    Object.assign(member,{photos:[],status:'confirmed',actualQuantity:2,confirmer:person,confirmedAt:at});
     review.lines.push(member);
     review.latestBulk={id:'fixture-partial',recordIds:[member.inventory.recordId],count:1,confirmer:person,confirmedAt:at,status:'confirmed'};
     review.version++;
@@ -279,19 +302,52 @@ for(const mode of ['legacy','workspace']){
     const storedWrites=state.writes.length;
     for(const [scope,total] of [['sample',55],['review',488]]) {
       await page.goto(target(scope,'B楼'));
-      await page.getByText('只读快照 · 查看历史同步回执',{exact:true}).waitFor();
+      await page.getByText('B楼测试工具',{exact:true}).first().waitFor();
       const saved=state.sheets.get(['B楼',scope,month].join('/'));
       const template=saved.lines[0];
       saved.lines=Array.from({length:total},(_,i)=>({...template, inventory:{...template.inventory,recordId:'seed-'+i},
         sync:{status:'error',version:template.version,error:`timeout of ${scope==='review'&&i>=388?6:1500}ms exceeded`}}));
       const syncReads=state.reads.filter(([action])=>action==='sync-status').length;
       await page.reload();
-      await page.getByText('只读快照 · 查看历史同步回执',{exact:true}).click();
-      await page.getByText(`快照保存时，飞书同步成功 0 项，失败 ${total} 项，其余 0 项待核对。`,{exact:true}).waitFor();
-      assert.equal(await page.getByText(/飞书同步失败|后台同步中/).count(),0);
+      await page.getByText(`共 ${total} 项`,{exact:false}).waitFor();
+      assert.equal(await page.getByText(/历史同步回执|快照保存时|飞书同步失败|后台同步中/).count(),0);
       assert.equal(state.reads.filter(([action])=>action==='sync-status').length,syncReads);
     }
     state.write=true;
+    for(const [scope,total] of [['sample',42],['review',451]]) {
+      const saved=state.sheets.get(['B楼',scope,month].join('/'));
+      const original=saved.lines;
+      const active={...original[0],inventory:{...original[0].inventory,recordId:'active-result'},
+        status:'confirmed',confirmedAt:at,actualQuantity:2,
+        sync:{status:'pending',version:original[0].version,attempts:0,error:''}};
+      const archived=Array.from({length:total},(_,i)=>({...active,inventory:{...active.inventory,recordId:'history-'+i},
+        sync:{status:'error',version:active.version,attempts:3,error:'历史回执待核对，未加入灯塔同步队列'}}));
+      const route=target(scope,'B楼').replace('filter=pending','filter=all');
+      saved.lines=archived;
+      state.syncSummary={pending:0,syncing:0,success:0,error:0,historical:total,message:'',workerEnabled:true};
+      const statusRead=page.waitForResponse(response=>new URL(response.url()).pathname.endsWith('/sync-status'));
+      await page.goto(route);
+      await statusRead;
+      await page.getByText(`共 ${total} 项`,{exact:false}).waitFor();
+      assert.equal(await page.getByText(/历史同步回执|飞书同步失败|飞书已同步/).count(),0);
+      saved.lines=[active,...archived];
+      state.syncSummary={pending:1,syncing:0,success:0,error:0,historical:total,message:'',workerEnabled:true,
+        lineStates:[[active.inventory.recordId,active.version,'pending']]};
+      await page.goto(route);
+      await page.getByText('已确认 · 后台同步中',{exact:true}).waitFor();
+      await page.getByText('飞书同步中 · 已同步 0/1',{exact:true}).waitFor();
+      assert.equal(await page.getByText(/历史同步回执|飞书同步失败|已确认 · 结果待核对/).count(),0);
+      assert.equal(await page.getByRole('button',{name:'重试同步'}).count(),0);
+      const before=state.reads.filter(([name])=>name==='sheet').length;
+      const accepted=Date.now();
+      state.syncSummary={...state.syncSummary,pending:0,success:1,
+        lineStates:[[active.inventory.recordId,active.version,'success']]};
+      await page.getByText('已确认 · 后台同步中',{exact:true}).waitFor({state:'hidden',timeout:3000});
+      await page.getByText('飞书已同步',{exact:true}).waitFor();
+      assert.equal(state.reads.filter(([name])=>name==='sheet').length,before);
+      console.log(`${mode}/${scope}: historical receipts isolated; row reflected remote acceptance in ${Date.now()-accepted} ms`);
+      saved.lines=original;
+    }
     state.syncSummary={pending:0,syncing:0,success:0,error:488,message:'隔离同步错误',workerEnabled:true};
     await page.reload();
     await page.getByText('飞书同步失败 488 项 · 隔离同步错误',{exact:true}).waitFor();

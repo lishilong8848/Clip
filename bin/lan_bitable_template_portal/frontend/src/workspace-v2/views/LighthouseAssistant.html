@@ -204,7 +204,7 @@
                 <button type="button" aria-label="添加附件" :disabled="sending || uploading" @click="attachmentInput?.click()"><Paperclip :size="15"/></button>
                 <input ref="attachmentInput" type="file" multiple hidden aria-label="选择附件" @change="onAttachmentChange">
                 <button type="button" aria-label="插入技能或工具" @click="insertCommand"><Slash :size="15"/></button>
-                <button type="button" :title="researchReason" :disabled="!!researchReason || busy" @click="insertResearch">深入研究</button>
+                <button type="button" :title="researchReason" :disabled="!!researchReason || busy || intelligenceLoading" @click="insertResearch">深入研究</button>
                 <button type="button" :title="microphoneReason" :aria-label="voicePhase==='recording'?'停止录音':'语音输入'" :disabled="!!microphoneReason || !['idle','recording'].includes(voicePhase)" @click="toggleRecording"><Mic :size="15"/><span v-if="voicePhase==='recording'">{{ voiceElapsed }}s</span></button>
               </div><div class="ld-actions">
                 <button v-if="state.active_run_id && state.busy" class="stop" type="button" :disabled="stopping" @click="stopAnswer"><Square :size="12"/>停止生成</button>

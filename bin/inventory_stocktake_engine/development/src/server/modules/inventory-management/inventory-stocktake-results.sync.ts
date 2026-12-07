@@ -14,6 +14,7 @@ import type {
   StocktakeScope,
   StocktakeSyncSummary,
 } from '../../../shared/inventory-stocktake.interface';
+import { isHistoricalStocktakeReceipt, stocktakeLineSyncStatus } from '../../../shared/inventory-stocktake.interface';
 import {
   createProcessLockOwner,
   processLockOwnerMayBeAlive,
@@ -46,6 +47,27 @@ function entries(state: StocktakeLedger) {
     );
 }
 type Entry = ReturnType<typeof entries>[number];
+function canSend({ line }: Entry, now: number) {
+  const sync = line.sync;
+  return !isHistoricalStocktakeReceipt(sync) && (sync?.version !== line.version ||
+    (sync.status !== 'success' && sync.attempts < 3 && (!sync.retryAt || Date.parse(sync.retryAt) <= now)));
+}
+
+function selectResults(state: StocktakeLedger) {
+  const used = new Set<string>();
+  const now = Date.now();
+  const batch = entries(state).filter(entry => {
+    const { line } = entry;
+    if (used.has(line.inventory.recordId) || line.sync?.version !== line.version || !canSend(entry, now)) return false;
+    used.add(line.inventory.recordId);
+    return true;
+  }).slice(0, 100);
+  for (const { line } of batch) {
+    line.sync!.status = 'syncing';
+    line.sync!.attempts++;
+  }
+  return batch;
+}
 // The retired filter probe used the smaller of 1500 ms and its remaining budget.
 function isLegacyFieldProbeTimeout(message: string) {
   const match = /^timeout of ([1-9]\d{0,3})ms exceeded$/.exec(message.trim());
@@ -72,6 +94,7 @@ export class InventoryStocktakeResultsSync
   private readonly logger = new Logger(InventoryStocktakeResultsSync.name);
   private timer: ReturnType<typeof setInterval> | null = null;
   private running: Promise<void> | null = null;
+  private wakePending = false;
   private stopped = false;
   constructor(
     private readonly store: InventoryStocktakeStore,
@@ -91,13 +114,21 @@ export class InventoryStocktakeResultsSync
     await this.running;
   }
   kick() {
-    if (this.running || this.stopped) return;
+    if (this.stopped) return;
+    if (this.running) {
+      this.wakePending = true;
+      return;
+    }
     this.running = this.drain()
       .catch(() =>
         this.logger.warn('盘点同步任务未执行，请检查本地台账或目标表权限'),
       )
       .finally(() => {
         this.running = null;
+        if (this.wakePending) {
+          this.wakePending = false;
+          this.kick();
+        }
       });
   }
   summary(
@@ -106,19 +137,27 @@ export class InventoryStocktakeResultsSync
     scope: StocktakeScope,
     principal?: AccessPrincipal,
   ): StocktakeSyncSummary {
-    const result: StocktakeSyncSummary = {
+    const sheet = month >= STOCKTAKE_RESULTS_START &&
+      this.store.read().sheets.find(s => s.month === month && s.building === building);
+    const lines = !sheet ? [] : scope === 'sample' ? sheet.lines : sheet.review?.lines || [];
+    return this.summarize(lines.filter(line => !isProfessionalBusinessPrincipal(principal) ||
+      canManageProfessionalRecord(principal, line.inventory.specialty, line.inventory.building)));
+  }
+
+  summarize(lines: StocktakeLine[]): StocktakeSyncSummary {
+    const result = {
       pending: 0,
       syncing: 0,
       success: 0,
       error: 0,
+      historical: 0,
+      lineStates: [] as NonNullable<StocktakeSyncSummary['lineStates']>,
       message: '',
     };
-    for (const { line } of entries(this.store.read()).filter(
-      (e) => e.month === month && e.building === building && e.scope === scope && (!isProfessionalBusinessPrincipal(principal) || canManageProfessionalRecord(principal, e.line.inventory.specialty, e.line.inventory.building)),
-    )) {
-      const status =
-        line.sync?.version === line.version ? line.sync.status : 'pending';
+    for (const line of lines) {
+      const status = stocktakeLineSyncStatus(line);
       result[status]++;
+      result.lineStates.push([line.inventory.recordId, line.version, status]);
       if (status === 'error' && !result.message)
         result.message = line.sync?.error || '飞书同步失败';
     }
@@ -130,7 +169,7 @@ export class InventoryStocktakeResultsSync
         (e) =>
           e.month === month && e.building === building && e.scope === scope,
       ))
-        if (line.sync?.status === 'error') queueStocktakeResult(line);
+        if (stocktakeLineSyncStatus(line) === 'error') queueStocktakeResult(line);
       return true;
     });
     this.kick();
@@ -140,24 +179,11 @@ export class InventoryStocktakeResultsSync
     const currentMonth = stocktakeMonth();
     const now = Date.now();
     if (
-      !entries(this.store.read()).some(
-        (entry) => {
-          const { line } = entry;
-          return (
-          !line.sync ||
-          line.sync.version !== line.version ||
-          needsRecoveredFieldProbe(entry, currentMonth) ||
-          (line.sync.status !== 'success' &&
-            line.sync.attempts < 3 &&
-            (!line.sync.retryAt ||
-              Date.parse(line.sync.retryAt) <= now))
-          );
-        },
-      )
+      !entries(this.store.read()).some(entry => canSend(entry, now) || needsRecoveredFieldProbe(entry, currentMonth))
     )
       return;
     const owner = createProcessLockOwner(randomUUID());
-    const acquired = this.store.update((state) => {
+    const initial = this.store.update((state) => {
       if (
         state.resultSyncOwner &&
         processLockOwnerMayBeAlive(
@@ -165,41 +191,24 @@ export class InventoryStocktakeResultsSync
           Date.parse(state.resultSyncOwner.acquiredAt || '') || Date.now(),
         )
       )
-        return false;
+        return null;
       state.resultSyncOwner = owner;
       for (const entry of entries(state)) {
         const { line } = entry;
+        if (isHistoricalStocktakeReceipt(line.sync)) continue;
         if (!line.sync || line.sync.version !== line.version || needsRecoveredFieldProbe(entry, currentMonth))
           queueStocktakeResult(line);
         else if (line.sync.status === 'syncing') line.sync.status = 'pending';
       }
-      return true;
+      const batch = selectResults(state);
+      if (!batch.length) state.resultSyncOwner = null;
+      return batch;
     });
-    if (!acquired) return;
+    if (!initial?.length) return;
+    let ownerHeld = true;
     try {
       for (let round = 0; round < 5 && !this.stopped; round++) {
-        const selected = this.store.update((state) => {
-          const used = new Set<string>();
-          const batch = entries(state)
-            .filter(({ line }) => {
-              const sync = line.sync!;
-              if (
-                used.has(line.inventory.recordId) ||
-                sync.status === 'success' ||
-                sync.attempts >= 3 ||
-                (sync.retryAt && Date.parse(sync.retryAt) > Date.now())
-              )
-                return false;
-              used.add(line.inventory.recordId);
-              return true;
-            })
-            .slice(0, 100);
-          for (const { line } of batch) {
-            line.sync!.status = 'syncing';
-            line.sync!.attempts++;
-          }
-          return batch;
-        });
+        const selected = round === 0 ? initial : this.store.update(selectResults);
         if (!selected.length) break;
         try {
           await this.gateway.ensureSchema(selected.map((e) => e.month));
@@ -259,14 +268,16 @@ export class InventoryStocktakeResultsSync
               });
             }
           }
-          state = this.store.read();
+          if (missing.length || state.resultCreation) state = this.store.read();
           const latest = new Map<string, string>();
           for (const e of entries(state))
             latest.set(e.line.inventory.recordId, e.month);
+          const verifyFirst = new Set<string>();
           await this.gateway.update(
             selected.map((e) => {
               const id = state.resultRecords?.[e.line.inventory.recordId];
               if (!id) throw new Error('飞书记录映射缺失');
+              if (e.line.sync!.attempts > 1 || e.line.sync!.verifyBeforeWrite) verifyFirst.add(id);
               return {
                 record_id: id,
                 fields: stocktakeResultFields(
@@ -276,26 +287,27 @@ export class InventoryStocktakeResultsSync
                   latest.get(e.line.inventory.recordId) === e.month,
                 ),
               };
-            }),
+            }), verifyFirst,
           );
-          this.finish(selected, '');
+          ownerHeld = this.finish(selected, '', owner.token);
+          if (!ownerHeld) break;
         } catch (error) {
           const message =
             error instanceof Error ? error.message : '飞书同步失败';
           // Keep a new timeout subject to the normal retry limit across restarts.
-          this.finish(selected, isLegacyFieldProbeTimeout(message) ? `飞书请求超时（${message.trim()}）` : message);
+          ownerHeld = this.finish(selected, isLegacyFieldProbeTimeout(message) ? `飞书请求超时（${message.trim()}）` : message, owner.token);
           break;
         }
       }
     } finally {
-      this.store.update((s) => {
+      if (ownerHeld) this.store.update((s) => {
         if (s.resultSyncOwner?.token === owner.token) s.resultSyncOwner = null;
         return true;
       });
     }
   }
-  private finish(selected: Entry[], error: string) {
-    this.store.update((state) => {
+  private finish(selected: Entry[], error: string, ownerToken: string) {
+    return this.store.update((state) => {
       const current = entries(state);
       for (const previous of selected) {
         const line = current.find((e) => matches(e, previous))?.line;
@@ -309,12 +321,15 @@ export class InventoryStocktakeResultsSync
         sync.status = error ? 'error' : 'success';
         sync.error = error.slice(0, 200);
         sync.syncedAt = error ? null : new Date().toISOString();
+        if (!error) delete sync.verifyBeforeWrite;
         sync.retryAt =
           error && sync.attempts < 3
             ? new Date(Date.now() + sync.attempts * 30000).toISOString()
             : null;
       }
-      return true;
+      const more = !error && current.some(entry => canSend(entry, Date.now()));
+      if (!more && state.resultSyncOwner?.token === ownerToken) state.resultSyncOwner = null;
+      return more;
     });
   }
 }

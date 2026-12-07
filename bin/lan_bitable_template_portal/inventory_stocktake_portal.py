@@ -23,7 +23,7 @@ from .stocktake_history_release import HISTORY_BYTES, HISTORY_SHA256, SEED_PATH,
 from inventory_stocktake_engine.stocktake_authority import bounded_buildings, stocktake_specialties
 
 PREFIX = "/api/inventory-management/stocktake"
-READ = ("overview", "sheet", "export", "people", "photo", "bulk-status", "sync-status")
+READ = ("overview", "sheet", "export", "people", "photo", "bulk-status", "sync-status", "pending-quantities")
 WRITE = {"generate":"create", "start":"update", "draft":"update", "confirm":"confirm",
          "refresh-line":"update", "complete":"confirm", "bulk-confirm":"confirm",
          "bulk-undo":"delete", "retry-sync":"update", "photo":"update"}

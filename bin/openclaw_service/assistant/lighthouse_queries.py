@@ -586,6 +586,35 @@ def all_pending_modules(text):
     return bool(re.search(r"(?:所有|全部|各个|各)(?:的)?(?:功能|模块|业务)|各类(?:工作|任务)|(?:所有|全部)(?:未完成|未结束)?(?:的)?(?:工作|任务)", text))
 
 
+_NATIVE_READ_TERMS = re.compile(
+    rf'{DATE_TOKEN.pattern}|{_FLOOR_FILTER}|多少\s*(?:条|个|项|份|单|起|次)?|{COUNT.pattern}|{DETAIL.pattern}'
+    r'|未结束|未完成|未闭环|未开始|未发送|未发|待处理|待开始|待发|进行中|处理中|维修中|待办|没做完|没完成|没修好|尚未修复'
+    r'|帮我(?:查一下|查|看一下|看)|请(?:查|看)|查(?:一下|询)?|看看|列出'
+    r'|维修(?:项目|单)?|检修(?:通告|计划)?|事件(?:通告|通报)?|维保通告|变更通告|轮巡通告|维保|变更|轮巡|通告'
+    r'|实际发送|已经发送|已发送|已发|发送了|发了|已结束|已闭环|发生(?:了)?'
+    r'|目前|现在|当前|一共|总共|还剩|还有|有|的|了|呢|[。！？?!\s]', re.I)
+
+
+def native_work_read(question):
+    """Only bypass interpretation when the existing native reader covers the entire question."""
+    if not question or len(question) > 100 or not (COUNT.search(question) or DETAIL.search(question)):
+        return False
+    domains = business_domains(question)
+    if _NATIVE_READ_TERMS.sub('', question) or len(DATE_TOKEN.findall(question)) > 1:
+        return False
+    if not read_only_question(question):
+        return False
+    if PENDING.search(question) and re.search(r'已结束|已闭环|已发|发生', question):
+        return False
+    if sent_notice_question(question):
+        return date_window(question) is not None
+    if domains == {'events'}:
+        if re.search(r'已发|发送|发了', question):
+            return False
+        return bool(current_pending_query(question) or date_window(question))
+    return domains in ({'repairs'}, {'repair_notices'}, {'notices'}, set()) and current_pending_query(question)
+
+
 class PortalOperation(BaseModel):
     model_config = ConfigDict(extra="forbid")
     api_id: str = Field(min_length=5, description="Exact method and path returned by discover")

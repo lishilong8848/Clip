@@ -31,7 +31,10 @@ class TopicTests(unittest.IsolatedAsyncioTestCase):
         self.route = {'chat_id': 'oc_Chat', 'root_id': self.message['message_id'], 'thread_id': 'omt_Topic', 'chat_type': 'group'}
         self.plans = {}
         self.conversation = {'conversation_id': 'own', 'turns': []}
-        self.bot._request_context = AsyncMock(return_value=(self.request, self.actor))
+        async def request_context(message):
+            self.request.state.feishu_topic_route = await self.bot._prepare_topic(message, self.request, self.actor)
+            return self.request, self.actor
+        self.bot._request_context = AsyncMock(side_effect=request_context)
         async def call(request, actor, path, body=None, **kwargs):
             if path == 'conversation':
                 return copy.deepcopy(self.conversation)

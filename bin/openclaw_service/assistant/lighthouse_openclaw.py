@@ -856,8 +856,16 @@ class LighthouseOpenClaw(LighthouseModel):
         return await super().answer(actor, turn, history, request, emit, authorize, context, warm_only=warm_only)
 
     @staticmethod
+    def _general_followup(question):
+        from .lighthouse_ai import FOLLOW_UP
+        from .lighthouse_queries import query_refinement
+
+        return bool(FOLLOW_UP.search(question) or query_refinement(question) or re.match(
+            r'^(?:那|还有|详细(?:一点|点)|再说|再举|举个例子|用更简单的话)', question.strip()))
+
+    @staticmethod
     def _simple_question(actor, turn, history):
-        from .lighthouse_ai import FOLLOW_UP, MODEL_QUESTION, is_business_query, private_identifier
+        from .lighthouse_ai import MODEL_QUESTION, is_business_query, private_identifier
         from .lighthouse_artifacts import file_generation_requested
         from .lighthouse_basics import (assistant_capability_request, calculation_request, current_user_request,
                                         public_capability_request, time_request)
@@ -866,7 +874,7 @@ class LighthouseOpenClaw(LighthouseModel):
         from .lighthouse_message_delivery import feishu_delivery_requested
         from .lighthouse_model import workpartner_question
         from .lighthouse_public import WEATHER_EXPLANATION, WEATHER_INTENT
-        from .lighthouse_queries import business_domains, query_refinement
+        from .lighthouse_queries import business_domains
 
         question = turn['question']
         if (not question.strip() or question.lstrip().startswith('/') or actor.get('_scheduled_task')
@@ -890,14 +898,18 @@ class LighthouseOpenClaw(LighthouseModel):
                      r'|朗读|播报|读给我听|语音|执行代码|运行代码|https?://|(?:今天|今日|当前).{0,16}(?:新闻|要闻|资讯|股价|汇率)'
                      r'|\b(?:search|look up|latest|schedule|remind|cite)\b', question, re.I):
             return False
-        if history and (FOLLOW_UP.search(question) or query_refinement(question)
-                        or re.match(r'^(?:那|继续|详细点|再说|还有)', question)):
-            return (history[-1].get('answer_review') or {}).get('reason') == 'direct_general'
+        if LighthouseOpenClaw._general_followup(question):
+            topic = actor.get('_feishu_topic') or {}
+            if topic.get('context') or topic.get('questions'):
+                return False
+            if history:
+                return (history[-1].get('answer_review') or {}).get('reason') == 'direct_general'
         return True
 
     async def _direct_reply(self, actor, turn, history, emit, authorize):
-        from .lighthouse_ai import LighthouseAssistant
+        from .lighthouse_ai import LighthouseAssistant, model_capabilities
         from .lighthouse_context import reply_preference_hint
+        from .lighthouse_model_health import task_category
         from .lighthouse_output import presentation_issue
 
         async def current_actor():
@@ -908,13 +920,24 @@ class LighthouseOpenClaw(LighthouseModel):
                 raise AssistantError('登录权限已变化，请重新提问。', 403)
             return current
 
+        text = turn['question'].strip()
+        greeting = re.fullmatch(r'(你好|您好|hi|hello|hey|谢谢(?:你|了)?|多谢)[。！!？?\s]*', text, re.I)
+        if greeting:
+            answer = '不客气。' if greeting[1].startswith(('谢谢', '多谢')) else '你好，有什么需要帮忙的？'
+            await current_actor()
+            await emit('text', {'delta': answer})
+            return {'answer': answer, 'sources': [], 'answer_review': {'status': 'original_flow', 'reason': 'greeting', 'repairs': 0}}
         profile = turn['_profile']
-        instructions = ('你是灯塔助手。用中文直接、简洁地回答普通问题。保留必要的公式、单位和专业缩写。'
+        capabilities = model_capabilities(profile)
+        detailed = task_category(turn) == 'statistics' or len(text) > 300
+        use_reasoning = capabilities['reasoning_only'] or capabilities['reasoning'] and detailed
+        instructions = ('你是灯塔助手。用中文直接回答，先给用户最需要的结论。需要对比或排查时给出关键依据、适用条件和具体做法。'
+                        '遇到多项要求逐项回答；有不同合理解释时说明依据，缺少关键条件才问一个有针对性的问题。保留必要的公式、单位和专业缩写。'
                         '本轮没有工具或公司资料，不能声称查过系统、核实现场信息或完成操作。'
                         '涉及具体现场、内部规定或仍需核验的要求时，说明需要哪些信息，勿编造。'
                         + reply_preference_hint(turn.get('_reply_preferences')))
         messages = [{'role': 'system', 'content': instructions}]
-        for old in history[-3:]:
+        for old in history[-3:] if self._general_followup(text) else ():
             if ((old.get('answer_review') or {}).get('reason') == 'direct_general'
                     and old.get('status') == 'completed' and old.get('answer')
                     and not old.get('sources') and not old.get('file_ids') and LighthouseAssistant._allowed(old, actor)):
@@ -930,7 +953,7 @@ class LighthouseOpenClaw(LighthouseModel):
                     if timeout <= 0:
                         raise asyncio.TimeoutError
                     answer = await asyncio.to_thread(model.complete, messages,
-                        profile={**profile, 'reasoning': False}, max_tokens=1200, timeout=timeout)
+                        profile={**profile, 'reasoning': use_reasoning}, max_tokens=2000 if detailed else 1200, timeout=timeout)
                     issue = presentation_issue(answer) if answer.strip() else '只返回完整的中文答案。'
                     if not issue:
                         break

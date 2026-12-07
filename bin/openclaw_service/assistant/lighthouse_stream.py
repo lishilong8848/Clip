@@ -705,7 +705,10 @@ class LighthouseStream:
 
     async def conversation(self, actor, *, operation=None):
         if operation is not None:
-            regular = isinstance(operation, str) and re.fullmatch(r'feishu_[a-f0-9]{40}', operation)
+            regular = isinstance(operation, str) and (
+                re.fullmatch(r'feishu_[a-f0-9]{40}', operation)
+                or not actor.get('channel', '').startswith('feishu:') and not operation.startswith('schedule_')
+                and re.fullmatch(r'[A-Za-z0-9_-]{16,80}', operation))
             scheduled = (isinstance(operation, str)
                 and re.fullmatch(r'[a-f0-9]{32}', str(actor.get('_scheduled_task') or ''))
                 and re.fullmatch(r'[a-f0-9]{32}', str(actor.get('_scheduled_run_id') or ''))
@@ -743,7 +746,8 @@ class LighthouseStream:
                     await asyncio.to_thread(self._clear_active, actor, identity)
             except AssistantError:
                 await asyncio.to_thread(self._clear_active, actor, identity)
-        result = await asyncio.to_thread(self.assistant.conversation, actor)
+        result = await asyncio.to_thread(self.assistant.conversation, actor,
+                                        **({'operation': operation} if operation is not None else {}))
         state = await asyncio.to_thread(self._read, actor)
         lane = self._lane(state, actor)
         result.update(active_run_id=lane.get("active_run_id", ""), query_scopes=lane.get("query_scopes") or actor["scopes"],
@@ -757,7 +761,6 @@ class LighthouseStream:
                     turn["answer"] = active.get("answer", "")
                     turn["process"] = copy.deepcopy(active.get("process", []))
                     turn['runtime'] = runtime_progress(active)
-        result["turns"] = [public_turn(t) for t in await asyncio.to_thread(self._knowledge_turns, actor, result['turns'])]
         if operation is not None:
             turn = next((t for t in result['turns'] if t.get('operation_id') == operation), None)
             if turn is None:
@@ -771,6 +774,8 @@ class LighthouseStream:
                 turn = {**turn, 'answer': live.get('answer', ''), 'reply_mode': live.get('reply_mode', 'validated'),
                         'process': copy.deepcopy(live.get('process', [])), 'runtime': runtime_progress(live)}
             result['turns'] = [public_turn(await asyncio.to_thread(self._knowledge_turn, actor, turn))] if turn else []
+        else:
+            result['turns'] = [public_turn(turn) for turn in await asyncio.to_thread(self._knowledge_turns, actor, result['turns'])]
         return result
 
     def _clear_active(self, actor, identity):

@@ -629,7 +629,6 @@ provideUsage('web_v2', () => {
 .topnav-all-apps :deep(.serenity-heading h1) {font-size:17px}
 .topnav-all-apps :deep(.directory-results) {grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
 .topnav-all-apps :deep(.directory-section) {padding:9px;box-shadow:none;border:1px solid var(--soft-edge)}
-.topnav-all-apps :deep(.directory-section h2) {font-size:14px}
 .v2-shell.has-impersonation>.impersonation-banner{margin:0 10px}
 .v2-my-signatures { margin-top: 28px; }
 @media (max-width: 760px) { .v2-my-signatures { margin-top: 20px; } }

@@ -62,19 +62,23 @@
   .topnav-account-tools .topnav-account {max-width:165px}
   .topnav-username {overflow:hidden;text-overflow:ellipsis;max-width:8em}
   .topnav-directory {
-    --menu-width:min(calc(169px * var(--menu-columns) + 10px),calc(100% - 16px));
+    --menu-width:min(calc(172px * var(--menu-columns) + 10px),calc(100% - 16px));
     position:absolute;top:calc(100% + 5px);left:clamp(8px,var(--menu-anchor),calc(100% - var(--menu-width) - 8px));
     display:grid;grid-template-columns:repeat(var(--menu-columns),minmax(0,1fr));
     box-sizing:border-box;width:var(--menu-width);max-height:min(50dvh,370px);overflow:auto;overscroll-behavior:contain;
-    padding:5px 4px;border:1px solid var(--soft-edge);border-radius:11px;
+    padding:8px 5px;border:1px solid var(--soft-edge);border-radius:11px;
     background:var(--soft-face);box-shadow:0 10px 26px rgb(30 40 55 / .18);
   }
-  .topnav-branch {min-width:0;padding:0 4px}
+  .topnav-branch {min-width:0;padding:0 5px}
   .topnav-branch + .topnav-branch {border-inline-start:1px solid var(--soft-edge)}
-  .topnav-subtitle {margin:0;padding:5px 8px 3px;color:var(--v2-muted);font-size:12px;font-weight:650}
-  .v2-topnav .topnav-links button {display:flex;align-items:center;gap:7px;width:100%;min-height:33px;padding:4px 8px;border-radius:6px;text-align:left;font-size:13px}
+  .topnav-subtitle {margin:0 0 4px;padding:5px 8px;border-radius:5px;background:var(--soft-field);color:var(--v2-muted);font-size:12px;font-weight:600;line-height:1.5;overflow-wrap:anywhere}
+  .topnav-links {display:grid;gap:2px}
+  .v2-topnav .topnav-links button {display:flex;align-items:center;justify-content:space-between;gap:5px;width:100%;min-height:36px;padding:5px 8px;border-radius:6px;text-align:start;font-size:14px;font-weight:600;line-height:1.4}
   .topnav-links button>span {min-width:0;overflow-wrap:anywhere}
-  .v2-topnav :is(.topnav-tab,.topnav-links button):hover:not([data-current=true],[aria-current=page],[aria-expanded=true]) {background:var(--soft-field)}
+  .topnav-link-arrow {flex:none;color:var(--v2-muted)}
+  .v2-topnav .topnav-tab:hover:not([data-current=true],[aria-current=page],[aria-expanded=true]) {background:var(--soft-field)}
+  .v2-topnav .topnav-links button:is(:hover,:focus-visible):not([aria-current=page]) {background:var(--v2-palette-selection);color:var(--v2-palette-accent-text)}
+  .topnav-links button:is(:hover,:focus-visible,[aria-current=page]) .topnav-link-arrow {color:inherit}
   .v2-topnav button:focus-visible {outline:2px solid var(--v2-blue);outline-offset:-2px}
   @media(pointer:coarse){.v2-topnav :is(.topnav-tab,.topnav-links button){min-height:44px}}
   @media(max-width:1220px){

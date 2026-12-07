@@ -17,12 +17,14 @@ import type {
   StocktakeUndoRequest,
   StocktakeSyncSummary,
   StocktakeBulkTask,
+  StocktakePendingQuantities,
 } from '@shared/inventory-stocktake.interface';
 const base = '/api/inventory-management/stocktake';
 export interface StocktakePhotoTarget {
   month: string;
   building: string;
   recordId: string;
+  scope: StocktakeScope;
 }
 
 export function stocktakePhotoUrl(target: StocktakePhotoTarget, id: string, variant: 'thumbnail' | 'original') {
@@ -77,6 +79,13 @@ export async function searchStocktakePeople(query: string): Promise<PurchaseAppl
 
 export const getStocktakeOverview = (month: string) =>
   read<StocktakeOverview>('overview', { month });
+export async function getStocktakePendingQuantities(month: string, building: WarehouseBuilding, scope: StocktakeScope, signal: AbortSignal, refresh = false) {
+  const { data } = await axiosForBackend.get<StocktakePendingQuantities>(`${base}/pending-quantities`, {
+    params: { month, building, scope, ...(refresh && { refresh: '1' }) }, signal, timeout: 30_000,
+  });
+  if (!Array.isArray(data?.rows) || !Number.isSafeInteger(data.unavailable)) throw new Error('台账数据暂未读到');
+  return data;
+}
 export const getStocktakeExport = (month: string, building: WarehouseBuilding, scope: StocktakeScope) =>
   read<StocktakeSheet | null>('export', { month, building, scope });
 export async function getStocktakeSheet(

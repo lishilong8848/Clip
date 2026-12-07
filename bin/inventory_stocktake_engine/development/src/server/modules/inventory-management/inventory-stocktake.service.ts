@@ -24,8 +24,10 @@ import type {
   StocktakeBulkFailure,
   StocktakeBulkSummary,
   StocktakeProgress,
+  StocktakePendingQuantities,
   StocktakeUndoRequest,
 } from '../../../shared/inventory-stocktake.interface';
+import { stocktakeLineSyncStatus } from '../../../shared/inventory-stocktake.interface';
 import { PurchaseApplicationService } from '../purchase-inventory/purchase-application.service';
 import {
   assertStocktakeScope,
@@ -51,11 +53,70 @@ export interface StocktakeLineResult {
 
 @Injectable()
 export class InventoryStocktakeService {
+  onResultsQueued?: () => void;
+  private readonly pendingInventoryReads = new Map<string, {
+    expiresAt: number;
+    data: ReturnType<InventoryStocktakeSource['currentMany']>;
+  }>();
+
   constructor(
     private readonly store: InventoryStocktakeStore,
     private readonly source: InventoryStocktakeSource,
     private readonly people: PurchaseApplicationService,
   ) {}
+
+  private mutateResults<T>(key: string, fingerprint: string, action: (state: StocktakeLedger) => T): T {
+    const result = this.store.mutate(key, fingerprint, action);
+    this.onResultsQueued?.();
+    return result;
+  }
+  async pendingQuantities(month: string, building: WarehouseBuilding, principal: AccessPrincipal,
+    scope: StocktakeScope = 'sample', refresh = false): Promise<StocktakePendingQuantities> {
+    const sheet = this.get(month, building, principal, scope);
+    const pending = sheet?.status === 'open' && month === stocktakeMonth()
+      ? sheet.lines.filter(line => line.status === 'draft') : [];
+    if (!pending.length) return { rows: [], unavailable: 0 };
+
+    const inventoryRevisions = pending.map(line => [line.inventory.recordId, line.stockFingerprint]).sort();
+    const key = JSON.stringify([month, building, scope, inventoryRevisions]);
+    const now = Date.now();
+    for (const [readKey, read] of this.pendingInventoryReads) {
+      if (read.expiresAt <= now) this.pendingInventoryReads.delete(readKey);
+    }
+    let read = this.pendingInventoryReads.get(key);
+    // Explicit refresh bypasses a completed cache entry while still sharing in-flight reads.
+    if (!read || (refresh && read.expiresAt !== Infinity)) {
+      const data = this.lineDependency('库存', () => this.source.currentMany(
+        pending.map(line => line.inventory), undefined, {
+          allowMissing: true, allowForbidden: true, skipInvalid: true, signal: AbortSignal.timeout(24_000),
+        },
+      ));
+      const attempt = { expiresAt: Infinity, data };
+      this.pendingInventoryReads.set(key, attempt);
+      void data.then(() => { attempt.expiresAt = Date.now() + 15_000; }, () => { attempt.expiresAt = Date.now() + 5_000; });
+      read = attempt;
+    }
+    const live = new Map((await read.data).map(item => [item.recordId, item]));
+    const rows = pending.flatMap(line => {
+      const item = live.get(line.inventory.recordId);
+      // Changes to the counting unit or record identity require a separate review.
+      if (!item || item.specialty !== line.inventory.specialty || !Number.isFinite(item.quantity) || item.quantity < 0 ||
+          stocktakeFingerprint(line.inventory) !== line.stockFingerprint ||
+          stocktakeFingerprint(item) !== stocktakeFingerprint({ ...line.inventory, quantity: item.quantity })) return [];
+      return [{ recordId: item.recordId, stockFingerprint: line.stockFingerprint, quantity: item.quantity }];
+    });
+    return { rows, unavailable: pending.length - rows.length };
+  }
+
+  private bookQuantity(line: StocktakeLine, expected?: number): number {
+    if (expected === undefined) return line.inventory.quantity;
+    if (!Number.isFinite(expected) || expected < 0) throw new BadRequestException('台账数量无效，请刷新后重试');
+    return expected;
+  }
+
+  private bookFingerprint(line: StocktakeLine, quantity: number): string {
+    return quantity === line.inventory.quantity ? line.stockFingerprint : stocktakeFingerprint({ ...line.inventory, quantity });
+  }
 
   searchPeople(query: string, limit: number, principal: AccessPrincipal) {
     if (!stocktakeBuildings(principal).length) throw new ForbiddenException('无库存盘点权限');
@@ -195,7 +256,7 @@ export class InventoryStocktakeService {
     const items = snapshot.items.filter((i) => i.building === request.building);
     if (new Set(items.map((i) => i.recordId)).size !== items.length)
       throw new BadRequestException('库存清单存在重复条目，请核对台账');
-    return this.store.mutate(key, fp, (state) => {
+    return this.mutateResults(key, fp, (state) => {
       const current = state.sheets.find(
         (s) => s.month === request.month && s.building === request.building,
       );
@@ -343,24 +404,25 @@ export class InventoryStocktakeService {
         failures.push({ recordId, name, reason: '确认人已失效，请重新选择在职员工' });
         continue;
       }
+      const bookQuantity = this.bookQuantity(line, override.expectedBookQuantity);
       const value = {
         actualQuantity:
           override.actualQuantity ??
           line.actualQuantity ??
-          line.inventory.quantity,
+          bookQuantity,
         confirmer: canonical,
         note: override.note,
       };
       try {
         validateStocktakeDraft({
           ...value,
-          bookQuantity: line.inventory.quantity,
+          bookQuantity,
         });
       } catch (error) {
         failures.push({ recordId, name, reason: (error as Error).message });
         continue;
       }
-      draftOk.push({ line, value });
+      draftOk.push({ line, value, bookQuantity });
     }
     // Per-line isolation: one stale/conflicting line no longer aborts the whole
     // batch. Stock version is re-checked only for lines that passed person/draft
@@ -374,7 +436,8 @@ export class InventoryStocktakeService {
       const current = new Map(stocks.map((i) => [i.recordId, i]));
       for (const entry of draftOk) {
         const stock = current.get(entry.line.inventory.recordId);
-        if (!stock || stocktakeFingerprint(stock) !== entry.line.stockFingerprint) {
+        if (!stock || stock.specialty !== entry.line.inventory.specialty ||
+            stocktakeFingerprint(stock) !== this.bookFingerprint(entry.line, entry.bookQuantity)) {
           failures.push({
             recordId: entry.line.inventory.recordId,
             name: entry.line.inventory.name,
@@ -395,7 +458,7 @@ export class InventoryStocktakeService {
         `本次 ${failures.length} 项均未确认：${reasons}${failures.length > 3 ? '；请刷新清单逐项核查' : ''}`,
       );
     }
-    return this.store.mutate(request.clientMutationId, fp, (state) => {
+    return this.mutateResults(request.clientMutationId, fp, (state) => {
       const sheet = this.findSheet(state, request);
       if (
         sheet.version !== request.expectedVersion ||
@@ -426,7 +489,7 @@ export class InventoryStocktakeService {
           };
         }),
       };
-      for (const { line: previous, value } of values) {
+      for (const { line: previous, value, bookQuantity } of values) {
         const line = sheet.lines.find(
           (l) => l.inventory.recordId === previous.inventory.recordId,
         )!;
@@ -444,6 +507,8 @@ export class InventoryStocktakeService {
           operatorFingerprint: actor,
           version: line.version + 1,
         });
+        line.inventory = { ...line.inventory, quantity: bookQuantity };
+        line.stockFingerprint = stocktakeFingerprint(line.inventory);
         delete line.quantityReviewRequired;
         queueStocktakeResult(line, request.clientMutationId);
       }
@@ -500,14 +565,15 @@ export class InventoryStocktakeService {
       if (!value || value.expectedVersion !== line.version)
         throw new ConflictException('核盘清单已变化，请刷新后重试');
       try {
+        const bookQuantity = this.bookQuantity(line, value.expectedBookQuantity);
         validateStocktakeDraft({
           actualQuantity:
             value.actualQuantity ??
             line.actualQuantity ??
-            line.inventory.quantity,
+            bookQuantity,
           confirmer: value.confirmer || line.confirmer || request.confirmer,
           note: value.note,
-          bookQuantity: line.inventory.quantity,
+          bookQuantity,
         });
       } catch (error) {
         throw new BadRequestException(
@@ -528,7 +594,7 @@ export class InventoryStocktakeService {
     if (request.scope !== 'review' || typeof request.batchId !== 'string')
       throw new BadRequestException('撤销批次无效');
     const fp = this.fingerprint('bulk-undo', request, actor);
-    const apply = () => this.store.mutate(request.clientMutationId, fp, (state) => {
+    const apply = () => this.mutateResults(request.clientMutationId, fp, (state) => {
       const sheet = this.findSheet(state, request);
       const batch = state.bulkBatches?.find(
         (b) =>
@@ -605,14 +671,14 @@ export class InventoryStocktakeService {
     this.validateWrite(request, principal, true);
     if (!sync) throw new BadRequestException('盘点同步服务不可用');
     const fp = this.fingerprint('retry-sync', request, actor);
-    this.store.mutate(request.clientMutationId, fp, (state) => {
+    this.mutateResults(request.clientMutationId, fp, (state) => {
       const sheet = this.findSheet(state, request);
       for (const line of this.ownedLines(sheet.lines, principal))
-        if (line.sync?.status === 'error')
+        if (stocktakeLineSyncStatus(line) === 'error')
           queueStocktakeResult(line, request.clientMutationId);
       return { accepted: true };
     });
-    sync.kick();
+    if (!this.onResultsQueued) sync.kick();
     return sync.summary(
       request.month,
       request.building,
@@ -657,10 +723,11 @@ export class InventoryStocktakeService {
       if (typeof request.note !== 'string' || request.note.length > 1000)
         throw new BadRequestException('差异说明最多1000字');
     }
+    const bookQuantity = this.bookQuantity(initial.line, mode === 'confirm' ? request.expectedBookQuantity : undefined);
     if (mode === 'confirm')
       validateStocktakeDraft({
         ...request,
-        bookQuantity: initial.line.inventory.quantity,
+        bookQuantity,
       });
     const professional = isProfessionalBusinessPrincipal(principal);
     const confirmer = request.confirmer;
@@ -677,10 +744,11 @@ export class InventoryStocktakeService {
     assertProfessionalRecordScope(principal, current.specialty, current.building);
     if (
       mode === 'confirm' &&
-      stocktakeFingerprint(current) !== initial.line.stockFingerprint
+      (current.specialty !== initial.line.inventory.specialty ||
+        stocktakeFingerprint(current) !== this.bookFingerprint(initial.line, bookQuantity))
     )
       throw new ConflictException('库存已变化，请更新台账数量并重新核查');
-    return this.store.mutate(request.clientMutationId, fp, (state) => {
+    return this.mutateResults(request.clientMutationId, fp, (state) => {
       this.assertNoPendingBulk(request, state);
       const { sheet, line } = this.findLine(state, request);
       const now = new Date().toISOString();
@@ -701,6 +769,8 @@ export class InventoryStocktakeService {
       line.updatedAt = now;
       sheet.version++;
       if (mode === 'confirm') {
+        line.inventory = { ...line.inventory, quantity: bookQuantity };
+        line.stockFingerprint = stocktakeFingerprint(line.inventory);
         line.status = 'confirmed';
         line.confirmedAt = now;
         line.operatorFingerprint = actor;

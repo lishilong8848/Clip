@@ -211,7 +211,7 @@
   display: grid;
   grid-template-columns:
     minmax(10rem, 2fr) minmax(5rem, 0.9fr)
-    3.5rem 5rem 6rem 3.5rem minmax(8rem, 1.1fr) 7rem;
+    3.5rem 5rem minmax(11rem, 0.86fr) 3.5rem minmax(8rem, 1.1fr) 7rem;
   align-items: center;
   gap: 0.625rem;
   padding: 0.625rem 1.25rem;
@@ -414,13 +414,13 @@
   outline-offset: -2px;
 }
 .stocktake-photo-row.is-dragging { background: var(--color-blue-50); }
-.stocktake-item-top {
+.stocktake-actual {
   display: flex;
   min-width: 0;
-  align-items: center;
-  gap: .35rem;
+  align-items: flex-end;
+  gap: .375rem;
 }
-.stocktake-item-top > strong {
+.stocktake-actual > label {
   flex: 1 1 auto;
   min-width: 0;
 }
@@ -433,10 +433,10 @@
 }
 .stocktake-evidence {
   flex: 0 0 auto;
-  max-width: 68%;
 }
 .stocktake-evidence-strip {
-  max-width: 4.5rem;
+  margin-top: .25rem;
+  max-width: min(100%, 8rem);
   overflow-x: auto;
   overscroll-behavior-inline: contain;
   scrollbar-width: thin;
@@ -494,13 +494,13 @@
 }
 @media (pointer: coarse) {
   .stocktake-photo-hint { display: none; }
-  .stocktake-evidence-action, .stocktake-evidence-thumb { width: 2.15rem; height: 2.15rem; }
+  .stocktake-evidence-action { width: 2.75rem; height: 2.75rem; }
+  .stocktake-evidence-thumb { width: 2.15rem; height: 2.15rem; }
 }
 @media (max-width: 1100px) {
   .stocktake-row {
     grid-template-columns:
-      minmax(8rem, 1.8fr) 3rem 4rem 5rem 3rem minmax(7rem, 1fr)
-      7rem;
+      minmax(5rem, 1.8fr) 3rem 3.5rem 10.5rem 3rem minmax(6rem, 1fr) 6rem;
     gap: 0.5rem;
   }
   .stocktake-location {
@@ -531,7 +531,7 @@
     padding-inline: 0.75rem;
   }
   .stocktake-row {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: minmax(0, .85fr) minmax(8.25rem, 2.2fr) minmax(0, .65fr);
     gap: 0.625rem;
     padding: 0.75rem;
   }

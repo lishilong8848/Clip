@@ -44,6 +44,65 @@ class FastPathTests(unittest.IsolatedAsyncioTestCase):
         await self.runtime.submit(self.actor, payload, self.request, self.authorize)
         await stream_tests.StreamTests.finish(self)
 
+    async def test_named_repair_lookup_and_floor_followup_use_only_the_requested_read(self):
+        self.actor['scopes'] = ['D', 'E']
+        self.portal.get_plan = Mock(side_effect=AssertionError('Unrelated historical plan loaded'))
+        self.portal.get_knowledge = Mock(side_effect=AssertionError('Company documents loaded'))
+        manager = Mock(acquire=AsyncMock(side_effect=AssertionError('Gateway entered')), close=AsyncMock())
+        engine = self.runtime.engine = LighthouseOpenClaw(self.portal, bridge_url=lambda: '', manager=manager)
+        engine.answer_reviewer.run = AsyncMock(side_effect=AssertionError('Independent model entered'))
+
+        async def read(actor, op, request):
+            params = op['params']
+            scope = params['scope']
+            self.reads.append((op['api_id'], scope))
+            rows = [{'record_id': 'repair' + scope, 'scope': scope, 'title': scope + '楼隔离维修', 'status': '未完成'}]
+            return {'ok': True, 'data': {'records': rows, 'total': 1, 'offset': 0}}
+
+        self.portal._invoke = AsyncMock(side_effect=read)
+        with patch('openclaw_service.assistant.lighthouse_query_intent.resolve_query_intent',
+                   AsyncMock(side_effect=AssertionError('Model classification entered'))):
+            for question, scope in (('D楼还有哪些维修没完成？', 'D'), ('那E楼呢？', 'E')):
+                payload = stream_tests.StreamTests.payload(self, question)
+                ack = await self.runtime.submit(self.actor, payload, self.request, self.authorize)
+                await stream_tests.StreamTests.finish(self)
+                turn = (await self.runtime.conversation(self.actor, operation=ack['turn']['operation_id']))['turns'][0]
+                self.assertEqual(turn['status'], 'completed', turn.get('error'))
+                self.assertIn(scope + '楼隔离维修', turn['answer'])
+                self.assertEqual(turn['answer_review']['reason'], 'local_tool')
+        self.assertEqual(self.reads, [('GET /api/repair-management/records', 'D'), ('GET /api/repair-management/records', 'E')])
+        self.model.complete.assert_not_called()
+
+    async def test_direct_general_uses_no_old_turns_unless_asked_and_keeps_reasoning_when_needed(self):
+        manager = Mock(acquire=AsyncMock(side_effect=AssertionError('Gateway entered')), close=AsyncMock())
+        engine = LighthouseOpenClaw(self.portal, bridge_url=lambda: '', manager=manager)
+        profile = {**self.model.profile(), 'reasoning': True}
+        history = [{'question': '上轮主题', 'answer': '上轮通用解释', 'status': 'completed', 'scopes': ['D'],
+                    'answer_review': {'reason': 'direct_general'}}]
+        for question, include_history, uses_reasoning in (
+                ('变压器原理是什么？', False, False), ('举个例子', True, False), ('比较铅酸和锂电池的优缺点', False, True)):
+            with self.subTest(question=question):
+                self.model.complete.return_value = '这是有效的中文答复。'
+                await engine.answer(self.actor, {'question': question, '_profile': profile}, history,
+                                    self.request, AsyncMock(), self.authorize, {})
+                call = self.model.complete.call_args
+                self.assertEqual('上轮通用解释' in str(call.args[0]), include_history)
+                self.assertEqual(call.kwargs['profile']['reasoning'], uses_reasoning)
+        self.model.complete.reset_mock()
+        result = await engine.answer(self.actor, {'question': '谢谢'}, history, self.request, AsyncMock(), self.authorize, {})
+        self.assertEqual(result['answer'], '不客气。')
+        self.model.complete.assert_not_called()
+
+    def test_native_work_routing_does_not_drop_conditions(self):
+        from openclaw_service.assistant.lighthouse_queries import native_work_read
+
+        for question in ('E楼现在还有多少项未完成维修？', '今天D楼已发送多少条维保通告？', 'D楼本月发生了多少条事件？'):
+            self.assertTrue(native_work_read(question), question)
+        for question in ('D楼还有哪些冷却泵维修没完成？', 'E楼还有几项暖通维修没完成？',
+                         'D楼本月及上月发生的事件分别有多少？', 'D楼发生了多少未结束事件？', 'D楼今天已发送多少条事件通告？',
+                         '帮我结束E楼维保通告', '昨天E楼还有多少维修没完成？'):
+            self.assertFalse(native_work_read(question), question)
+
     async def test_ups_question_bypasses_unavailable_gateway_and_knowledge(self):
         manager = Mock(acquire=AsyncMock(side_effect=AssertionError('Startup gate entered')), close=AsyncMock())
         engine = LighthouseOpenClaw(self.portal, bridge_url=lambda: '', manager=manager)

@@ -299,7 +299,7 @@
             <div class="composer-footer">
               <div class="composer-model"><button type="button" class="icon" title="添加图片或文件" aria-label="添加图片或文件" :disabled="sending || uploading" @click="attachmentInput?.click()"><Paperclip :size="18" /></button><input ref="attachmentInput" class="sr-only" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.pdf,.txt,.md,.csv,.log,.json,.xml,.docx,.xlsx,.xlsm,.pptx,.py,.js,.ts,.jsx,.tsx,.html,.css,.sql,.sh,.ps1,.bat,.yaml,.yml,.toml,.ini,.c,.cpp,.h,.java,.go,.rs,.rb" @change="onAttachmentChange" />
               <button type="button" class="icon" title="选择技能或工具" aria-label="选择技能或工具" :disabled="sending || loading" @click="insertCommand"><Slash :size="17" /></button>
-              <button type="button" class="icon voice-control" data-v2-navigation :title="researchReason || '深入研究（复杂问题会自动使用）'" aria-label="深入研究" :disabled="sending || loading || !!researchReason" @click="insertResearch"><Search :size="17" /></button>
+              <button type="button" class="icon voice-control" data-v2-navigation :title="researchReason || '深入研究（复杂问题会自动使用）'" aria-label="深入研究" :disabled="sending || loading || intelligenceLoading || !!researchReason" @click="insertResearch"><Search :size="17" /></button>
               <span :title="microphoneReason || (voicePhase === 'recording' ? '停止录音并转写' : '语音输入')">
                 <button type="button" class="icon voice-control" data-v2-navigation :aria-label="voicePhase === 'recording' ? '停止录音并转写' : '语音输入'" :aria-pressed="voicePhase === 'recording'" :disabled="voicePhase !== 'recording' && (!!microphoneReason || !['idle'].includes(voicePhase) || sending || loading)" @click="toggleRecording"><Square v-if="voicePhase === 'recording'" :size="17" /><Mic v-else :size="17" /></button>
               </span>
@@ -495,7 +495,7 @@ const state = ref<Dict>({ turns: [], can_manage_settings: false }), modelSetting
 const draft = ref(''), error = ref(''), settingsError = ref('');
 const skillsOpen = ref(false), selectedCommands = ref<Dict[]>([]), commandsMenu = ref<InstanceType<typeof LighthouseCommands> | null>(null);
 const draftFiles = ref<DraftFile[]>([]), attachmentInput = ref<HTMLInputElement | null>(null);
-const workspaceOpen = ref(false), intelligence = ref<Dict | null>(null), resumeRun = ref('');
+const workspaceOpen = ref(false), intelligence = ref<Dict | null>(null), intelligenceLoading = ref(false), resumeRun = ref('');
 const workspaceFiles = computed<Dict[]>(() => [...new Map([...draftFiles.value, ...(state.value.turns || []).flatMap((turn: Dict) => [...(turn.attachments || []), ...(turn.output_files || [])])].filter(file => file.id && !file.uploading && !file.error).map(file => [file.id, file])).values()]);
 const { phase: voicePhase, elapsed: voiceElapsed, error: voiceError, microphoneReason, synthesisReason, playingId, configuration: voiceConfiguration, toggleRecording, readReply, refreshCapabilities: refreshVoiceCapabilities } = useLighthouseVoice({
   owner: () => props.userId,
@@ -507,22 +507,34 @@ const { phase: voicePhase, elapsed: voiceElapsed, error: voiceError, microphoneR
   },
 });
 const researchReason = computed(() => {
-  if (!intelligence.value) return '研究能力尚未确认';
+  if (!intelligence.value) return '';
   const feature = intelligence.value.research ?? intelligence.value.features?.research ?? intelligence.value.feature_flags?.research;
   return feature === false || feature?.available === false ? feature?.note || '深入研究暂不可用' : '';
 });
 let intelligenceController: AbortController | undefined, resumeController: AbortController | undefined;
 watch([open, () => props.userId], ([visible]) => {
   intelligenceController?.abort(); resumeController?.abort(); resumeRun.value = ''; intelligence.value = null;
+  intelligenceController = undefined; intelligenceLoading.value = false;
   if (!visible || !props.userId) { workspaceOpen.value = false; return; }
-  const current = new AbortController(), owner = props.userId; intelligenceController = current;
-  void requestJson('/api/assistant/intelligence-capabilities', { signal: current.signal, timeoutMs: 12000, cache: 'no-store' }).then(data => {
-    if (!disposed && !current.signal.aborted && owner === props.userId && open.value) intelligence.value = data;
-  }).catch(() => undefined);
 }, { flush: 'sync' });
 watch(() => props.userId, () => { workspaceOpen.value = false; }, { flush: 'sync' });
-function insertResearch(): void {
-  if (researchReason.value) return;
+async function insertResearch(): Promise<void> {
+  if (!props.userId || !open.value || intelligenceLoading.value || researchReason.value) return;
+  if (!intelligence.value) {
+    const current = new AbortController(), owner = props.userId;
+    intelligenceController = current; intelligenceLoading.value = true; error.value = '';
+    try {
+      const data = await requestJson('/api/assistant/intelligence-capabilities', { signal: current.signal, timeoutMs: 12000, cache: 'no-store' });
+      if (disposed || current.signal.aborted || owner !== props.userId || !open.value) return;
+      intelligence.value = data;
+      if (researchReason.value) { error.value = researchReason.value; return; }
+    } catch {
+      if (!current.signal.aborted && owner === props.userId && open.value) error.value = '暂时无法核对研究能力，请重试。';
+      return;
+    } finally {
+      if (intelligenceController === current) { intelligenceController = undefined; intelligenceLoading.value = false; }
+    }
+  }
   if (!draft.value.startsWith('/深入研究 ')) draft.value = '/深入研究 ' + draft.value;
   focusComposer();
 }

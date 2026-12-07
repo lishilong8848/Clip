@@ -321,7 +321,7 @@ export class InventoryStocktakeSource {
   async currentMany(
     previous: InventoryManagementItem[],
     principal?: AccessPrincipal,
-    options?: { allowMissing?: boolean },
+    options?: { allowMissing?: boolean; skipInvalid?: boolean; allowForbidden?: boolean; signal?: AbortSignal },
   ): Promise<InventoryManagementItem[]> {
     const ids = previous.map(item => item.recordId);
     const allowMissing = options?.allowMissing === true;
@@ -349,7 +349,12 @@ export class InventoryStocktakeSource {
         throw new BadRequestException(
           `${item.name}库存条目已不存在，请核对台账`,
         );
-      return [this.currentRecord(item, record, itemsById.get(item.recordId))];
+      try {
+        return [this.currentRecord(item, record, itemsById.get(item.recordId))];
+      } catch (error) {
+        if (options?.skipInvalid && error instanceof BadRequestException) return [];
+        throw error;
+      }
     });
   }
   private currentRecord(

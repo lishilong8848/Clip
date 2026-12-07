@@ -62,7 +62,8 @@ class MessageLifecycleTests(unittest.IsolatedAsyncioTestCase):
         async def answer(_):
             await asyncio.Event().wait()
         self.bot.answer = AsyncMock(side_effect=answer)
-        await self.bot._react(message)
+        reaction = await self.bot._queue_reaction(message)
+        await reaction
         with patch('lan_bitable_template_portal.feishu_assistant._MESSAGE_TIMEOUT', .1):
             await self.bot._drain(message['union_id'])
         self.bot.messenger.react.assert_awaited_once()

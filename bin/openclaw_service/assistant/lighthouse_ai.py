@@ -858,21 +858,28 @@ class LighthouseAssistant:
                 break
         return actions
 
-    def conversation(self, actor):
+    def conversation(self, actor, *, operation=None):
         with self._lock:
             data = self._state(actor)
+            selected_turns = data.get('turns', [])
+            if operation is not None:
+                selected_turns = [turn for turn in selected_turns if turn.get('operation_id') == operation]
+                if any(not self._allowed(turn, actor) for turn in selected_turns):
+                    raise AssistantError('当前账号无权查看原回答。', 403)
             if actor["id"] not in self._active and not data.get('streaming'):
                 changed = False
-                for turn in data.get("turns", []):
+                for turn in selected_turns:
                     if turn.get("status") == "pending":
                         turn.update(status="failed", error="上次回答已中断，可重试原问题。")
                         changed = True
                 if changed:
                     data["phase"] = ""
                     self.store.put_document(NAMESPACE, self._key(actor), data)
-            turns = copy.deepcopy([t for t in data.get("turns", []) if self._allowed(t, actor)])
+            turns = copy.deepcopy([t for t in selected_turns if self._allowed(t, actor)])
             for turn in turns:
                 turn["interactions"] = self._interactions(turn.get("sources", []), actor) if turn.get("status") == "completed" else []
+            if operation is not None and actor.get('channel', '').startswith('feishu:'):
+                return {'conversation_id': data['id'], 'turns': turns}
             settings = self.model_for(actor).settings()
             selected = self._selected(data, settings)
             context = data.get("context", {})

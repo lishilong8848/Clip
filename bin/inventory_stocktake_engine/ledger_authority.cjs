@@ -152,33 +152,49 @@ function openLedgerAuthority(options) {
   }
   function guard(store) {
     const update = store.update.bind(store);
+    const authorize = (action, state) => {
+      const generations = state.generationJobs.length, bulks = state.bulkJobs?.length || 0;
+      const value = action(state);
+      if (value === undefined || typeof value?.then === 'function') throw new Error('Invalid stocktake transaction');
+      for (const [kind, jobs] of [['generation', state.generationJobs.slice(generations)],
+        ['bulk', (state.bulkJobs || []).slice(bulks)]]) {
+        for (const job of jobs) {
+          const buildings = kind === 'bulk' ? [job.building] : job.buildings.map(entry => entry.building);
+          if (accepting?.kind !== kind || accepting.month !== job.month ||
+              !buildings.every(b => accepting.buildings.includes(b)) ||
+              (kind === 'bulk' && (job.id !== accepting.mutationId || job.principal?.accountId !== accepting.accountId))) fail();
+          (state.lighthouseAdmissions ??= {})[kind + ':' + job.id] = {...accepting, buildings};
+        }
+      }
+      return value;
+    };
+    const stage = bytes => {
+      const staged = {...head, pending:hash(bytes)};
+      writeHead(file, staged);
+      head = staged;
+    };
+    const committed = () => {
+      const next = {...head, committed:head.pending, pending:null};
+      writeHead(file, next);
+      head = next;
+    };
+    if (typeof store.updateWithCheckpoint === 'function') {
+      store.update = action => store.updateWithCheckpoint(state => authorize(action, state), {
+        verify: original => { if (!reconcile(original === null ? null : hash(original))) fail(); },
+        stage,
+        committed,
+      });
+      return;
+    }
     store.update = action => {
       const result = update(state => {
-        // The store has taken the transaction lock and parsed a single snapshot.
         if (!reconcile(fs.existsSync(ledger) ? hash(JSON.stringify(state)) : null)) fail();
-        const generations = state.generationJobs.length, bulks = state.bulkJobs?.length || 0;
-        const value = action(state);
-        if (value === undefined || typeof value?.then === 'function') throw new Error('Invalid stocktake transaction');
-        for (const [kind, jobs] of [['generation', state.generationJobs.slice(generations)],
-          ['bulk', (state.bulkJobs || []).slice(bulks)]]) {
-          for (const job of jobs) {
-            const buildings = kind === 'bulk' ? [job.building] : job.buildings.map(entry => entry.building);
-            if (accepting?.kind !== kind || accepting.month !== job.month ||
-                !buildings.every(b => accepting.buildings.includes(b)) ||
-                (kind === 'bulk' && (job.id !== accepting.mutationId || job.principal?.accountId !== accepting.accountId))) fail();
-            (state.lighthouseAdmissions ??= {})[kind + ':' + job.id] = {...accepting, buildings};
-          }
-        }
-        const pending = hash(JSON.stringify(state));
-        const staged = {...head, pending};
-        writeHead(file, staged);
-        head = staged;
+        const value = authorize(action, state);
+        stage(JSON.stringify(state));
         return value;
       });
       // A lost acknowledgement or interrupted rename is resolved from actual bytes on restart.
-      const committed = {...head, committed:head.pending, pending:null};
-      writeHead(file, committed);
-      head = committed;
+      committed();
       return result;
     };
   }

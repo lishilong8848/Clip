@@ -24,6 +24,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from openclaw_service.assistant.lighthouse_ai import AssistantError, safe_text, private_identifier, unprotect_key
+from openclaw_service.assistant.lighthouse_context import MAINTENANCE_COMPLETION_FEEDBACK, maintenance_feedback_ack
 from openclaw_service.assistant.lighthouse_output import public_answer
 from . import feishu_notice_forms as notice_forms
 from .feishu_assistant_settings import channel_credentials
@@ -182,6 +183,8 @@ _REFERENCE_EXPLANATION = re.compile(
     + _REFERENCE_OBJECT + r'\s*(?:是\s*(?:什么|啥)(?:意思)?|什么意思|啥意思|是?怎么回事|怎么理解|(?:要|该)?怎么处理|需要我做什么)'
     + r'|(?:解释|解读|说明)(?:一下|下)?\s*' + _REFERENCE_OBJECT + r')(?:呀|啊|呢|吗|嘛|呗|吧|[？?。！!\s])*'
 )
+_MAINTENANCE_REMINDER_TITLE = re.compile(r'维保通告到期未发\s*·\s*(\d+)\s*项(?:（预览）|\(预览\))?')
+_MAINTENANCE_REMINDER_ITEM = re.compile(r'(.+?)\s+(?:今日到期|已过截止)\s*·\s*\d{2}月\d{2}日(?:\s+\d{2}:\d{2})?')
 
 
 def parse_message(payload, app_id, bot_id, *, inbox=None):
@@ -242,7 +245,8 @@ def parse_message(payload, app_id, bot_id, *, inbox=None):
         question = question.replace(key, name)
         unaddressed = unaddressed.replace(key, '')
     unaddressed = unaddressed.strip(' \t\r\n\u00a0,，、:：')
-    question = unaddressed if _REFERENCE_EXPLANATION.fullmatch(unaddressed) else question.strip()
+    question = unaddressed if (_REFERENCE_EXPLANATION.fullmatch(unaddressed)
+        or (parent or root) and MAINTENANCE_COMPLETION_FEEDBACK.fullmatch(unaddressed)) else question.strip()
     from .feishu_assistant_files import parse_resources, parse_audio_resource
     try:
         resources = parse_resources(message, content)
@@ -494,8 +498,8 @@ class Inbox:
         return self.thread_for(message) or {'chat_id': message['chat_id'], 'chat_type': 'group',
             'root_id': message.get('root_id') or message['message_id'], 'thread_id': message.get('thread_id', '')}
 
-    def topic_context(self, message, actor, *, details=False):
-        topic = self.context_topic(message)
+    def topic_context(self, message, actor, *, details=False, topic=None):
+        topic = topic or self.context_topic(message)
         if not topic:
             return {'context': '', 'access': []} if details else ''
         with self.connect() as db:
@@ -590,7 +594,7 @@ class Inbox:
                   json.dumps(reply, ensure_ascii=False), 0, time.time(), time.time()))
 
     def claim_reaction(self, identity):
-        with self.connect() as db:
+        with self.connect(timeout=0.15) as db:
             return db.execute("UPDATE messages SET payload=json_set(payload,'$.reaction_attempted',1) WHERE id=? AND COALESCE(json_extract(payload,'$.reaction_attempted'),0)=0",
                               (identity,)).rowcount == 1
 
@@ -1233,11 +1237,7 @@ class FeishuAssistant:
                     if not await current():
                         return JSONResponse({'ok': False}, status_code=503)
                     message.setdefault('app_id', app_id)
-                    added = await asyncio.to_thread(inbox.add, message)
-                    if added and not message.get('kind'):
-                        mid = message['message_id']
-                        self.reactions[mid] = asyncio.create_task(self._react(message))
-                        self.reactions[mid].add_done_callback(lambda _, mid=mid: self.reactions.pop(mid, None))
+                    await asyncio.to_thread(inbox.add, message)
                     self.event.set()
             return JSONResponse({"ok": True})
         except (ValueError, TypeError, AttributeError):
@@ -1369,7 +1369,7 @@ class FeishuAssistant:
             "state": {"lighthouse_channel": "feishu:" + message["chat_id"], "feishu_question": message['question']}})
         from .lighthouse_bridge import actor_for
         actor = await actor_for(self.controller, self.runtime, request)
-        await self._prepare_topic(message, request, actor)
+        request.state.feishu_topic_route = await self._prepare_topic(message, request, actor)
         request.state.feishu_message_route = {key: str(message.get(key) or '') for key in
             ('app_id', 'chat_id', 'chat_type', 'message_id', 'parent_id', 'root_id', 'thread_id', 'sender_id', 'union_id')}
         return request, actor
@@ -1406,7 +1406,7 @@ class FeishuAssistant:
                         raise
                     request.state.feishu_topic_evidence_pending = True
                 request.state.feishu_topic_message = copy.deepcopy(message)
-            context = {'id': topic_id, **(await asyncio.to_thread(self.inbox.topic_context, message, actor, details=True))}
+            context = {'id': topic_id, **(await asyncio.to_thread(self.inbox.topic_context, message, actor, details=True, topic=topic))}
             request.state.feishu_topic = context
             actor['_feishu_topic'] = context
         return topic
@@ -1509,34 +1509,70 @@ class FeishuAssistant:
             if plan_id is None and (path != 'chat' or not submitted or answered):
                 authority.contexts.pop(context, None)
 
-    async def _explain_reference(self, request, actor):
+    async def _explain_reference(self, request, actor, *, feedback=None):
         from .assistant_shared_read import original_actor
         from .feishu_workpartner import Workpartner
 
         route = getattr(getattr(request, 'state', None), 'feishu_message_route', {})
         reference = route.get('parent_id') or route.get('root_id')
+        acknowledgement = maintenance_feedback_ack(feedback) if feedback else ''
         if not reference or reference == route.get('message_id'):
+            if feedback:
+                return acknowledgement + '请回复原维保提醒，或补充维保名称，方便核对发送状态。'
             return '请直接回复你想问的那条消息或卡片，我就能知道你指的是哪一条。'
         if self._reference_reader is None:
             self._reference_reader = Workpartner(self.runtime, self)
         try:
-            kind, text = await asyncio.wait_for(
-                self._reference_reader.reference_text(original_actor(actor), route), timeout=6
-            )
+            async with asyncio.timeout(6):
+                personal = original_actor(actor)
+                kind, text = await self._reference_reader.reference_text(personal, route)
+                root = route.get('root_id')
+                if feedback and kind == 'text' and root and root not in {reference, route.get('message_id')}:
+                    kind, text = await self._reference_reader.reference_text(personal, {**route, 'parent_id': ''})
         except AssistantError as exc:
+            if feedback:
+                return acknowledgement + ('原消息已撤回。' if exc.status == 410 else '暂时读不到原提醒。') + '可到通告办理核对对应记录。'
             if exc.status == 410:
                 return '原消息已撤回。你可以发还记得的标题或正文，我帮你说明。'
             return '我识别到了引用，但暂时读不到原消息。请发卡片标题或正文，我帮你说明。'
         except (TimeoutError, OSError):
+            if feedback:
+                return acknowledgement + '读取原提醒暂时超时，可到通告办理核对对应记录。'
             return '读取引用消息暂时超时，请稍后重试。'
-        title = text.partition('\n')[0].strip()
-        deadline = re.fullmatch(r'维保通告到期未发\s*·\s*(\d+)\s*项(?:（预览）|\(预览\))?', title)
+        lines = [re.sub(r'</?font\b[^>]*>|(?<!\\)\*\*', '', line).strip() for line in text.splitlines() if line.strip()]
+        title = lines[0] if lines else ''
+        deadline = _MAINTENANCE_REMINDER_TITLE.fullmatch(title)
+        if kind == 'interactive' and title == '灯塔运维与学练汇总':
+            deadline = next((match for line in lines[1:] if (match := _MAINTENANCE_REMINDER_TITLE.fullmatch(line))), None)
         if kind == 'interactive' and deadline:
-            handled = '确认某项已完成后，可点该项的“已完成”，本月将停止提醒该项。' if '已完成' in text.splitlines() else ''
+            has_done = '已完成' in lines
+            if feedback:
+                building = feedback['building']
+                items = []
+                buildings = set()
+                visible = 0
+                for line in lines[lines.index(deadline[0]) + 1:]:
+                    if line.startswith(('昨日学练汇总', '每周学练汇总', '分享会练习')):
+                        break
+                    if re.fullmatch(r'(?:[A-EH]楼|110站)(?:、(?:[A-EH]楼|110站))*\s*·\s*\d+\s*项', line):
+                        buildings = set(re.findall(r'[A-EH]楼|110站', line))
+                    if item := _MAINTENANCE_REMINDER_ITEM.fullmatch(line):
+                        visible += 1
+                        name = re.sub(r'\\([\\`*_[\]~])', r'\1', item[1].strip())
+                        prefix = re.match(r'(?:EA118(?:_C01机房|(?:南通)?机房))?\s*([A-EH]楼|110站)', name)
+                        if not building or (building in buildings if buildings else bool(prefix and prefix[1] == building)):
+                            items.append(name)
+                if len(items) != 1 or visible != int(deadline[1]):
+                    return acknowledgement + '请补充对应的维保名称，或在原提醒中核对具体条目。'
+                handled = '现场完成后，请在原卡片点该项的「已完成」，本月将停止提醒这项。' if has_done else ''
+                return maintenance_feedback_ack(feedback, items[0]) + handled + '通告发送状态可在灯塔的通告办理中核对。'
+            handled = '确认某项已完成后，可点该项的“已完成”，本月将停止提醒该项。' if has_done else ''
             return (f'这是维保通告截止提醒。卡片列出了 {deadline[1]} 项截至出卡时仍未发送通告的计划，'
                     '按楼栋汇总，每项名称旁标有截止日期。具体办理状态可在灯塔的通告办理中核对。' + handled)
-        if kind == 'interactive' and title == '本卡维保提醒已处理':
-            return '这张卡片里的维保提醒都已标记处理，本月不再提醒对应事项。要核对通告是否已发送，请查看灯塔的通告办理记录。'
+        if kind == 'interactive' and (title == '本卡维保提醒已处理' or title == '灯塔运维与学练汇总' and '本卡维保提醒已处理。' in lines):
+            return acknowledgement + '这张卡片里的维保提醒已标记处理。要核对通告是否已发送，请查看灯塔的通告办理记录。'
+        if feedback:
+            return acknowledgement + '当前引用中未找到对应的维保提醒，请补充维保名称或回复原提醒。'
         if kind == 'interactive' and title == '工具自检待审核' and '签名并确认' in text.splitlines():
             return ('这是工具自检的审核请求。请先核对卡片里的工具、检查人和检查结论。'
                     '“签名并确认”表示用已登记签名确认这份记录。即使检查结论为“不合格·转检修”，也可以确认该结论。'
@@ -1552,7 +1588,7 @@ class FeishuAssistant:
         if message.get("problem"):
             return {"text": "请发送不超过12000字的文字、图片或文件，每次最多10个附件。身份证号、住址不提供查询。"}
         request, actor = await self._request_context(message)
-        topic = await self._prepare_topic(message, request, actor)
+        topic = getattr(getattr(request, 'state', None), 'feishu_topic_route', None)
         conversation = await self._call(request, actor, "conversation")
         clarification_id = None
         if message.get('kind') == 'question_action':
@@ -1562,17 +1598,22 @@ class FeishuAssistant:
                 await self._register_topic_interaction(message, request, actor, question=True)
             message = {**message, 'question': question}
             request.state.feishu_question = question
-        def direct_reply(reply):
+        def direct_reply(reply, *, capabilities=None):
             return {**reply, 'actor_id': actor['id'], 'conversation_id': conversation.get('conversation_id'),
-                    'delivery_access': self._delivery_access(actor),
+                    'delivery_access': self._delivery_access(actor, capabilities),
                     'sync_history': True}
         if message.get('kind') == 'card_action':
             from .feishu_notice_cards import handle_card, bind_shared_card
             card_conversation = await bind_shared_card(self, message, request, actor, conversation)
             return direct_reply(await handle_card(self, message, request, actor, card_conversation))
-        if (not message.get('kind') and _REFERENCE_EXPLANATION.fullmatch(message['question'])
-                and (message.get('parent_id') or message.get('root_id') or message.get('chat_type') == 'group')):
-            return direct_reply({'text': await self._explain_reference(request, actor)})
+        content = message.get('content') or {}
+        if not message.get('kind') and not message.get('message_type') and not (
+                content.get('file_key') or any(content.get('content') or [])):
+            feedback = MAINTENANCE_COMPLETION_FEEDBACK.fullmatch(message['question'])
+            if feedback or (_REFERENCE_EXPLANATION.fullmatch(message['question']) and (
+                    message.get('parent_id') or message.get('root_id') or message.get('chat_type') == 'group')):
+                # This response uses only the original chat's visible quote and user feedback.
+                return direct_reply({'text': await self._explain_reference(request, actor, feedback=feedback)}, capabilities=[])
         if message.get('message_type') == 'audio':
             from .feishu_assistant_files import transcribe_message
             speech = await transcribe_message(self, message, request, actor)
@@ -1595,8 +1636,7 @@ class FeishuAssistant:
         question = message['question'].strip()
         field_lines = _looks_like_field_lines(question)
         topic_command = question in {'确认', '确认发送', '确认执行', '再次确认执行', '取消操作', '编辑操作', '查看当前计划', '操作状态', '重试操作'} or question.startswith(('补充 ', '修改 ', '查看选项 ', '选择计划', '补照片计划'))
-        content = message.get('content') or {}
-        topic_photos = any(row for row in content.get('content', []))
+        topic_photos = any((message.get('content') or {}).get('content') or [])
         if message.get('chat_type') == 'group' and (message.get('root_id') or message.get('thread_id')):
             # A topic must never fall back to the person's unrelated private plans.
             plan_conversation = {**conversation, 'turns': []}
@@ -1638,7 +1678,8 @@ class FeishuAssistant:
         # Seed progress even while the submitted turn is not readable yet.
         waiting = {'awaiting_turn': operation, 'actor_id': actor['id'],
                    'conversation_id': conversation['conversation_id'], 'wait_started': time.time(),
-                   'query_question': question, 'has_input_files': bool(file_ids), 'delivery_access': self._delivery_access(actor),
+                   # Progress has no business result. The final turn carries its own source permissions.
+                   'query_question': question, 'has_input_files': bool(file_ids), 'delivery_access': self._delivery_access(actor, []),
                    'live_reply': {}, 'live_phase': 'waiting',
                    'text': '原回答仍在处理中，完成后会继续回复到这里，无需重复提问。'}
         if self.inbox:
@@ -1736,6 +1777,7 @@ class FeishuAssistant:
             access['source_owner'] = actor['id']
         reply = {"text": _reply_text(text), **({'card': card} if card else {}), 'actor_id': actor['id'],
                 'conversation_id': conversation['conversation_id'],
+                'operation_id': turn.get('operation_id'),
                 **({'runtime': copy.deepcopy(turn['runtime'])} if isinstance(turn.get('runtime'), dict) else {}),
                 **({'run_id': turn['run_id']} if re.fullmatch('[a-f0-9]{32}', str(turn.get('run_id') or '')) else {}),
                 'delivery_access': access,
@@ -1755,6 +1797,7 @@ class FeishuAssistant:
         conversation = await self._call(request, actor, 'conversation', params={'operation_id': reply['awaiting_turn']})
         if conversation.get('conversation_id') != reply.get('conversation_id'):
             raise AssistantError('原会话已清空，旧回复不再发送。', 410, category='delivery_revoked')
+        reply['delivery_access'] = self._delivery_access(actor, [])
         turn = next((row for row in conversation.get('turns', []) if row.get('operation_id') == reply['awaiting_turn']), None)
         if not turn:
             if time.time() - reply.get('wait_started', 0) < 60:
@@ -1823,9 +1866,9 @@ class FeishuAssistant:
                 or isinstance(prior, dict) and not topic_access_allowed(prior, actor)):
             raise AssistantError('原回复权限已变化，请在当前会话重新提问。', 403, category='delivery_revoked')
         operation = ('schedule_' + schedule['run_id'] if schedule is not None else
+                     reply.get('awaiting_turn') or reply.get('operation_id') or
                      'feishu_' + hashlib.sha256(message['message_id'].encode()).hexdigest()[:40])
-        current = await self._call(request, actor, 'conversation',
-                                   **({'params': {'operation_id': operation}} if schedule is not None else {}))
+        current = await self._call(request, actor, 'conversation', params={'operation_id': operation})
         if current.get('conversation_id') != reply.get('conversation_id'):
             raise AssistantError('原会话已清空，旧回复不再发送。', 410, category='delivery_revoked')
         if schedule is not None and not any(turn.get('operation_id') == operation
@@ -2458,14 +2501,33 @@ class FeishuAssistant:
         else: lines.append(str(plan.get("error") or "请在灯塔中核对原操作状态。"))
         return "\n".join(filter(None, lines))
 
+    async def _queue_reaction(self, message):
+        identity = message['message_id']
+        if message.get('kind') or message.get('reaction_attempted') or identity in self.reactions:
+            return
+        try:
+            claimed = await asyncio.to_thread(self.inbox.claim_reaction, identity)
+        except (OSError, sqlite3.Error) as exc:
+            logging.warning('Feishu typing reaction skipped: %s', type(exc).__name__)
+            return
+        message['reaction_attempted'] = True
+        if not claimed:
+            return
+        task = self.reactions[identity] = asyncio.create_task(self._react(message))
+
+        def finish(done):
+            if self.reactions.get(identity) is done:
+                self.reactions.pop(identity, None)
+
+        task.add_done_callback(finish)
+        return task
+
     async def _react(self, message):
         async def send():
             async with self.reaction_slots:
                 await self._require_current_config()
                 await self.messenger.react(message)
         try:
-            if not await asyncio.to_thread(self.inbox.claim_reaction, message['message_id']):
-                return
             await asyncio.wait_for(send(), timeout=5)
         except Exception as exc:
             logging.warning('Feishu typing reaction unavailable; answer continues: %s',
@@ -2625,14 +2687,7 @@ class FeishuAssistant:
         uncertain = _uncertain_reply(message['message_id'])
         try:
             async with asyncio.timeout(_MESSAGE_TIMEOUT):
-                pending = self.reactions.get(message['message_id'])
-                try:
-                    if pending:
-                        await asyncio.wait_for(asyncio.shield(pending), 8)
-                    elif not message.get('kind'):
-                        await self._react(message)
-                except Exception:
-                    logging.warning('Feishu reaction did not finish; continuing message=%s', diagnostic)
+                await self._queue_reaction(message)
                 return await self.answer(message)
         except asyncio.CancelledError:
             # Retry only the durable outcome delivery, never an interrupted business call.

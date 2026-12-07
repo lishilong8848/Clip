@@ -5,7 +5,8 @@ const assert = require('node:assert/strict');
 const { mkdtempSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
-const { source } = require('../fixture.cjs');
+const { source, people, person } = require('../fixture.cjs');
+const { pauseInheritedResult } = require('../closed_history.cjs');
 const runtime = require('./test-runtime.cjs');
 const load = name => require(join(runtime, 'dist/server/modules/inventory-management', name));
 const { InventoryStocktakeService } = load('inventory-stocktake.service');
@@ -188,9 +189,184 @@ async function testLegacyTimeoutRecovery(folder) {
   assert.equal(newAttempts, 3);
 }
 
+async function testHistoryAndImmediateDelivery(folder) {
+  const store = new InventoryStocktakeStore(join(folder, 'history-vs-current.json'));
+  const sheets = new InventoryStocktakeService(store, source, people);
+  const building = 'A楼', month = stocktakeMonth();
+  const principal = {role:'inventory_admin', purchaseBuilding:building, accountId:'fixture-operator'};
+  sheets.generateMissing(month, building, await source.snapshot(building));
+  const liveIds = new Map();
+  store.update(state => {
+    const [sheet] = state.sheets;
+    state.resultRecords = {};
+    for (const [scope, section] of [['sample', sheet], ['review', sheet.review]]) {
+      const [template] = section.lines;
+      const imported = pauseInheritedResult(template);
+      imported.version++;
+      imported.sync.version = imported.version - 1;
+      const active = structuredClone(template);
+      active.inventory.recordId += '-active';
+      queueStocktakeResult(active);
+      Object.assign(active.sync, {status:'error', attempts:3, error:'隔离：权限待恢复'});
+      section.lines = [imported, active];
+      const remoteId = `current-${scope}`;
+      liveIds.set(active.inventory.recordId, remoteId);
+      state.resultRecords[active.inventory.recordId] = remoteId;
+    }
+    return true;
+  });
+  const writes = [];
+  const gateway = {
+    ensureSchema: async () => {},
+    index: async () => assert.fail('current rows already have known destination IDs'),
+    update: async records => writes.push(...records),
+  };
+  const sync = new InventoryStocktakeResultsSync(store, gateway);
+  const before = store.read().sheets[0];
+  await sync.drain();
+  assert.equal(writes.length, 0, 'held history and exhausted live errors are not re-queued');
+  for (const scope of ['sample', 'review']) {
+    const status = sync.summary(month, building, scope, principal);
+    assert.equal(status.historical, 1);
+    assert.equal(status.error, 1);
+    assert.equal(status.message, '隔离：权限待恢复');
+    assert.deepEqual(status.lineStates.map(row => row[2]), ['historical', 'error']);
+  }
+  const called = [];
+  sheets.onResultsQueued = () => { called.push(performance.now()); setImmediate(() => sync.kick()); };
+  for (const scope of ['sample', 'review'])
+    sheets.retrySync({month, building, scope, clientMutationId:`fixture-retry-${scope}`}, principal, 'fixture', sync);
+  const started = performance.now();
+  while (writes.length < 2 && performance.now() - started < 2000)
+    await new Promise(resolve => setTimeout(resolve, 10));
+  await sync.onModuleDestroy();
+  assert.equal(called.length, 2);
+  assert.deepEqual(new Set(writes.map(row => row.record_id)), new Set(liveIds.values()));
+  const after = store.read().sheets[0];
+  assert.deepEqual(after.lines[0], before.lines[0]);
+  assert.deepEqual(after.review.lines[0], before.review.lines[0]);
+  for (const scope of ['sample', 'review'])
+    assert.deepEqual(sync.summary(month, building, scope, principal).lineStates.map(row => row[2]), ['historical', 'success']);
+  console.log(`PASS both scopes: history excluded from retries; committed result wake and simulated delivery in ${Math.round(performance.now() - started)} ms`);
+
+  const sample = after.lines[0];
+  store.update(state => { state.resultRecords[sample.inventory.recordId] = 'current-new-confirm'; return true; });
+  const confirming = new InventoryStocktakeResultsSync(store, gateway);
+  sheets.onResultsQueued = () => setImmediate(() => confirming.kick());
+  const begin = performance.now();
+  const confirmed = await sheets.writeLine({month, building, scope:'sample', recordId:sample.inventory.recordId,
+    expectedVersion:sample.version, clientMutationId:'fixture-new-confirm', actualQuantity:sample.inventory.quantity,
+    note:'', confirmer:person}, principal, 'fixture', 'confirm');
+  assert.equal(confirmed.line.status, 'confirmed');
+  while (writes.length < 3 && performance.now() - begin < 2000)
+    await new Promise(resolve => setTimeout(resolve, 10));
+  await confirming.onModuleDestroy();
+  assert.equal(writes.at(-1).record_id, 'current-new-confirm');
+  assert.equal(writes.at(-1).fields['盘点状态'], '已确认');
+  assert.deepEqual(confirming.summary(month, building, 'sample', principal).lineStates[0],
+    [sample.inventory.recordId, sample.version + 1, 'success']);
+  console.log(`PASS new confirmation uses its own current receipt and immediate wake in ${Math.round(performance.now() - begin)} ms`);
+}
+
+async function testPendingQuantities(folder) {
+  const store = new InventoryStocktakeStore(join(folder, 'pending-quantities.json'));
+  const building = 'A楼', month = stocktakeMonth();
+  const principal = { role:'admin', accountId:'fixture-quantity' };
+  const snapshot = await source.snapshot(building);
+  const live = new Map(snapshot.items.map(item => [item.recordId, {...item, quantity:item.quantity + 7}]));
+  let reads = 0;
+  let timedOut = false;
+  const sheets = new InventoryStocktakeService(store, {
+    current: async item => live.get(item.recordId),
+    currentMany: async items => {
+      reads++;
+      if (timedOut) throw Object.assign(new Error('fixture timeout'), { code: 'ETIMEDOUT' });
+      return items.map(item => live.get(item.recordId));
+    },
+  }, people);
+  sheets.generateMissing(month,building,snapshot);
+  const read = scope => sheets.get(month,building,principal,scope);
+  const pending = (scope, refresh) => sheets.pendingQuantities(month,building,principal,scope,refresh);
+  const original = read('sample').lines[0];
+  const [first, duplicate] = await Promise.all([pending('sample'),pending('sample')]);
+  assert.deepEqual(first,duplicate);
+  assert.equal(reads,1,'concurrent pages share the same scoped inventory read');
+  const sampleQty = first.rows[0].quantity;
+  assert.equal(sampleQty,original.inventory.quantity + 7);
+  assert.deepEqual(read('sample').lines[0],original,'a live read leaves the saved quantity and draft untouched');
+  timedOut = true;
+  await assert.rejects(pending('sample', true), error => error.getStatus() === 503);
+  timedOut = false;
+  await Promise.all([pending('sample', true), pending('sample', true)]);
+  assert.equal(reads, 3, 'manual retry replaces a failed cache entry and shares the new in-flight read');
+  const request = { month,building,scope:'sample',recordId:original.inventory.recordId,
+    expectedVersion:original.version,actualQuantity:sampleQty,confirmer:person,note:'' };
+  await assert.rejects(sheets.writeLine({...request,clientMutationId:'fixture-book-stale',actualQuantity:original.inventory.quantity},principal,'fixture','confirm'),
+    error=>error.getStatus()===409);
+  const saved = await sheets.writeLine({...request,clientMutationId:'fixture-book-latest',expectedBookQuantity:sampleQty},principal,'fixture','confirm');
+  assert.equal(saved.line.inventory.quantity,sampleQty);
+  live.get(original.inventory.recordId).quantity++;
+  assert.equal(read('sample').lines[0].inventory.quantity,sampleQty);
+  assert.deepEqual((await pending('sample')).rows,[],'confirmed lines leave the live refresh set');
+
+  const review = read('review');
+  const preview = await pending('review');
+  assert.equal(preview.unavailable,0);
+  const quantities = new Map(preview.rows.map(row=>[row.recordId,row.quantity]));
+  const result = await sheets.confirmReview({ month,building,scope:'review',expectedVersion:review.version,
+    confirmer:person,clientMutationId:'fixture-book-review',lines:review.lines.map(line=>({
+      recordId:line.inventory.recordId,expectedVersion:line.version,expectedBookQuantity:quantities.get(line.inventory.recordId),
+      confirmer:null,note:'',actualQuantity:null,
+    })) },principal,'fixture');
+  for(const line of result.lines) {
+    assert.equal(line.status,'confirmed');
+    assert.equal(line.actualQuantity,quantities.get(line.inventory.recordId));
+    assert.equal(line.inventory.quantity,line.actualQuantity);
+  }
+  const undone = await sheets.undoReview({ month,building,scope:'review',expectedVersion:result.version,
+    batchId:result.latestBulk.id,clientMutationId:'fixture-book-undo'},principal,'fixture');
+  const reopened = undone.lines[0];
+  live.set(reopened.inventory.recordId,{...live.get(reopened.inventory.recordId),quantity:reopened.inventory.quantity+1});
+  const fresh = await sheets.writeLine({ month,building,scope:'review',recordId:reopened.inventory.recordId,
+    expectedVersion:reopened.version,clientMutationId:'fixture-book-reload',actualQuantity:null,confirmer:null,note:'' },principal,'fixture','refresh');
+  assert.equal((await pending('review')).rows.find(item=>item.recordId===reopened.inventory.recordId).quantity,
+    fresh.line.inventory.quantity,'explicit refresh cannot be overlaid with a cache entry for the old quantity');
+  console.log('PASS scoped pending inventory, shared reads, stale confirmation, and frozen confirmed quantities');
+}
+
+async function testPendingInventoryTransport() {
+  const readable = {record_id:'fixture-readable', fields:{'剩余库存':3}};
+  const gateway = new InventoryWorkflowGateway({axiosRef:{post:async () => ({data:{code:0,data:{
+    records:[readable], forbidden_record_ids:['fixture-restricted'], absent_record_ids:['fixture-missing'],
+  }}})}});
+  gateway.getTenantAccessToken = async () => 'fixture-token';
+  const ids = [readable.record_id,'fixture-restricted','fixture-missing'];
+  await assert.rejects(gateway.getRecords('fixture-base','fixture-table',ids,'库存台账',{allowMissing:true}), /无权读取/);
+  assert.deepEqual(await gateway.getRecords('fixture-base','fixture-table',ids,'库存台账',{
+    allowMissing:true,allowForbidden:true,
+  }),[readable]);
+
+  const abort = new AbortController();
+  let attempts = 0;
+  const slow = new InventoryWorkflowGateway({axiosRef:{post:async (_url, _data, options) => {
+    assert.equal(options.signal,abort.signal);
+    attempts++;
+    abort.abort();
+    throw new Error('mock transport interrupted');
+  }}});
+  slow.getTenantAccessToken = async () => 'fixture-token';
+  await assert.rejects(slow.getRecords('fixture-base','fixture-table',Array.from({length:101},(_,i)=>'fixture-'+i),
+    '库存台账',{signal:abort.signal}), error=>error.name==='AbortError');
+  assert.equal(attempts,1,'cancelled preview must not retry or start the next batch');
+  console.log('PASS inventory preview skips explicitly unavailable records and cancels the remaining transport work');
+}
+
 const folder = mkdtempSync(join(tmpdir(), 'lighthouse-delivery-'));
 testMonthField().then(() => testDelivery(folder))
   .then(() => testLegacyTimeoutRecovery(folder))
+  .then(() => testHistoryAndImmediateDelivery(folder))
+  .then(() => testPendingQuantities(folder))
+  .then(testPendingInventoryTransport)
   .then(() => console.log('PASS result schema, 55+488 old timeouts, bounded retry, both scopes, uncertain creation, restart and reminder deduplication'))
   .catch(error => { console.error(error); process.exitCode = 1; })
   .finally(() => rmSync(folder, { recursive: true, force: true }));

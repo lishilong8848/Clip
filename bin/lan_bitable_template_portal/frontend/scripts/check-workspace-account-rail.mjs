@@ -60,9 +60,17 @@ try{
   feishu:'飞书智能体',dingtalk:'钉钉推送',development:'开发问题与更新记录',pressure:'高级诊断'
  };
  const entries=await settingsPanel.getByRole('button').evaluateAll(nodes=>nodes.map(el=>el.dataset.navEntry));
- assert.deepEqual(entries.sort(),[...Object.keys(settings).filter(key=>!['handover','status','pressure'].includes(key)).map(key=>'settings:'+key),'signatures','zhihang_data'].sort(),
+ assert.deepEqual(entries.sort(),[...Object.keys(settings).filter(key=>!['handover','status','pressure'].includes(key)).map(key=>'settings:'+key),'signatures','usage_statistics','zhihang_data'].sort(),
   'first open shows every granted administration entry and excludes ungranted history');
+ assert(await settingsPanel.evaluate(panel=>{
+  const heading=panel.querySelector('.topnav-subtitle'),entry=panel.querySelector('button[data-nav-entry]');
+  return heading?.tabIndex===-1&&entry?.firstElementChild?.tagName==='SPAN'&&
+   parseFloat(getComputedStyle(heading).fontSize)<parseFloat(getComputedStyle(entry).fontSize);
+ }), 'group labels are static, smaller than the clickable feature names, and retain the text-first entries');
  assert.deepEqual(await main.boundingBox(),initial,'opening the menu does not displace content');
+ await settingsPanel.getByRole('button').first().focus();await page.keyboard.press('Shift+Tab');
+ assert(await group.evaluate(el=>el===document.activeElement&&el.getAttribute('aria-expanded')==='false'));
+ await page.keyboard.press('ArrowDown');await settingsPanel.getByRole('button').first().waitFor();
  await page.keyboard.press('Escape');assert(await group.evaluate(el=>el===document.activeElement));
  await rail.getByRole('button',{name:'全部应用',exact:true}).click();
  await page.getByRole('dialog',{name:'全部应用'}).getByRole('button',{name:'后台状态',exact:true}).click();

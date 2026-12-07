@@ -19,7 +19,9 @@ const sourceLabels: Record<StocktakePhotoSource, string> = {
 type Upload = { file: File; source: StocktakePhotoSource; id: string };
 
 function photoError(caught: unknown): string {
-  const failure = caught as { code?: string; response?: { status?: number } } | null;
+  const failure = caught as { code?: string; response?: { status?: number; data?: { detail?: unknown } } } | null;
+  if (failure?.response?.status === 400 && failure.response.data?.detail === 'Bad Request')
+    return '照片请求格式未被接收，请重新选择 JPEG、PNG 或 WebP 图片';
   if (['ECONNABORTED', 'ETIMEDOUT', 'ERR_NETWORK'].includes(failure?.code || '') ||
       [502, 504].includes(failure?.response?.status || 0)) {
     return '暂未收到照片保存回执，可点击重试上传。';
@@ -36,7 +38,7 @@ export function StocktakePhotoRow({
   canUpload: boolean;
   onBusy: (value: boolean) => void;
   onPhotoSaved: (target: StocktakePhotoTarget, photo: StocktakePhoto) => void;
-  children: (photoControls: ReactNode) => ReactNode;
+  children: (photoControls: ReactNode, photoPreviews: ReactNode) => ReactNode;
 }) {
   const camera = useRef<HTMLInputElement>(null);
   const album = useRef<HTMLInputElement>(null);
@@ -129,15 +131,7 @@ export function StocktakePhotoRow({
         if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragging(false);
       }}
     >
-      {children(<div className="stocktake-evidence" role="group" aria-label={`${name}核验照片`} title={capacityNote}>
-        {photos.length > 0 && <div className="stocktake-evidence-strip">{photos.map((photo, index) => (
-          <button key={photo.id} type="button" className="stocktake-evidence-thumb"
-            aria-label={`查看${name}第 ${index + 1} 张核验照片`} onClick={() => setPreview(photo)}>
-            <EvidenceImage url={stocktakePhotoUrl(target, photo.id, 'thumbnail')} thumbnail />
-            {index === 0 && photos.length > 1 && <span className="stocktake-evidence-count" aria-hidden="true">{photos.length}</span>}
-          </button>
-        ))}</div>}
-        {canUpload && <>
+      {children(canUpload && <div className="stocktake-evidence" role="group" aria-label={`${name}核验照片上传`} title={capacityNote}>
           <input ref={camera} type="file" hidden accept={accept} capture="environment" disabled={locked}
             aria-label={`拍摄${name}核验照片`} onChange={event => {
               const files = Array.from(event.target.files || []); event.target.value = ''; add(files, 'camera');
@@ -153,13 +147,18 @@ export function StocktakePhotoRow({
             <Button type="button" className="stocktake-evidence-action" size="icon" variant="outline" aria-label="拍照" aria-description={capacityNote} title={capacityNote || '拍摄核验照片'} disabled={locked} onClick={() => camera.current?.click()}>
               {uploading ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Camera aria-hidden="true" />}
             </Button>
-            <Button type="button" className="stocktake-evidence-action" size="icon" variant="ghost" aria-label="选照片" aria-description={capacityNote} title={capacityNote || '从相册或文件选择照片'} disabled={locked} onClick={() => album.current?.click()}>
+            <Button type="button" className="stocktake-evidence-action" size="icon" variant="ghost" aria-label="选择相册" aria-description={capacityNote} title={capacityNote || '从相册或文件选择照片'} disabled={locked} onClick={() => album.current?.click()}>
               <Images aria-hidden="true" />
             </Button>
           </>}
-        </>}
         <span role="status" className="sr-only">{uploading ? '保存照片中' : feedback}</span>
-      </div>)}
+      </div>, photos.length > 0 && <div className="stocktake-evidence-strip" role="group" aria-label={`${name}核验照片`}>{photos.map((photo, index) => (
+        <button key={photo.id} type="button" className="stocktake-evidence-thumb"
+          aria-label={`查看${name}第 ${index + 1} 张核验照片`} onClick={() => setPreview(photo)}>
+          <EvidenceImage url={stocktakePhotoUrl(target, photo.id, 'thumbnail')} thumbnail />
+          {index === 0 && photos.length > 1 && <span className="stocktake-evidence-count" aria-hidden="true">{photos.length}</span>}
+        </button>
+      ))}</div>)}
       {error && <div role="alert" className="stocktake-evidence-error">{error}</div>}
       {preview && <Dialog open onOpenChange={open => { if (!open) setPreview(null); }}>
         <DialogContent className="max-h-[90dvh] overflow-auto sm:max-w-2xl">
@@ -178,6 +177,6 @@ function EvidenceImage({ url, thumbnail = false }: { url: string; thumbnail?: bo
   if (failed) return thumbnail ? <ImageOff aria-hidden="true" /> : (
     <div className="stocktake-evidence-status">照片加载失败 <Button variant="outline" onClick={() => setFailed(false)}>重新加载</Button></div>
   );
-  return <img src={url} alt={thumbnail ? '' : '带水印的抽盘核验照片'} loading={thumbnail ? 'lazy' : undefined}
+  return <img src={url} alt={thumbnail ? '' : '带水印的盘点核验照片'} loading={thumbnail ? 'lazy' : undefined}
     decoding="async" onError={() => setFailed(true)} className={thumbnail ? '' : 'mx-auto max-h-[65dvh] max-w-full object-contain'} />;
 }

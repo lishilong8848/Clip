@@ -22,13 +22,13 @@
       </button>
     </div>
     <section v-for="group in sectionPanels" v-show="opened===group.key" :key="group.key" :id="'nav-panel-'+group.key" class="topnav-directory"
-      :aria-label="group.label" :style="{'--menu-anchor':anchor+'px','--menu-columns':group.branches?.length}">
-      <div v-for="branch in group.branches" :key="branch.key" class="topnav-branch">
+      :aria-label="group.label" :style="{'--menu-anchor':anchor+'px','--menu-columns':group.branches?.length}" @keydown.tab="onPanelTab(group,$event)">
+      <div v-for="branch in group.branches" :key="branch.key" class="topnav-branch" :role="branch.label?'group':undefined" :aria-label="branch.label||undefined">
         <p v-if="branch.label && ((group.branches?.length||0)>1 || ['retiring','stocktake'].includes(branch.key))" class="topnav-subtitle">{{ branch.label }}</p>
         <div class="topnav-links">
           <button v-for="entry in branch.entries" :key="entry.key" type="button" :data-nav-entry="entry.key"
             :aria-current="entry.key===selected?'page':undefined" @click="choose(entry.key)">
-            <span>{{ entry.label }}</span>
+            <span>{{ entry.label }}</span><ChevronRight class="topnav-link-arrow" :size="13" aria-hidden="true" />
           </button>
         </div>
       </div>
@@ -38,7 +38,7 @@
 </template>
 <script setup lang="ts">
 import {computed,nextTick,onBeforeUnmount,onMounted,ref,watch} from 'vue';
-import {ChevronDown, LayoutDashboard} from 'lucide-vue-next';
+import {ChevronDown, ChevronRight, LayoutDashboard} from 'lucide-vue-next';
 import vnetLogo from '../assets/vnet-logo-transparent.png?inline';
 import type {SidebarGroup} from './sidebarSections';
 const props=defineProps<{groups:SidebarGroup[];selected:string}>();
@@ -91,8 +91,23 @@ async function focusPanel(group:SidebarGroup,event?:KeyboardEvent){
   openPanel(group);await nextTick();
   if(opened.value!==group.key)return;
   const panel=currentPanel();
-  const first=panel?.querySelector<HTMLButtonElement>('button[aria-current=page]') || panel?.querySelector<HTMLButtonElement>('button');
-  first?.focus();
+  const current=event?.key==='Tab'?undefined:panel?.querySelector<HTMLButtonElement>('button[aria-current=page]');
+  (current || panel?.querySelector<HTMLButtonElement>('button'))?.focus();
+}
+function onPanelTab(group:SidebarGroup,event:KeyboardEvent){
+  const buttons=currentPanel()?.querySelectorAll<HTMLButtonElement>('.topnav-links button');
+  if(!buttons?.length)return;
+  const index=sections.value.findIndex(section=>section.key===group.key);
+  let next:HTMLButtonElement|null|undefined;
+  if(event.shiftKey && event.target===buttons[0])next=groupButton(group.key);
+  if(!event.shiftKey && event.target===buttons[buttons.length-1] && index+1<visibleCount.value){
+    const following=sections.value[index+1];
+    if(following)next=groupButton(following.key);
+  }
+  if(!next)return;
+  event.preventDefault();
+  closePanel();
+  next.focus();
 }
 function closePanel(){opened.value='';}
 function choose(key:string){
