@@ -501,6 +501,9 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(job.trigger.get_next_fire_time(None, before).astimezone(deadlines.ZONE).hour, 9)
             self.assertIsNotNone(job.next_run_time)
             self.assertEqual(job.executor, 'default')
+            digest = next(item for item in scheduler.get_jobs() if item.id == 'group_digest')
+            self.assertEqual(digest.max_instances, 1)
+            self.assertEqual(digest.trigger.get_next_fire_time(None, before).astimezone(deadlines.ZONE).time(), dt.time(9, 0, 10))
         finally:
             scheduler._executors['maintenance']._pool.shutdown(wait=False)
 
@@ -511,9 +514,11 @@ class SchedulerTests(unittest.TestCase):
         controller._plan_deadlines = Mock()
         with patch('clipflow_backend.main._mock_external_enabled', return_value=True):
             controller._run_scheduled_plan_deadlines()
+            controller._run_scheduled_group_digest()
         controller._stopping_event.set()
         with patch('clipflow_backend.main._mock_external_enabled', return_value=False):
             controller._run_scheduled_plan_deadlines()
+            controller._run_scheduled_group_digest()
         controller._plan_deadlines.tick.assert_not_called()
 
 

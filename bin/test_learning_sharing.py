@@ -106,7 +106,7 @@ class SharingTests(unittest.TestCase):
         self.core.schedule(TODAY.replace(hour=13))
         remaining = self.learning._all('sharing_delivery')
         self.assertEqual(len([job for job in remaining if job['kind'] != 'weekly']), len(jobs))
-        self.assertEqual([job['reports'] for job in remaining if job['kind'] == 'weekly'], [[]])
+        self.assertFalse([job for job in remaining if job['kind'] == 'weekly'])
         self.assertTrue(self.core.delete(self.bid, version, ADMIN)['deleted'])
         worker = SharingRuntime(SimpleNamespace(), lambda:self.learning); worker.core = self.core
         self.assertFalse(worker.update_batch(self.bid, status='draft'))
@@ -279,6 +279,35 @@ class SharingTests(unittest.TestCase):
         self.assertIn('参会 3 人 · 已答 1 人 · 未答 2 人', text)
         self.assertIn('选择题首答平均正确率', text)
         self.assertIn('分享会练习 · 每周汇总', text)
+
+    def test_previous_publication_never_enters_weekly_report(self):
+        self.publish()
+        self.submit(self.core.attempts(self.bid)[0])
+        monday = dt.datetime(2026, 10, 19, 9, tzinfo=TZ)
+        for status in ('published', 'closed'):
+            with self.subTest(status=status), self.learning.transaction() as conn:
+                batch = self.core.batch(self.bid, conn)
+                batch.update(status=status, published_at='2026-10-11T23:59:59+08:00',
+                             closed_at='2026-10-16T10:00:00+08:00' if status == 'closed' else '')
+                self.learning._put('sharing_batch', self.bid, batch, conn)
+            self.core.schedule(monday)
+            self.assertFalse([j for j in self.learning._all('sharing_delivery') if j['kind'] == 'weekly'])
+        with self.learning.transaction() as conn:
+            batch = self.core.batch(self.bid, conn)
+            batch['status'] = 'published'
+            self.learning._put('sharing_batch', self.bid, batch, conn)
+        self.core.schedule(monday.replace(hour=13))
+        self.assertEqual(len([j for j in self.learning._all('sharing_delivery') if j['kind'] == 'reminder']), 2)
+
+    def test_weekly_publication_uses_beijing_day_and_excludes_drafts(self):
+        start, end = '2026-11-30', '2026-12-06'
+        batch = {'status': 'published'}
+        for value, expected in [('2026-11-29T15:59:59Z', False), ('2026-11-29T16:00:00Z', True),
+                                ('2026-12-06T15:59:59Z', True), ('2026-12-06T16:00:00Z', False),
+                                (None, False), ('unknown', False)]:
+            with self.subTest(value=value):
+                self.assertEqual(sharing.published_in_week({**batch, 'published_at': value}, start, end), expected)
+        self.assertFalse(sharing.published_in_week({'status': 'draft', 'published_at': start}, start, end))
 
     def test_weekly_group_receipt_covers_multiple_batches_once(self):
         self.publish()
@@ -534,6 +563,50 @@ class SourceTests(unittest.TestCase):
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_weekly_pending_legacy_empty_or_carryover_never_sends(self):
+        setup = SharingTests(); setup.setUp(); self.addCleanup(setup.doCleanups)
+        setup.publish()
+        worker = SharingRuntime(SimpleNamespace(), lambda: setup.learning); worker.core = setup.core
+        for suffix, reports in [('empty', []), ('carryover', [{'batch_id': setup.bid}])]:
+            identity = 'weekly:legacy:' + suffix
+            with setup.learning.transaction() as conn:
+                setup.core.enqueue(conn, 'weekly', identity, date='2026-10-19', end='2026-10-25', reports=reports)
+            job = setup.learning._get('sharing_delivery', identity)
+            with patch('lan_bitable_template_portal.feishu_delivery.send_agent_message', new_callable=AsyncMock) as sender:
+                await worker.send(job)
+                sender.assert_not_awaited()
+            saved = setup.learning._get('sharing_delivery', identity)
+            self.assertEqual(saved['status'], 'skipped')
+            self.assertFalse(saved.get('message_id'))
+
+    async def test_legacy_weekly_mixed_reports_filter_before_first_attempt(self):
+        setup = SharingTests(); setup.setUp(); self.addCleanup(setup.doCleanups)
+        setup.publish()
+        setup.core.schedule(dt.datetime(2026, 10, 19, tzinfo=TZ))
+        job = next(j for j in setup.learning._all('sharing_delivery') if j['kind'] == 'weekly')
+        outside = {**job['reports'][0], 'batch_id': 'old-batch', 'title': '周外分享会'}
+        with setup.learning.transaction() as conn:
+            batch = setup.core.batch(setup.bid, conn)
+            setup.learning._put('sharing_batch', 'old-batch',
+                                {**batch, 'id': 'old-batch', 'published_at': '2026-10-11T09:00:00+08:00'}, conn)
+        worker = SharingRuntime(SimpleNamespace(), lambda: setup.learning); worker.core = setup.core
+        setup.learning._portal_url = lambda: 'http://portal.test'
+        guard = SimpleNamespace(external_real_write_guard=lambda: {'real_write_allowed': True})
+        sender = AsyncMock(return_value={'message_id': 'om_summary'})
+        with patch.dict(sys.modules, {'lan_bitable_template_portal.portal_service': guard}), patch(
+                'lan_bitable_template_portal.feishu_delivery.send_agent_message', sender):
+            legacy = {**job, 'reports': [*job['reports'], outside]}
+            await worker.send(legacy)
+            sender.assert_awaited_once()
+            self.assertNotIn(outside['title'], json.dumps(sender.call_args.args[2], ensure_ascii=False))
+            self.assertEqual(legacy['reports'], job['reports'])
+            await worker.send(legacy)
+            attempted = {**job, 'id': 'weekly:legacy:attempted', 'reports': [*job['reports'], outside], 'failures': 1}
+            await worker.send(attempted)
+            sender.assert_awaited_once()
+        self.assertEqual(attempted['status'], 'skipped')
+        self.assertIn('核对原回执', attempted['error'])
+
     async def test_weekly_group_summary_uses_agent_only_and_preserves_pending_on_failure(self):
         from lan_bitable_template_portal.feishu_delivery import FeishuDeliveryError
         from lan_bitable_template_portal.learning_engagement import WEEKLY_CHAT_ID

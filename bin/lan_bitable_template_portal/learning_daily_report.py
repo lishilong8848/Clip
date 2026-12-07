@@ -41,7 +41,7 @@ def render_card(report, portal_url):
         elements.append({'tag': 'div', 'text': {'tag': 'plain_text',
             'content': '虚构示例，不代表实际进度。'}})
     elements.append({'tag': 'div', 'text': {'tag': 'plain_text', 'content': f'排班日：{date}'}})
-    for shift in ('白', '夜'):
+    for shift in (() if report.get('roster_unavailable') else ('白', '夜')):
         groups = defaultdict(list)
         for row in unfinished:
             if row['shift'] == shift:
@@ -121,6 +121,7 @@ def collect(service, date, current, conn, directory, app_id):
     view = SimpleNamespace(_get=lambda kind, key: service._get(kind, key, conn), settings=service.settings)
     roster = completion._snapshot(view, date)
     if roster is None or not observed_on_day(roster.get('observed_at'),date):
+        result['roster_unavailable'] = True
         result['unverified'].append({'reason': '昨日排班快照缺失或采集日期待核对，不能用今天的排班判断昨日未完成。'})
         return result
     for issue in roster.get('issues', []):

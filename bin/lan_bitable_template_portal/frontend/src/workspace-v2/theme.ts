@@ -114,7 +114,7 @@ watchEffect(()=>{
 });
 
 const controls:GlobalThemeOverrides = {
-  common:{borderRadius:'8px',borderRadiusSmall:'6px',fontSize:'var(--cf-font-body)',fontFamily:'var(--cf-font-family)',
+  common:{borderRadius:'var(--workbench-control-radius)',borderRadiusSmall:'var(--workbench-control-radius)',fontSize:'var(--cf-font-body)',fontFamily:'var(--cf-font-family)',
     cubicBezierEaseInOut:'cubic-bezier(.4,0,.2,1)',cubicBezierEaseOut:'cubic-bezier(.22,.61,.36,1)',cubicBezierEaseIn:'cubic-bezier(.55,0,1,.45)'},
   Switch:{railWidthMedium:'48px',railHeightMedium:'28px',buttonWidthMedium:'22px',buttonHeightMedium:'22px',buttonWidthPressedMedium:'30.8px',railWidthSmall:'36px',railHeightSmall:'20px',buttonWidthSmall:'14px',buttonHeightSmall:'14px',buttonWidthPressedSmall:'17px'},
 };
@@ -123,10 +123,10 @@ function overrides(dark:boolean):GlobalThemeOverrides {
   return {common:{...controls.common,primaryColor:c.accentText,primaryColorHover:c.accentText,primaryColorPressed:c.accentText,primaryColorSuppl:c.accentText,
       infoColor:dark?'#83baff':'#155bb8',successColor:dark?'#65cda9':'#0a735c',warningColor:dark?'#efbd70':'#92520a',errorColor:dark?'#f38f99':'#b5263a',
       textColorBase:c.text,textColor1:c.text,textColor2:c.muted,textColor3:c.muted,placeholderColor:c.muted,
-      bodyColor:c.bg,cardColor:c.surface,modalColor:c.surface,popoverColor:c.surface,tableColor:c.surface,inputColor:c.surface,
+      bodyColor:c.bg,cardColor:c.surface,modalColor:c.surface,popoverColor:c.surface,tableColor:c.surface,inputColor:c.soft,
       borderColor:c.border,dividerColor:c.border,hoverColor:c.soft},
     Empty:{textColor:c.muted},
-    Button:{fontWeight:'500',heightMedium:'34px',colorPrimary:c.accent,colorHoverPrimary:c.hover,colorPressedPrimary:c.pressed,colorFocusPrimary:c.hover,
+    Button:{fontWeight:'500',heightMedium:'var(--workbench-control-height)',colorPrimary:c.accent,colorHoverPrimary:c.hover,colorPressedPrimary:c.pressed,colorFocusPrimary:c.hover,
       textColorPrimary:c.onAccent,textColorHoverPrimary:c.onAccent,textColorPressedPrimary:c.onAccent,textColorFocusPrimary:c.onAccent,
       borderPrimary:'1px solid '+c.accentText,borderHoverPrimary:'1px solid '+c.accentText,borderPressedPrimary:'1px solid '+c.accentText,borderFocusPrimary:'1px solid '+c.accentText,
       textColorTextPrimary:c.accentText,textColorGhostPrimary:c.accentText},

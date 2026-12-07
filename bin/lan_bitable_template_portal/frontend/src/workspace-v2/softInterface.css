@@ -2,19 +2,22 @@
 @media screen {
   html.workspace-v2[data-v2-theme] {
     --cf-font-family: Inter, system-ui, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-    --cf-font-page:clamp(20px,1.75vw,24px);
-    --cf-radius-panel:8px;--cf-radius-card:8px;--cf-radius-control:6px;
-    --cf-shadow-card:0 1px 3px rgb(15 23 42 / .10);
-    --cf-shadow-popover:0 8px 22px rgb(15 23 42 / .14);
-    --soft-face: var(--v2-palette-surface);
-    --soft-field: var(--v2-palette-soft);
-    --soft-edge: var(--v2-palette-border);
+    --cf-font-page:var(--workbench-title-size);
+    --cf-font-section:var(--workbench-section-size);
+    --cf-radius-panel:var(--workbench-panel-radius);
+    --cf-radius-card:var(--workbench-panel-radius);
+    --cf-radius-control:var(--workbench-control-radius);
+    --cf-shadow-card:0 1px 2px var(--soft-shade);
+    --cf-shadow-popover:var(--workbench-dialog-shadow);
+    --soft-face: var(--workbench-surface);
+    --soft-field: var(--workbench-field);
+    --soft-edge: var(--workbench-line);
     --soft-glint: transparent;
     --soft-shade: rgb(15 23 42 / .08);
     --soft-raised: 0 1px 3px var(--soft-shade);
     --soft-key: 0 1px 2px var(--soft-shade);
     --soft-inset: inset 0 0 0 1px var(--soft-edge);
-    --soft-radius: 8px;
+    --soft-radius: var(--workbench-panel-radius);
     --v2-surface-shadow: var(--soft-raised);
     --v2-record-shadow: inset 0 1px 0 var(--soft-glint);
     --v2-record-hover-shadow: var(--soft-key);

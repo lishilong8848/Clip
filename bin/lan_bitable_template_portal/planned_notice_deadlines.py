@@ -85,7 +85,7 @@ def _matches_snapshot(item, previous):
     return item == previous
 
 
-def maintenance_deadline_card(items, current, *, preview=False, token='', links=None):
+def maintenance_deadline_card(items, current, *, preview=False, token='', links=None, limit=CARD_LIMIT):
     def inline(value):
         clean = html.escape(' '.join(str(value or '').split()))
         return re.sub(r'([\\`*_[\]~])', r'\\\1', clean)
@@ -94,7 +94,7 @@ def maintenance_deadline_card(items, current, *, preview=False, token='', links=
     ordered = sorted(items, key=lambda item: (item['scopes'], item['end'], item['title']))
     group_counts = Counter(tuple(row['scopes']) for row in ordered)
     group = None
-    for item in ordered[:CARD_LIMIT]:
+    for item in ordered[:limit]:
         scopes = tuple(item['scopes'])
         if scopes != group:
             group = scopes
@@ -119,8 +119,8 @@ def maintenance_deadline_card(items, current, *, preview=False, token='', links=
             {'tag': 'column', 'width': 'auto', 'vertical_align': 'center', 'elements': [done]},
             {'tag': 'column', 'width': 'auto', 'vertical_align': 'center', 'elements': [view]},
         ]})
-    if len(ordered) > CARD_LIMIT:
-        elements.append({'tag': 'markdown', 'content': f'另有 {len(ordered) - CARD_LIMIT} 项，请在灯塔通告办理查看。'})
+    if len(ordered) > limit:
+        elements.append({'tag': 'markdown', 'content': f'另有 {len(ordered) - limit} 项，请在灯塔通告办理查看。'})
     title = f'维保通告到期未发 · {len(ordered)} 项' if ordered else '本卡维保提醒已处理'
     return {'config': {'update_multi': True}, 'header': {'template': 'orange', 'title': {'tag': 'plain_text',
                 'content': title + ('（预览）' if preview else '')}}, 'elements': elements}
@@ -144,6 +144,13 @@ def complete_from_card(runtime, payload, app_id):
         raise ValueError('该提醒已过期，请使用本月的提醒卡片。')
     store, auth = runtime.state_store, runtime.auth_manager
     receipt = (store.get_document(NS, day) or {}).get('group_delivery') or {}
+    digest = None
+    if not hmac.compare_digest(str(receipt.get('token') or ''), token):
+        from .learning_group_digest import digest_key
+        learning = getattr(runtime, 'learning_service', None)
+        digest = learning._get('local', digest_key(day)) if learning is not None else None
+        if digest and digest.get('message_id') in ('', None, context['open_message_id']):
+            receipt = digest.get('maintenance') or {}
     snapshot = receipt.get('snapshot') or {}
     item = snapshot.get(item_id)
     if (not item or item.get('kind') != 'maintenance' or receipt.get('app_id') != app_id
@@ -162,7 +169,11 @@ def complete_from_card(runtime, payload, app_id):
     completed = _completed_keys(store, month)
     remaining = [row for row in snapshot.values() if row['plan_key'] not in completed]
     sent_at = dt.datetime.fromtimestamp(receipt['attempted_at'], ZONE)
-    card = maintenance_deadline_card(remaining, sent_at, token=token, links=receipt['links'])
+    if digest:
+        from .learning_group_digest import render_digest
+        card = render_digest(digest, remaining=remaining)
+    else:
+        card = maintenance_deadline_card(remaining, sent_at, token=token, links=receipt['links'])
     return {'ok': True, 'toast': '已标记完成，本月不再提醒此事项。', 'card': card}
 
 
@@ -190,10 +201,11 @@ class PlannedNoticeDeadlines:
         snapshot = self.store.get_source_scope_snapshot('ALL')
         statuses = (snapshot.get('meta') or {}).get('source_refresh_status') or service._source_refresh_status
         checked_at = self.clock().timestamp()
+        required_kinds = ('maintenance',) if unannounced_maintenance_only else ('maintenance', 'change', 'repair')
         if not snapshot.get('exists') or any(
                 (statuses.get(kind) or {}).get('status') != 'success'
                 or not 0 <= checked_at - float((statuses[kind]).get('refreshed_at') or 0) <= 600
-                for kind in ('maintenance', 'change', 'repair')):
+                for kind in required_kinds):
             raise RuntimeError('计划源表快照尚未完整核验')
         records = service._workbench_records(scope='ALL', source_snapshot=snapshot)
         month = current.strftime('%Y-%m')

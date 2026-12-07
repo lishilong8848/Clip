@@ -321,7 +321,7 @@ class EngagementTests(unittest.TestCase):
         self.assertEqual(table['page_size'], 10)
         self.assertEqual(len([call for call in self.sender.calls if call[0] == engagement.WEEKLY_CHAT_ID]), 1)
 
-    def test_summary_equal_person_average_and_compact_native_chart(self):
+    def test_summary_equal_person_average_and_personal_details_without_distribution_chart(self):
         job = {'kind': 'weekly_summary', 'date': '2026-10-05', 'end': '2026-10-11', 'items': [
             {'name': '第一人', 'answered': 10, 'choices': 10, 'correct': 9, 'practice': 5, 'accuracy': 1},
             {'name': '第二人', 'answered': 1, 'choices': 1, 'correct': 1, 'practice': 0, 'accuracy': 1},
@@ -332,23 +332,13 @@ class EngagementTests(unittest.TestCase):
         self.assertEqual(metrics, ['**参与人数**\n3 人', '**首次答题总数**\n15 题', '**人均答题数**\n5.0 题', '**平均正确率**\n95%'])
         self.assertIn('选择题答对 10 题', card['elements'][2]['text']['content'])
         self.assertNotIn('错误率', json.dumps(card, ensure_ascii=False))
-        chart = next(element for element in card['elements'] if element['tag'] == 'chart')
-        values = chart['chart_spec']['data']['values']
-        self.assertEqual(len(values), 101)
-        self.assertEqual({row['range']: row['count'] for row in values if row['count']}, {'90%': 1, '100%': 1})
-        self.assertEqual(chart['chart_spec']['type'], 'line')
-        self.assertEqual(chart['chart_spec']['line']['style']['curveType'], 'monotone')
-        self.assertEqual(chart['height'], '260px')
-        self.assertEqual(chart['chart_spec']['axes'][1]['tick']['tickStep'], 1)
-        self.assertTrue(chart['chart_spec']['axes'][1]['label']['autoHide'])
-        self.assertEqual((chart['chart_spec']['dataZoom'][0]['start'], chart['chart_spec']['dataZoom'][0]['end']), (0, 1))
+        self.assertFalse(any(element['tag'] == 'chart' for element in card['elements']))
         self.assertEqual(card['elements'][-1]['actions'][0]['url'], 'http://portal.test/learning?view=overview&from=2026-10-05&to=2026-10-11')
         table = next(element for element in card['elements'] if element['tag'] == 'table')
         self.assertEqual([column['display_name'] for column in table['columns']], ['姓名', '答题数量', '答对数量', '正确率', '评分'])
         self.assertEqual(table['rows'][0], {'name': '第一人', 'correct': 9, 'answered': 10, 'accuracy': '90%', 'score': '90'})
         self.assertEqual(table['rows'][2]['accuracy'], '—')
         self.assertEqual(table['rows'][2]['score'], '暂无评分')
-        self.assertLess(card['elements'].index(chart), card['elements'].index(table))
 
     def test_summary_auto_scores_and_sorts_before_paginating_without_mutating_source(self):
         items = [
@@ -369,17 +359,6 @@ class EngagementTests(unittest.TestCase):
             self.assertEqual(card['elements'][1]['fields'][3]['text']['content'], '**平均正确率**\n—')
             self.assertNotIn('错误率', json.dumps(card, ensure_ascii=False))
             self.assertEqual(sum(e['tag'] == 'chart' for e in card['elements']), 0)
-
-    def test_summary_distribution_uses_unrounded_rates_and_boundary_counts(self):
-        scores = [(0, 1), (29, 100), (59, 100), (3, 5), (799, 1000), (4, 5), (9999, 10000), (1, 1)]
-        items = [{'answered': total, 'practice': 0, 'choices': total, 'correct': correct} for correct, total in scores]
-        card = engagement.make_card({'kind': 'weekly_summary', 'date': '2026-10-05', 'end': '2026-10-11', 'items': items}, 'http://portal.test')
-        chart = next(e for e in card['elements'] if e['tag'] == 'chart')
-        values = chart['chart_spec']['data']['values']
-        self.assertEqual([r['range'] for r in values], [f'{percent}%' for percent in range(101)])
-        self.assertEqual({r['range']: r['count'] for r in values if r['count']},
-            {'0%': 1, '29%': 1, '59%': 1, '60%': 1, '79%': 1, '80%': 1, '99%': 1, '100%': 1})
-        self.assertEqual(sum(r['count'] for r in values), len(items))
 
     def test_weekly_paper_count_deduplicates_first_answers_and_practice(self):
         paper = self.claim(); result = self.answer(paper)

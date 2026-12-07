@@ -21,6 +21,7 @@ import './topNavigation.css';
 import './surfaces.css';
 import './softInterface.css';
 import './businessLayout.css';
+import '../workbenchTheme.css';
 import { installFeedbackMotion } from './feedbackMotion';
 import { installActionMotion } from './actionMotion';
 import { installLinkNavigation } from './navigation';

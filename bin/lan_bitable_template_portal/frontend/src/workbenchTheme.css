@@ -1,0 +1,186 @@
+@media screen and (forced-colors: none) {
+  /* Workbench surfaces, including page dialogs mounted outside the workspace. */
+  html.workspace-v2[data-v2-theme] {
+    color-scheme: light;
+    --soft-title-line: var(--workbench-surface);
+  }
+
+  html.workspace-v2[data-v2-theme=dark] {
+    color-scheme: dark;
+    --workbench-dialog-shadow: 0 12px 32px rgb(2 6 23 / .55);
+  }
+
+  html.workspace-v2[data-v2-theme] .v2-shell:not(.is-print) .v2-main
+  :is(h1, .page-heading h2, .notice-desk .notice-desk-identity h1):not(.wb-home *, .inspection-workbook *, .sheet-preview-table *) {
+    font-size: var(--workbench-title-size);
+    font-weight: 700;
+    line-height: 1.25;
+    color: var(--workbench-ink);
+  }
+
+  html.workspace-v2[data-v2-theme] .v2-shell:not(.is-print) .v2-main
+  :is(.notice-desk .notice-desk-head, .evt-desk .evt-bar, .repair-desk .repair-desk-bar,
+    .cold-desk > .serenity-heading, .water-desk > .desk-header, .ops-desk .ops-head,
+    .rd-desk .rd-header, .lp-desk .lp-head, .cab-desk .cab-head, .tool-desk .td-page-title,
+    .handover-review > .review-tools, .document-toolbar, .eop-header, .kb-head, .signature-hero,
+    .link-directory-page > .page-head, .zhihang-page > .page-heading) {
+    background: var(--workbench-surface);
+    border: 1px solid var(--workbench-line);
+    border-radius: var(--workbench-panel-radius);
+    box-shadow: none;
+    padding: 10px 12px;
+  }
+
+  html.workspace-v2[data-v2-theme] .v2-shell:not(.is-print) .v2-main
+  :is(.serenity-panel, .evt-index, .evt-record, .evt-pending, .repair-desk-record, .ins-desk .ins-panel,
+    .tool-desk :is(.td-panel, .pair-assets), .rd-desk .rd-panel, .ops-desk .ops-panel, .lp-desk .lp-panel, .cab-desk .cab-panel,
+    .directory-panel, .eop-panel, .kb-tree-pane, .kb-detail, .document-sources, .hm-panel,
+    .account-certificate, .v2-profile-heading, .v2-access-request, .v2-links, .grid-stack-item > .v2-widget) {
+    background-color: var(--workbench-surface);
+    border-color: var(--workbench-line);
+    border-radius: var(--workbench-panel-radius);
+    box-shadow: none;
+  }
+
+  html.workspace-v2[data-v2-theme] .v2-main :is(.notice-desk .lane-head, .tool-desk .td-panel > .td-heading) {
+    background: var(--workbench-surface);
+    border-bottom: 1px solid var(--workbench-line);
+    border-radius: 0;
+  }
+
+  html.workspace-v2[data-v2-theme] .v2-main
+  :is(.lane-caption h2, .v2-widget-head h2, .ins-panel > h2, .td-panel > h2, .td-heading h2, .pair-head h2, .rd-section-head h2,
+    .ops-panel h2, .lp-heading h2, .cab-section-head h2, .repair-desk-bar h2, .evt-section-heading h2, .serenity-panel > h2) {
+    font-size: var(--workbench-section-size);
+    line-height: 1.35;
+    font-weight: 700;
+  }
+
+  html.workspace-v2[data-v2-theme] :is(.n-modal.n-card, .n-dialog, .n-drawer-content, .n-popover,
+    .confirm-modal, .desk-dialog, .v2-notice-editor, .ins-desk.ins-modal, .tool-desk.td-dialog,
+    .evt-desk.evt-dialog, .rd-dialog, .lp-modal, .cab-dialog, .link-modal, .pc-dialog,
+    .learning-modal, .handover-modal, .event-drawer, .record-drawer, .repair-project-drawer) {
+    background-color: var(--workbench-surface);
+    border-color: var(--workbench-line);
+    border-radius: var(--workbench-panel-radius);
+    color: var(--workbench-ink);
+    box-shadow: var(--workbench-dialog-shadow);
+  }
+
+  html.workspace-v2[data-v2-theme] :is(.n-card.n-modal > .n-card-header, .v2-notice-editor > .n-card-header,
+    .desk-dialog > .n-card-header, .n-drawer-header, .lp-modal-head, .evt-dialog .evt-bar) {
+    background: var(--workbench-surface);
+    border-bottom: 1px solid var(--workbench-line);
+  }
+
+  html.workspace-v2[data-v2-theme] :is(.desk-types, .desk-switch, .serenity-segment, .ops-filter-tabs,
+    .rd-toolbar, .lp-tabs, .cab-tabs, .n-input, .n-base-selection) {
+    border-radius: var(--workbench-control-radius);
+  }
+
+  html.workspace-v2[data-v2-theme] :is(.desk-types, .desk-switch, .serenity-segment, .lp-tabs, .cab-tabs) {
+    background: var(--workbench-field);
+  }
+
+  html.workspace-v2[data-v2-theme] :is(.evt-desk, .ops-desk, .rd-desk, .lp-desk, .lp-modal, .cab-desk,
+    .tool-desk, .ins-desk, .ins-workbook, .hm-work, .ssig, .sdoc, .sdoc-dialog, .ld-shell)
+  :is(.evt-primary, .ops-button, .ops-icon, .rd-btn, .rd-icon, .lp-btn, .cab-btn, .cab-primary,
+    .td-button, .td-primary, .ins-primary, .hm-primary, .sdoc-primary, .ld-primary,
+    input:not([type=checkbox], [type=radio], [type=hidden]), select, textarea):not(.sheet-preview-table *, .td-workbook-editor *, .ins-sheet-grid *) {
+    border-radius: var(--workbench-control-radius);
+  }
+
+  html.workspace-v2[data-v2-theme] :is(.desk-types, .desk-switch, .serenity-segment) button[aria-pressed=true],
+  html.workspace-v2[data-v2-theme] :is(.lp-tabs, .cab-tabs) button:is([aria-current=page], [aria-selected=true]) {
+    background: var(--workbench-selection);
+    color: var(--workbench-accent-text);
+  }
+
+  /* The compatibility entry shares the default workbench palette. Print sheets render separately. */
+  .app-shell:not(.drill-print-shell, .morning-print-shell) {
+    --cf-font-page: var(--workbench-title-size);
+    --cf-radius-panel: var(--workbench-panel-radius);
+    --cf-radius-card: var(--workbench-panel-radius);
+    --cf-radius-control: var(--workbench-control-radius);
+    --cf-brand-blue: var(--workbench-accent);
+    --cf-surface: var(--workbench-surface);
+    --cf-surface-soft: var(--workbench-field);
+    --cf-border: var(--workbench-line);
+    --cf-text: var(--workbench-ink);
+    --cf-muted: var(--workbench-muted);
+  }
+
+  /* Stocktake loads its own stylesheet after the main page and also mounts dialogs in the body. */
+  html .lh-stocktake {
+    --background: var(--workbench-canvas);
+    --foreground: var(--workbench-ink);
+    --card: var(--workbench-surface);
+    --card-foreground: var(--workbench-ink);
+    --popover: var(--workbench-surface);
+    --popover-foreground: var(--workbench-ink);
+    --primary: var(--workbench-accent);
+    --primary-foreground: var(--workbench-on-accent);
+    --muted: var(--workbench-field);
+    --muted-foreground: var(--workbench-muted);
+    --border: var(--workbench-line);
+    --input: var(--workbench-line);
+    --ring: var(--workbench-accent-text);
+    --accent: var(--workbench-selection);
+    --accent-foreground: var(--workbench-accent-text);
+    --color-blue-50: var(--workbench-selection);
+    --color-blue-100: var(--workbench-line);
+    --color-blue-200: var(--workbench-line);
+    --color-blue-500: var(--workbench-accent);
+    --color-blue-600: var(--workbench-accent-text);
+    --color-blue-700: var(--workbench-accent-text);
+    --color-slate-50: var(--workbench-field);
+    --color-slate-100: var(--workbench-line);
+    --color-slate-500: var(--workbench-muted);
+    --color-slate-600: var(--workbench-muted);
+    --color-slate-800: var(--workbench-ink);
+    --color-slate-900: var(--workbench-ink);
+    --font-sans: var(--cf-font-family);
+    --radius: var(--workbench-panel-radius);
+  }
+
+  html.workspace-v2[data-v2-theme=dark] .lh-stocktake :is(.bg-white, [class~="bg-white/95"]) {
+    background-color: var(--workbench-surface);
+  }
+
+  .lh-stocktake .stocktake-page {
+    background: var(--workbench-canvas);
+  }
+
+  .lh-stocktake .stocktake-page > header {
+    min-height: 62px;
+    padding: 10px 12px;
+    gap: 8px;
+    background: var(--workbench-surface);
+    border: 1px solid var(--workbench-line);
+    border-radius: var(--workbench-panel-radius);
+    color: var(--workbench-accent-text);
+  }
+
+  .lh-stocktake .stocktake-page > header h1 {
+    color: var(--workbench-ink);
+    font-size: var(--workbench-title-size);
+  }
+
+  .lh-stocktake .stocktake-page > header p {
+    color: var(--workbench-muted);
+  }
+
+  .lh-stocktake .stocktake-page > header button {
+    background: var(--workbench-field);
+    color: var(--workbench-accent-text);
+    border: 1px solid var(--workbench-line);
+    border-radius: var(--workbench-control-radius);
+  }
+
+  .lh-stocktake .stocktake-page .stocktake-workspace {
+    background: var(--workbench-surface);
+    border-color: var(--workbench-line);
+    border-radius: var(--workbench-panel-radius);
+    box-shadow: none;
+  }
+}

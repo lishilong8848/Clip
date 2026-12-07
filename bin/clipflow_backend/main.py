@@ -13862,14 +13862,24 @@ class FastAPIPortalController:
             return
         from lan_bitable_template_portal.planned_notice_deadlines import PlannedNoticeDeadlines
         from lan_bitable_template_portal.server import _send_text_to_open_ids_guarded
-        from upload_event_module.services.robot_webhook import send_interactive_to_chat_id
         reminders = getattr(self, '_plan_deadlines', None)
         if reminders is None:
             reminders = self._plan_deadlines = PlannedNoticeDeadlines(
                 PortalRuntime.service, PortalRuntime.state_store, PortalRuntime.auth_manager,
-                _send_text_to_open_ids_guarded,
-                send_group=send_interactive_to_chat_id if external_real_write_guard().get("real_write_allowed") else None)
+                _send_text_to_open_ids_guarded)
         reminders.tick()
+
+    def _run_scheduled_group_digest(self) -> None:
+        if _mock_external_enabled() or self._stopping_event.is_set():
+            return
+        learning = getattr(PortalRuntime, 'learning_service', None)
+        if not getattr(learning, '_group_digest_enabled', False):
+            return
+        digest = getattr(self, '_group_digest', None)
+        if digest is None or digest.service is not learning:
+            from lan_bitable_template_portal.learning_group_digest import GroupDigest
+            digest = self._group_digest = GroupDigest(PortalRuntime, learning)
+        digest.tick(dt.datetime.now(dt.timezone(dt.timedelta(hours=8))))
 
     def _run_scheduled_daily_report_recipient_refresh(self) -> None:
         if _mock_external_enabled():
@@ -14156,6 +14166,8 @@ class FastAPIPortalController:
         scheduler.add_job(self._run_scheduled_plan_deadlines, "cron", hour="9-23", minute="*", second=0,
                           id="planned_notice_deadlines", max_instances=1, coalesce=True,
                           misfire_grace_time=60, next_run_time=dt.datetime.now(dt.timezone(dt.timedelta(hours=8))))
+        scheduler.add_job(self._run_scheduled_group_digest, "cron", hour="9-23", minute="*", second=10,
+                          id="group_digest", max_instances=1, coalesce=True, misfire_grace_time=60)
         scheduler.add_job(
             self._write_runtime_heartbeat,
             "interval",

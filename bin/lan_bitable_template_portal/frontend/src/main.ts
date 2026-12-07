@@ -2,6 +2,7 @@ import { createApp } from "vue";
 import LoadingIndicator from "./components/LoadingIndicator.vue";
 import UiTransition from "./components/UiTransition.vue";
 import "./global.css";
+import "./workbenchTheme.css";
 import { workspaceUrl } from "./workspace-v2/version";
 
 function resetLocalRuntimeStateIfRequested(): void {

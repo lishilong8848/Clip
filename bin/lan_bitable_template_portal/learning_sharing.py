@@ -18,6 +18,30 @@ KINDS = {'sharing_batch', 'sharing_attempt', 'sharing_delivery'}
 QUESTION_TYPES = {'single': '单选题', 'multiple': '多选题', 'interview': '问答题'}
 
 
+def published_in_week(batch, start, end):
+    if not batch or batch.get('status') not in {'published', 'closed'}:
+        return False
+    try:
+        instant = dt.datetime.fromisoformat(batch.get('published_at', ''))
+    except (TypeError, ValueError):
+        return False
+    date = (instant.astimezone(TZ) if instant.tzinfo else instant).date().isoformat()
+    return start <= date <= end
+
+
+def weekly_report(batch, attempts, end):
+    completed = [item for item in attempts if item['submitted_at'] and item['submitted_at'][:10] <= end]
+    question_types = {q['id']: q['type'] for q in batch['questions']}
+    results = [(item['correct'], sum(question_types[qid] != 'interview' for qid in item['question_ids']))
+               for item in completed]
+    scores = [correct * 100 / choices for correct, choices in results if choices]
+    return {'batch_id': batch['id'], 'title': batch['title'], 'attendees': len(batch['participants']),
+            'assigned': len(attempts), 'submitted': len(completed),
+            'answered': sum(len(item['question_ids']) for item in completed),
+            'choices': sum(choices for _, choices in results), 'correct': sum(correct for correct, _ in results),
+            'average_accuracy': round(sum(scores) / len(scores), 1) if scores else None}
+
+
 def selected_types(values):
     if (not isinstance(values, list) or not values or len(values) > 3
             or any(not isinstance(value, str) or value not in QUESTION_TYPES for value in values)
@@ -762,7 +786,8 @@ class SharingExercises:
         start, end = (monday - dt.timedelta(days=7)).isoformat(), (monday - dt.timedelta(days=1)).isoformat()
         weekly_due = current >= dt.datetime.combine(monday, dt.time.min, TZ)
         reminders_due = current.strftime('%H:%M') >= '13:00'
-        weekly_enabled = weekly_due and self.learning.settings()['weekly_report_enabled']
+        weekly_enabled = (weekly_due and not getattr(self.learning, '_group_digest_enabled', False)
+                          and self.learning.settings()['weekly_report_enabled'])
         with self.learning.transaction() as conn:
             # Weeks already queued by the old scheduler retain their original
             # receipts and message IDs, including unconfirmed attempts.
@@ -781,46 +806,25 @@ class SharingExercises:
             reports = []
             incomplete = False
             for batch in batches:
+                published = batch.get('published_at') or ''
+                included = build_report and published_in_week(batch, start, end)
+                send_reminders = batch['status'] == 'published' and reminders_due and bool(published)
+                if not included and not send_reminders:
+                    continue
                 attempts = self.attempts(batch['id'], conn)
                 assigned = len(assigned_participants(batch))
-                published = batch['published_at'][:10]
-                closed = batch.get('closed_at', '')[:10]
-                open_at_cutoff = batch['status'] == 'published' or closed > end
-                completed = [item for item in attempts if item['submitted_at'] and item['submitted_at'][:10] <= end]
-                included = (
-                    build_report and published <= end
-                    and (start <= published or start <= closed <= end
-                         or open_at_cutoff and len(completed) < assigned
-                         or any(item['submitted_at'][:10] >= start for item in completed))
-                )
                 if len(attempts) != assigned:
                     # Do not permanently freeze an incomplete weekly restore.
                     incomplete = incomplete or included
                     continue
-                if batch['status'] == 'published' and reminders_due:
+                if send_reminders:
                     for item in attempts:
-                        if not item['submitted_at'] and (published < day or batch['published_at'][11:16] < '13:00'):
+                        if not item['submitted_at'] and (published[:10] < day or published[11:16] < '13:00'):
                             self.enqueue(conn, 'reminder', f"reminder:{day}:{item['id']}", batch_id=batch['id'], attempt_id=item['id'], date=day)
                 if not included:
                     continue
-                question_types = {q['id']: q['type'] for q in batch['questions']}
-                results = [
-                    (item['correct'], sum(question_types[qid] != 'interview' for qid in item['question_ids']))
-                    for item in completed
-                ]
-                scores = [correct * 100 / choices for correct, choices in results if choices]
-                reports.append({
-                    'batch_id': batch['id'],
-                    'title': batch['title'],
-                    'attendees': len(batch['participants']),
-                    'assigned': assigned,
-                    'submitted': len(completed),
-                    'answered': sum(len(item['question_ids']) for item in completed),
-                    'choices': sum(choices for _, choices in results),
-                    'correct': sum(correct for correct, _ in results),
-                    'average_accuracy': round(sum(scores) / len(scores), 1) if scores else None,
-                })
-            if build_report and not incomplete:
+                reports.append(weekly_report(batch, attempts, end))
+            if build_report and reports and not incomplete:
                 self.enqueue(conn, 'weekly', f'weekly:{start}:group', date=start, end=end,
                              reports=reports, part=1, parts=1)
 
@@ -920,14 +924,14 @@ def exercise_card(batch, attempt, *, reminder=False, result=False, page=None):
     return {'schema': '2.0', 'header': {'title': plain(title), 'template': 'green' if result else 'blue'}, 'body': {'elements': elements}}
 
 
-def sharing_weekly_group_card(job, url):
+def sharing_weekly_group_card(job, url, *, limit=24):
     reports = job['reports']
     assigned = sum(report['assigned'] for report in reports)
     submitted = sum(report['submitted'] for report in reports)
     summary = (f"{job['date']} 至 {job['end']}\n"
                f"分享会 {len(reports)} 场 · 需答 {assigned} 人次 · 已答 {submitted} 人次 · 未答 {assigned - submitted} 人次")
     elements = [{'tag': 'div', 'text': plain(summary)}]
-    for report in reports[:24]:
+    for report in reports[:limit]:
         title = ' '.join(report['title'].split())
         if len(title) > 120:
             title = title[:120] + '…'
@@ -944,8 +948,8 @@ def sharing_weekly_group_card(job, url):
         )})
     if not reports:
         elements.append({'tag': 'div', 'text': plain('本周没有需汇总的分享会练习。')})
-    elif len(reports) > 24:
-        elements.append({'tag': 'div', 'text': plain(f"其余 {len(reports) - 24} 场计入上方汇总，详情请进入分享会练习。")})
+    elif len(reports) > limit:
+        elements.append({'tag': 'div', 'text': plain(f"其余 {len(reports) - limit} 场计入上方汇总，详情请进入分享会练习。")})
     elements.extend([
         {'tag': 'note', 'elements': [plain('各场成绩统计截至周末。平均正确率按有选择题成绩的人员等权计算。')]},
         {'tag': 'action', 'actions': [{

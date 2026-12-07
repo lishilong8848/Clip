@@ -13,7 +13,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect
 
 from .learning import LearningError, now, stamp
-from .learning_sharing import SharingExercises, exercise_card, key, read_source, weekly_card
+from .learning_sharing import SharingExercises, exercise_card, key, published_in_week, read_source, weekly_card
 from .sharing_sources import SharingMaterials, combine_sources, read_material_link, source_url
 
 
@@ -275,10 +275,15 @@ class SharingRuntime:
             self.wake.set()
 
     def pending(self, kind, limit):
-        with closing(self.service().learning._connect()) as conn:
+        learning = self.service().learning
+        with closing(learning._connect()) as conn:
             if kind == 'sharing_batch':
                 return [json.loads(row[0]) for row in conn.execute("SELECT payload FROM documents WHERE kind=? AND json_extract(payload,'$.status')='queued' ORDER BY updated LIMIT ?", (kind, limit))]
-            return [json.loads(row[0]) for row in conn.execute("SELECT payload FROM documents WHERE kind=? AND json_extract(payload,'$.status')='pending' AND json_extract(payload,'$.due_at')<=? ORDER BY (json_extract(payload,'$.kind')='bank'), updated LIMIT ?", (kind, now().timestamp(), limit))]
+            return [json.loads(row[0]) for row in conn.execute("""
+                SELECT payload FROM documents WHERE kind=? AND json_extract(payload,'$.status')='pending'
+                  AND json_extract(payload,'$.due_at')<=? AND (?=0 OR json_extract(payload,'$.kind')<>'weekly')
+                ORDER BY (json_extract(payload,'$.kind')='bank'), updated LIMIT ?
+            """, (kind, now().timestamp(), bool(getattr(learning, '_group_digest_enabled', False)), limit))]
 
     async def send(self, job):
         async with self.delivery_lock:
@@ -295,12 +300,14 @@ class SharingRuntime:
         from .portal_service import external_real_write_guard
         from .learning_engagement import WEEKLY_CHAT_ID
         core = self.service()
+        if job['kind'] == 'weekly' and (job.get('status') != 'pending' or getattr(core.learning, '_group_digest_enabled', False)):
+            return
         grouped_week = job['kind'] == 'weekly' and 'reports' in job
         batch = None
         attempt = None
         if not grouped_week:
             batch = await asyncio.to_thread(core.learning._get, 'sharing_batch', job['batch_id'])
-            if not batch or batch.get('status') == 'deleted':
+            if job['kind'] != 'weekly' and (not batch or batch.get('status') == 'deleted'):
                 return
             if job.get('attempt_id'):
                 attempt = await asyncio.to_thread(core.learning._get, 'sharing_attempt', job['attempt_id'])
@@ -308,6 +315,28 @@ class SharingRuntime:
         skipped |= (job['kind'] == 'reminder' and job.get('date') != now().date().isoformat())
         skipped |= (job['kind'] == 'weekly' and not core.learning.settings()['weekly_report_enabled'])
         try:
+            if job['kind'] == 'weekly' and not skipped:
+                start, end = job.get('date') or '', job.get('end') or ''
+                if grouped_week:
+                    def eligible_reports():
+                        with closing(core.learning._connect()) as conn:
+                            return [row for row in job['reports'] if published_in_week(
+                                core.learning._get('sharing_batch', row['batch_id'], conn), start, end)]
+
+                    eligible = await asyncio.to_thread(eligible_reports)
+                    if not eligible:
+                        skipped = True
+                    elif eligible != job['reports']:
+                        if job.get('failures'):
+                            # A prior attempt may already have sent the original payload for this UUID.
+                            skipped = True
+                            job['error'] = '旧周报曾尝试发送且包含周外批次，请核对原回执。'
+                        else:
+                            job['reports'] = eligible
+                else:
+                    skipped = not published_in_week(batch, start, end)
+                if skipped and not job.get('error'):
+                    job['error'] = '统计周内没有已发布的分享会练习。'
             if skipped:
                 job['status'] = 'skipped'
             else:

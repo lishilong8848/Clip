@@ -1,4 +1,20 @@
 :root {
+  --workbench-canvas: var(--v2-palette-bg, #f8fafc);
+  --workbench-surface: var(--v2-palette-surface, #fff);
+  --workbench-field: var(--v2-palette-soft, #f1f5f9);
+  --workbench-line: var(--v2-palette-border, #e2e8f0);
+  --workbench-ink: var(--v2-palette-text, #0f172a);
+  --workbench-muted: var(--v2-palette-muted, #475569);
+  --workbench-accent: var(--v2-palette-accent, #2563eb);
+  --workbench-accent-text: var(--v2-palette-accent-text, #1d4ed8);
+  --workbench-on-accent: var(--v2-palette-on-accent, #fff);
+  --workbench-selection: var(--v2-palette-selection, #eff6ff);
+  --workbench-panel-radius: 10px;
+  --workbench-control-radius: 8px;
+  --workbench-control-height: 34px;
+  --workbench-title-size: 20px;
+  --workbench-section-size: 16px;
+  --workbench-dialog-shadow: 0 12px 32px rgb(15 23 42 / .20);
   --cf-font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   --cf-font-page: clamp(21px, 1.8vw, 28px);
   --cf-font-section: 16px;

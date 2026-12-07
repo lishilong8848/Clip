@@ -99,6 +99,7 @@ def install_learning_routes(app, controller, runtime):
                                           get_login_people=get_login_people,
                                           get_portal_url=lambda: runtime.service._critical_guard_public_base_url())
                 controller._learning = service
+                service._group_digest_enabled = True
                 runtime.learning_service = service
                 service._weekly_card_sender = weekly_cards.send_from_worker
                 from .learning_issue_cards import send_due as send_issue_cards

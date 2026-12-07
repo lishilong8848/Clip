@@ -674,12 +674,10 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
   --desk-paper:var(--soft-face,#f4f7f7); --desk-well:var(--soft-field,#edf2f3);
   --desk-ink:var(--v2-ink,#20373b); --desk-muted:var(--v2-muted); --desk-line:var(--soft-edge);
   --desk-green:var(--v2-palette-accent-text); --desk-green-wash:var(--v2-palette-selection);
-  --desk-blue:#1353ce; --desk-blue-wash:#e9f1ff; --desk-primary:#1254dc; --desk-shadow:var(--soft-key);
+  --desk-blue:var(--workbench-accent-text); --desk-blue-wash:var(--workbench-selection);
+  --desk-primary:var(--workbench-accent); --desk-shadow:var(--soft-key);
   display:grid; gap:14px; width:100%; min-width:0; container:daily-desk / inline-size; color:var(--desk-ink);
   font-family:var(--cf-font-family,system-ui,sans-serif);line-height:1.45;
-}
-:global([data-v2-theme="dark"] .daily-desk) {
-  --desk-blue:#a9cbff; --desk-blue-wash:#233d62; --desk-primary:#245fcc;
 }
 .daily-desk *, .daily-desk *::after { box-sizing:border-box }
 .daily-desk :is(h1,h2,h3,p,ul,ol) { margin:0 }
@@ -734,7 +732,7 @@ useUsageOverlay('portal/home','portal/agenda', () => agendaExpanded.value);
 .day-cell.adjacent { color:var(--desk-muted); font-weight:normal }
 .day-cell.current { border-color:var(--desk-green) }
 .day-cell:hover:not([aria-pressed="true"]) { background:var(--desk-blue-wash); border-color:var(--desk-line) }
-.day-cell[aria-pressed="true"] { background:var(--desk-primary);border-color:transparent;color:#fff;font-weight:700 }
+.day-cell[aria-pressed="true"] { background:var(--desk-primary);border-color:transparent;color:var(--workbench-on-accent);font-weight:700 }
 .day-cell i { display:block; position:absolute; bottom:2px; left:calc(50% - 2px); border-radius:50%; background:currentColor; width:4px; height:4px }
 .day-preview { max-width:min(280px,80vw); max-height:230px; overflow:auto; overscroll-behavior:contain; font-size:13px }
 .day-preview p { display:grid; margin:6px 0; gap:2px }
@@ -773,7 +771,7 @@ details[open]>.seal-row>svg { transform:rotate(90deg) }
 .overview-first.working-grid { grid-template-areas:"supplement" "agenda" "tasks" "shortcuts";gap:16px }
 .desk-overview { grid-area:supplement;min-width:0 }
 .overview-first .day-planner { gap:10px }
-.overview-first .rail-module { padding:clamp(10px,1cqw,16px);border:1px solid var(--desk-line);border-radius:10px;background:var(--desk-paper);box-shadow:none }
+.overview-first .rail-module { padding:clamp(10px,1cqw,16px);border:1px solid var(--desk-line);border-radius:var(--workbench-panel-radius);background:var(--desk-paper);box-shadow:none }
 .overview-first .weather-guard { display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px }
 .overview-first .weather-guard>* { margin:0 }
 .overview-first .weather-guard .guard-summary { margin-inline-start:auto }

@@ -71,7 +71,6 @@ def render(ticket, url, *, scope='', page=0, person_id=''):
                 {'tag': 'column', 'width': 'weighted', 'weight': 4, 'elements': [{'tag': 'div', 'text': plain(
                     f"{building}楼 · {len(rows)}人 · 答题 {sum(r['answered'] for r in rows)}题 · 答对 {correct}题 · 正确率 {rate(round(correct * 100 / choices, 1) if choices else None)}")}]},
                 {'tag': 'column', 'width': 'auto', 'elements': [button('查看', 'view', scope=building, page=0)]}]})
-        elements.extend(e for e in base['elements'] if e['tag'] == 'chart')
     else:
         rows = sorted(items, key=weekly_score_key)
         pages = max(1, math.ceil(len(rows) / 8))

@@ -355,28 +355,10 @@ def summary_card(job, url):
     elements = [{'tag': 'div', 'text': {'tag': 'plain_text', 'content': f"{job['date']} 至 {job['end']}"}},
         {'tag': 'div', 'fields': [{'is_short': True, 'text': {'tag': 'lark_md', 'content': f'**{label}**\n{value}'}} for label, value in metrics]},
         {'tag': 'div', 'text': {'tag': 'plain_text', 'content': f'选择题答对 {sum(item["correct"] for item in items)} 题'}}]
-    if scores:
-        labels = [f'{percent}%' for percent in range(101)]
-        counts = [0] * 101
-        for item in items:
-            if item['choices']:
-                # Integer division keeps exact percentages out of the preceding bin.
-                counts[item['correct'] * 100 // item['choices']] += 1
-        elements.append({'tag': 'chart', 'height': '260px', 'aspect_ratio': '2:1', 'preview': True,
-            'chart_spec': {'type': 'line', 'title': {'text': '个人正确率分布（人数）'},
-                'data': {'values': [{'range': label, 'count': count} for label, count in zip(labels, counts)]},
-                'xField': 'range', 'yField': 'count', 'color': ['#3978D6'],
-                'line': {'style': {'curveType': 'monotone', 'lineWidth': 3}},
-                'point': {'visible': False},
-                'axes': [{'orient': 'left', 'min': 0, 'tick': {'noDecimals': True}},
-                    {'orient': 'bottom', 'type': 'band', 'sampling': False, 'tick': {'tickStep': 1},
-                     'label': {'autoHide': True, 'autoRotate': False}}],
-                'dataZoom': [{'orient': 'bottom', 'start': 0, 'end': 1, 'height': 24, 'filterMode': 'axis'}],
-                'label': {'visible': False}, 'legends': {'visible': False}}})
-    elif not items:
+    if not items:
         elements.append({'tag': 'div', 'text': {'tag': 'plain_text', 'content': '本周暂无参与答题人员。'}})
     if len(items) > len(scores):
-        elements.append({'tag': 'note', 'elements': [{'tag': 'plain_text', 'content': f'{len(items) - len(scores)}人本周暂无选择题首答成绩，不计为0%或纳入曲线。'}]})
+        elements.append({'tag': 'note', 'elements': [{'tag': 'plain_text', 'content': f'{len(items) - len(scores)}人本周暂无选择题首答成绩。'}]})
     if items:
         details = []
         for item in items:
@@ -394,7 +376,7 @@ def summary_card(job, url):
                 'rows': details}])
     elements.extend(weekly_question_elements(job, job.get('scope', '')))
     explanation = f'正确率按有选择题成绩的 {len(scores)} 人等权平均，仅计首次作答；问答及复习不计入。'
-    explanation += ' 自动评分＝选择题首答正确数÷首答题数×100，按评分升序，无成绩置后。曲线按1个百分点分组，100%单列。'
+    explanation += ' 自动评分＝选择题首答正确数÷首答题数×100，按评分升序，无成绩置后。'
     if job.get('parts', 1) > 1:
         explanation = f"历史分组 {job['part']}/{job['parts']}：以上仅统计本组 {len(items)} 人。" + explanation
     elements.extend([{'tag': 'note', 'elements': [{'tag': 'plain_text', 'content': explanation}]}, button])
@@ -532,17 +514,26 @@ def send_due(service, current):
     started = time.monotonic()
     current = current.astimezone(core.TZ) if current.tzinfo else current.replace(tzinfo=core.TZ)
     from . import learning_daily_report
-    try:
-        learning_daily_report.send_due(service, current)
-    except Exception:
-        service._last_error = '昨日学练日报暂未完成，原学练提醒继续处理。'
+    combined = bool(getattr(service, '_group_digest_enabled', False))
+    if not combined:
+        try:
+            learning_daily_report.send_due(service, current)
+        except Exception:
+            service._last_error = '昨日学练日报暂未完成，原学练提醒继续处理。'
     settings = service.settings()
     duties = duty_recipients(service)
     assignments, unavailable = repeated_reminders(service, current)
     if settings['weekly_report_enabled']:
         enqueue_weekly(service, current, duties)
     with closing(service._connect()) as conn:
-        jobs = [json.loads(row[0]) for row in conn.execute("SELECT payload FROM documents WHERE kind='engagement' AND COALESCE(json_extract(payload,'$.kind'),'')<>'daily_report' AND json_extract(payload,'$.status')='pending' AND json_extract(payload,'$.due_at')<=? ORDER BY COALESCE(json_extract(payload,'$.near_deadline'),0) DESC,json_extract(payload,'$.due_at'),key LIMIT 10", (current.timestamp(),))]
+        jobs = [json.loads(row[0]) for row in conn.execute("""
+            SELECT payload FROM documents WHERE kind='engagement'
+              AND COALESCE(json_extract(payload,'$.kind'),'')<>'daily_report'
+              AND json_extract(payload,'$.status')='pending' AND json_extract(payload,'$.due_at')<=?
+              AND NOT (? AND json_extract(payload,'$.kind')='weekly_summary'
+                       AND COALESCE(json_extract(payload,'$.audience'),'')='group')
+            ORDER BY COALESCE(json_extract(payload,'$.near_deadline'),0) DESC,json_extract(payload,'$.due_at'),key LIMIT 10
+        """, (current.timestamp(), combined))]
     if not jobs:
         return
     people = service._all('person')
