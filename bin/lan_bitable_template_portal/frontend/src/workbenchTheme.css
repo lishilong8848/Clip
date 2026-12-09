@@ -22,7 +22,7 @@
   :is(.notice-desk .notice-desk-head, .evt-desk .evt-bar, .repair-desk .repair-desk-bar,
     .cold-desk > .serenity-heading, .water-desk > .desk-header, .ops-desk .ops-head,
     .rd-desk .rd-header, .lp-desk .lp-head, .cab-desk .cab-head, .tool-desk .td-page-title,
-    .handover-review > .review-tools, .document-toolbar, .eop-header, .kb-head, .signature-hero,
+    .document-toolbar, .eop-header, .kb-head, .signature-hero,
     .link-directory-page > .page-head, .zhihang-page > .page-heading) {
     background: var(--workbench-surface);
     border: 1px solid var(--workbench-line);

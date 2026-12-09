@@ -203,6 +203,7 @@ try {{
 <style>
 body{{margin:0}} main[role=status]{{padding:24px;font-family:system-ui,sans-serif}}
 .review-shell{{max-width:none!important;margin:0!important}}
+#app .review-header-sticky{{position:static}}
 #app button,#app a[href],#app .review-col-action,#app .review-history-files-section,
 #app .review-meta-row,#app .review-card-subtitle,#app .person-picker-hint,#app .review-current-view-section:has(.review-current-view-fields):first-of-type,
 #app .review-details-columns,#app .station-h-duty-focus-section,#app .station-110-preview-grid>article:first-child,

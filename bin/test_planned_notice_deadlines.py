@@ -100,20 +100,24 @@ class DeadlineTests(unittest.TestCase):
         for code in BUILDING_OPEN_ID_MAP:
             self.plan('rec' + code, scopes=[code])
             self.engineer('engineer' + code, scopes=[code])
+            self.engineer('supervisor' + code, scopes=[code], position='运维主管', specialties=[])
         self.plan('recA2')
         self.engineer('wrongmajor', specialties=['电气'])
-        self.engineer('supervisor', position='主管')
+        self.engineer('former_supervisor', position='运维主管', inactive=True)
         self.worker.tick()
-        self.assertEqual(set(self.recipients()), set(BUILDING_OPEN_ID_MAP.values()) | {'ou_engineer' + code for code in BUILDING_OPEN_ID_MAP})
+        duty = BUILDING_OPEN_ID_MAP['H']
+        expected = {duty} | {f'ou_{role}{code}' for code in BUILDING_OPEN_ID_MAP for role in ('engineer', 'supervisor')}
+        self.assertEqual(set(self.recipients()), expected)
         # A second tick must not repeat any successful daily reminders.
         self.advance()
         self.worker.tick()
         bodies = {call.args[1][0]: call.args[0] for call in self.sender.call_args_list}
-        self.assertIn('recA2', bodies[BUILDING_OPEN_ID_MAP['A']])
+        self.assertIn('recA2', bodies[duty])
         self.assertIn('recA2', bodies['ou_engineerA'])
-        self.assertNotIn('recA2', bodies[BUILDING_OPEN_ID_MAP['E']])
-        self.assertIn('scope=E', bodies[BUILDING_OPEN_ID_MAP['E']])
-        self.assertIn('/workbench-lite?', bodies[BUILDING_OPEN_ID_MAP['A']])
+        self.assertIn('recA2', bodies['ou_supervisorA'])
+        self.assertNotIn('recA2', bodies['ou_supervisorE'])
+        self.assertIn('scope=E&work_type=maintenance&record_id=recE', bodies[duty])
+        self.assertIn('/workbench-lite?', bodies['ou_supervisorA'])
         self.assertEqual(len(self.recipients()), len(set(self.recipients())))
         self.assertTrue(self.state()['complete'])
 
@@ -130,15 +134,68 @@ class DeadlineTests(unittest.TestCase):
         self.plan('bad', 计划结束维护时间=True)
         self.assertEqual({item['source_record_id'] for item in self.worker.due(self.current).values()}, {'eligible', 'ongoing'})
 
+    def test_evening_reports_show_tomorrow_only_with_one_preview_per_bound_notice(self):
+        for n in range(7):
+            self.plan(f'A楼维保计划{n}', 计划结束维护时间=f'2026-10-23 {10 + n}:00')
+        self.plan('仅B楼的明日计划', scopes=['B'], 计划结束维护时间='2026-10-23 08:00')
+        self.plan('recCrossPlan', scopes=['A', 'B'], kind='change', status='进行中')['display_fields'].update(
+            变更简述='跨楼变更', 计划结束时间='2026-10-23 09:00',
+        )
+        self.plan('明天已完工', status='正常结束', 计划结束维护时间='2026-10-23 08:00')
+        self.plan('仅今日到期')
+        self.plan('仅后天到期', 计划结束维护时间='2026-10-24 07:00')
+        self.plan('recMovedPlan', 维护总项='已延后计划', 计划结束维护时间='2026-10-23 07:00')
+        self.plan('从本地回执确认已结束', 计划结束维护时间='2026-10-23 08:00')
+        self.service._work_status_by_records.return_value = {
+            '从本地回执确认已结束': {'status': '已结束', 'ended_at': '2026-10-22 16:30'},
+        }
+        self.service._state_store = self.store
+        self.service._project_ongoing_items = Mock(return_value=[
+            {'work_type': 'change', 'source_record_id': 'recCrossPlan', 'target_record_id': 'recCross',
+             'title': '跨楼变更', 'building_codes': ['A', 'B'], 'status': '更新', 'end_time': '2026-10-23T09:15'},
+            {'work_type': 'maintenance', 'source_record_id': 'recMovedPlan', 'target_record_id': 'recMoved',
+             'title': '已延后计划', 'building_codes': ['A'], 'status': '更新', 'end_time': '2026-10-24T10:00'},
+            {'work_type': 'repair', 'target_record_id': 'recRepair',
+             'title': '独立检修任务', 'building_codes': ['A'], 'status': '开始',
+             'expected_time': '2026-10-23T09:30', 'end_time': '2026-10-22T16:00'},
+            {'work_type': 'maintenance', 'target_record_id': 'recEnded',
+             'title': '结束的独立通告', 'building_codes': ['A'], 'status': '更新',
+             'target_record_status': '已结束', 'end_time': '2026-10-23T06:00'},
+        ])
+        self.service.get_daily_work_report_snapshot = lambda *, scope, report_end: {
+            'scope': scope, 'window_end': report_end.isoformat(timespec='seconds')[:19],
+        }
+        self.service._critical_guard_public_base_url = lambda: 'https://fixture.invalid'
+
+        document = self.service._new_daily_work_report_document(report_end=self.current.replace(hour=17, minute=50))
+        cards = {key: str(card['elements']) for key, card in document['cards'].items()}
+        self.store.get_source_scope_snapshot.assert_called_once_with('ALL')
+        self.assertIn('明日到期 · 10月23日', cards['A'])
+        self.assertIn('明日到期 9', cards['A'])
+        self.assertIn('另有 3 项', cards['A'])
+        self.assertLess(cards['A'].index('跨楼变更'), cards['A'].index('独立检修任务'))
+        self.assertIn('09:15截止', cards['A'])
+        self.assertIn('09:30截止', cards['A'])
+        self.assertIn('查看通告与计划', cards['A'])
+        for title in ('明天已完工', '结束的独立通告', '仅今日到期', '仅后天到期', '已延后计划',
+                      '从本地回执确认已结束', '仅B楼的明日计划', 'A楼维保计划6'):
+            self.assertNotIn(title, cards['A'])
+        self.assertIn('仅B楼的明日计划', cards['B'])
+        self.assertNotIn('明日到期', cards['C'])
+        self.assertEqual(cards['ALL_AE'].count('跨楼变更'), 1)
+        self.assertIn('明日到期 10', cards['ALL_AE'])
+
     def test_group_card_only_lists_unannounced_maintenance_and_reuses_exact_payload(self):
-        self.plan('已过截止的维保', 计划结束维护时间='2026-10-22 08:30')
+        self.plan('已过截止的维保', 计划结束维护时间='2026-10-21 08:30')
+        self.plan('日期截止的维保', 计划结束维护时间='2026-10-21')
+        self.plan('今天早上已到点', 计划结束维护时间='2026-10-22 08:30')
         self.plan('晚上截止的维保', scopes=['E'])
-        self.plan('已经进行中的维保', status='进行中')
-        self.plan('已经结束的维保', status='正常结束')
+        self.plan('已经进行中的维保', status='进行中', 计划结束维护时间='2026-10-21')
+        self.plan('已经结束的维保', status='正常结束', 计划结束维护时间='2026-10-21')
         self.plan('次日到期的维保', 计划结束维护时间='2026-10-23')
         self.plan('非维保变更', kind='change')
-        self.plan('目标通告已开始')
-        self.plan('源表已有实际开始', 实际开始时间='2026-10-22 08:40')
+        self.plan('目标通告已开始', 计划结束维护时间='2026-10-21')
+        self.plan('源表已有实际开始', 计划结束维护时间='2026-10-21', 实际开始时间='2026-10-22 08:40')
         self.service._work_status_by_records.return_value = {
             '目标通告已开始': {'status': '开始', 'started_at': '2026-10-22 08:45'},
         }
@@ -153,10 +210,11 @@ class DeadlineTests(unittest.TestCase):
                  for element in card['elements'] if element['tag'] == 'column_set']
         rows = '\n'.join(lines)
         self.assertTrue(all('\n' not in line for line in lines))
-        self.assertIn('<font color="red">**已过截止 · 10月22日 08:30**', rows)
-        self.assertIn('<font color="orange">**今日到期 · 10月22日 18:30**', rows)
+        self.assertIn('<font color="red">**已过截止 · 10月21日 08:30**', rows)
+        self.assertIn('<font color="red">**已过截止 · 10月21日**', rows)
+        self.assertNotIn('今日到期', rows)
         self.assertIn('已过截止的维保', rows)
-        self.assertIn('晚上截止的维保', rows)
+        self.assertIn('日期截止的维保', rows)
         for item in self.records[2:]:
             self.assertNotIn(item['record_id'], rows)
         individual_sends = self.sender.call_count
@@ -173,8 +231,8 @@ class DeadlineTests(unittest.TestCase):
         self.assertEqual(self.sender.call_count, individual_sends)
 
     def test_group_completion_is_verified_and_lasts_only_for_the_same_plan_month(self):
-        plan = self.plan('A楼测试事项')
-        self.plan('E楼测试事项', scopes=['E'])
+        plan = self.plan('A楼测试事项', 计划结束维护时间='2026-10-21')
+        self.plan('E楼测试事项', scopes=['E'], 计划结束维护时间='2026-10-21')
         self.worker.send_group = Mock(return_value=(True, 'ok'))
         self.worker.tick()
         card = self.worker.send_group.call_args.args[0]
@@ -220,13 +278,38 @@ class DeadlineTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '过期'):
                 deadlines.complete_from_card(runtime, payload, 'cli_fixture')
 
-    def test_group_stays_silent_when_all_today_plans_have_started(self):
-        self.plan(status='进行中')
-        self.worker.send_group = Mock()
+    def test_today_maintenance_stays_out_of_group_until_next_day(self):
+        self.plan('今天未发', 计划结束维护时间='2026-10-22 08:30')
+        self.worker.send_group = Mock(return_value=(True, 'ok'))
         self.worker.tick()
         self.sender.assert_called_once()
         self.worker.send_group.assert_not_called()
         self.assertTrue(self.state()['group_complete'])
+        self.advance(24*60)
+        self.worker.tick()
+        self.worker.send_group.assert_called_once()
+        self.assertIn('今天未发', str(self.worker.send_group.call_args.args[0]))
+        self.sender.assert_called_once()
+
+    def test_followup_upgrade_keeps_nonmaintenance_and_preserves_existing_receipts(self):
+        self.plan('旧规则已发个人')
+        self.plan('同日变更', kind='change')
+        self.engineer('supervisor', position='运维主管')
+        self.engineer()
+        rows = self.worker.due(self.current)
+        item = next(item for item in rows.values() if item['kind'] == 'maintenance')
+        day = self.current.date().isoformat()
+        self.store.put_document(deadlines.NS, day, {'date': day, 'complete': True, 'deliveries': {
+            'previous': {'recipient': 'ou_engineer', 'items': [item['id']], 'sent': True},
+        }})
+        self.worker.tick()
+        bodies = {call.args[1][0]: call.args[0] for call in self.sender.call_args_list}
+        self.assertIn('旧规则已发个人', bodies['ou_supervisor'])
+        self.assertIn('旧规则已发个人', bodies[BUILDING_OPEN_ID_MAP['H']])
+        self.assertNotIn('同日变更', bodies['ou_supervisor'])
+        self.assertNotIn('旧规则已发个人', bodies[BUILDING_OPEN_ID_MAP['A']])
+        self.assertIn('同日变更', bodies[BUILDING_OPEN_ID_MAP['A']])
+        self.assertNotIn('旧规则已发个人', bodies['ou_engineer'])
 
     def test_cross_month_and_millisecond_timezone_deadlines(self):
         self.plan('crossmonth', 计划开始维护时间='2026-09-20')
@@ -275,7 +358,7 @@ class DeadlineTests(unittest.TestCase):
         self.advance()
         self.sender.side_effect = self.accept
         self.worker.tick()
-        self.assertEqual(self.recipients(), [BUILDING_OPEN_ID_MAP['A'], 'ou_engineer', 'ou_engineer'])
+        self.assertEqual(self.recipients(), [BUILDING_OPEN_ID_MAP['H'], 'ou_engineer', 'ou_engineer'])
         self.assertEqual(self.sender.call_args.kwargs, first.kwargs)
         self.assertEqual(self.sender.call_args.args[0], first.args[0])
         self.assertNotIn('private diagnostic', str(self.state()))
@@ -299,7 +382,7 @@ class DeadlineTests(unittest.TestCase):
             return self.accept(message, people, **kwargs)
         self.sender.side_effect = complete
         self.worker.tick()
-        self.assertEqual(self.recipients(), [BUILDING_OPEN_ID_MAP['A']])
+        self.assertEqual(self.recipients(), [BUILDING_OPEN_ID_MAP['H']])
 
     def test_transfer_and_permission_revocation_are_rechecked(self):
         self.plan()
@@ -309,7 +392,7 @@ class DeadlineTests(unittest.TestCase):
             return self.accept(message, people, **kwargs)
         self.sender.side_effect = transfer
         self.worker.tick()
-        self.assertEqual(self.recipients(), [BUILDING_OPEN_ID_MAP['A']])
+        self.assertEqual(self.recipients(), [BUILDING_OPEN_ID_MAP['H']])
         self.people['engineer']['scopes'] = ['A']
         self.auth.account_profile.return_value = {'modules': [], 'scope_rules': ['ALL']}
         _, audience, _ = self.worker.audience(self.worker.due(self.current))
@@ -320,12 +403,12 @@ class DeadlineTests(unittest.TestCase):
         self.engineer()
         self.auth._account_directory_refresh_failed = True
         self.worker.tick()
-        self.assertEqual(self.recipients(), [BUILDING_OPEN_ID_MAP['A']])
+        self.assertEqual(self.recipients(), [BUILDING_OPEN_ID_MAP['H']])
         self.assertFalse(self.state()['complete'])
         self.auth._account_directory_refresh_failed = False
         self.advance()
         self.worker.tick()
-        self.assertEqual(self.recipients(), [BUILDING_OPEN_ID_MAP['A'], 'ou_engineer'])
+        self.assertEqual(self.recipients(), [BUILDING_OPEN_ID_MAP['H'], 'ou_engineer'])
 
     def test_invalid_identity_and_unrelated_specialty_do_not_widen_recipients(self):
         self.plan()
@@ -337,7 +420,7 @@ class DeadlineTests(unittest.TestCase):
         self.engineer('major', specialties=['电气'])
         self.engineer('all', scopes=['ALL'])
         _, recipients, pending = self.worker.audience(self.worker.due(self.current))
-        self.assertEqual(set(recipients), {BUILDING_OPEN_ID_MAP['A']})
+        self.assertEqual(set(recipients), {BUILDING_OPEN_ID_MAP['H']})
         self.assertTrue(pending)
 
     def test_source_failure_does_not_mean_empty_or_complete(self):
@@ -360,7 +443,7 @@ class DeadlineTests(unittest.TestCase):
     def test_known_rejection_can_regroup_without_resending_successful_items(self):
         one = self.plan('one')
         self.plan('two')
-        self.sender.return_value = (False, 'rejected', [{'open_id': BUILDING_OPEN_ID_MAP['A'], 'code': 230013}])
+        self.sender.return_value = (False, 'rejected', [{'open_id': BUILDING_OPEN_ID_MAP['H'], 'code': 230013}])
         self.sender.side_effect = None
         self.worker.tick()
         one['display_fields']['维护实施状态'] = '已完成'
@@ -403,7 +486,7 @@ class DeadlineTests(unittest.TestCase):
         self.plan(专业='未核对专业')
         self.engineer()
         self.worker.tick()
-        self.assertEqual(self.recipients(), [BUILDING_OPEN_ID_MAP['A']])
+        self.assertEqual(self.recipients(), [BUILDING_OPEN_ID_MAP['H']])
 
     def test_reused_record_next_period_has_independent_reminder(self):
         record = self.plan()

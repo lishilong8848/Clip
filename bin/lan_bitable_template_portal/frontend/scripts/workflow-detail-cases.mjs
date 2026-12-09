@@ -121,9 +121,9 @@ export const detailCases={
   async 交接班审核({p,go,shot,b,click,ok}){
     let mode='failed';
     await p.route('**/api/handover-links',route=>mode==='failed'?route.fulfill({status:503,json:{ok:false,error:'隔离测试：楼栋入口读取失败'}}):mode==='empty'?ok(route,{links:{},scope_options:[]}):route.fallback());
-    await go('/?view=handover');await shot('读取失败与重试',b('重新读取'));mode='available';await click('重新读取');
-    await shot('授权楼栋选择',b('A楼审核'));await click('A楼审核');await p.waitForURL('**/review-fixture/A');
-    mode='empty';await go('/?view=handover');await shot('没有已配置入口',p.getByText('当前授权楼栋暂无已配置的审核链接'));
+    await go('/?view=handover&scope=A');await shot('读取失败与重试',b('重新读取'));mode='available';await click('重新读取');
+    await shot('当前楼栋审核数据',p.getByText('A楼隔离交接记录',{exact:true}));
+    mode='empty';await go('/?view=handover&scope=A');await shot('没有已配置入口',p.getByText('当前账号暂无可审核楼栋'));
   },
   async 每日任务({p,go,shot,b,click,patch,ok,origin}){
     await patch('**/api/daily-tasks?*',(data,req)=>({...data,scope:new URL(req.url()).searchParams.get('scope')}));

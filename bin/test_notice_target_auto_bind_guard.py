@@ -115,12 +115,12 @@ class NoticeTargetAutoBindGuardTests(unittest.TestCase):
         )
         self.assertEqual(self.bind(), "")
 
-    def test_card_shows_date_for_cross_day_end_only_notice(self):
+    def test_card_shows_date_for_cross_day_update_and_hides_ended_notice(self):
         report = {
             "window_start": "2026-11-08 17:50",
             "window_end": "2026-11-09 17:50",
             "generated_at": "2026-11-09 17:50:00",
-            "stats": {"total": 2, "completed": 2, "ongoing": 0},
+            "stats": {"total": 2, "completed": 1, "ongoing": 1},
             "event_sla": {
                 "stats": {"on_time": 0, "late": 0, "pending": 0},
                 "events": [],
@@ -135,12 +135,12 @@ class NoticeTargetAutoBindGuardTests(unittest.TestCase):
                             "category": "notice",
                             "type_key": "maintenance",
                             "title": "EA118机房C楼HVDC均充维护通告(非计划性)",
-                            "status": "已结束",
-                            "status_tone": "completed",
+                            "status": "进行中",
+                            "status_tone": "ongoing",
                             "time": "17:52",
                             "sort_time": 0.0,
                             "sort_date": "2026-11-08",
-                            "action_summary": "今日结束",
+                            "action_summary": "今日更新",
                             "specialty": "电气",
                             "building": "C楼",
                         },
@@ -168,9 +168,8 @@ class NoticeTargetAutoBindGuardTests(unittest.TestCase):
             public_base="https://example.invalid",
         )
         blob = json.dumps(card, ensure_ascii=False)
-        self.assertIn("11-08 17:52结束，电气", blob)
-        self.assertIn("08:19开始、结束，暖通", blob)
-        self.assertNotIn("11-09 08:19", blob)
+        self.assertIn("11-08 17:52更新，电气", blob)
+        self.assertNotIn("制冷单元运行模式调整通告", blob)
 
 
 if __name__ == "__main__":

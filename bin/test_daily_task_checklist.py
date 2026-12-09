@@ -259,7 +259,7 @@ class DailyTaskChecklistTests(unittest.TestCase):
         self.assertNotIn("rec_event_private", serialized)
         self.assertNotIn("rec_water_private", serialized)
 
-    def test_water_report_includes_meter_values_and_change_rate(self) -> None:
+    def test_completed_water_task_keeps_meter_values_but_is_hidden_from_card(self) -> None:
         service = self._service()
         water = service._daily_water_tasks(scope="E", date=TEST_DATE)[0]
 
@@ -283,9 +283,8 @@ class DailyTaskChecklistTests(unittest.TestCase):
             public_base="",
         )
         content = self._card_text(card)
-        self.assertIn("当期耗水量：12.5 t", content)
-        self.assertIn("当前数值：123.5，上次数值：120，变化率：+2.92%", content)
-        self.assertEqual(content.count("总水表水耗记录"), 1)
+        self.assertNotIn("12.5 t", content)
+        self.assertNotIn("总水表水耗记录", content)
 
     def test_water_report_falls_back_to_same_type_previous_record(self) -> None:
         service = self._service()
@@ -473,7 +472,7 @@ class DailyTaskChecklistTests(unittest.TestCase):
         self.assertIn("结束后有 1 条更新时间待核对", content)
         self.assertIn("截止 04:25:00，记录时间 04:29:00", content)
         self.assertNotIn("576分", content)
-        self.assertEqual(content.count("D楼UPS同名告警"), 2)
+        self.assertEqual(content.count("D楼UPS同名告警"), 1)
 
     def test_non_i3_pending_is_marked_without_overdue_duration(self) -> None:
         service = self._service()
@@ -668,14 +667,57 @@ class DailyTaskChecklistTests(unittest.TestCase):
         )
         content = self._card_text(card)
 
-        self.assertIn("分类概览", content)
-        self.assertIn("暂无事项", content)
-        self.assertIn("当前无进行中事项", content)
-        self.assertIn("当前无已完成事项", content)
-        self.assertNotIn("｜", content)
-        self.assertNotIn(" · ", content)
+        self.assertIn("07-27 17:50 至 07-28 17:50", content)
+        self.assertIn("本时段暂无待办或进行中事项。", content)
+        self.assertEqual(len(card["elements"]), 1)
+        for section in ("分类概览", "异常与待办", "进行中事项", "已完成事项"):
+            self.assertNotIn(f"**{section}**", content)
 
-    def test_single_and_full_cards_list_completed_item_names(self) -> None:
+    def test_busy_card_keeps_urgent_items_first_and_counts_hidden_rows(self) -> None:
+        service = self._service()
+
+        def tasks(label, tone, count):
+            return [{"title": f"{label}第{index:02d}项", "status_tone": tone,
+                     "type_key": "maintenance", "category": "notice"} for index in range(1, count + 1)]
+
+        rows = [
+            *tasks("普通待核对", "warning", 9),
+            *tasks("逾期", "error", 1),
+            *tasks("普通进行中", "ongoing", 9),
+            *tasks("普通已完成", "completed", 10),
+        ]
+        report = {
+            "window_start": "2026-07-27 17:50:00", "window_end": "2026-07-28 17:50:00",
+            "generated_at": "2026-07-28 17:51:30",
+            "stats": service._daily_report_stats(rows),
+            "categories": [{"tasks": rows}],
+            "warnings": ["检修源表暂未核对", "水耗数据待更新"],
+        }
+        card = service.build_daily_work_report_card(
+            report, scope_label="E楼", link_scope="E", public_base="https://fixture.invalid",
+        )
+        content = self._card_text(card)
+        self.assertEqual(card["header"]["template"], "red")
+        self.assertIn("需关注 10**　进行中 9", content)
+        self.assertIn("检修源表暂未核对（另有 1 项）", content)
+        self.assertLess(content.index("逾期第01项"), content.index("普通待核对第01项"))
+        for omitted in ("普通待核对第06项", "普通进行中第06项", "已完成", "共 29 项", "数据更新", "分类概览"):
+            self.assertNotIn(omitted, content)
+        self.assertEqual(content.count("另有 4 项，详见每日任务"), 2)
+        self.assertEqual(card["elements"][-1]["actions"][0]["url"], "https://fixture.invalid/daily-tasks?scope=E")
+        self.assertEqual(len(card["elements"]), 6)
+        self.assertEqual(len(report["categories"][0]["tasks"]), 29)
+
+    def test_report_without_tasks_keeps_unverified_data_visible(self) -> None:
+        card = self._service().build_daily_work_report_card(
+            {"warnings": ["检修源表暂未核对"]}, scope_label="E楼", link_scope="E", public_base="",
+        )
+        content = self._card_text(card)
+        self.assertIn("检修源表暂未核对", content)
+        self.assertNotIn("暂无待办或进行中事项", content)
+        self.assertEqual(card["header"]["template"], "orange")
+
+    def test_single_and_full_cards_hide_completed_items(self) -> None:
         service = self._service()
         completed = {
             "task_id": "done-a",
@@ -702,8 +744,8 @@ class DailyTaskChecklistTests(unittest.TestCase):
         single = {
             "window_start": "start",
             "window_end": "end",
-            "stats": service._daily_report_stats([completed, ongoing]),
-            "categories": service._daily_report_groups([completed, ongoing]),
+            "stats": service._daily_report_stats([completed]),
+            "categories": service._daily_report_groups([completed]),
             "event_sla": {"stats": {}, "events": []},
             "warnings": [],
         }
@@ -715,8 +757,8 @@ class DailyTaskChecklistTests(unittest.TestCase):
                 public_base="",
             )
         )
-        self.assertIn("已完成事项", single_text)
-        self.assertIn("A楼已完成维护", single_text)
+        self.assertIn("本时段暂无待办或进行中事项。", single_text)
+        self.assertNotIn("已完成", single_text)
 
         full = service._combine_daily_work_reports(
             [
@@ -746,8 +788,7 @@ class DailyTaskChecklistTests(unittest.TestCase):
                 public_base="",
             )
         )
-        self.assertIn("已完成事项", full_text)
-        self.assertIn("A楼已完成维护", full_text)
+        self.assertNotIn("已完成", full_text)
         self.assertIn("B楼进行中变更", full_text)
 
     def test_full_report_groups_tasks_by_building_without_duplicates(self) -> None:
@@ -771,9 +812,10 @@ class DailyTaskChecklistTests(unittest.TestCase):
         cross = task("cross", "跨楼事项", "A楼、B楼")
         event = {
             "event_key": "event-c",
+            "task_ids": ["event-c"],
             "title": "C楼事件",
-            "building": "C楼",
-            "building_codes": ["C"],
+            "building": "C楼、D楼",
+            "building_codes": ["C", "D"],
             "level": "I3",
             "status": "进行中",
             "occurrence_time": "2026-07-28 09:00:00",
@@ -784,7 +826,7 @@ class DailyTaskChecklistTests(unittest.TestCase):
             {"scope": "A", "window_start": "start", "window_end": "end", "tasks": [task("a", "A楼事项", "A楼"), cross], "event_sla": {"events": []}},
             {"scope": "B", "window_start": "start", "window_end": "end", "tasks": [cross], "event_sla": {"events": []}},
             {"scope": "C", "window_start": "start", "window_end": "end", "tasks": [task("event-c", "C楼事件", "C楼", "event")], "event_sla": {"events": [event]}},
-            {"scope": "D", "window_start": "start", "window_end": "end", "tasks": [], "event_sla": {"events": []}},
+            {"scope": "D", "window_start": "start", "window_end": "end", "tasks": [], "event_sla": {"events": [event]}},
             {"scope": "E", "window_start": "start", "window_end": "end", "tasks": [task("unknown", "待确认事项", "")], "event_sla": {"events": []}},
         ]
 
@@ -804,7 +846,7 @@ class DailyTaskChecklistTests(unittest.TestCase):
         self.assertEqual(tasks_by_section["CROSS"], ["cross"])
         self.assertEqual(tasks_by_section["UNKNOWN"], ["unknown"])
         self.assertEqual(sum(row == "cross" for rows in tasks_by_section.values() for row in rows), 1)
-        self.assertEqual(sections[2]["event_sla"]["stats"]["pending"], 1)
+        self.assertEqual(sections[5]["event_sla"]["stats"]["pending"], 1)
 
         card = service.build_daily_work_report_card(
             combined,
@@ -816,7 +858,8 @@ class DailyTaskChecklistTests(unittest.TestCase):
         self.assertIn("**A楼**", content)
         self.assertIn("**跨楼栋/园区**", content)
         self.assertIn("**楼栋待确认**", content)
-        self.assertIn("【C楼】【事件】C楼事件", content)
+        self.assertIn("需关注 1**　进行中 3", content)
+        self.assertIn("【跨楼栋/园区】【事件】C楼事件", content)
         self.assertEqual(content.count("C楼事件"), 1)
         self.assertEqual(content.count("跨楼事项"), 1)
 

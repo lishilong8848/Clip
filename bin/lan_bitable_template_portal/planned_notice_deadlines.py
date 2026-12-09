@@ -16,6 +16,7 @@ from collections import Counter, defaultdict
 from urllib.parse import urlencode
 
 from .account_policy import categorize_position
+from .identity_utils import canonical_target_record_id
 from .notice_recipients import notification_directory
 from .planned_notices import TYPES
 from .portal_service import BUILDING_OPEN_ID_MAP, PERMISSION_DIRECTORY_SPECIALTY_LABELS
@@ -85,6 +86,11 @@ def _matches_snapshot(item, previous):
     return item == previous
 
 
+def is_overdue_for_group(item, day):
+    end = date_time(item.get('end'))
+    return end is not None and end.date() < day
+
+
 def maintenance_deadline_card(items, current, *, preview=False, token='', links=None, limit=CARD_LIMIT):
     def inline(value):
         clean = html.escape(' '.join(str(value or '').split()))
@@ -102,7 +108,7 @@ def maintenance_deadline_card(items, current, *, preview=False, token='', links=
             elements.append({'tag': 'markdown', 'content': f'**{buildings} · {group_counts[scopes]} 项**'})
         end = date_time(item['end'])
         has_time = end.time() != dt.time.min
-        late = has_time and end <= current
+        late = end.date() < current.date() or (has_time and end <= current)
         label, color = ('已过截止', 'red') if late else ('今日到期', 'orange')
         deadline = end.strftime('%m月%d日 %H:%M' if has_time else '%m月%d日')
         text = {'tag': 'markdown', 'content': f'{inline(item["title"][:100])}　'
@@ -186,6 +192,81 @@ async def completion_callback(runtime, payload, app_id):
         return {'ok': False, 'toast': '完成状态暂未确认，请重试原卡片。'}
 
 
+def plan_deadline_items(service, store, records, current, *, day, overdue_maintenance_only=False):
+    """Select open plans by the deadline day and the known status at current time."""
+    month = day.strftime('%Y-%m')
+    forecast = day > current.date()
+    completed = _completed_keys(store, month)
+    candidates = []
+    for record in records:
+        kind = service._record_work_type(record)
+        if kind not in TYPES or (overdue_maintenance_only and kind != 'maintenance') or not record.get('record_id'):
+            continue
+        start, end = plan_times(service, record)
+        if not end or start and start > end:
+            continue
+        if overdue_maintenance_only:
+            if end.date() >= current.date():
+                continue
+        elif end.date() != day:
+            continue
+        status = str(service._source_record_progress(record) or '')
+        if any(word in status for word in ('取消', '撤销', '作废')) or not (
+                service._source_progress_allows_start(status) or service._source_progress_is_ongoing(status)):
+            continue
+        if overdue_maintenance_only and '未开始' not in status:
+            continue
+        identity = [kind, record.get('source_app_token') or service.app_token,
+                    record.get('source_table_id') or service.table_id, record['record_id']]
+        plan_key = month + ':' + digest(identity) if kind == 'maintenance' else ''
+        if plan_key in completed:
+            continue
+        candidates.append((record, kind, start, end, status, identity, plan_key))
+    summaries = {}
+    for kind in TYPES:
+        selected = [row for row, work, *_ in candidates if work == kind]
+        if selected:
+            summaries.update({(kind, key): value for key, value in service._work_status_by_records(selected, scope='ALL').items()})
+    result = {}
+    for record, kind, start, end, status, identity, plan_key in candidates:
+        summary = summaries.get((kind, record['record_id'])) or {}
+        ended = date_time(summary.get('ended_at'))
+        if ended and ended <= current and service._is_completed_work_status_item(summary):
+            # A previous cycle may have used the same plan row.
+            if (start and start <= ended) or (forecast and start is None and ended.strftime('%Y-%m') == month):
+                continue
+        fields = record.get('display_fields') or {}
+        if overdue_maintenance_only:
+            started = date_time(summary.get('started_at'))
+            actual = date_time((record.get('raw_fields') or {}).get('实际开始时间') or fields.get('实际开始时间'))
+            evidence = (started, actual, ended)
+            if any(value and (start is None or start <= value) and value <= current for value in evidence):
+                continue
+            if not started and not ended and (service._source_progress_is_ongoing(summary.get('status'))
+                    or service._is_completed_work_status_item(summary)):
+                continue
+        if kind == 'change':
+            scopes, specialty, title = service._change_record_building_codes(record), service._change_specialty(record), service._change_title(record)
+        elif kind == 'repair':
+            scopes, specialty, title = service._repair_record_building_codes(record), service._repair_specialty(record), service._repair_title(record)
+        else:
+            scopes = service._building_codes_from_value(fields.get('楼栋'))
+            specialty = service._clean_source_text(fields.get('专业'))
+            title = str(record.get('title') or fields.get('维护总项') or fields.get('名称') or record['record_id'])
+        scopes = sorted(set(scopes) & set(BUILDING_OPEN_ID_MAP))
+        if not scopes:
+            continue
+        key = digest([*identity, end.date().isoformat()])
+        result[key] = {'id': key, 'source_record_id': record['record_id'], 'kind': kind,
+            'title': title[:200], 'scopes': scopes, 'specialty': specialty,
+            'start': start.isoformat(timespec='minutes') if start else '',
+            'end': end.isoformat(timespec='minutes'), 'status': status[:50],
+            **({'plan_key': plan_key} if plan_key else {})}
+        if forecast:
+            result[key]['target_record_id'] = canonical_target_record_id(summary)
+    return result
+
+
 class PlannedNoticeDeadlines:
     def __init__(self, service, store, auth, send, *, send_group=None, clock=now):
         self.service, self.store, self.auth, self.send = service, store, auth, send
@@ -194,88 +275,30 @@ class PlannedNoticeDeadlines:
         self.lock = threading.Lock()
         self.closed = False
 
-    def due(self, current, *, refresh=False, unannounced_maintenance_only=False):
+    def due(self, current, *, refresh=False, overdue_maintenance_only=False):
         service = self.service
         if refresh:
             service.refresh_if_interval_elapsed(min_interval_seconds=RETRY_SECONDS)
         snapshot = self.store.get_source_scope_snapshot('ALL')
         statuses = (snapshot.get('meta') or {}).get('source_refresh_status') or service._source_refresh_status
         checked_at = self.clock().timestamp()
-        required_kinds = ('maintenance',) if unannounced_maintenance_only else ('maintenance', 'change', 'repair')
+        required_kinds = ('maintenance',) if overdue_maintenance_only else ('maintenance', 'change', 'repair')
         if not snapshot.get('exists') or any(
                 (statuses.get(kind) or {}).get('status') != 'success'
                 or not 0 <= checked_at - float((statuses[kind]).get('refreshed_at') or 0) <= 600
                 for kind in required_kinds):
             raise RuntimeError('计划源表快照尚未完整核验')
         records = service._workbench_records(scope='ALL', source_snapshot=snapshot)
-        month = current.strftime('%Y-%m')
-        completed = _completed_keys(self.store, month)
-        candidates = []
-        for record in records:
-            kind = service._record_work_type(record)
-            if kind not in TYPES or not record.get('record_id'):
-                continue
-            start, end = plan_times(service, record)
-            if not end or end.date() != current.date() or start and start > end:
-                continue
-            status = service._source_record_progress(record)
-            if any(word in status for word in ('取消', '撤销', '作废')) or not (
-                    service._source_progress_allows_start(status) or service._source_progress_is_ongoing(status)):
-                continue
-            if unannounced_maintenance_only and (kind != 'maintenance' or '未开始' not in status):
-                continue
-            identity = [kind, record.get('source_app_token') or service.app_token,
-                        record.get('source_table_id') or service.table_id, record['record_id']]
-            plan_key = month + ':' + digest(identity) if kind == 'maintenance' else ''
-            if plan_key in completed:
-                continue
-            candidates.append((record, kind, start, end, status, identity, plan_key))
-        summaries = {}
-        for kind in TYPES:
-            selected = [row for row, work, *_ in candidates if work == kind]
-            if selected:
-                summaries.update({(kind, key): value for key, value in service._work_status_by_records(selected, scope='ALL').items()})
-        result = {}
-        for record, kind, start, end, status, identity, plan_key in candidates:
-            summary = summaries.get((kind, record['record_id'])) or {}
-            ended = date_time(summary.get('ended_at'))
-            if ended and start and start <= ended <= current and service._is_completed_work_status_item(summary):
-                continue
-            fields = record.get('display_fields') or {}
-            if unannounced_maintenance_only:
-                started = date_time(summary.get('started_at'))
-                actual = date_time((record.get('raw_fields') or {}).get('实际开始时间') or fields.get('实际开始时间'))
-                evidence = (started, actual, ended)
-                if any(value and (start is None or start <= value) and value <= current for value in evidence):
-                    continue
-                if not started and not ended and (service._source_progress_is_ongoing(summary.get('status'))
-                        or service._is_completed_work_status_item(summary)):
-                    continue
-            if kind == 'change':
-                scopes, specialty, title = service._change_record_building_codes(record), service._change_specialty(record), service._change_title(record)
-            elif kind == 'repair':
-                scopes, specialty, title = service._repair_record_building_codes(record), service._repair_specialty(record), service._repair_title(record)
-            else:
-                scopes = service._building_codes_from_value(fields.get('楼栋'))
-                specialty = service._clean_source_text(fields.get('专业'))
-                title = str(record.get('title') or fields.get('维护总项') or fields.get('名称') or record['record_id'])
-            scopes = sorted(set(scopes) & set(BUILDING_OPEN_ID_MAP))
-            if not scopes:
-                continue
-            key = digest([*identity, end.date().isoformat()])
-            result[key] = {'id': key, 'source_record_id': record['record_id'], 'kind': kind,
-                'title': title[:200], 'scopes': scopes, 'specialty': specialty,
-                'start': start.isoformat(timespec='minutes') if start else '',
-                'end': end.isoformat(timespec='minutes'), 'status': status[:50],
-                **({'plan_key': plan_key} if plan_key else {})}
-        return result
+        return plan_deadline_items(service, self.store, records, current,
+                                   day=current.date(), overdue_maintenance_only=overdue_maintenance_only)
 
     def audience(self, items):
         recipients = defaultdict(set)
         app_id = self.auth.current_feishu_app_id()
         waiting = False
         for item in items.values():
-            for scope in item['scopes']:
+            duty_scopes = ['H'] if item['kind'] == 'maintenance' else item['scopes']
+            for scope in duty_scopes:
                 person = BUILDING_OPEN_ID_MAP[scope]
                 if self.auth.current_feishu_open_id(person, app_id):
                     recipients[person].add(item['id'])
@@ -285,17 +308,22 @@ class PlannedNoticeDeadlines:
             with notification_directory(self.auth) as (directory_app, people):
                 if directory_app != app_id:
                     raise RuntimeError('飞书应用已变化')
-                engineers = defaultdict(set)
+                personnel = defaultdict(set)
                 profiles = {}
                 for person in people:
-                    if (not person.get('selectable') or person.get('inactive')
-                            or categorize_position(person.get('position')) != 'engineer'):
+                    category = categorize_position(person.get('position'))
+                    if not person.get('selectable') or person.get('inactive') or category not in {'engineer', 'supervisor'}:
                         continue
                     ids = person.get('login_ids', [])
                     for item in items.values():
                         major = set(filter(None, re.split(r'[\s,，、/;；]+', item['specialty'])))
                         homes = set(item['scopes']) & set(person.get('scopes', []))
-                        if (not homes or not major or not major <= PERMISSION_DIRECTORY_SPECIALTY_LABELS
+                        if not homes:
+                            continue
+                        if category == 'supervisor' and item['kind'] != 'maintenance':
+                            continue
+                        if category == 'engineer' and (
+                                not major or not major <= PERMISSION_DIRECTORY_SPECIALTY_LABELS
                                 or not major.intersection(person.get('specialties', []))):
                             continue
                         if len(ids) != 1 or not self.auth.current_feishu_open_id(ids[0], app_id):
@@ -306,12 +334,12 @@ class PlannedNoticeDeadlines:
                         profile = profiles[ids[0]]
                         allowed = set(profile.get('scope_rules', []))
                         if item['kind'] in profile.get('modules', []) and ('ALL' in allowed or homes & allowed):
-                            engineers[ids[0]].add(item['id'])
-            for person, keys in engineers.items():
+                            personnel[ids[0]].add(item['id'])
+            for person, keys in personnel.items():
                 recipients[person].update(keys)
         except Exception as exc:
             waiting = True
-            LOG.warning('计划到期工程师目录等待重试: %s', type(exc).__name__)
+            LOG.warning('计划到期主管及工程师目录等待重试: %s', type(exc).__name__)
         if self.auth.current_feishu_app_id() != app_id:
             raise RuntimeError('飞书应用已变化，未发送计划提醒')
         return app_id, dict(recipients), waiting
@@ -319,10 +347,11 @@ class PlannedNoticeDeadlines:
     def message(self, items, current, recipient):
         lines = ['【计划通告今日到期提醒】', f'核对时间：{current:%Y-%m-%d %H:%M}（北京时间）',
                  f'以下 {len(items)} 项计划今天到期，尚未完成，请及时办理：']
+        duty = next((code for code, identity in BUILDING_OPEN_ID_MAP.items() if identity == recipient), '')
+        allowed = {duty} if duty else set(self.auth.account_profile(recipient).get('scope_rules', []))
         for number, item in enumerate(items, 1):
-            duty = next((code for code, identity in BUILDING_OPEN_ID_MAP.items() if identity == recipient), '')
-            allowed = set(self.auth.account_profile(recipient).get('scope_rules', [])) if not duty else {duty}
-            scope = next(code for code in item['scopes'] if code in allowed or 'ALL' in allowed)
+            scope = (item['scopes'][0] if duty == 'H' and item['kind'] == 'maintenance'
+                     else next(code for code in item['scopes'] if code in allowed or 'ALL' in allowed))
             url = notice_url(self.service._signature_public_base_url(scope=scope), item, scope)
             buildings = '、'.join('110站' if code == '110' else code + '楼' for code in item['scopes'])
             lines.extend([f"{number}. {item['title']}", f"楼栋：{buildings}；专业：{item['specialty'][:80] or '待核对'}",
@@ -340,7 +369,7 @@ class PlannedNoticeDeadlines:
         receipt = state.get('group_delivery')
         if receipt and receipt.get('sent'):
             return True
-        items = self.due(current, refresh=refresh, unannounced_maintenance_only=True)
+        items = self.due(current, refresh=refresh, overdue_maintenance_only=True)
         if not items:
             return True
         if receipt is None:
@@ -374,6 +403,9 @@ class PlannedNoticeDeadlines:
         day = current.date().isoformat()
         try:
             state = self.store.get_document(NS, day) or {'date': day, 'deliveries': {}}
+            if not state.get('maintenance_h_duty_routing'):
+                # Re-evaluate today's recipients after an upgrade, using the original receipts for deduplication.
+                state.update(maintenance_h_duty_routing=True, complete=False)
             if (state.get('complete') and (self.send_group is None or state.get('group_complete'))
                     or state.get('retry_at', 0) > current.timestamp()):
                 return
@@ -449,7 +481,7 @@ class PlannedNoticeDeadlines:
             final_items = self.due(self.clock().astimezone(ZONE))
             _, audience, waiting = self.audience(final_items) if final_items else ('', {}, False)
             state.update(complete=not waiting and all(keys <= sent[person] for person, keys in audience.items()),
-                         checked_at=current.isoformat(), warning='工程师或值班账号待核验' if waiting else '')
+                         checked_at=current.isoformat(), warning='主管、工程师或值班账号待核验' if waiting else '')
             self.store.put_document(NS, day, state)
             if self.send_group is None:
                 return

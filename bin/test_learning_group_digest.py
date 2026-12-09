@@ -58,7 +58,8 @@ class GroupDigestTests(unittest.TestCase):
             'submitted_at': '2026-12-05T15:00:00+08:00', 'question_ids': ['q1'], 'correct': 1})
 
     def add_content(self, *, sharing=True):
-        self.plans.plan('recFixture', scopes=['E'], 计划结束维护时间='2026-12-07 18:30')
+        self.plans.plan('recFixture', scopes=['E'], 计划结束维护时间='2026-12-06')
+        self.plans.plan('今日到期的维保', scopes=['E'], 计划结束维护时间='2026-12-07 18:30')
         self.daily_report['completed'] = [{'person_id': 'p1'}]
         self.put('engagement', {'id': 'week:2026-11-30:summary:group', 'kind': 'weekly_summary', 'audience': 'group',
              'status': 'pending', 'date': '2026-11-30', 'end': '2026-12-06',
@@ -170,6 +171,8 @@ class GroupDigestTests(unittest.TestCase):
         self.assertIn('<font color=\\"grey\\">2026-12-07（北京时间）</font>', raw)
         self.assertNotIn('跨周旧分享会', raw)
         self.assertNotIn('个人正确率分布', raw)
+        self.assertNotIn('今日到期的维保', raw)
+        self.assertIn('已过截止 · 12月06日', raw)
         values = [e['columns'][1]['elements'][0]['value'] for e in card['body']['elements']
                   if e.get('tag') == 'column_set' and len(e['columns']) == 3]
         self.assertEqual(len(values), 1)
@@ -243,8 +246,9 @@ class GroupDigestTests(unittest.TestCase):
             raw = json.dumps(self.tick()['card'], ensure_ascii=False)
         sharing.assert_not_called()
         self.assertIn('昨日学练汇总', raw)
-        self.assertIn('recToday', raw)
-        for omitted in ('每周学练汇总', '分享会练习', 'tab=sharing', 'recFixture', 'recTomorrow'):
+        self.assertIn('recFixture', raw)
+        self.assertIn('已过截止 · 12月07日 18:30', raw)
+        for omitted in ('每周学练汇总', '分享会练习', 'tab=sharing', 'recToday', 'recTomorrow'):
             self.assertNotIn(omitted, raw)
         self.assertEqual(self.service._get('engagement', 'week:2026-11-30:summary:group')['status'], 'pending')
 
@@ -276,6 +280,34 @@ class GroupDigestTests(unittest.TestCase):
         self.assertNotIn('weekly', sent)
         self.assertNotIn('sharing', sent)
         self.assertIn('昨日学练汇总', json.dumps(sent['card'], ensure_ascii=False))
+        self.send.assert_called_once()
+
+    def test_old_group_payload_cannot_retry_todays_maintenance(self):
+        self.add_content()
+        current = self.plans.current
+        day = current.date().isoformat()
+        items = {**self.plans.worker.due(current, overdue_maintenance_only=True), **self.plans.worker.due(current)}
+        job = {'id': group.digest_key(day), 'date': day, 'status': 'pending', 'app_id': 'cli_fixture',
+               'url': 'https://fixture.invalid', 'uuid': 'old-today', 'attempted_at': current.timestamp(),
+               'daily': self.daily_report, 'maintenance': {
+                   'snapshot': items, 'token': 'fixture', 'links': dict.fromkeys(items, 'https://fixture.invalid/notice'),
+                   'attempted_at': current.timestamp(), 'app_id': 'cli_fixture',
+               }}
+        job['card'] = group.render_digest(job)
+        self.assertIn('今日到期的维保', json.dumps(job['card'], ensure_ascii=False))
+        route = group.PublicFeishuSender.route_key(group.WEEKLY_CHAT_ID, 'chat_id', job['uuid'])
+        self.plans.store.put_document('feishu_public_delivery', route, {'status': 'posting'})
+        self.put('local', job)
+        self.assertEqual(self.tick()['status'], 'needs_review')
+        self.send.assert_not_called()
+
+        self.put('local', {**job, 'uuid': 'not-claimed-today'})
+        sent = self.tick()
+        self.assertEqual(sent['status'], 'sent')
+        raw = json.dumps(sent['card'], ensure_ascii=False)
+        self.assertIn('recFixture', raw)
+        self.assertIn('昨日学练汇总', raw)
+        self.assertNotIn('今日到期的维保', raw)
         self.send.assert_called_once()
 
     def test_empty_unknown_or_mocked_sources_do_not_send(self):
@@ -335,7 +367,20 @@ class GroupDigestTests(unittest.TestCase):
         self.plans.plan(计划结束维护时间='2026-12-07 18:30')
         self.plans.worker.tick()
         self.plans.sender.assert_called_once()
-        self.assertEqual(self.plans.recipients(), [deadlines.BUILDING_OPEN_ID_MAP['A']])
+        self.assertEqual(self.plans.recipients(), [deadlines.BUILDING_OPEN_ID_MAP['H']])
+
+    def test_today_only_sends_no_group_card(self):
+        self.put('settings', dict(core.DEFAULT_SETTINGS, id='main', enabled=False, weekly_report_enabled=False))
+        self.plans.plan('E楼BA系统时钟校对维护', scopes=['E'], 专业='弱电', 计划结束维护时间='2026-12-07')
+        self.plans.engineer('Eengineer', scopes=['E'], specialties=['弱电'])
+        self.plans.engineer('Esupervisor', scopes=['E'], position='运维主管')
+        self.plans.engineer('Eotherengineer', scopes=['E'], specialties=['暖通'])
+        self.assertNotIn('card', self.tick())
+        self.send.assert_not_called()
+        self.plans.worker.tick()
+        self.assertEqual(set(self.plans.recipients()), {
+            deadlines.BUILDING_OPEN_ID_MAP['H'], 'ou_Eengineer', 'ou_Esupervisor',
+        })
         self.add_content()
         with patch.object(engagement, 'duty_recipients', return_value={}), patch.object(
                 engagement, 'repeated_reminders', return_value=({}, set())), patch.object(

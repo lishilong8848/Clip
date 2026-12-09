@@ -13,7 +13,7 @@ from .learning_engagement import WEEKLY_CHAT_ID, rate
 from .learning_sharing import SharingExercises, assigned_participants, published_in_week, sharing_weekly_group_card, weekly_report
 from .learning_weekly_cards import key as weekly_ticket_key
 from .planned_notice_deadlines import MAINTENANCE_GROUP_CHAT_ID, NS as MAINTENANCE_NS
-from .planned_notice_deadlines import PlannedNoticeDeadlines, maintenance_deadline_card, notice_url
+from .planned_notice_deadlines import PlannedNoticeDeadlines, is_overdue_for_group, maintenance_deadline_card, notice_url
 from .zhihang_data_digest import DAILY as ZHIHANG_DAILY
 
 
@@ -160,7 +160,7 @@ class GroupDigest:
         if not (legacy.get('sent') or legacy.get('attempted_at')):
             try:
                 deadlines = PlannedNoticeDeadlines(runtime.service, store, runtime.auth_manager, None, clock=core.now)
-                items = deadlines.due(current, unannounced_maintenance_only=True)
+                items = deadlines.due(current, overdue_maintenance_only=True)
             except RuntimeError:
                 if waiting:
                     raise
@@ -269,15 +269,27 @@ class GroupDigest:
             return
         waiting_since = job.get('waiting_since', checked)
         try:
-            if job.get('card') and not weekly_due and ('weekly' in job or 'sharing' in job):
+            snapshot = (job.get('maintenance') or {}).get('snapshot') or {}
+            overdue = {key: item for key, item in snapshot.items() if is_overdue_for_group(item, current.date())}
+            remove_maintenance = len(overdue) != len(snapshot)
+            remove_weekly = not weekly_due and ('weekly' in job or 'sharing' in job)
+            if job.get('card') and (remove_maintenance or remove_weekly):
                 # The sender saves its route before posting, so only an unclaimed payload can change safely.
                 if self.delivery_status(job['uuid']) is not None:
-                    job.update(status='needs_review', error='旧群卡含非周一周报，请核对原回执；已停止重试。')
+                    job.update(status='needs_review', error='旧群卡含不符合本次发送条件的内容，请核对原回执；已停止重试。')
                     self.persist(job)
                     return
-                job.pop('weekly', None)
-                job.pop('sharing', None)
-                if any(k in job for k in ('daily', 'maintenance', 'zhihang')):
+                if remove_weekly:
+                    job.pop('weekly', None)
+                    job.pop('sharing', None)
+                if remove_maintenance:
+                    if overdue:
+                        maintenance = job['maintenance']
+                        maintenance['snapshot'] = overdue
+                        maintenance['links'] = {key: maintenance['links'][key] for key in overdue}
+                    else:
+                        job.pop('maintenance')
+                if any(k in job for k in ('daily', 'maintenance', 'weekly', 'sharing', 'zhihang')):
                     job['card'] = render_digest(job)
                 else:
                     job.pop('card')

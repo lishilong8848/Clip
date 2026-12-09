@@ -46,16 +46,52 @@ def test_h_payload_excludes_campus_and_directories():
     payload = {
         "ok": True, "building": "H楼", "batch": BATCH,
         "selection": {**BATCH, "current_people_text": "甲", "options": ["DIRECTORY_ONLY"]},
-        "duty_focus": {"rows": [{"building": "A楼", "text": "OTHER_BUILDING"}]},
+        "duty_focus": {"date_text": BATCH["duty_date"], "shift": BATCH["duty_shift"],
+                       "rows": [{"building": "A楼", "text": "OTHER_BUILDING"}],
+                       "check_items": [{"row": 19, "label": "室外温度"}], "checks": {"19": "0"}},
         "operating_readings": {"values": {"B7": "0", "Z9": "OTHER_DATA"}},
         "sections": {"事件": [{"cells": {"A": "H楼记录"}}]},
         "section_schema": [{"name": "事件", "columns": [{"key": "A", "label": "描述"}]}],
         "training_rows": [{"cells": {"B": "巡检培训", "D": "20:00"}}],
     }
     view = review.project_review("H", payload)
-    assert [table["title"] for table in view["tables"]] == ["交接人员", "运行数据", "事件", "培训管理"]
+    assert [table["title"] for table in view["tables"]] == ["交接人员", "运行数据", "事件", "培训管理", "值班关注点"]
     assert view["tables"][1]["rows"] == [["UPS-1 负载率（%）", "0"]]
     assert all(term not in str(view) for term in ["OTHER_BUILDING", "OTHER_DATA", "DIRECTORY_ONLY"])
+    assert view["tables"][-1]["rows"] == [["室外温度", "0"]]
+
+
+def test_current_batch_keeps_operating_tables_and_merged_signoff():
+    document = {
+        "capacity_room_inputs": {"rows": [{"label": "M1包间", "total_cabinets": 100, "aircon_started": 0}]},
+        "cooling_pump_pressures": {
+            "rows": [{"unit_label": "1#冷却泵", "outlet_pressure": 1.8, "mode_text": "制冷"}],
+            "primary_rows": [{"unit_label": "1#一次泵", "frequency": 50}],
+            "secondary_rows": [{"unit_label": "1#二次泵", "inlet_pressure": 0}],
+            "tanks": {"east": {"temperature": 10}},
+        },
+        "footer_blocks": [{"type": "readonly_grid", "title": "交接确认签字区", "rows": [
+            {"cells": [{"column": "A", "value": "审核人", "colspan": 3}, {"column": "D", "value": "李值班"},
+                       {"column": "F", "value": "签名图 https://private.example/image"}]},
+        ]}],
+    }
+    payload = {"ok": True, "building": "A楼", "session": {**BATCH, "confirmed": True}, "document": document,
+               "shared_blocks": {"substation_110kv": {"batch_key": "2026-12-02|night",
+                                                     "rows": [{"label": "主进线", "current": 0}]}}}
+    view = review.project_review("A", payload)
+    assert view["review_stage"] == "已确认"
+    tables = {table["title"]: table["rows"] for table in view["tables"]}
+    assert tables == {
+        "包间机柜与空调": [["M1包间", "100", "", "0"]],
+        "冷却泵与冷却塔": [["", "1#冷却泵", "", "1.8", "制冷", ""]],
+        "一次泵压力": [["", "1#一次泵", "", "", "50", ""]],
+        "二次泵压力": [["", "1#二次泵", "0", "", ""]],
+        "蓄冷罐": [["东区", "10", ""]],
+        "本班共享 110 kV 数据": [["主进线", "", "0", "", "", ""]],
+        "交接确认签字区": [["审核人　李值班"]],
+    }
+    payload["shared_blocks"]["substation_110kv"]["batch_key"] = "2026-12-02|day"
+    assert all(table["title"] != "本班共享 110 kV 数据" for table in review.project_review("A", payload)["tables"])
 
 
 def test_station_has_own_upload_rows_and_validates_duty():
@@ -73,6 +109,10 @@ def test_station_has_own_upload_rows_and_validates_duty():
         review.project_review("110", payload)
     payload["upload"] = {**BATCH, "parsed_110kv_rows": [], "parsed_main_transformer_rows": []}
     assert review.project_review("110", payload)["status"] == "empty"
+    payload["upload"].update(status="parsed", cloud_sync={"status": "failed", "error": "PRIVATE"})
+    assert review.project_review("110", payload)["tables"] == [
+        {"title": "文件和同步状态", "columns": ["项目", "内容"], "rows": [["审核数据", "已解析"], ["班次附件", "同步失败"]]},
+    ]
 
 
 @pytest.fixture
@@ -177,6 +217,7 @@ def test_embedded_review_keeps_public_and_local_building_permissions(auth, monke
         csp = result.headers["content-security-policy"]
         assert "sandbox allow-scripts" in csp and "allow-same-origin" not in csp and "connect-src 'none'" in csp
         assert r"\u003c/script>本楼内容" in result.text and "</script>本楼内容" not in result.text
+        assert "#app .review-header-sticky{position:static}" in result.text
         assert "2026-12-03" in result.text and "2020-01-01" not in result.text
         asset_base = "/assets/handover-review-embed/20261203091500/"
         assert client.get(asset_base + "handover_review_app.js").headers["access-control-allow-origin"] == "null"

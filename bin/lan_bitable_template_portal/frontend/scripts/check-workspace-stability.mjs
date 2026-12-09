@@ -37,6 +37,9 @@ await context.route('**/*',async route=>{
     if(holdHandover){pendingHandover=route;return;}
     return ok({scope_options:[{value:'A',label:'A楼'}],links:{A:'https://example.invalid/account-a-review'}});
   }
+  if(url.pathname==='/api/handover/review/A')return ok({scope:'A',status:'ready',tables:[
+    {title:'交接事项',columns:['事项'],rows:[['A楼隔离交接记录']]},
+  ]});
   if(url.pathname==='/api/workspace-layouts/desktop/daily')return ok({revision:1,value:{
     layout:{version:1,items:[{id:'plan-tasks',kind:'tasks',module:'plan_convergence',scope:'current',title:'计划核对待办',x:0,y:0,w:12,h:6}]},
     presentations:{},
@@ -97,14 +100,14 @@ try{
   loggedIn=true;
   await page.goto(home+'?view=handover');
   await page.evaluate(()=>{window.fixtureHidden=false;document.dispatchEvent(new Event('visibilitychange'));});
-  await page.locator('iframe[title="A楼交接班审核页"]').waitFor();
+  await page.getByText('A楼隔离交接记录',{exact:true}).waitFor();
   user.open_id='ou_stability_b';user.name='另一位隔离账号';holdHandover=true;
   const newLinks=page.waitForRequest(r=>new URL(r.url()).pathname==='/api/handover-links');
   await page.evaluate(()=>window.dispatchEvent(new Event('auth-account-changed')));
   await page.getByRole('button',{name:'账户菜单：'+user.name,exact:true}).waitFor();
   await newLinks;
   await page.locator('.handover-review .n-spin').waitFor();
-  assert.equal(await page.locator('iframe').count(),0,'old account review iframe was retained');
+  assert.equal(await page.getByText('A楼隔离交接记录',{exact:true}).count(),0,'old account review was retained');
   assert(pendingHandover,'opening review as the new account must read its own links');
   await pendingHandover.fulfill({json:{ok:true,data:{scope_options:[{value:'A',label:'A楼'}],links:{}}}});
   await page.getByText('A楼暂未配置审核链接',{exact:true}).waitFor();

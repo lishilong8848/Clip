@@ -45,6 +45,11 @@ TRANSFORMER_READINGS = (
     ("transformer_name", "主变"), ("line_name", "进线"), ("current_a", "电流（A）"), ("load_kw", "负荷（kW）"),
     ("load_rate", "负载率"), ("oil_temp", "油温"), ("tap_position", "档位"), ("gis_status", "GIS 状态"),
 )
+ROOM_READINGS = (
+    ("label", "包间"), ("total_cabinets", "机柜总数"), ("powered_cabinets", "已上电"), ("aircon_started", "空调开启台数"),
+)
+PUMP_READINGS = (("zone_label", "区域"), ("unit_label", "设备"),
+                 ("inlet_pressure", "进口压力"), ("outlet_pressure", "出口压力"))
 
 
 def original_url(scope, configured):
@@ -134,10 +139,48 @@ def _section_table(section, rows=None):
                   section.get("rows") if rows is None else rows)
 
 
+def _footer_table(block):
+    block = _mapping(block)
+    if block.get("type") != "readonly_grid":
+        return _section_table(block)
+    rows = []
+    for row in _list(block.get("rows")):
+        values = [
+            _text(_mapping(cell).get("value")) for cell in _list(_mapping(row).get("cells"))
+        ]
+        values = [value for value in values if value and value != "/" and not PRIVATE_COLUMN.search(value)]
+        if values:
+            rows.append(["　".join(values)])
+    return {"title": _text(block.get("title")), "columns": ["签字信息"], "rows": rows} if rows else None
+
+
 def _field_table(title, fields):
     rows = [[_text(label), _text(value)] for label, value in fields
             if _text(value) and not PRIVATE_COLUMN.search(_text(label))]
     return {"title": _text(title), "columns": ["项目", "内容"], "rows": rows} if rows else None
+
+
+def _operating_tables(document, payload, batch):
+    rooms = _mapping(document.get("capacity_room_inputs"))
+    pumps = _mapping(document.get("cooling_pump_pressures"))
+    tanks = _mapping(pumps.get("tanks"))
+    tables = [
+        _table("包间机柜与空调", ROOM_READINGS, rooms.get("rows"), nested=False, leading_labels=1),
+        _table("冷却泵与冷却塔", PUMP_READINGS + (("mode_text", "运行模式"), ("cooling_tower_level", "冷却塔液位")),
+               pumps.get("rows"), nested=False, leading_labels=2),
+        _table("一次泵压力", PUMP_READINGS + (("frequency", "频率"), ("mode_text", "运行模式")),
+               pumps.get("primary_rows"), nested=False, leading_labels=2),
+        _table("二次泵压力", PUMP_READINGS + (("frequency", "频率"),),
+               pumps.get("secondary_rows"), nested=False, leading_labels=2),
+        _table("蓄冷罐", (("label", "区域"), ("temperature", "温度"), ("level", "液位")),
+               [{**_mapping(tanks.get(zone)), "label": label} for zone, label in (("west", "西区"), ("east", "东区"))],
+               nested=False, leading_labels=1),
+    ]
+    shared = _mapping(_mapping(payload.get("shared_blocks")).get("substation_110kv"))
+    if shared.get("batch_key") == f'{batch["date"]}|{batch["shift"]}':
+        tables.append(_table("本班共享 110 kV 数据", STATION_READINGS, shared.get("rows"),
+                             nested=False, leading_labels=1))
+    return tables
 
 
 def project_review(scope, payload):
@@ -147,6 +190,7 @@ def project_review(scope, payload):
     if scope != "110" and payload.get("building") != LABELS[scope]:
         raise ValueError("missing building")
     tables = []
+    review_stage = ""
     title = f"{LABELS[scope]}交接班审核"
     if scope in "ABCDE":
         context, session = _mapping(payload.get("review_context")), _mapping(payload.get("session"))
@@ -165,7 +209,10 @@ def project_review(scope, payload):
                       if isinstance(field, dict)]
             tables.append(_field_table(block.get("title"), fields))
         tables.extend(_section_table(section) for section in _list(document.get("sections")))
-        tables.extend(_section_table(block) for block in _list(document.get("footer_blocks")))
+        tables.extend(_operating_tables(document, payload, batch))
+        tables.extend(_footer_table(block) for block in _list(document.get("footer_blocks")))
+        if session.get("confirmed") is True:
+            review_stage = "已确认"
     elif scope == "H":
         batch = _batch(payload.get("batch"))
         sections = _mapping(payload.get("sections"))
@@ -183,6 +230,13 @@ def project_review(scope, payload):
             if isinstance(name, str):
                 tables.append(_section_table(section, _list(sections.get(name))))
         tables.append(_table("培训管理", H_TRAINING, payload.get("training_rows")))
+        focus = _mapping(payload.get("duty_focus"))
+        if focus.get("date_text") == batch.get("date") and focus.get("shift") == batch.get("shift"):
+            checks = _mapping(focus.get("checks"))
+            tables.append(_field_table("值班关注点", [
+                (item.get("label"), checks.get(str(item.get("row"))))
+                for item in _list(focus.get("check_items")) if isinstance(item, dict)
+            ]))
     else:
         batch = _batch(payload.get("batch"))
         upload = _mapping(payload.get("upload"))
@@ -190,6 +244,11 @@ def project_review(scope, payload):
             raise ValueError("unexpected station payload")
         if _batch(upload) and batch != _batch(upload):
             raise ValueError("unexpected upload batch")
+        upload_status = {"success": "已上传", "parsed": "已解析", "failed": "解析失败", "pending": "待同步"}
+        sync_status = {"success": "已同步", "failed": "同步失败", "pending": "待同步", "skipped": "已跳过"}
+        parse_state = upload_status.get(_text(upload.get("status")))
+        sync_state = sync_status.get(_text(_mapping(upload.get("cloud_sync")).get("status")))
+        tables.append(_field_table("文件和同步状态", [("审核数据", parse_state), ("班次附件", sync_state)]))
         tables.append(_table("110 kV 运行数据", STATION_READINGS, upload.get("parsed_110kv_rows"),
                              nested=False, leading_labels=1))
         tables.append(_table("主变运行数据", TRANSFORMER_READINGS, upload.get("parsed_main_transformer_rows"),
@@ -197,7 +256,8 @@ def project_review(scope, payload):
     if not batch:
         raise ValueError("missing valid duty batch")
     tables = [table for table in tables if table]
-    return {"scope": scope, "status": "ready" if tables else "empty", "batch": batch, "title": title, "tables": tables}
+    return {"scope": scope, "status": "ready" if tables else "empty", "batch": batch,
+            "title": title, "tables": tables, **({"review_stage": review_stage} if review_stage else {})}
 
 
 def read_resource(path, content_types, *, limit=MAX_BYTES):

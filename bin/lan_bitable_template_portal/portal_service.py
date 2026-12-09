@@ -27901,6 +27901,84 @@ class MaintenancePortalService(RepairOperationsMixin):
             "warnings": list(dict.fromkeys(item for item in warnings if item)),
         }
 
+    def _daily_work_report_deadlines(
+        self, report_end: dt.datetime
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        from .planned_notice_deadlines import ZONE, date_time, plan_deadline_items
+        from .planned_notices import TYPES
+
+        current = report_end.astimezone(ZONE) if report_end.tzinfo else report_end.replace(tzinfo=ZONE)
+        day = current.date() + dt.timedelta(days=1)
+        warnings: list[str] = []
+        items: dict[tuple[str, str, str], dict[str, Any]] = {}
+        sources_by_target: dict[tuple[str, str], str] = {}
+        try:
+            snapshot = self._state_store.get_source_scope_snapshot("ALL")
+            if not snapshot.get("exists"):
+                warnings.append("明日到期的计划数据暂未取得")
+            else:
+                records = self._workbench_records(scope="ALL", source_snapshot=snapshot)
+                plans = plan_deadline_items(self, self._state_store, records, current, day=day)
+                for item in plans.values():
+                    kind, source = item["kind"], item["source_record_id"]
+                    item["title"] = self._daily_task_public_title(item["title"], "未命名计划")
+                    items[("source", kind, source)] = item
+                    if item.get("target_record_id"):
+                        sources_by_target[(kind, item["target_record_id"])] = source
+                statuses = (snapshot.get("meta") or {}).get("source_refresh_status") or {}
+                if any((statuses.get(kind) or {}).get("status") in {"failed", "partial", "retained", "loading"}
+                       for kind in ("maintenance", "change", "repair")):
+                    warnings.append("明日到期的部分计划待核对，已列出本地可读记录")
+                if day.month != current.month:
+                    warnings.append("跨月计划可能尚未进入本地快照，请核对下月计划")
+        except Exception:
+            logging.getLogger(__name__).warning("每日工作汇总读取明日计划截止时间失败", exc_info=True)
+            warnings.append("明日到期的计划数据暂未取得")
+
+        try:
+            active_items = self._project_ongoing_items("ALL", self._state_store.list_visible_qt_active_items())
+            for item in active_items:
+                kind = self._item_work_type(item)
+                target = canonical_target_record_id(item)
+                if kind not in TYPES or not target or is_local_record_id(target):
+                    continue
+                status = item.get("target_record_status") or item.get("status")
+                if not self._target_status_is_active(status):
+                    continue
+                scopes = [scope for scope in DAILY_WORK_REPORT_SCOPES if self._scope_matches_item(scope, item)]
+                if not scopes:
+                    continue
+                if kind == WORK_TYPE_REPAIR:
+                    due = date_time(item.get("expected_time")) or date_time(item.get("start_time"))
+                else:
+                    due = date_time(item.get("end_time")) or date_time(item.get("plan_end_time"))
+                if due is None:
+                    continue
+                source = canonical_source_record_id(item) or sources_by_target.get((kind, target))
+                key = ("source", kind, source) if source else ("target", kind, target)
+                if due.date() != day:
+                    items.pop(key, None)
+                    continue
+                items[key] = {
+                    "kind": kind,
+                    "title": self._daily_task_public_title(item.get("title") or item.get("name"), "未命名通告"),
+                    "scopes": scopes,
+                    "specialty": str(item.get("specialty") or ""),
+                    "end": due.isoformat(timespec="minutes"),
+                }
+        except Exception:
+            logging.getLogger(__name__).warning("每日工作汇总读取明日通告截止时间失败", exc_info=True)
+            warnings.append("明日到期的已发通告暂未核对")
+        return sorted(items.values(), key=lambda item: (item["end"], item["title"])), warnings
+
+    @staticmethod
+    def _apply_daily_work_report_deadlines(
+        report: dict[str, Any], scope: str, items: list[dict[str, Any]], warnings: list[str]
+    ) -> None:
+        visible = DAILY_WORK_REPORT_SCOPES if scope == "ALL" else (scope,)
+        report["tomorrow_due"] = [item for item in items if set(visible).intersection(item["scopes"])]
+        report["warnings"] = [*warnings, *(report.get("warnings") or [])]
+
     @staticmethod
     def _daily_report_markdown(value: Any, *, limit: int = 180) -> str:
         text = re.sub(r"[\r\n]+", " ", str(value or "")).strip()
@@ -27915,9 +27993,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         link_scope: str,
         public_base: str | None = None,
     ) -> dict[str, Any]:
-        stats = report.get("stats") or {}
         event_sla = report.get("event_sla") or {}
-        sla_stats = event_sla.get("stats") or {}
         window_end_date = str(report.get("window_end") or "")[:10]
         building_sections = [
             item
@@ -28005,14 +28081,15 @@ class MaintenancePortalService(RepairOperationsMixin):
             detail = task_detail(task)
             return (
                 f"【{task_type(task)}】"
-                f"{self._daily_report_markdown(task.get('title'))}"
-                + (f"\n{detail}" if detail else "")
+                f"{self._daily_report_markdown(task.get('title'), limit=96)}"
+                + (f"　{detail}" if detail else "")
             )
 
-        focus_entries: list[str] = []
-        ongoing_entries: list[str] = []
-        completed_entries: list[str] = []
-        has_error = False
+        focus_entries: list[tuple[bool, str]] = []
+        work_entries: list[tuple[str, dict[str, Any]]] = []
+        ongoing_entries: list[tuple[str, dict[str, Any]]] = []
+        focused_event_tasks: set[str] = set()
+        legacy_event_titles: set[tuple[str, str]] = set()
 
         def collect(
             tasks: list[dict[str, Any]],
@@ -28020,14 +28097,11 @@ class MaintenancePortalService(RepairOperationsMixin):
             *,
             section_label: str = "",
         ) -> None:
-            nonlocal has_error
             prefix = f"【{section_label}】" if section_label else ""
-            focused_event_tasks: set[str] = set()
-            legacy_event_titles: set[str] = set()
+            work_entries.extend((section_label, task) for task in tasks)
             for event in events:
-                title = self._daily_report_markdown(
-                    event.get("title") or "未命名事件"
-                )
+                raw_title = event.get("title") or "未命名事件"
+                title = self._daily_report_markdown(raw_title, limit=96)
                 late_rows = [
                     row
                     for row in event.get("rows") or []
@@ -28038,16 +28112,24 @@ class MaintenancePortalService(RepairOperationsMixin):
                 if not late_rows and not isinstance(pending, dict) and not updates_after_end:
                     continue
                 if "task_ids" in event:
-                    focused_event_tasks.update(event["task_ids"])
+                    focused_event_tasks.update(event["task_ids"] or [])
                 else:
-                    legacy_event_titles.add(self._morning_meeting_normalized_title(title))
+                    legacy_event_titles.add(
+                        (section_label, self._morning_meeting_normalized_title(raw_title))
+                    )
                 details = []
                 level = self._daily_report_markdown(event.get("level"), limit=30)
                 if level:
-                    details.append(f"等级：{level}")
+                    details.append(level)
                 occurrence = str(event.get("occurrence_time") or "")
                 if occurrence:
-                    details.append(f"发生时间：{occurrence[11:19]}")
+                    details.append(f"发生 {occurrence[11:19]}")
+                if isinstance(pending, dict):
+                    deadline = str(pending.get("deadline") or "")
+                    details.append(
+                        f"第{int(pending.get('number') or 0)}条待发送"
+                        + (f"，截止 {deadline[11:19]}" if deadline else "")
+                    )
                 details.extend(
                     f"第{int(row.get('number') or 0)}条通告超时"
                     f"{row.get('late_text') or '0分0秒'}"
@@ -28057,67 +28139,22 @@ class MaintenancePortalService(RepairOperationsMixin):
                         if row.get("deadline") and row.get("response_time")
                         else ""
                     )
-                    for row in late_rows
+                    for row in late_rows[:1]
                 )
+                if len(late_rows) > 1:
+                    details.append(f"另 {len(late_rows) - 1} 条超时")
                 if updates_after_end:
                     latest = str(updates_after_end[-1])
                     details.append(
                         f"结束后有 {len(updates_after_end)} 条更新时间待核对"
-                        f"（最近 {latest[5:16]}），未计入通告超时"
+                        f"（最近 {latest[5:16]}）"
                     )
-                if isinstance(pending, dict):
-                    deadline = str(pending.get("deadline") or "")
-                    details.append(
-                        f"第{int(pending.get('number') or 0)}条待发送"
-                        + (f"，截止{deadline[11:19]}" if deadline else "")
-                    )
-                has_error = has_error or bool(late_rows)
                 focus_entries.append(
-                    f"{'🔴' if late_rows else '🟠'} "
-                    f"**{prefix}【事件】{title}**\n"
-                    + "\n".join(details)
-                )
-
-            ongoing: list[dict[str, Any]] = []
-            completed: list[dict[str, Any]] = []
-            for task in tasks:
-                category = str(task.get("category") or "")
-                tone = str(task.get("status_tone") or "")
-                title = self._daily_report_markdown(task.get("title"))
-                if (
-                    category == "event"
-                    and (str(task.get("task_id") or "") in focused_event_tasks
-                         or (legacy_event_titles and self._morning_meeting_normalized_title(title)
-                             in legacy_event_titles))
-                ):
-                    continue
-                if tone in {"warning", "error"}:
-                    has_error = has_error or tone == "error"
-                    detail = task_detail(task) or self._daily_report_markdown(
-                        task.get("status"), limit=30
+                    (
+                        bool(late_rows),
+                        f"{'🔴' if late_rows else '🟠'} "
+                        f"**{prefix}【事件】{title}**　" + "，".join(details),
                     )
-                    focus_entries.append(
-                        f"{'🔴' if tone == 'error' else '🟠'} "
-                        f"**{prefix}【{task_type(task)}】"
-                        f"{title}**"
-                        + (f"\n{detail}" if detail else "")
-                    )
-                    continue
-                if tone == "completed":
-                    completed.append(task)
-                elif tone == "ongoing":
-                    ongoing.append(task)
-            if ongoing:
-                lines = [task_line(task) for task in ongoing]
-                ongoing_entries.append(
-                    (f"**{section_label}**\n" if section_label else "")
-                    + "\n".join(lines)
-                )
-            if completed:
-                lines = [task_line(task) for task in completed]
-                completed_entries.append(
-                    (f"**{section_label}**\n" if section_label else "")
-                    + "\n".join(lines)
                 )
 
         if is_full_report:
@@ -28135,168 +28172,129 @@ class MaintenancePortalService(RepairOperationsMixin):
                 list(event_sla.get("events") or []),
             )
 
-        warnings = [
-            self._daily_report_markdown(item)
-            for item in report.get("warnings") or []
-            if str(item).strip()
-        ]
-        focus_entries.extend(f"🟠 **数据提示**\n{item}" for item in warnings)
-        attention_count = len(focus_entries)
-
-        def limited(entries: list[str], maximum: int) -> list[str]:
-            result: list[str] = []
-            length = 0
-            for entry in entries:
-                if length + len(entry) > maximum:
-                    break
-                result.append(entry)
-                length += len(entry)
-            omitted = len(entries) - len(result)
-            if omitted:
-                result.append(f"还有{omitted}项请在每日任务页面查看。")
-            return result
-
-        focus_entries = limited(focus_entries, 5000)
-        ongoing_entries = limited(ongoing_entries, 5000)
-        completed_entries = limited(completed_entries, 8000)
-
-        elements: list[dict[str, Any]] = [
-            {
-                "tag": "div",
-                "text": {
-                    "tag": "lark_md",
-                    "content": (
-                        f"{str(report.get('window_start') or '')[:16]}—"
-                        f"{str(report.get('window_end') or '')[:16]}"
-                        + (
-                            f"\n数据更新：{str(report.get('generated_at') or '')[11:16]}"
-                            if str(report.get("generated_at") or "")
-                            else ""
-                        )
-                    ),
-                },
-            }
-        ]
-
-        def metric(title: str, value: int) -> dict[str, Any]:
-            return {
-                "is_short": True,
-                "text": {
-                    "tag": "lark_md",
-                    "content": f"**{title}**\n{value}",
-                },
-            }
-
-        elements.append(
-            {
-                "tag": "div",
-                "fields": [
-                    metric("总事项", int(stats.get("total") or 0)),
-                    metric("已完成", int(stats.get("completed") or 0)),
-                    metric("进行中", int(stats.get("ongoing") or 0)),
-                    metric("需处理", attention_count),
-                ],
-            }
-        )
-
-        def add_section(
-            title: str,
-            entries: list[str],
-            *,
-            empty_text: str = "",
-        ) -> None:
-            if not entries and not empty_text:
-                return
-            elements.extend(
-                [
-                    {"tag": "hr"},
-                    {
-                        "tag": "div",
-                        "text": {"tag": "lark_md", "content": f"**{title}**"},
-                    },
-                ]
-            )
-            for entry in entries or [empty_text]:
-                elements.append(
-                    {
-                        "tag": "div",
-                        "text": {"tag": "lark_md", "content": entry},
-                    }
+        for section_label, task in work_entries:
+            if task.get("category") == "event":
+                if (
+                    str(task.get("task_id") or "") in focused_event_tasks
+                    or (
+                        legacy_event_titles
+                        and (section_label, self._morning_meeting_normalized_title(task.get("title")))
+                        in legacy_event_titles
+                    )
+                ):
+                    continue
+            tone = str(task.get("status_tone") or "")
+            if tone in {"warning", "error"}:
+                prefix = f"【{section_label}】" if section_label else ""
+                title = self._daily_report_markdown(task.get("title"), limit=96)
+                detail = task_detail(task) or self._daily_report_markdown(
+                    task.get("status"), limit=30
                 )
+                focus_entries.append(
+                    (
+                        tone == "error",
+                        f"{'🔴' if tone == 'error' else '🟠'} "
+                        f"**{prefix}【{task_type(task)}】{title}**"
+                        + (f"　{detail}" if detail else ""),
+                    )
+                )
+            elif tone == "ongoing":
+                ongoing_entries.append((section_label, task))
 
-        category_counts: dict[str, int] = {}
-        for task in report_tasks(report.get("categories")):
-            label = task_type(task)
-            category_counts[label] = category_counts.get(label, 0) + 1
-        ordered_labels = (
-            "维保",
-            "变更",
-            "检修",
-            "轮巡",
-            "调整",
-            "上下电",
-            "事件",
-            "维护单",
-            "水耗",
-        )
-        category_parts = [
-            f"{label}{category_counts[label]}"
-            for label in ordered_labels
-            if category_counts.get(label)
+        focus_entries.sort(key=lambda entry: not entry[0])
+        has_error = any(urgent for urgent, _ in focus_entries)
+        tomorrow_due = report.get("tomorrow_due") or []
+        warnings = [
+            self._daily_report_markdown(item, limit=120)
+            for item in report.get("warnings") or [] if str(item or "").strip()
         ]
-        category_lines = [
-            "　".join(category_parts[index : index + 4])
-            for index in range(0, len(category_parts), 4)
+
+        def markdown(content: str) -> dict[str, Any]:
+            return {"tag": "div", "text": {"tag": "lark_md", "content": content}}
+
+        period = [
+            str(report.get(field) or "")[:16].replace("T", " ")
+            for field in ("window_start", "window_end")
         ]
-        add_section(
-            "分类概览",
-            ["\n".join(category_lines)] if category_lines else [],
-            empty_text="暂无事项",
+        period = [
+            value[5:] if re.match(r"\d{4}-\d{2}-\d{2}", value) else value
+            for value in period if value
+        ]
+        summary = (
+            f"**需关注 {len(focus_entries)}**　进行中 {len(ongoing_entries)}"
+            if focus_entries or ongoing_entries or tomorrow_due or warnings
+            else "本时段暂无待办或进行中事项。"
         )
-        add_section("异常与待办", focus_entries, empty_text="无异常事项")
-        add_section(
-            "进行中事项",
-            ongoing_entries,
-            empty_text="当前无进行中事项",
-        )
-        add_section(
-            "已完成事项",
-            completed_entries,
-            empty_text="当前无已完成事项",
-        )
-        if not is_full_report:
-            elements.append(
-                {
-                    "tag": "note",
-                    "elements": [
-                        {
-                            "tag": "plain_text",
-                            "content": (
-                                f"事件时效：达标{int(sla_stats.get('on_time') or 0)}，"
-                                f"超时{int(sla_stats.get('late') or 0)}，"
-                                f"待发送{int(sla_stats.get('pending') or 0)}"
-                            ),
-                        }
-                    ],
-                }
-            )
+        if tomorrow_due:
+            summary += f"　明日到期 {len(tomorrow_due)}"
+        overview = [" 至 ".join(period)] if period else []
+        overview.append(summary)
+        if warnings:
+            warning_summary = f"🟠 **数据待核对**　{warnings[0]}"
+            if len(warnings) > 1:
+                warning_summary += f"（另有 {len(warnings) - 1} 项）"
+            overview.append(warning_summary)
+        elements = [markdown("\n".join(overview))]
+
+        def task_previews(entries: list[tuple[str, dict[str, Any]]], limit: int) -> list[str]:
+            lines = []
+            previous_building = ""
+            for building, task in entries[:limit]:
+                prefix = f"**{building}**\n" if building and building != previous_building else ""
+                lines.append(prefix + task_line(task))
+                previous_building = building
+            return lines
+
+        def add_section(title: str, entries: list[str], total_entries: int, more: str = "，详见每日任务") -> None:
+            if not entries:
+                return
+            lines = [f"**{title}**", *entries]
+            if total_entries > len(entries):
+                lines.append(f"另有 {total_entries - len(entries)} 项{more}")
+            elements.extend([{"tag": "hr"}, markdown("\n".join(lines))])
+
+        add_section("异常与待办", [text for _, text in focus_entries[:6]], len(focus_entries))
+        if tomorrow_due:
+            day = dt.date.fromisoformat(tomorrow_due[0]["end"][:10])
+            lines = []
+            for item in tomorrow_due[:6]:
+                kind = type_labels.get(item["kind"], "任务")
+                title = self._daily_report_markdown(item["title"], limit=96)
+                building = (
+                    f"【{self._building_label_from_codes(item['scopes'])}】"
+                    if is_full_report else ""
+                )
+                specialty = self._daily_report_markdown(item.get("specialty"), limit=20)
+                lines.append(
+                    f"{building}【{kind}】{title}　{item['end'][11:16]}截止"
+                    + (f"，{specialty}" if specialty else "")
+                )
+            add_section(f"明日到期 · {day.month}月{day.day}日", lines, len(tomorrow_due), "")
+        add_section("进行中事项", task_previews(ongoing_entries, 5), len(ongoing_entries))
         if public_base is None:
             public_base = self._critical_guard_public_base_url()
         if public_base:
+            actions = [
+                {
+                    "tag": "button",
+                    "type": "primary",
+                    "text": {"tag": "plain_text", "content": "查看每日任务"},
+                    "url": f"{public_base}/daily-tasks?scope={quote(link_scope, safe='')}",
+                }
+            ]
+            if tomorrow_due:
+                actions.append(
+                    {
+                        "tag": "button",
+                        "type": "default",
+                        "text": {"tag": "plain_text", "content": "查看通告与计划"},
+                        "url": f"{public_base}/workbench-lite?scope={quote(link_scope, safe='')}",
+                    }
+                )
             elements.append(
                 {
                     "tag": "action",
-                    "actions": [
-                        {
-                            "tag": "button",
-                            "type": "primary",
-                            "text": {"tag": "plain_text", "content": "查看每日任务"},
-                            "url": (
-                                f"{public_base}/daily-tasks?scope="
-                                f"{quote(link_scope, safe='')}"
-                            ),
-                        }
-                    ],
+                    "actions": actions,
                 }
             )
         return {
@@ -28306,7 +28304,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                     "red"
                     if has_error
                     else "orange"
-                    if focus_entries or ongoing_entries
+                    if focus_entries or ongoing_entries or tomorrow_due or warnings
                     else "blue"
                 ),
                 "title": {
@@ -28330,6 +28328,10 @@ class MaintenancePortalService(RepairOperationsMixin):
             for scope in DAILY_WORK_REPORT_SCOPES
         }
         full_report = self._combine_daily_work_reports(list(reports.values()))
+        due_items, due_warnings = self._daily_work_report_deadlines(report_end)
+        for scope, report in reports.items():
+            self._apply_daily_work_report_deadlines(report, scope, due_items, due_warnings)
+        self._apply_daily_work_report_deadlines(full_report, "ALL", due_items, due_warnings)
         public_base = self._critical_guard_public_base_url()
         cards = {
             scope: self.build_daily_work_report_card(
@@ -28472,6 +28474,8 @@ class MaintenancePortalService(RepairOperationsMixin):
                     report_end=report_end,
                 )
                 scope_label = self._scope_label(normalized_scope)
+            due_items, due_warnings = self._daily_work_report_deadlines(report_end)
+            self._apply_daily_work_report_deadlines(report, normalized_scope, due_items, due_warnings)
             card = self.build_daily_work_report_card(
                 report,
                 scope_label=scope_label,

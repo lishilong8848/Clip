@@ -30,19 +30,13 @@ const scopes=['A','B','D','E','H'].map(value=>({value,label:value+'楼'}));
 const actor={logged_in:true,user:{open_id:'ou_responsive_fixture',name:'布局验收管理员',role:'admin',level:'L0',category:'manager',home_scope:'A',
   modules,can_manage_accounts:true,scopes:scopes.map(s=>s.value),login_method:'password'},scope_options:scopes,default_scope:'A'};
 const ok=data=>({json:{ok:true,data}});
-const stock=stocktakeFixture(),reviewed=[],writes=[],api=[];
-let savedEop=null,inspectionValue='210',signatureSaved=false,origin,reviewOrigin;
+const stock=stocktakeFixture(),reviewReads=[],writes=[],api=[];
+let savedEop=null,inspectionValue='210',signatureSaved=false,origin;
 const types={'.html':'text/html; charset=utf-8','.js':'application/javascript','.mjs':'application/javascript','.css':'text/css','.json':'application/json','.png':'image/png','.webp':'image/webp','.svg':'image/svg+xml','.woff2':'font/woff2'};
 function send(res,result){
   res.writeHead(result.status||200,{'Content-Type':result.contentType||(result.json?'application/json; charset=utf-8':'text/plain; charset=utf-8'),'Cache-Control':'no-store'});
   res.end(result.json?JSON.stringify(result.json):result.body||'');
 }
-const reviewServer=createServer((req,res)=>{
-  const scope=req.url?.match(/^\/handover\/review\/([AB])$/)?.[1];
-  if(!scope||!['GET','POST'].includes(req.method))return send(res,{status:404});
-  if(req.method==='POST')reviewed.push(scope);
-  return send(res,{contentType:types['.html'],body:`<!doctype html><meta name="viewport" content="width=device-width"><h1>${scope}楼${req.method==='POST'?'已确认审核':'隔离交接班审核'}</h1><form method="post"><button>确认审核</button></form>`});
-});
 const server=createServer(async(req,res)=>{
   const url=new URL(req.url,origin),key=url.pathname,method=req.method;
   try{
@@ -57,7 +51,17 @@ const server=createServer(async(req,res)=>{
     }
     if(key==='/api/auth/status')return send(res,ok(actor));
     if(key==='/api/health')return send(res,{json:{ok:true,service:'clipflow_backend',instance_id:'isolated-business-timing'}});
-    if(key==='/api/handover-links')return send(res,ok({scope_options:scopes,links:{A:reviewOrigin+'/handover/review/A',B:reviewOrigin+'/handover/review/B'}}));
+    if(key==='/api/handover-links')return send(res,ok({scope_options:scopes,links:{
+      A:'http://192.0.2.10/handover/review/a',B:'http://192.0.2.10/handover/review/b',
+    }}));
+    if(/^\/api\/handover\/review\/[AB]$/.test(key)&&method==='GET'){
+      const scope=key.at(-1);
+      reviewReads.push(scope);
+      const version=reviewReads.filter(building=>building===scope).length;
+      return send(res,ok({scope,status:'ready',tables:[
+        {title:'交接事项',columns:['事项'],rows:[[`${scope}楼交接记录第${version}版`]]},
+      ]}));
+    }
     if(key.startsWith('/api/workspace-layouts/'))return send(res,ok({revision:0,value:null}));
     if(key==='/api/usage/events')return send(res,ok({}));
     const chunks=[];for await(const part of req)chunks.push(part);
@@ -198,17 +202,16 @@ async function stocktake({p,go,measure}){
 }
 
 async function handover({p,go,measure}){
-  const frame=scope=>p.frameLocator(`iframe[title="${scope}楼交接班审核页"]`);
-  await measure('A楼内嵌审核表可办理',async()=>{
-    await go('/?view=handover&scope=A');await frame('A').getByRole('button',{name:'确认审核'}).waitFor();
+  await measure('A楼审核数据首屏',async()=>{
+    await go('/?view=handover&scope=A');await p.getByText('A楼交接记录第1版',{exact:true}).waitFor();
   });
-  await measure('切 B 楼内嵌审核表可办理',async()=>{
-    await p.getByRole('button',{name:'B楼',exact:true}).click();await frame('B').getByRole('button',{name:'确认审核'}).waitFor();
-    assert.equal(await p.locator('iframe[title="A楼交接班审核页"]').count(),0);
+  await measure('切 B 楼审核数据',async()=>{
+    await p.getByRole('button',{name:'B楼',exact:true}).click();await p.getByText('B楼交接记录第1版',{exact:true}).waitFor();
+    assert.equal(await p.getByText('A楼交接记录第1版',{exact:true}).count(),0);
   });
-  await measure('提交审核后内嵌结果更新',async()=>{
-    await frame('B').getByRole('button',{name:'确认审核'}).click();await frame('B').getByRole('heading',{name:'B楼已确认审核'}).waitFor();
-    assert.deepEqual(reviewed,['B']);assert.equal(p.context().pages().length,1);
+  await measure('重读 B 楼审核数据',async()=>{
+    await p.getByRole('button',{name:'重新读取审核表'}).click();await p.getByText('B楼交接记录第2版',{exact:true}).waitFor();
+    assert.deepEqual(reviewReads,['A','B','B']);assert.equal(p.context().pages().length,1);
   });
 }
 
@@ -219,13 +222,11 @@ const planned={eop:['场景列表真实条目','处置步骤与三张缩略图',
   risk:['排查台账及任务详情','提交反馈至待审回执','已提交反馈从详情重开'],
   accounts:['审批列表两条读齐','完整权限详情','批准后待审减少','拒绝后列表更新'],signature:['已登记的目录记录','签名预览原图解码','签名链接核验及画布可操作','签名保存及本机状态回显'],
   learning:['题单正文和选项','作答回执和结果回显'],stocktake:['重点抽盘清单与可编辑数量','抽盘单条确认及从待盘移除','库存核盘切换并读齐'],
-  handover:['A楼内嵌审核表可办理','切 B 楼内嵌审核表可办理','提交审核后内嵌结果更新']};
+  handover:['A楼审核数据首屏','切 B 楼审核数据','重读 B 楼审核数据']};
 for(const name of selected)assert(Object.hasOwn(cases,name),'Unknown case '+name);
 
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 origin='http://127.0.0.1:'+server.address().port;
-await new Promise(resolve=>reviewServer.listen(0,'127.0.0.1',resolve));
-reviewOrigin='http://127.0.0.1:'+reviewServer.address().port;
 const browser=await chromium.launch({headless:true});
 const results=[];
 try{
@@ -236,7 +237,7 @@ try{
     p.setDefaultTimeout(8000);
     await context.route('**/*',route=>{
       const dest=new URL(route.request().url());
-      if(dest.origin===origin || name==='handover'&&dest.origin===reviewOrigin)return route.continue();
+      if(dest.origin===origin)return route.continue();
       blocked.push(dest.origin);return route.abort();
     });
     p.on('pageerror',error=>errors.push(error.message));
@@ -284,7 +285,6 @@ try{
 } finally {
   await browser.close();
   await new Promise(resolve=>server.close(resolve));
-  await new Promise(resolve=>reviewServer.close(resolve));
   await writeFile(path.join(output,'result.json'),JSON.stringify({manifest,entrySha256:digest,limitMs:2000,results},null,2));
 }
 if(results.some(group=>group.failure||group.measurements.some(row=>row.status!=='within_2s')))process.exitCode=1;
