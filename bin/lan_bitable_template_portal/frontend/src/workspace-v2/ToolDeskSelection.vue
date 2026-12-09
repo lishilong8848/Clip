@@ -14,17 +14,17 @@ function focusPanel(panel?:HTMLElement){panel?.focus({preventScroll:true});panel
       <select data-native-select v-model="r.scope" aria-label="楼栋"><option v-for="s in r.scopeOptions" :key="s.value" :value="s.value">{{ s.label }}</option></select>
       <select data-native-select v-model="r.profession" aria-label="筛选工具专业"><option v-for="p in r.professionOptions" :key="p.value" :value="p.value">{{ p.label }}</option></select>
     </div>
-    <div class="pair-columns">
+    <div class="pair-columns" :class="{ 'pair-read-only': r.props.readOnly }">
       <section class="pair-assets">
         <div class="pair-head"><h2 id="tool-assets-title" tabindex="-1">工具清单 <small>{{ r.visibleAssets.length }}</small></h2>
-          <label class="td-check"><input type="checkbox" :checked="r.allVisibleSelected" :indeterminate="r.someVisibleSelected && !r.allVisibleSelected" :disabled="!r.visibleEligible.length" @change="r.toggleVisible(($event.target as HTMLInputElement).checked)"/>全选可办</label></div>
+          <label v-if="!r.props.readOnly" class="td-check"><input type="checkbox" :checked="r.allVisibleSelected" :indeterminate="r.someVisibleSelected && !r.allVisibleSelected" :disabled="!r.visibleEligible.length" @change="r.toggleVisible(($event.target as HTMLInputElement).checked)"/>全选可办</label></div>
         <div v-if="r.visibleAssets.length" class="pair-asset-list" role="region" aria-label="筛选后的工具" tabindex="0">
           <article v-for="a in r.visibleAssets.slice(0,limit)" :key="a.id" class="pair-asset"
             :data-selected="r.selected.has(a.id)" :data-filled="a.filled_this_month||a.monthly_locked||undefined">
-          <label class="td-check"><input type="checkbox" :aria-label="'选择'+a.name" :checked="r.selected.has(a.id)" :disabled="!r.selectable(a)" @change="r.toggleAsset(a.id,($event.target as HTMLInputElement).checked)"/>
-            <span><strong>{{ a.name }}</strong><small>{{ [r.scopeLabel(a.scope),a.profession || '专业未填写',a.location,a.model,a.brand].filter(Boolean).join(' · ') }}</small><small v-if="a.responsible_name">负责人 {{ a.responsible_name }}</small></span></label>
+          <Component :is="r.props.readOnly?'div':'label'" :class="{ 'td-check': !r.props.readOnly }"><input v-if="!r.props.readOnly" type="checkbox" :aria-label="'选择'+a.name" :checked="r.selected.has(a.id)" :disabled="!r.selectable(a)" @change="r.toggleAsset(a.id,($event.target as HTMLInputElement).checked)"/>
+            <span><strong>{{ a.name }}</strong><small>{{ [r.scopeLabel(a.scope),a.profession || '专业未填写',a.location,a.model,a.brand].filter(Boolean).join(' · ') }}</small><small v-if="a.responsible_name">负责人 {{ a.responsible_name }}</small></span></Component>
           <div class="pair-meta"><span v-if="a.filled_this_month||a.monthly_locked" class="pair-filled"><CheckCircle2 :size="14" aria-hidden="true"/>本月已填写</span>
-            <small>{{ r.cycleText(a) }}</small><small v-if="!r.eligible(a)&&!a.monthly_locked">{{ r.reason(a) }}</small><small v-else-if="r.kind==='self'&&!a.monthly_locked">{{ a.template_name }}</small></div>
+            <small>{{ r.cycleText(a) }}</small><small v-if="!r.props.readOnly&&!r.eligible(a)&&!a.monthly_locked">{{ r.reason(a) }}</small><small v-else-if="r.kind==='self'&&!a.monthly_locked">{{ a.template_name }}</small></div>
           <div class="td-actions"><button class="td-link" @click="r.showRecords(a)">记录</button><button v-if="a.plan?.mode==='resume'" @click="r.openSaved(a.plan.workspace_id,a.id)">接续办理</button><button v-if="a.plan?.mode==='transfer'" @click="r.transferAsset(a)">接收移交</button></div>
           </article>
           <button v-if="limit<r.visibleAssets.length" class="td-link" @click="limit+=40">显示更多工具</button>
@@ -34,7 +34,7 @@ function focusPanel(panel?:HTMLElement){panel?.focus({preventScroll:true});panel
           <button class="td-link" @click="focusPanel(basket)">查看本批 {{ r.selectedIds.length }} 台 <ArrowRight :size="15"/></button>
         </div>
       </section>
-      <section class="pair-batch">
+      <section v-if="!r.props.readOnly" class="pair-batch">
         <div class="pair-head"><h2 ref="basket" tabindex="-1">已选批次</h2><div class="td-actions"><strong>{{ r.selectedIds.length }} 台</strong><button v-if="r.selectedIds.length" type="button" class="td-link" @click="r.clearSelection()">取消全部</button></div></div>
         <p v-if="!r.pendingAssets.length" class="td-muted">{{ r.kind==='self'?'从工具清单勾选。':'选择同楼栋的工具，共用一份送检报告。' }}</p>
         <ul v-else class="pair-members" aria-label="本批工具">
@@ -51,6 +51,7 @@ function focusPanel(panel?:HTMLElement){panel?.focus({preventScroll:true});panel
 .pair-filters{justify-content:start;padding:.55rem .65rem;margin-bottom:.65rem;border:1px solid var(--td-line);border-radius:10px;background:var(--td-face)}
 .pair-search{position:relative;flex:1 1 160px;max-width:34rem}.pair-search svg{position:absolute;left:.65rem;top:.72rem;pointer-events:none}.tool-desk .pair-search input{width:100%;padding-left:2rem}
 .pair-columns{display:grid;grid-template-columns:minmax(0,2fr) minmax(215px,1fr);gap:.65rem;align-items:start}
+.pair-columns.pair-read-only{grid-template-columns:minmax(0,1fr)}
 .pair-columns>section{padding:.65rem;min-width:0;border:1px solid var(--td-line);border-radius:12px;background:var(--td-face)}
 .pair-columns>.pair-batch{background:var(--td-field);display:flex;flex-direction:column;align-items:stretch;gap:.65rem}
 .pair-head{min-height:32px}.pair-head h2[tabindex]{scroll-margin-block-start:1rem}

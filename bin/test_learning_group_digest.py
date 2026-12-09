@@ -12,6 +12,7 @@ from bin import test_planned_notice_deadlines as plan_fixtures
 from lan_bitable_template_portal import learning as core, learning_group_digest as group
 from lan_bitable_template_portal import learning_daily_report as daily, learning_engagement as engagement
 from lan_bitable_template_portal import planned_notice_deadlines as deadlines
+from lan_bitable_template_portal import zhihang_data_digest as zhihang
 
 
 class GroupDigestTests(unittest.TestCase):
@@ -70,6 +71,92 @@ class GroupDigestTests(unittest.TestCase):
         self.digest.tick(self.plans.current)
         return self.service._get('local', group.digest_key(self.plans.current.date().isoformat()))
 
+    def connect_zhihang(self, pull):
+        sync = SimpleNamespace(store=self.plans.store,
+                               settings=lambda _: {'enabled': True, 'confirmed': True, 'notify': True})
+        self.old_zhihang_send = Mock(side_effect=AssertionError('合并后不单发智航日报'))
+        service = zhihang.ZhihangDigests(sync, group_chat=group.WEEKLY_CHAT_ID, pull=pull,
+                                        deliver=self.old_zhihang_send, clock=lambda: self.plans.current)
+        self.addCleanup(service.close)
+        self.digest.zhihang = service
+        patcher = patch.object(zhihang, '_target', return_value={'chat_id': group.WEEKLY_CHAT_ID})
+        patcher.start(); self.addCleanup(patcher.stop)
+        return service
+
+    def test_zhihang_joins_same_group_and_keeps_original_receipt(self):
+        self.add_content()
+        rows = {'inspection': {'normal': {'工单状态': '已完成', '巡检结果': '总:40 正常:40 异常:0',
+                                         '计划区间': '2026/12/06 09:00-2026/12/06 12:00', '提交时间': '2026-12-06 10:00'}},
+                'change': RuntimeError('模拟变更取数失败'),
+                'event': {'one': {'事件标题': '昨日样例', '发生时间': '2026-12-06 20:30', '当前等级': 'I2'},
+                          'today': {'事件标题': '今日不计入', '发生时间': '2026-12-07 00:00', '当前等级': 'I2'}}}
+
+        def pull(member, reference):
+            self.assertEqual(reference.date().isoformat(), '2026-12-06')
+            value = rows[member]
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        service = self.connect_zhihang(Mock(side_effect=pull))
+        self.plans.advance(-60)
+        service.run()
+        self.assertIsNone(self.tick())
+        self.plans.advance(60)
+        service.run()
+        self.send.side_effect = TimeoutError
+        first = self.tick()
+        self.assertEqual(first['status'], 'pending')
+        self.assertEqual(service.status()[0]['latest']['status'], 'prepared')
+        self.plans.advance()
+        self.digest = group.GroupDigest(self.runtime, self.service, zhihang=service)
+        self.send.side_effect = self.receipt
+        self.digest.deliver = self.send
+        sent = self.tick()
+        self.assertEqual((sent['uuid'], sent['card']), (first['uuid'], first['card']))
+        self.assertEqual(service.status()[0]['latest']['status'], 'sent')
+        self.assertEqual(service.status()[0]['times'], ['09:00'])
+        card = json.dumps(sent['card'], ensure_ascii=False)
+        for included in ('智航数据同步', '昨日样例', '数据待核对', '查看原表', '每周学练汇总', '本周发布分享会'):
+            self.assertIn(included, card)
+        for absent in ('异常工单 0 张', '今日不计入'):
+            self.assertNotIn(absent, card)
+        self.tick()
+        service.run()
+        with patch.object(zhihang, '_target', return_value={'chat_id': 'oc_other'}):
+            service.run()
+        self.assertEqual(self.send.call_count, 2)
+        self.old_zhihang_send.assert_not_called()
+
+    def test_zhihang_all_normal_or_prior_standalone_does_not_add_group_card(self):
+        service = self.connect_zhihang(lambda member, _: {} if member == 'event' else {
+            'one': {'状态': '关闭', '工单状态': '已完成', '巡检结果': '总:40 正常:40 异常:0',
+                    '计划区间': '2026/12/06 09:00-2026/12/06 12:00', '提交时间': '2026-12-06 10:00'}})
+        service.run()
+        self.assertEqual(service.status()[0]['latest']['status'], 'skipped')
+        self.assertNotIn('card', self.tick())
+        self.plans.advance()
+        key = 'digest:daily:2026-12-06'
+        for legacy in ({'status': 'sent'}, {'status': 'pending', 'uncertain_at': '2026-12-07T08:00:00+08:00'}):
+            self.plans.store.put_document(zhihang.NS, key, {'kind': zhihang.DAILY, **legacy})
+            service.run()
+            self.assertIn(self.plans.store.get_document(zhihang.NS, key)['status'], {'sent', 'delivery_unknown'})
+            self.assertNotIn('card', self.tick())
+            self.plans.advance()
+        self.send.assert_not_called()
+        self.old_zhihang_send.assert_not_called()
+
+    def test_private_preview_has_no_group_actions(self):
+        from upload_event_module.services.robot_webhook import card_requires_agent
+        self.add_content()
+        job = self.tick()
+        self.assertTrue(card_requires_agent(job['card']))
+        preview = group.render_digest(job, preview=True)
+        self.assertIn('样式预览', preview['header']['title']['content'])
+        self.assertFalse(card_requires_agent(preview))
+        self.assertNotIn('note', {item['tag'] for item in preview['body']['elements']})
+        self.assertTrue(card_requires_agent(group.render_digest(job)))
+
     def test_one_card_all_sections_and_completion_keeps_learning(self):
         self.add_content()
         self.assertIsNone(self.digest.tick(self.plans.current.replace(hour=8)))
@@ -80,6 +167,7 @@ class GroupDigestTests(unittest.TestCase):
         raw = json.dumps(card, ensure_ascii=False)
         for phrase in ('维保通告到期未发', '昨日学练汇总', '每周学练汇总', '本周发布分享会', '75%'):
             self.assertIn(phrase, raw)
+        self.assertIn('<font color=\\"grey\\">2026-12-07（北京时间）</font>', raw)
         self.assertNotIn('跨周旧分享会', raw)
         self.assertNotIn('个人正确率分布', raw)
         values = [e['columns'][1]['elements'][0]['value'] for e in card['body']['elements']
@@ -94,6 +182,7 @@ class GroupDigestTests(unittest.TestCase):
         payload['event']['context']['open_message_id'] = 'om_fixture'
         updated = json.dumps(deadlines.complete_from_card(self.runtime, payload, 'cli_fixture')['card'], ensure_ascii=False)
         self.assertNotIn('recFixture', updated)
+        self.assertIn('本卡维保提醒已处理。', updated)
         self.assertIn('昨日学练汇总', updated)
         self.assertIn('本周发布分享会', updated)
         self.assertEqual(self.service._get('sharing_delivery', 'weekly:2026-11-30:group')['message_id'], 'om_fixture')
@@ -101,6 +190,40 @@ class GroupDigestTests(unittest.TestCase):
         self.assertEqual(self.service._get('engagement', 'week:2026-11-30:summary:group')['message_id'], 'om_fixture')
         self.tick()
         self.send.assert_called_once()
+
+    def test_card_prioritizes_anomalies_shows_three_details_and_places_links_by_section(self):
+        self.add_content()
+        day, yesterday = '2026-12-07', '2026-12-06'
+        for index in range(4):
+            self.batch(f'sharing-{index}', '2026-12-03T12:00:00+08:00', f'本周分享会-{index}')
+        events = {
+            f'case-{index}': {'事件标题': f'样例事件-{index}', '当前等级': 'I2', '发生时间': yesterday + ' 12:00'}
+            for index in range(7)
+        }
+        events['recover'] = {'事件标题': '恢复待解决样例', '恢复时间': yesterday + ' 12:00',
+                             '告警状态': '已恢复', '处理状态': '待解决'}
+        service = self.connect_zhihang(lambda kind, _: events if kind == 'event' else {'one': {'状态': '关闭'}})
+        service.run()
+        elements = self.tick()['card']['body']['elements']
+        titles = ['智航数据同步', '维保通告到期未发', '昨日学练汇总', '每周学练汇总', '分享会练习 · 每周汇总']
+        text = [row.get('content', '') for row in elements]
+        self.assertEqual(text[0], f'<font color="grey">{day}（北京时间）</font>')
+        self.assertEqual(elements[1]['tag'], 'hr')
+        starts = [next(i for i, row in enumerate(text) if row.startswith('**' + title)) for title in titles]
+        self.assertEqual(starts, sorted(starts))
+        event_row = next(row for row in text if row.startswith('**事件**'))
+        self.assertIn('I2 <font color="red">**7**</font> 条', event_row)
+        self.assertIn('已恢复待解决 <font color="orange">**1**</font> 条', event_row)
+        self.assertEqual(event_row.count('• '), 3)
+        self.assertIn('另有 5 项</font> · [查看原表]', event_row)
+        self.assertNotIn('恢复待解决样例', event_row)
+        self.assertIn('[通告办理]', text[starts[2] - 2])
+        self.assertIn('[查看学练完成情况]', text[starts[3] - 2])
+        self.assertIn('[查看周报明细]', text[starts[4] - 2])
+        sharing = json.dumps(elements[starts[4]:], ensure_ascii=False)
+        self.assertIn('分享会 5 场', sharing)
+        self.assertIn('其余 2 场计入上方汇总', sharing)
+        self.assertIn('[查看分享会练习]', sharing)
 
     def test_no_sharing_section_or_button_outside_publication_week(self):
         self.add_content(sharing=False)

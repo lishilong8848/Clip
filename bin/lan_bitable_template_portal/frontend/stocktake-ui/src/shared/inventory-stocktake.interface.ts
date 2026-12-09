@@ -86,6 +86,8 @@ export interface StocktakeLine extends StocktakeDraft {
   operatorFingerprint: string | null;
 }
 export interface StocktakeSheet {
+  browseLines?: StocktakeLine[];
+  browseStatus?: 'open' | 'completed';
   bulkTask?: StocktakeBulkTask;
   latestBulk?: StocktakeBulkSummary;
   scope?: StocktakeScope;
@@ -114,6 +116,7 @@ export interface StocktakeReview {
   lines: StocktakeLine[];
 }
 export interface StocktakeProgress {
+  professionCounts?: StocktakeProfessionCount[];
   total: number;
   confirmed: number;
   differences: number;
@@ -123,11 +126,14 @@ export interface StocktakeProgress {
   status: 'not_started' | 'open' | 'completed';
   shortfall: number;
 }
+export interface StocktakeProfessionCount { specialty: string; total: number; confirmed: number }
+
 export interface StocktakeOverview {
   month: string;
   historyStartedAt: string | null;
   generation?: StocktakeGeneration | null;
   buildings: Array<{
+    professionCounts?: StocktakeProfessionCount[];
     building: WarehouseBuilding;
     total: number;
     confirmed: number;

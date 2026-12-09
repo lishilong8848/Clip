@@ -185,6 +185,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ChevronLeft, ChevronRight, KeyRound, RefreshCw, Save, Search, Settings2, Trash2, UserRoundCog, X } from 'lucide-vue-next';
 import { invalidateReadCache, requestJson, type Dict } from '../api/client';
+import { notifyAccountGrantsChanged } from '../api/modulePermissions';
 import { cachedRead, readCacheGeneration, readCacheKey, saveRead } from '../api/readCache';
 import { acquireModal } from '../modalState';
 import { usePageConfirmation } from '../usePageConfirmation';
@@ -399,7 +400,7 @@ async function saveBulkModules() {
     if (result.changed !== changes.length) throw new Error('服务未确认全部账号保存成功，请刷新核对结果。');
     notice.value = `已为 ${changes.length} 人${bulkMode.value === 'add' ? '添加' : '移除'}指定模块`;
     bulkOpen.value = false; bulkPreview.value = null;
-    await load(); emit('changed'); dispatchAuthChanged();
+    notifyAccountGrantsChanged(); await load(); emit('changed');
   } catch (e: any) {
     if (!abort.signal.aborted) {
       bulkError.value = `${e.message || '模块设置未完成'} 未确认整批成功，选择已保留。若有版本冲突，请刷新账号后重新预览。`;
@@ -574,14 +575,13 @@ function openAccount(item: Account) {
 function closeEditor() { if (saving.value) return; draft.value = null; draftOriginal = null; newPassword.value = ''; confirmPassword.value = ''; editorError.value = ''; }
 function permissionChange(item: Account) { return { id: item.id, revision: item.revision, role: item.role, scopes: item.scopes, enabled: item.enabled }; }
 function accessChange(item: Account) { return { id: item.id, revision: item.revision, role: item.role, scopes: item.scopes, enabled: item.enabled, level: item.level, category: item.category, modules: item.modules }; }
-function dispatchAuthChanged() { window.dispatchEvent(new Event('auth-account-changed')); }
 async function savePermissions(changes: ReturnType<typeof permissionChange>[]) {
   if (saving.value) return;
   saving.value = true; editorError.value = '';
   try {
     await requestJson('/api/auth/accounts/permissions', { method: 'POST', body: JSON.stringify({ changes }), signal: abort.signal });
     notice.value = `已保存 ${changes.length} 个账号的权限`;
-    saving.value = false; closeEditor(); await load(); emit('changed'); dispatchAuthChanged();
+    notifyAccountGrantsChanged(); saving.value = false; closeEditor(); await load(); emit('changed');
   } catch (e: any) {
     editorError.value = e.message || '权限保存失败';
     // A rejected save must keep the old (server-reported) role/modules rather than
@@ -612,7 +612,7 @@ async function deleteAccount(item: Account) {
   try {
     await requestJson(`/api/auth/accounts/${encodeURIComponent(id)}`, { method: 'DELETE', signal: abort.signal, body: JSON.stringify({ revision }) });
     notice.value = `已撤销${target}的登录权限（历史记录保留）`;
-    await load(); emit('changed'); dispatchAuthChanged();
+    notifyAccountGrantsChanged(); await load(); emit('changed');
   } catch (e: any) { if (!abort.signal.aborted) error.value = e.message || '撤销登录权限未完成'; }
   finally { saving.value = false; }
 }

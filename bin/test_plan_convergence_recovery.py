@@ -79,6 +79,33 @@ class RecoveryTests(unittest.TestCase):
         self.worker = notifications.NoticePlanChecks(self.service, self.store, self.check, self.send, get_engineers=get_engineers)
         self.worker.recover()
 
+    def test_maintenance_recovers_and_saves_review_result_without_sending_another_message(self):
+        notice = {'work_type': 'maintenance', 'notice_type': '维保通告', 'action': 'start',
+                  'title': 'EA118_C01机房B楼动环系统时钟校对维护', 'building_codes': ['B'],
+                  'start_time': '2026-12-08 09:00', 'end_time': '2026-12-08 10:00'}
+        self.worker.enqueue(notice, operation_id='maint', target_record_id='recMaintain')
+        self.worker.enqueue(notice, operation_id='maint', target_record_id='recMaintain')
+        ident = self.store.get_document(notifications.CHANNEL, 'latest:maintenance:recMaintain')['job_id']
+        self.assertEqual(len(self.rows()), 1)
+        self.check.side_effect = TimeoutError
+        self.drain()
+        self.assertEqual(self.job(ident)['status'], 'pending')
+        self.send.assert_not_called()
+        self.restart()
+        self.advance()
+        candidate = {'blockId': 'one', 'reason': '同楼栋 · 时段重叠', 'recommended': True}
+        self.check.side_effect = lambda row: {'records': [dict(row, hits=[], check_status='needs_review',
+            check_error='已定位最吻合的屏蔽，请核对设备和规则范围。', review_candidates=[candidate])]}
+        self.drain()
+        self.assertEqual(len(self.rows('done')), 1)
+        service = PlanConvergenceService(self.store, lambda _: [dict(notice, target_record_id='recMaintain')])
+        self.addCleanup(service.close)
+        row, = service.maintenance_notice_records('recMaintain')
+        self.assertEqual((row['check_status'], row['check_source']), ('needs_review', 'auto'))
+        self.assertEqual(row['review_candidates'], [candidate])
+        self.send.assert_not_called()
+        self.service._recipients_for_building_codes.assert_not_called()
+
     def test_timeout_waits_persistently_without_unmatched_result_then_recovers(self):
         ident = self.enqueue()
         self.check.side_effect = TimeoutError('private credential must not appear')

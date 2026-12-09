@@ -38,6 +38,8 @@ READ_ROUTES = re.compile(r'/api/(?:' + '|'.join((
     r'learning/(?:bootstrap|papers(?:/[^/]+)?|people|history|attempts|review|profile|issues|questions(?:/[^/]+)?|attachments/[^/]+|export|sharing(?:/[^/]+)?)',
     r'plan-convergence/(?:bootstrap|blocks(?:/[^/]+)?|catalog|points(?:/[^/]+)?|rulesets(?:/[^/]+(?:/expand)?)?|(?:maintenance|change)/(?:records|points))',
     r'risk-inspections(?:/people|/template|/(?:templates|base-templates)(?:/[^/]+)?|/[a-f0-9]{32}(?:/files/[^/]+)?)?',
+    r'tool-self-check/workspace(?:/history|/[a-f0-9]{32}(?:/status)?)?',
+    r'inventory-management/stocktake/(?:session|overview|sheet|photo)',
     r'work-handovers(?:/people|/sources|/[a-f0-9]{32}|/files/[a-f0-9]{32})?',
     r'cabinet-power/(?:buildings|overview|rooms|racks|rooms/[^/]+/layout|operations(?:/[^/]+/(?:evidence|documents)/[^/]+)?|jobs/[^/]+|exports/[^/]+/download|export-batches/[^/]+|export-history|batches(?:/[^/]+(?:/status|/files/[^/]+|/images/[^/]+)?)?|writes(?:/[^/]+)?|bootstrap)',
 )) + r')')
@@ -203,7 +205,9 @@ class ImpersonationMiddleware:
                 return await response(error='代登录已到期或权限已变化，请退出代登录后重试。', status=403)(scope, receive, send)
             if not request_allowed(path, request.method):
                 return await response(error='代登录不开放此操作或私人资料，请退出代登录后以本人账号办理。', status=403)(scope, receive, send)
-            if context_check and 'x-clipflow-impersonation' in request.headers and expected != grant['id']:
+            explicit_identity = ('x-clipflow-impersonation' in request.headers
+                                 or path.startswith('/api/inventory-management/stocktake/'))
+            if context_check and explicit_identity and expected != grant['id']:
                 raise PasswordLoginError('页面登录身份已变化，请刷新页面后再操作。', 409)
             if mutating:
                 if expected != grant['id']:

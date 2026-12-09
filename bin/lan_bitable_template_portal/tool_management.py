@@ -108,7 +108,8 @@ def configured_kind(asset):
 
 def full_access(actor):
     return actor.get('_tool_management_full_access') is True and not (
-        actor.get('inactive') or actor.get('explicit_disabled') or actor.get('role') in {'guest','temporary'})
+        actor.get('_tool_impersonation') or actor.get('inactive') or actor.get('explicit_disabled')
+        or actor.get('role') in {'guest','temporary'})
 
 
 def trusted_full_access(auth, open_id, person):

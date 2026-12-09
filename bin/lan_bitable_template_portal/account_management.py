@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
-from .personnel_password_login import PasswordLoginError
+from .personnel_password_login import PasswordLoginError, personnel_principal
 from .portal_auth import BUILDING_OPEN_ID_MAP, REQUIRED_ADMIN_USERS, STATION_DUTY_OPEN_ID, STATION_DUTY_ACCOUNT_NUMBER
 from .account_policy import (
     CATEGORY_OPTIONS,
@@ -29,8 +29,15 @@ from .account_policy import (
 )
 
 
-def revision(value):
-    return hashlib.sha256(json.dumps([2, value], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+def revision(identity, value):
+    return hashlib.sha256(json.dumps([3, identity, value], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _directory_identity(person):
+    try:
+        return personnel_principal(person)
+    except PasswordLoginError:
+        return ""
 
 
 class AccountManagement:
@@ -61,13 +68,15 @@ class AccountManagement:
         for oid, scope in duties.items():
             by_id.setdefault(oid, {"name": self.auth.scope_label(scope) + "值班账号", "role": "building",
                                   "scopes": [], "enabled": True, "locked": False})
-        people = snapshot.get("people", {})
+        people = [(person, _directory_identity(person)) for person in snapshot.get("people", {}).values()]
         # Only an explicit inactive flag on the current personnel cache means
         # "departed". A `removed_identities` tombstone merely records a row being
         # removed from the directory and is deliberately not treated as a
         # departure, so a matching permission record may still surface as legacy.
-        active_ids = {oid for person in people.values() if not person.get("inactive") for oid in (person.get("login_ids") or [])}
-        departed_ids = {oid for person in people.values() if person.get("inactive") for oid in (person.get("login_ids") or [])}
+        active_ids = {oid for person, principal in people if not person.get("inactive")
+                      for oid in (person.get("login_ids") or [principal]) if oid}
+        departed_ids = {oid for person, principal in people if person.get("inactive")
+                        for oid in (person.get("login_ids") or [principal]) if oid}
         # A departed person's known login_ids must not resurface as legacy
         # permission rows. If the same open_id also belongs to a CURRENT active
         # record, that active personnel remains displayed (the id is in
@@ -75,13 +84,12 @@ class AccountManagement:
         suppressed_legacy = departed_ids - active_ids
         activity = {row["key"]: row["payload"] for row in self.store.list_documents("account_last_login")}
         items, seen = [], set()
-        for person in people.values():
-            oid = next(iter(person.get("login_ids") or []), "")
+        for person, oid in people:
             if oid in duties or person.get("inactive"):
                 continue
             cfg = by_id.get(oid, {})
             nature = str(person.get("account_nature") or "").strip()
-            blocked = person.get("disabled_reason") or self.auth.directory_block_reason(oid)
+            blocked = person.get("disabled_reason") or (self.auth.directory_block_reason(oid) if oid else "未核验到唯一的登录身份")
             position = str(person.get("position") or "").strip()
             items.append({"id": person["id"], "record_id": person["id"], "open_id": oid,
                           "name": person["name"], "employee_no": person.get("employee_no", ""),
@@ -95,7 +103,7 @@ class AccountManagement:
                           "locked": oid in REQUIRED_ADMIN_USERS, "blocked_reason": blocked,
                           "password_set": not person.get("needs_setup", True),
                           "can_set_password": bool(nature and nature.upper() != "VNET" and person.get("selectable") and oid not in REQUIRED_ADMIN_USERS),
-                          "revision": revision(raw_permissions.get(oid)),
+                          "revision": revision(oid, raw_permissions.get(oid)),
                           "last_login": activity.get(oid, {}).get("at")})
             seen.add(oid)
         for oid, cfg in by_id.items():
@@ -113,7 +121,7 @@ class AccountManagement:
                           "directory_scopes": cfg.get("directory_scopes", []), "authorized": oid in raw_permissions,
                           "locked": cfg["locked"], "blocked_reason": self.auth.directory_block_reason(oid),
                           "can_set_password": False, "password_set": False,
-                          "revision": revision(raw_permissions.get(oid)), "last_login": activity.get(oid, {}).get("at")})
+                          "revision": revision(oid, raw_permissions.get(oid)), "last_login": activity.get(oid, {}).get("at")})
         profile = self.auth.account_profile(actor.get("open_id")) if actor is not None else None
         for item in items:
             target = self.auth.account_profile(item["open_id"])
@@ -212,8 +220,8 @@ class AccountManagement:
                 if item["locked"]:
                     raise PasswordLoginError("固定管理员权限不可修改。", 403)
                 self.check(actor, item, "edit")
-                if change["revision"] != revision(users.get(oid)):
-                    raise PasswordLoginError("该账号权限已变化，请刷新后重新确认。", 409)
+                if change["revision"] != revision(oid, users.get(oid)):
+                    raise PasswordLoginError("该账号身份或权限已变化，请刷新后重新确认。", 409)
                 if "enabled" not in change or type(change["enabled"]) is not bool:
                     raise PasswordLoginError("启用状态无效。")
                 enabled = change["enabled"]
@@ -372,8 +380,8 @@ class AccountManagement:
             following = copy.deepcopy(previous)
             users = following.setdefault("users", {})
             oid = item["open_id"]
-            if payload["revision"] != revision(users.get(oid)):
-                raise PasswordLoginError("该账号权限已变化，请刷新后重新确认。", 409)
+            if payload["revision"] != revision(oid, users.get(oid)):
+                raise PasswordLoginError("该账号身份或权限已变化，请刷新后重新确认。", 409)
             # Revocation is a tombstone: HR sync must not recreate a deleted grant.
             users[oid] = {**users.get(oid, {}), "name": item["name"], "role": item["role"], "enabled": False,
                           "scopes": users.get(oid, {}).get("scopes", item["scopes"])}

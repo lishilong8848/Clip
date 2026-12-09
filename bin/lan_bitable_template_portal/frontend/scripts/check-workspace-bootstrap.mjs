@@ -33,8 +33,8 @@ try {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   await page.addInitScript(() => { AbortSignal.timeout = undefined; });
   await page.goto(origin + '/assets/workspace-v2/index.html');
-  await page.getByText('页面暂时无法打开，请重新加载。', { exact: true }).waitFor();
-  const retry = page.getByRole('button', { name: '重新加载', exact: true });
+  await page.getByText('页面暂时无法打开，请刷新页面。', { exact: true }).waitFor();
+  const retry = page.getByRole('button', { name: '刷新页面', exact: true });
   assert.ok((await retry.boundingBox()).height >= 44);
   assert.equal(await page.locator('.portal-entry a').count(), 0, 'recovery must stay on the current page');
   mode = 'healthy';

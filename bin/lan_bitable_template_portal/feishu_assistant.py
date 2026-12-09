@@ -1552,7 +1552,7 @@ class FeishuAssistant:
                 buildings = set()
                 visible = 0
                 for line in lines[lines.index(deadline[0]) + 1:]:
-                    if line.startswith(('昨日学练汇总', '每周学练汇总', '分享会练习')):
+                    if line.startswith(('智航数据同步', '昨日学练汇总', '每周学练汇总', '分享会练习')):
                         break
                     if re.fullmatch(r'(?:[A-EH]楼|110站)(?:、(?:[A-EH]楼|110站))*\s*·\s*\d+\s*项', line):
                         buildings = set(re.findall(r'[A-EH]楼|110站', line))

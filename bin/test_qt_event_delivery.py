@@ -7,7 +7,8 @@ from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -465,6 +466,49 @@ class QtEventDeliveryTests(unittest.TestCase):
         self.assertEqual(client.post("/api/qt/commands", json=body).json()["data"], settled["result"]["qt_result"])
         web = EventNoticeDelivery(self.runtime).public({"state": "active", "target_record_id": self.target})
         self.assertEqual(web["state"], "ended")
+
+    def test_qt_maintenance_endpoint_checks_clipboard_notice_before_start_update_end(self):
+        from clipflow_backend.main import FastAPIPortalController
+        from fastapi.testclient import TestClient
+        from lan_bitable_template_portal.plan_convergence_send import NoticeConvergenceGuard
+        from lan_bitable_template_portal.portal_service import MaintenancePortalService
+        from upload_event_module.core.parser import extract_notice_info
+
+        client = TestClient(FastAPIPortalController(host='127.0.0.1', port=18766)._build_app())
+        self.addCleanup(client.close)
+        matcher = Mock(return_value={'records': [{'hits': [], 'check_status': 'needs_review',
+                                                   'check_error': '有两条候选屏蔽记录，请人工核对。'}]})
+        guard = NoticeConvergenceGuard(MaintenancePortalService, self.store,
+                                       lambda: SimpleNamespace(_check_records=matcher))
+        body = ('【维保通告】状态：开始\n【名称】EA118_C01机房B楼BAS-101季度维保\n'
+                '【时间】2026-12-08 09:00~10:00\n【内容】BAS-101自检\n【原因】周期维护\n【影响】无')
+        with (patch.object(self.runtime.service, '_notice_plan_guard', guard.check),
+              patch.object(self.runtime, 'execute_local_notice_upload', return_value={'ok': True}) as upload):
+            for command, state in (('notice_upload', '开始'), ('notice_update', '更新'), ('notice_end', '结束')):
+                with self.subTest(command=command):
+                    upload.reset_mock()
+                    data = extract_notice_info(body.replace('状态：开始', '状态：' + state))
+                    self.assertNotIn('building', data)
+                    payload = {'command': command, 'payload': {'operation_id': 'test-maint:' + command, 'data_dict': data}}
+                    first = client.post('/api/qt/commands', json=payload).json()['data']
+                    self.assertTrue(first['confirmation_required'])
+                    self.assertIn('两条候选', first['details']['reason'])
+                    records, stat_key = matcher.call_args.args
+                    self.assertEqual(stat_key, 'maintenance_notices')
+                    self.assertEqual((records[0]['building'], records[0]['device']), ('B楼', 'BAS-101'))
+                    self.assertTrue(records[0]['start_time'].endswith('09:00'))
+                    self.assertTrue(records[0]['end_time'].endswith('10:00'))
+                    upload.assert_not_called()
+                    data['plan_convergence_confirmation'] = first['details']['confirmation']
+                    self.assertTrue(client.post('/api/qt/commands', json=payload).json()['data']['ok'])
+                    upload.assert_called_once()
+            upload.reset_mock()
+            matcher.reset_mock()
+            archive = {'command': 'notice_archive', 'payload': {'operation_id': 'isolated-maint-archive',
+                                                                'data_dict': extract_notice_info(body)}}
+            self.assertTrue(client.post('/api/qt/commands', json=archive).json()['data']['ok'])
+            upload.assert_called_once()
+            matcher.assert_not_called()
 
     def test_closed_alarm_scan_switch_does_not_block_qt_group_send_or_bitable_upload(self):
         import hmac

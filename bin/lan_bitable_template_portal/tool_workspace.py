@@ -407,7 +407,8 @@ class ToolWorkspaceMixin:
             history = self._workspace_history_page(db, actor)
             inventory_error = self.state(db, "inventory_error")
         templates, warning = [], ''
-        if legacy_templates or any(session['status'] == 'opening' for session in history['sessions']):
+        if not actor.get('_tool_impersonation') and (
+                legacy_templates or any(session['status'] == 'opening' for session in history['sessions'])):
             try:
                 templates = self._workspace_template_list(self.selectable_feishu_templates(actor, fresh=refresh_templates))
             except Exception:

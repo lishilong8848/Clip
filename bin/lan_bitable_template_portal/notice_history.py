@@ -25,6 +25,11 @@ from .operation_audit import begin_business_audit, finish_business_audit
 from .workbench_lite import NOTICE_TYPE_BY_WORK_TYPE, WORK_TYPE_LABELS
 
 ZONE = dt.timezone(dt.timedelta(hours=8))
+FULL_DAY = re.compile(r'(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})日?')
+LOCAL_DATE_TIME = re.compile(
+    r'\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?[ T]*\d{1,2}[:：.点时]\d{1,2}'
+    r'(?:[:：.]\d{1,2}(?:\.\d{1,6})?)?分?'
+)
 SCOPES = ('110', 'A', 'B', 'C', 'D', 'E', 'H')
 NAMESPACE = 'notice_history_corrections'
 WRITABLE = {1, 2, 3, 4, 5, 7, 15}
@@ -46,6 +51,33 @@ def _record_with_schema(remote, record_id, *, check_record=None):
 def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
         separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+
+
+def ledger_timestamp(service, value):
+    """Normalize Bitable dates and local date text in the ledger's time zone."""
+    value = service._repair_management_plain_text(value)
+    try:
+        if re.fullmatch(r'\d+(?:\.\d+)?', value):
+            number = float(value)
+            if 20_000 <= number <= 80_000:
+                date = dt.datetime(1899, 12, 30, tzinfo=ZONE) + dt.timedelta(days=number)
+                return round(date.timestamp() * 1000)
+            if re.fullmatch(r'(?:\d{10}|\d{13})(?:\.\d+)?', value):
+                return service._repair_management_datetime_ms(value)
+            return None
+        if day := FULL_DAY.fullmatch(value):
+            date = dt.datetime(*map(int, day.groups()), tzinfo=ZONE)
+        elif re.search(r'(?:Z|[+-]\d{2}:\d{2})$', value):
+            date = dt.datetime.fromisoformat(value)
+        elif LOCAL_DATE_TIME.fullmatch(value):
+            date = service._parse_notice_datetime(value)
+        else:
+            return None
+        if date is None:
+            return None
+        return round((date if date.tzinfo else date.replace(tzinfo=ZONE)).timestamp() * 1000)
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def field_value(field, value):
@@ -258,10 +290,17 @@ class NoticeHistory:
     def _normalize_edit(self, field, value):
         return normalize_edit(field, value)
 
+    def _field_display(self, field, value):
+        if field['type'] in {5, 1001, 1002}:
+            stamp = ledger_timestamp(self.service, value)
+            if stamp is not None:
+                return dt.datetime.fromtimestamp(stamp / 1000, ZONE).strftime('%Y-%m-%d %H:%M')
+        return notice_field_text(value)
+
     def _validate_linked_changes(self, groups, steps):
         pass
 
-    def _snapshot(self, session, work, record_id, *, reuse_related=False):
+    def _snapshot(self, session, work, record_id, *, reuse_related=False, include_relations=True):
         self._user(session, work)
         if not re.fullmatch(r'rec[A-Za-z0-9]+', str(record_id)):
             raise AssistantError('通告记录标识无效。')
@@ -277,8 +316,10 @@ class NoticeHistory:
         protected = {*BUILDING_FIELDS, *(mapping.get(key) for key in ('status', 'building', 'building_codes'))}
         group['constraints'] = [{'field': name, 'value': copy.deepcopy(raw['fields'].get(name))}
             for name in protected if name]
-        identity = self.store.resolve_notice_identity(work_type=work, target_record_id=record_id) or {}
-        descriptors, warnings = self._relations(session, work, raw, fields, identity)
+        descriptors, warnings = [], []
+        if include_relations:
+            identity = self.store.resolve_notice_identity(work_type=work, target_record_id=record_id) or {}
+            descriptors, warnings = self._relations(session, work, raw, fields, identity)
         groups = [group]
         seen = {(group['base_token'], group['table_id'], record_id): group}
         for descriptor in descriptors:
@@ -335,11 +376,8 @@ class NoticeHistory:
                 value = values.get(name)
                 if group['key'] == 'target' and work in WORK_TYPE_LABELS and name == (mapping.get('title') or mapping.get('name')):
                     value = canonical_notice_title(notice_field_text(value), self._codes(values, work))
-                display = notice_field_text(value)
-                if kind in {5, 1001, 1002} and type(value) in (int, float):
-                    display = dt.datetime.fromtimestamp(value / 1000, ZONE).strftime('%Y-%m-%d %H:%M')
                 fields.append({'id': field['field_id'], 'name': name, 'type': kind,
-                    'value': field_value(field, value), 'display': display, 'editable': editable, 'reason': reason,
+                    'value': field_value(field, value), 'display': self._field_display(field, value), 'editable': editable, 'reason': reason,
                     'options': [{'value': item['name'], 'label': item['name']} for item in (field.get('property') or {}).get('options', []) if item.get('name')],
                     'attachments': [{'name': item.get('name') or '附件', 'url': '/api/notice-history/attachment?' + urlencode({
                         'work_type': work, 'record_id': normalized['record_id'], 'group': group['key'],
@@ -392,8 +430,8 @@ class NoticeHistory:
             raise AssistantError('实际开始时间不能为空。')
         if end in patch and bool(raw.get(end)) != bool(patch[end]):
             raise AssistantError('历史更正不能代替通告结束或回退；只能修正已有的实际结束时间。')
-        start_ms = self.service._repair_management_datetime_ms(fields.get(start))
-        end_ms = self.service._repair_management_datetime_ms(fields.get(end))
+        start_ms = ledger_timestamp(self.service, fields.get(start))
+        end_ms = ledger_timestamp(self.service, fields.get(end))
         if start_ms is not None and end_ms is not None and end_ms < start_ms:
             raise AssistantError('实际结束时间不能早于实际开始时间。')
 
@@ -661,7 +699,8 @@ class NoticeHistory:
         self.service._touch_state_cache_version()
 
     def attachment(self, session, *, work_type, record_id, group, field_id, file_token):
-        groups, _, _, _, _ = self._snapshot(session, work_type, record_id)
+        read_options = {'include_relations': group != 'target', 'reuse_related': True}
+        groups, _, _, _, _ = self._snapshot(session, work_type, record_id, **read_options)
         selected = next((item for item in groups if item['key'] == group), None)
         field = next((item for item in (selected or {}).get('schema', []) if item['field_id'] == field_id and item['type'] == 17), None)
         attachment = next((item for item in (selected['raw']['fields'].get(field['field_name']) or [])
@@ -670,7 +709,7 @@ class NoticeHistory:
             raise AssistantError('附件不属于当前通告或关联记录。', 403)
         with self._remote(selected) as remote:
             content = remote.download(file_token, record_id=selected['record_id'], field_id=field_id)
-        fresh, _, _, _, _ = self._snapshot(session, work_type, record_id)
+        fresh, _, _, _, _ = self._snapshot(session, work_type, record_id, **read_options)
         matched = next((item for item in fresh if item['key'] == group and
             (item['base_token'], item['table_id'], item['record_id']) ==
             (selected['base_token'], selected['table_id'], selected['record_id'])), None)

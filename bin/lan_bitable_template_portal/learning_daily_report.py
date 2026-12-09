@@ -20,7 +20,7 @@ REPORT_TIME = dt.time(9)
 LEASE_SECONDS = 120
 
 
-def render_card(report, portal_url):
+def render_card(report, portal_url, *, compact=False):
     """Pure renderer. Rows: person_id/name/scope/shift/answered/assigned/reason.
 
     report: date, completed/unfinished/failed/unverified lists; optional question_issues,
@@ -40,7 +40,10 @@ def render_card(report, portal_url):
     if report.get('example'):
         elements.append({'tag': 'div', 'text': {'tag': 'plain_text',
             'content': '虚构示例，不代表实际进度。'}})
-    elements.append({'tag': 'div', 'text': {'tag': 'plain_text', 'content': f'排班日：{date}'}})
+    if compact:
+        elements.append({'tag': 'markdown', 'content': f'<font color="grey">排班日 {date}</font>'})
+    else:
+        elements.append({'tag': 'div', 'text': {'tag': 'plain_text', 'content': f'排班日：{date}'}})
     for shift in (() if report.get('roster_unavailable') else ('白', '夜')):
         groups = defaultdict(list)
         for row in unfinished:
@@ -48,10 +51,14 @@ def render_card(report, portal_url):
                 groups[row['scope']].append(row)
         lines = [f'**{shift}班**']
         for scope, rows in sorted(groups.items()):
-            names = '、'.join('<font color="red">' + html.escape(
-                f"{row['name']}（{row['answered']}/{row['assigned']}题）") + '</font>'
-                for row in sorted(rows, key=lambda r: (r['name'], r['person_id'])))
-            lines.append(f'{html.escape(scope)}楼：{names}')
+            names = []
+            for row in sorted(rows, key=lambda r: (r['name'], r['person_id'])):
+                name = html.escape(row['name'])
+                progress = f"{row['answered']}/{row['assigned']}题"
+                label = (f'{name}（<font color="red">**{progress}**</font>）' if compact
+                         else f'<font color="red">{name}（{progress}）</font>')
+                names.append(label)
+            lines.append(f'{html.escape(scope)}楼：' + '、'.join(names))
         if not groups:
             lines.append('<font color="green">全部已完成</font>')
         elements.append({'tag': 'div', 'text': {'tag': 'lark_md', 'content': '\n'.join(lines)}})

@@ -204,6 +204,18 @@ class InventoryStocktakePortalTest(unittest.TestCase):
                             scoped=api('GET','sheet',200,who='engineer',params={'month':month,'building':'A楼','scope':scope}).json()
                             expected=[row['inventory']['recordId'] for row in data['lines'] if row['inventory']['specialty']=='暖通']
                             self.assertEqual([row['inventory']['recordId'] for row in scoped['lines']], expected)
+                            params = {'month':month,'building':'A楼','scope':scope,'browse':'1'}
+                            browse = api('GET','sheet',200,who='engineer',params=params).json()
+                            self.assertEqual([row['inventory']['recordId'] for row in browse['lines']], expected)
+                            self.assertEqual({row['inventory']['recordId'] for row in browse['browseLines']},
+                                             {row['inventory']['recordId'] for row in data['lines']} - set(expected))
+                            summary = api('GET','overview',200,who='engineer',params=params).json()['buildings'][0]
+                            counts = (summary if scope == 'sample' else summary['review'])['professionCounts']
+                            self.assertEqual(sum(row['total'] for row in counts), len(data['lines']))
+                            api('GET','sheet',403,who='engineer',params={**params,'building':'B楼'})
+                            exported = api('GET','export',200,who='engineer',params=params).json()
+                            self.assertEqual([line['inventory']['recordId'] for line in exported['lines']], expected)
+                            self.assertNotIn('browseLines', exported)
                             if scope=='review':
                                 self.assertEqual(data['status'],'open')
                                 self.assertEqual(scoped['status'],'completed')
@@ -212,6 +224,14 @@ class InventoryStocktakePortalTest(unittest.TestCase):
                     api('GET','sheet',403,who='reader',params={'month':month,'building':'B楼','scope':'sample'},headers={'x-stocktake-principal':'fake'})
                     api('GET','sheet',403,who='reader',params={'month':month,'building':'B楼','_action':'session'})
                     if mode=='fixture':
+                        params = {'month':month,'building':'A楼','scope':'review','browse':'1'}
+                        visible = api('GET','sheet',200,who='engineer',params=params).json()
+                        other = visible['browseLines'][0]
+                        for action in ('draft','confirm'):
+                            api('POST',action,403,who='engineer',params={'browse':'1'},headers={'origin':'http://testserver'},
+                                json={'month':month,'building':'A楼','scope':'review','recordId':other['inventory']['recordId'],
+                                      'expectedVersion':other['version'],'clientMutationId':'fixture-browse-'+action,
+                                      'actualQuantity':2,'note':'','confirmer':None})
                         cold_id=data['lines'][-1]['inventory']['recordId']
                         photo_params=self.run_fixture_sheets(api)
                     else:
@@ -305,7 +325,7 @@ class InventoryStocktakePortalTest(unittest.TestCase):
     def test_individual_actions_and_legacy_grants(self):
         from lan_bitable_template_portal.account_policy import default_modules
         from lan_bitable_template_portal.module_access import required_modules
-        self.assertEqual(required_modules(prefix+'/draft'),{'inventory_stocktake','inventory_stocktake_read'})
+        self.assertEqual(required_modules(prefix+'/draft'),{'inventory_stocktake','inventory_stocktake_read','inventory_stocktake_manage'})
         self.assertFalse(any(x.startswith('inventory_stocktake') for x in default_modules('L2')))
         with tempfile.TemporaryDirectory() as folder:
             auth = Auth()
@@ -329,6 +349,10 @@ class InventoryStocktakePortalTest(unittest.TestCase):
                         if 'export' not in expected:
                             self.assertEqual(client.get(prefix+'/export').status_code,403)
                 self.assertEqual(engine.connect.call_count,6)  # Only the six session reads negotiated a mount.
+                with patch.object(auth,'account_profile',return_value={'modules':['inventory_stocktake_manage']}):
+                    access = client.get(prefix+'/session').json()
+                    self.assertEqual(access['actions'], ['read','create','update','confirm','delete'])
+                    self.assertEqual(client.get(prefix+'/export').status_code,403)
                 client.cookies.set('fixture','reader')
                 self.assertEqual(client.get(prefix+'/session').json()['actions'],['read','export'])
                 client.cookies.set('fixture','writer')

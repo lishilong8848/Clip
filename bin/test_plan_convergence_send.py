@@ -46,7 +46,8 @@ class GuardTests(unittest.TestCase):
 
     def test_de_events_and_other_notices_do_not_contact_vpn(self):
         for change in ({'building': 'D楼'}, {'building': 'E楼'}, {'building': 'D、E楼'},
-                       {'work_type': 'event'}, {'work_type': 'maintenance'}):
+                       {'work_type': 'event'}, {'work_type': 'maintenance', 'building_codes': ['D', 'E']},
+                       {'work_type': 'adjust'}):
             self.guard.check({**self.payload, **change})
         self.matcher._check_records.assert_not_called()
 
@@ -136,6 +137,28 @@ class MatchAndPointTests(unittest.TestCase):
         with patch.object(self.service, 'blocks', side_effect=AssertionError('D/E must not query')):
             result = self.service._check_records(records, 'maintenance')
         self.assertEqual(result['records'][0]['check_status'], 'skipped')
+
+    def test_maintenance_guard_requires_single_building_and_exact_device_evidence(self):
+        guard = NoticeConvergenceGuard(MaintenancePortalService, self.store, lambda: self.service)
+        payload = {'action': 'start', 'notice_type': '维保通告', 'building_codes': ['B'],
+                   'title': 'EA118_C01机房B楼BAS-101季度维保', 'start_time': '2026-12-08 09:00',
+                   'end_time': '2026-12-08 10:00', 'manual_binding_choice': 'unbound'}
+        block = {'blockId': 'blockOne', 'status': 1, 'blockName': 'B楼BAS屏蔽',
+                 'startTime': '2026-12-08 08:00', 'endTime': '2026-12-08 11:00'}
+        with (patch.object(self.service, 'blocks', return_value={'items': [block]}) as blocks,
+              patch.object(self.service, 'block', return_value={
+                  'alarmBlockDetailResultList': [{'instances': 'BAS-101', 'spaceModel': 'B-201'}]}) as details):
+            for scopes in (['B', 'D'], ['B', 'C']):
+                response = guard.check({**payload, 'building_codes': scopes}, preview=True)
+                self.assertEqual(response['state'], 'unmatched')
+                self.assertIn('单一楼栋', response['reason'])
+            blocks.assert_not_called()
+            details.assert_not_called()
+            self.assertEqual(guard.check(payload, preview=True)['state'], 'matched')
+            guard.check(payload)
+            details.assert_called_once()
+            other = {**payload, 'title': 'EA118_C01机房B楼BAS-102季度维保'}
+            self.assertIn('未覆盖', guard.check(other, preview=True)['reason'])
 
     def test_points_persist_and_open_directly_without_remote_fetch(self):
         details = {'alarmBlockDetailResultList': [{'instances': 'A-201-01', 'spaceModel': 'A-201',

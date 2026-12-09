@@ -21,7 +21,10 @@ const ongoing = rows.map((row, i) => ({ ...row, active_item_id: 'active-' + i, t
   status: i === 3 ? '发送失败' : '开始', maintenance_cycle: i === 4 ? '' : ['半年', '季度', '每月', '年度'][i],
   start_time: '2026-10-15T09:30', updated_at: '2026-10-15T10:45', site_photo_count: 1 }));
 ongoing[4].display_fields = { '专业': '暖通' };
-const errors = [], writes = [], queries = [];
+ongoing[1] = { ...ongoing[1], source_record_id: rows[1].record_id, target_record_id: 'recBoundNotice' };
+rows[1].linked_ongoing = ongoing[1];
+const errors = [], writes = [], queries = [], detailQueries = [];
+let hideBoundFromPage=false;
 let incompleteStartup=false;
 let user = { open_id: 'fixture-list', name: '测试值班员', role: 'building', level: 'L4', category: 'operator', modules: ['maintenance'] };
 let scopeOptions = [{ value: 'E', label: 'E楼' }], defaultScope = 'E';
@@ -51,8 +54,10 @@ try {
         assert.equal(req.headers()['content-type'],undefined,'the document starts the speculative GET before the workspace client');
         return ok({source_snapshot_ready:false,records:[]});
       }
-      return ok({ records: rows, ongoing, records_pagination: { total: 5 }, ongoing_pagination: { total: 5 } });
+      return ok({ records: rows, ongoing: hideBoundFromPage ? ongoing.filter(row=>row!==ongoing[1]) : ongoing,
+        records_pagination: { total: 5 }, ongoing_pagination: { total: 5 } });
     }
+    if(url.pathname==='/api/workbench/lite-detail') detailQueries.push(url.searchParams.get('active_item_id'));
     return ok({ items: [], records: [], options: [], settings: {}, available: false });
   });
   const page = await context.newPage();
@@ -79,6 +84,8 @@ try {
     assert.match(await plannedRecords.first().locator('.record-window').innerText(), /计划时段[\s\S]*2026-10-01 09:00[\s\S]*→[\s\S]*2026-10-31 18:30/);
     assert.equal(await plannedRecords.first().locator('.record-meta span').nth(2).innerText(), '周期 半年');
     assert.equal(await plannedRecords.first().locator('.record-status').innerText(), '未开始');
+    assert.equal(await plannedRecords.nth(1).locator('.record-status').innerText(), '进行中');
+    assert.equal(await plannedRecords.nth(1).locator('.plan-action button').innerText(), '办理');
     // The fifth plan has no 维护周期, so it falls back to 周期未填 instead of an empty cell.
     assert.equal(await plannedRecords.nth(4).locator('.record-meta span').nth(2).innerText(), '周期未填');
     // Specialty comes from display_fields['专业']; it is always rendered in the meta line on ongoing/planned records.
@@ -149,12 +156,32 @@ try {
   await planned.evaluate(element => element.style.removeProperty('width'));
   assert.equal(queries.length, readsBeforeResize, 'layout changes never fetch more data');
 
+  // The plan status is still correct when the active notice falls outside the current right-hand page.
+  hideBoundFromPage=true;
+  ongoing[1].status='更新';
+  await page.reload();
+  const boundPlan=planned.locator('.desk-record').filter({hasText:'蓄电池内阻刷新维护'});
+  await Promise.all([page.waitForResponse(response=>new URL(response.url()).pathname==='/api/workbench/lite-detail'),
+    boundPlan.getByRole('button',{name:'办理',exact:true}).click()]);
+  assert.equal(detailQueries.at(-1),'recBoundNotice','plan opens the original target even across pagination');
+  rows[1].source_progress='已结束';
+  delete rows[1].linked_ongoing;
+  await page.reload();
+  await boundPlan.getByRole('button',{name:'查看',exact:true}).waitFor();
+  assert.equal(await boundPlan.locator('.record-status').innerText(),'已结束');
+  hideBoundFromPage=false;
+  rows[1].source_progress='未开始';
+  ongoing[1].status='开始';
+  rows[1].linked_ongoing=ongoing[1];
+
   // All-building access defaults to ALL, regardless of a stale ?scope from the link.
   user = { ...user, role: 'admin', level: 'L1' };
   scopeOptions = [{ value: 'ALL', label: '全部' }, ...['110', ...'ABCDEH'].map(value => ({ value, label: value === '110' ? '110站' : value + '楼' }))];
   await page.goto(entry + '?view=my&scope=E');
-  await page.getByRole('navigation',{name:'功能导航'})
-    .getByRole('button',{name:'运行值守',exact:true}).click();
+  const operations=page.getByRole('navigation',{name:'功能导航'}).getByRole('button',{name:'运行值守',exact:true});
+  const panel=await operations.getAttribute('aria-controls');
+  await operations.click();
+  if(panel)await page.locator('#'+panel+' [data-nav-entry="notices"]').click();
   await page.locator('.desk-record').first().waitFor();
   assert.equal(queries.at(-1), 'ALL', 'all-building access defaults to ALL rather than the previous module scope');
   assert.match(await page.getByLabel('通告楼栋', { exact: true }).innerText(), /全部授权楼栋/);

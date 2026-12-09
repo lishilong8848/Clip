@@ -41,7 +41,7 @@ const recordCount=computed(()=>groups.value.reduce((total,group)=>total+group.hi
                 <div class="record-meta"><strong>{{ batch.kind==='self'?'维护自检':'工具送检' }}</strong><p class="td-muted">{{ [tool.owner_name || batch.owner_name,batch.created_at?.slice(0,16).replace('T',' ')].filter(Boolean).join(' · ') }}</p></div>
                 <div class="record-state"><span class="td-chip" :data-done="tool.archive_status==='archived'">{{ r.recordStatus(tool) }}</span>
                   <p v-if="tool.result_label || tool.tool_status_label" class="td-muted">{{ [...new Set([tool.result_label,tool.tool_status_label].filter(Boolean))].join(' · ') }}</p></div>
-                <div class="td-actions record-actions"><button :disabled="r.busy || tool.deletion_pending" @click="r.openSaved(batch.id,tool.id)">打开办理</button><button @click="r.emit('asset-history',tool.id)">工具履历</button>
+                <div class="td-actions record-actions"><button :disabled="r.busy || tool.deletion_pending" @click="r.openSaved(batch.id,tool.id)">{{ r.props.readOnly?'查看记录':'打开办理' }}</button><button v-if="!r.props.readOnly" @click="r.emit('asset-history',tool.id)">工具履历</button>
                   <button v-if="tool.can_release && !tool.deletion_pending" :disabled="!!r.busy" @click="r.manageRecord(batch,tool,'release')">取消办理</button>
                   <button v-if="tool.can_delete && !tool.deletion_pending" :disabled="!!r.busy" class="td-danger" @click="r.manageRecord(batch,tool,'delete')">删除记录</button></div>
                 <p v-if="tool.deletion_pending || tool.deletion_error || tool.result_notice" class="td-notice">{{ tool.deletion_error || tool.result_notice || '正在核验删除结果' }}</p>

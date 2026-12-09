@@ -10,6 +10,40 @@
   font: 14px/1.5 system-ui, sans-serif;
 }
 body:has(#app > .portal-entry) { margin: 0; }
+.portal-entry.is-refreshing { display: grid; place-items: center; }
+.portal-entry.is-refreshing :is(.portal-entry-preview, .portal-entry-error) { display: none; }
+.portal-entry.is-refreshing,
+#clipflow-connection-guard[aria-busy=true] {
+  background: radial-gradient(ellipse at 50% 42%, #fff, #f6f9fe 56%, #ebf2fc);
+}
+.portal-refresh-progress {
+  display: grid;
+  justify-items: center;
+  gap: 14px;
+  color: #344968;
+  font: 500 15px/1.6 system-ui, sans-serif;
+  letter-spacing: .03em;
+  text-align: center;
+}
+.portal-refresh-progress:focus { outline: none; }
+.portal-refresh-progress::before {
+  content: '';
+  width: 52px;
+  height: 52px;
+  margin-bottom: 4px;
+  background: url('./clipflow-favicon.svg') center / contain no-repeat;
+  filter: drop-shadow(0 6px 10px #174c9d21);
+}
+.portal-refresh-progress::after {
+  content: '';
+  width: 112px;
+  height: 3px;
+  border-radius: 3px;
+  background: linear-gradient(90deg, #3d77d0, #6296e0) 0 0 / 36px 100% no-repeat, #dbe6f5;
+  animation: portal-refresh-sweep 1.25s ease-in-out infinite alternate;
+}
+@keyframes portal-refresh-sweep { to { background-position: 100% 0; } }
+@media (prefers-reduced-motion: reduce) { .portal-refresh-progress::after { animation: none; } }
 .portal-entry-header {
   display: flex;
   align-items: center;
@@ -60,16 +94,17 @@ body:has(#app > .portal-entry) { margin: 0; }
   background: #fff;
 }
 .portal-entry [hidden] { display: none; }
-.portal-entry-error button {
+.portal-refresh-button {
   min-height: 44px;
   padding: 0 16px;
   border: 0;
   border-radius: 8px;
-  background: #2458bf;
-  color: #fff;
+  background: var(--v2-palette-accent, #2458bf);
+  color: var(--v2-palette-on-accent, #fff);
   font: 600 14px system-ui, sans-serif;
   cursor: pointer;
 }
+.portal-refresh-button:focus-visible { outline: 3px solid #8ab7fa; outline-offset: 3px; }
 @media (max-width: 720px) {
   .portal-entry-header { height: 46px; }
   .portal-entry-header i:first-child { width: 40vw; }

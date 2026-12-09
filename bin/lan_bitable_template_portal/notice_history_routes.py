@@ -68,8 +68,9 @@ def install_notice_history_routes(app, controller, runtime, *, timeline=False):
                     'Content-Disposition': "attachment; filename*=UTF-8''" + quote(name, safe=''),
                     'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'})
             if path.endswith('/detail'):
+                options = {'snapshot': query.get('snapshot') == '1'} if timeline else {}
                 data = await asyncio.to_thread(service.detail, session,
-                    **{key: query.get(key, '') for key in ('work_type', 'record_id', 'scope')})
+                    **{key: query.get(key, '') for key in ('work_type', 'record_id', 'scope')}, **options)
             elif path.endswith('/save'):
                 data = await asyncio.to_thread(service.save, session, payload)
             elif path.endswith('/retry'):

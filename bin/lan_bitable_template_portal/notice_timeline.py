@@ -1,6 +1,7 @@
 """Time-only view and corrections for the notice and repair ledgers."""
 import datetime as dt
 import re
+import time
 from collections import defaultdict
 from contextlib import closing
 
@@ -10,7 +11,7 @@ from upload_event_module.services.handlers.base import notice_field_text
 
 from . import portal_service as portal
 from .module_access import allowed_modules, engineer_professions, profession_codes, profession_visible, record_profession
-from .notice_history import BUILDING_FIELDS, NoticeHistory, SCOPES, ZONE, _record_with_schema, digest, normalize_edit
+from .notice_history import BUILDING_FIELDS, FULL_DAY, NoticeHistory, SCOPES, ZONE, _record_with_schema, digest, ledger_timestamp, normalize_edit
 from .notice_history_relations import _Relations
 from .workbench_lite import NOTICE_TYPE_BY_WORK_TYPE, WORK_TYPE_LABELS
 
@@ -23,6 +24,7 @@ EVENT_END = portal.EVENT_REPAIR_COMPLETION_FIELD_NAME
 EVENT_LINK = '关联事件单'
 TIME_NAME = re.compile(r'时间|日期|耗时|用时|时长|截止|有效期')
 STAMP_NAME = re.compile(r'时间|日期|截止')
+DURATION_NAME = re.compile(r'耗时|用时|时长')
 
 
 def time_field(field):
@@ -120,14 +122,20 @@ class NoticeTimeline(NoticeHistory):
     def _profile_professions(self, session):
         return engineer_professions(self.auth.account_profile(session['user']['open_id']))
 
-    def _authorize_group(self, session, work, group, fields, *, inherited=None):
+    def _authorize_group(self, session, work, group, fields, *, inherited=None, snapshot=False):
         kind = group.get('record_kind', work)
         self._user(session, kind)
         if kind == 'repair_followup' and not self._codes(fields, kind):
             parent = self._parent_id(fields)
             if not parent:
                 raise AssistantError('维修跟进的所属楼栋尚未核对。', 403)
-            _, project = self._read('repair_project', parent)
+            if snapshot:
+                rows = self._snapshots('repair_project', record_id=parent).get('records', [])
+                if not rows:
+                    raise AssistantError('维修跟进的所属楼栋尚未核对。', 409)
+                project = {'fields': rows[0].get('raw_fields') or rows[0].get('display_fields') or {}}
+            else:
+                _, project = self._read('repair_project', parent)
             inherited = self._authorize_group(session, work, {'record_kind': 'repair_project'}, project['fields'])
         codes = self._authorize_record(session, kind, fields, inherited=inherited)
         if not profession_visible(self._profile_professions(session), self._profession(fields)):
@@ -152,12 +160,13 @@ class NoticeTimeline(NoticeHistory):
 
     def _summary(self, work, record):
         fields = record.get('raw_fields') or record.get('display_fields') or {}
-        stamp = self.service._repair_management_datetime_ms
+        def stamp(name):
+            return ledger_timestamp(self.service, self._value(fields, name))
         mapping = self._work_mapping(work)
-        start = stamp(self._value(fields, mapping.get('actual_start') or mapping.get('start_time')))
-        end = stamp(self._value(fields, mapping.get('actual_end') or mapping.get('end_time')))
+        start = stamp(mapping.get('actual_start') or mapping.get('start_time'))
+        end = stamp(mapping.get('actual_end') or mapping.get('end_time'))
         if work == 'repair_followup' and end is None:
-            end = stamp(self._value(fields, '结束时间'))
+            end = stamp('结束时间')
         if work in WORK_TYPE_LABELS:
             summary = super()._summary(work, record)
         else:
@@ -176,19 +185,27 @@ class NoticeTimeline(NoticeHistory):
                                      for item in value if isinstance(item, dict) and item.get('file_token'))
         return summary
 
-    def _snapshots(self, work):
-        if work in WORK_TYPE_LABELS:
-            key = self.service._notice_target_snapshot_source_key(work)
-        else:
-            key = self._target(work)['snapshot_key']
-        snapshot = self.store.get_repair_snapshot(key)
-        try:
-            target = self._target(work)
-        except AssistantError:
-            return {**snapshot, 'fields': []}
-        if (snapshot.get('app_token'), snapshot.get('table_id')) != (target['base_token'], target['table_id']):
-            return {**snapshot, 'fields': []}
-        return snapshot
+    def _snapshots(self, work, *, record_id=''):
+        target = self._target(work)
+        key = target.get('snapshot_key') or self.service._notice_target_snapshot_source_key(work)
+        snapshot = self.store.get_repair_snapshot(key, record_ids=[record_id] if record_id else None)
+        same_source = (snapshot.get('app_token'), snapshot.get('table_id')) == (target['base_token'], target['table_id'])
+        refreshing = False
+        if not record_id and work in REPAIR_TYPES and self.service._repair_snapshots_enabled:
+            age = time.time() - float(snapshot.get('refreshed_at') or 0)
+            backoff = (snapshot.get('status') == 'failed'
+                       and time.time() - float(snapshot.get('updated_at') or 0) < portal.REPAIR_SNAPSHOT_FAILURE_BACKOFF_SECONDS)
+            if not backoff and (not same_source or snapshot.get('status') != 'active' or age > portal.REPAIR_SNAPSHOT_TTL_SECONDS[key]):
+                followup = work == 'repair_followup'
+                started = self.service._schedule_repair_snapshot_refresh(
+                    source_key=key, app_token=target['base_token'], table_id=target['table_id'],
+                    loader=self.service._load_repair_followup_records_remote if followup else self.service._load_repair_management_project_records_remote,
+                    parent_field_name=portal.REPAIR_FOLLOWUP_PARENT_ID_FIELD_NAME if followup else '',
+                    force_refresh=not same_source or snapshot.get('status') != 'active',
+                )
+                with self.service._repair_snapshot_locks_guard:
+                    refreshing = bool(started or key in self.service._repair_snapshot_refreshing)
+        return {**(snapshot if same_source else {}), 'refreshing': refreshing}
 
     def _event_receipts(self, record_ids):
         from .event_notice_delivery import NS, OPS
@@ -253,7 +270,11 @@ class NoticeTimeline(NoticeHistory):
         for work in kinds:
             snapshot = snapshots[work]
             if snapshot.get('status') != 'active':
-                warnings.append(LABELS[work] + '数据待更新')
+                label = LABELS[work]
+                if snapshot.get('records'):
+                    warnings.append(f'{label}同步待更新，当前显示上次同步结果。')
+                else:
+                    warnings.append(f'{label}暂未取得同步数据，请稍后刷新。')
             for record in snapshot.get('records', []):
                 fields = record.get('raw_fields') or record.get('display_fields') or {}
                 codes, profession = self._codes(fields, work), self._profession(fields)
@@ -296,14 +317,26 @@ class NoticeTimeline(NoticeHistory):
             row['time_fields'] = self._preview_times(fields, snapshots[work].get('fields') or [])
         _, all_types, _ = self._user(session)
         return {'items': items, 'total': len(rows), 'page': page, 'page_size': page_size, 'warnings': warnings,
+                'refreshing': any(snapshot.get('refreshing') for snapshot in snapshots.values()),
                 'types': [{'label': '全部类型', 'value': 'all'}, *({'label': LABELS[k], 'value': k} for k in all_types)],
                 'scope_options': [{'label': '全部有权楼栋', 'value': 'ALL'},
                                   *([{'label': '园区', 'value': 'CAMPUS'}] if allowed & set('ABCDE') else []),
                                   *({'label': self.auth.scope_label(s), 'value': s} for s in SCOPES if s in allowed)],
                 'profession_options': [{'label': s, 'value': s} for s in sorted(options)]}
 
-    @staticmethod
-    def _preview_times(values, schema):
+    def _time_display(self, name, kind, value):
+        text = self.service._repair_management_plain_text(value)
+        if kind in {5, 1001, 1002} or (STAMP_NAME.search(name) and not DURATION_NAME.search(name)):
+            stamp = ledger_timestamp(self.service, value)
+            if stamp is not None:
+                display = datetime_text(stamp, seconds=bool(stamp % 60_000))
+                return display[:10] if FULL_DAY.fullmatch(text) else display
+        return notice_field_text(value)
+
+    def _field_display(self, field, value):
+        return self._time_display(field['field_name'], field['type'], value) if field['type'] != 17 else ''
+
+    def _preview_times(self, values, schema):
         # Use the same authorized snapshot as the list. The live detail supplies
         # linked groups, current attachments, and the revision for editing.
         times = []
@@ -314,24 +347,30 @@ class NoticeTimeline(NoticeHistory):
             kind = field.get('field_type', field.get('type', 0))
             if kind == 17 or not time_field({'type': kind, 'field_name': name}):
                 continue
-            value = values.get(name)
-            if kind in {5, 1001, 1002} and type(value) in (int, float):
-                try:
-                    display = datetime_text(value)
-                except (ValueError, OSError, OverflowError):
-                    display = notice_field_text(value)
-            else:
-                display = notice_field_text(value)
-            times.append({'name': name, 'display': display})
+            times.append({'name': name, 'display': self._time_display(name, kind, values.get(name))})
         return times
 
-    def detail(self, session, *, work_type, record_id, scope='ALL'):
-        groups, normalized, revision, warnings, codes = self._snapshot(
-            session, work_type, record_id, reuse_related=True,
-        )
+    def detail(self, session, *, work_type, record_id, scope='ALL', snapshot=False):
+        if snapshot:
+            self._user(session, work_type)
+            if not re.fullmatch(r'rec[A-Za-z0-9]+', str(record_id)):
+                raise AssistantError('通告记录标识无效。')
+            saved = self._snapshots(work_type, record_id=record_id)
+            records = saved.get('records') or []
+            if not records or not saved.get('fields'):
+                return None
+            values = records[0].get('raw_fields') or records[0].get('display_fields') or {}
+            group = {**self._target(work_type), 'record_id': record_id}
+            codes = self._authorize_group(session, work_type, group, values, snapshot=True)
+            group.update(raw={'record_id': record_id, 'fields': values}, schema=[
+                {**field, 'type': field.get('field_type', field.get('type'))} for field in saved['fields']
+                if field.get('field_id') and field.get('field_name')])
+            groups, normalized, revision, warnings = [group], records[0], '', []
+        else:
+            groups, normalized, revision, warnings, codes = self._snapshot(session, work_type, record_id, reuse_related=True)
         if scope and scope != 'ALL' and not codes.intersection(set('ABCDE') if scope == 'CAMPUS' else {scope}):
             raise AssistantError('该记录已不在所选楼栋，请重新读取列表。', 403)
-        return self._public(session, work_type, groups, normalized, revision, warnings)
+        return self._public(session, work_type, groups, {**normalized, '_timeline_scopes': sorted(codes)}, revision, warnings)
 
     def _repair_owners(self, event_id):
         _, schema = self.service._load_table_fields(app_token=portal.REPAIR_SOURCE_APP_TOKEN,
@@ -446,7 +485,7 @@ class NoticeTimeline(NoticeHistory):
                 if resolver.ids(project['fields'].get(link)) != [raw['record_id']]:
                     raise AssistantError('维修项目的事件关联已变化。', 409)
                 end = self._field_name({f['field_name']: f for f in schema}, REPAIR_END)
-                if not self.service._repair_management_datetime_ms(project['fields'].get(end)):
+                if ledger_timestamp(self.service, project['fields'].get(end)) is None:
                     raise AssistantError('维修项目尚未记录实际结束时间。', 409)
                 self._add_related(session, work, resolver, 'repair_project', project_id, {EVENT_END: end},
                                   [dict(field=link, value=project['fields'][link])], loaded=(schema, project))
@@ -490,7 +529,7 @@ class NoticeTimeline(NoticeHistory):
             for first, second in ((occurrence, response), (occurrence, recovered), (occurrence, closed), (recovered, closed)):
                 if {first, second}.isdisjoint(patch):
                     continue
-                left, right = map(self.service._repair_management_datetime_ms, (fields.get(first), fields.get(second)))
+                left, right = (ledger_timestamp(self.service, fields.get(name)) for name in (first, second))
                 if left is not None and right is not None and right < left:
                     raise AssistantError(f'“{second}”不能早于“{first}”。')
     def _verify_sync_destinations(self, operation):
@@ -550,13 +589,14 @@ class NoticeTimeline(NoticeHistory):
             self._write_access(session)
         except AssistantError:
             data.update(editable=False, pending_operation=None)
-        for group in data['groups']:
+        if not revision:
+            data['editable'] = False
+        for group, raw_group in zip(data['groups'], groups):
             for field in group['fields']:
                 field['editable'] = data['editable'] and field['editable']
                 name = field['name']
-                if field['editable'] and field['type'] == 1:
-                    stamp = self.service._repair_management_datetime_ms(field['value'])
-                    field['value'] = stamp if stamp is not None else None
+                if field['editable'] and field['type'] in {1, 5}:
+                    field['value'] = ledger_timestamp(self.service, raw_group['raw']['fields'].get(name))
                     field['type'] = 5
                 field['affects'] = [f"{item['label']} · {destination}" for item in groups[1:]
                                     for mapped in [item.get('mappings', {}).get(name, [])]

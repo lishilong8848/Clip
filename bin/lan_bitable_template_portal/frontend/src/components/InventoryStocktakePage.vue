@@ -13,7 +13,7 @@ import { navigate } from "../navigation";
 import { loadResource } from "../pageResources";
 import { logicalUrl } from "../workspace-v2/version";
 
-defineProps<{ scope?: string; embedded?: boolean }>();
+const props = defineProps<{ scope?: string; embedded?: boolean; impersonationId?: string }>();
 const host = ref<HTMLDivElement | null>(null);
 const phase = ref<"loading" | "ready" | "error">("loading");
 const failure = ref<Error>();
@@ -25,6 +25,7 @@ async function start() {
     const { mountStocktake } = await loadResource(() => import("../../stocktake-ui/bundle/stocktake.mjs"));
     if (disposed || !host.value) return;
     unmount = mountStocktake(host.value, {
+      impersonationId: props.impersonationId,
       readUrl: () => logicalUrl().href,
       navigate: (url, replace) => navigate(url, { replace }),
       onBack: () => navigate("/"),

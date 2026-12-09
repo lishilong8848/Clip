@@ -11,6 +11,16 @@ import type {
   WarehouseBuilding,
 } from '@shared/inventory-management.interface';
 import { stocktakeWarehouse as sharedStocktakeWarehouse } from '@shared/inventory-stocktake-warehouse';
+import { normalizeProfessionalScope } from '@shared/professional-access';
+
+export function matchesStocktakeProfession(value: string | undefined, view: string, own: readonly string[]) {
+  if (view === 'all') return true;
+  const empty = !value?.trim();
+  if (view === 'unassigned') return empty;
+  const specialties = normalizeProfessionalScope(value);
+  if (view === 'own') return empty || specialties.some(specialty => own.includes(specialty));
+  return specialties.some(specialty => specialty === view);
+}
 
 export function stocktakeSheetIdentity(sheet: StocktakeSheet | null) {
   return sheet && JSON.stringify([sheet.scope || 'sample', sheet.month, sheet.building, sheet.seed, sheet.createdAt]);
@@ -40,7 +50,7 @@ export function reconcileStocktakeSheet(loaded: StocktakeSheet | null, cached?: 
       return retainStocktakePhotos(previous, line);
     return retainStocktakePhotos(line, previous);
   });
-  return { ...(useCachedVersion ? cached : loaded), lines };
+  return { ...(useCachedVersion ? cached : loaded), browseLines:loaded.browseLines, browseStatus:loaded.browseStatus, lines };
 }
 
 export function confirmedStocktakeBulkDraftIds(

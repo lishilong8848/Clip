@@ -121,6 +121,48 @@ class TimelineTests(unittest.TestCase):
         return {'work_type': kind, 'scope': 'A', 'record_id': record, 'operation_id': operation,
                 'expected_revision': details['revision'], 'changes': {'target': {field_id: value}}, 'reason': '隔离核验'}
 
+    def test_snapshot_detail_formats_dates_and_exposes_attachments_without_remote_reads(self):
+        row = self.runtime.records['eventtable']['recEvent']['fields']
+        schema = self.runtime.schemas['eventtable'] + [field('计划日期', 1), field('预计耗时', 20), field('公式日期', 20)]
+        self.seed('event', 'recEvent', schema, {**row, self.event['occurrence_time']: stamp(9) // 1000,
+                  '建立时间': {'type': 5, 'value': [stamp(10)]}, '计划日期': '2026年12月1日',
+                  '公式日期': 46357.5, '预计耗时': 24000})
+        with patch.object(self.page, '_remote', side_effect=AssertionError('snapshot is local')):
+            data = self.page.detail(self.session, work_type='event', record_id='recEvent', scope='A', snapshot=True)
+            self.assertFalse(data['editable'])
+            self.assertEqual(data['record']['start_time'], '2026-12-01 09:00')
+            fields = {item['name']: item for item in data['groups'][0]['fields']}
+            for name, display in (('建立时间', '2026-12-01 10:00'), ('计划日期', '2026-12-01'),
+                                  ('公式日期', '2026-12-01 12:00'), ('预计耗时', '24000')):
+                self.assertEqual(fields[name]['display'], display)
+            self.assertEqual(len(fields['事件截图']['attachments']), 1)
+            with self.assertRaises(AssistantError) as denied:
+                self.page.detail(self.session, work_type='event', record_id='recEvent', scope='B', snapshot=True)
+            self.assertEqual(denied.exception.status, 403)
+            self.assertIsNone(self.page.detail(self.session, work_type='event', record_id='recAbsent', snapshot=True))
+
+    def test_repair_list_returns_saved_records_and_schedules_missing_followups(self):
+        service = self.runtime.service
+        with patch.object(service, '_repair_snapshots_enabled', True), \
+                patch.object(service, '_schedule_repair_snapshot_refresh', return_value=True) as schedule:
+            data = self.page.list(self.session, work_type='repair_followup')
+            self.assertIn('维修跟进暂未取得同步数据，请稍后刷新。', data['warnings'])
+            self.assertTrue(data['refreshing'])
+            schedule.assert_called_once()
+            self.assertEqual(schedule.call_args.kwargs['source_key'], portal.REPAIR_SNAPSHOT_SOURCE_FOLLOWUPS)
+            self.assertTrue(schedule.call_args.kwargs['force_refresh'])
+            projects = self.page.list(self.session, work_type='repair_project')
+            self.assertEqual([row['record_id'] for row in projects['items']], ['recProject'])
+            self.assertFalse(projects['warnings'])
+            key = portal.REPAIR_SNAPSHOT_SOURCE_PROJECTS
+            refreshed = self.store.get_repair_snapshot_meta(key)['refreshed_at']
+            with patch('lan_bitable_template_portal.notice_timeline.time.time',
+                       return_value=refreshed + portal.REPAIR_SNAPSHOT_TTL_SECONDS[key] + 1):
+                projects = self.page.list(self.session, work_type='repair_project')
+            self.assertEqual([row['record_id'] for row in projects['items']], ['recProject'])
+            self.assertTrue(projects['refreshing'])
+            self.assertEqual(schedule.call_args.kwargs['source_key'], key)
+
     def test_history_list_and_edit_form_project_legacy_title_without_a_write(self):
         self.profile['modules'].append('maintenance')
         history = NoticeHistory(None, self.runtime)
@@ -219,11 +261,13 @@ class TimelineTests(unittest.TestCase):
             main = {'楼栋': 'A楼', '名称': '隔离冷机维保', '专业': '暖通', '维保周期': '月度',
                     '计划开始时间': stamp(9), '计划结束时间': stamp(15), '实际开始时间': stamp(10), '实际结束时间': stamp(12)}
             source = {'楼栋': 'A楼', '专业类别': '暖通', '计划维护月份': '12月', '维护周期': '月度',
-                      '计划开始维护时间': stamp(9), '计划结束维护时间': stamp(15),
+                      '计划开始维护时间': stamp(0), '计划结束维护时间': stamp(15),
                       '实际开始时间': stamp(10), '实际结束时间': stamp(12)}
             for name, rid, fields in ((table, 'recNotice', main), ('sourcetable', 'recPlan', source)):
                 self.runtime.records[name] = {rid: {'record_id': rid, 'fields': fields}}
                 self.runtime.schemas[name] = [field(k, 5 if '时间' in k else 1) for k in fields]
+            next(meta for meta in self.runtime.schemas['sourcetable'] if meta['field_name'] == '计划开始维护时间')[
+                'property'] = {'date_formatter': 'yyyy/MM/dd'}
             self.store.upsert_notice_identity({
                 'work_type': 'maintenance', 'source_work_type': 'maintenance', 'target_record_id': 'recNotice',
                 'target_app_token': 'targetbase', 'target_table_id': table, 'source_record_id': 'recPlan',
@@ -240,6 +284,13 @@ class TimelineTests(unittest.TestCase):
                 details = self.page.detail(self.session, work_type='maintenance', record_id='recNotice')
                 self.assertFalse(details['warnings'], details)
                 self.assertEqual({receipt['label'] for receipt in details['deliveries']}, {'飞书开始', '钉钉开始'})
+                for wrong_date in (stamp(0) - 86_400_000, stamp(0) + 365 * 86_400_000, stamp(8)):
+                    with self.subTest(wrong_date=wrong_date):
+                        source['计划开始维护时间'] = wrong_date
+                        blocked = self.page.detail(self.session, work_type='maintenance', record_id='recNotice')
+                        self.assertIn('完整开始日期不一致', blocked['warnings'][0])
+                        self.assertFalse(blocked['editable'])
+                source['计划开始维护时间'] = stamp(0)
                 request = self.request('maintenance', 'recNotice', '实际结束时间', stamp(13), 'timeline-plan-and-notice')
                 result = self.page.save(self.session, request)
                 self.assertEqual(result['status'], 'completed', result)

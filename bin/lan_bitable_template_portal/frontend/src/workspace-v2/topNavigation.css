@@ -76,8 +76,9 @@
   .v2-topnav .topnav-links button {display:flex;align-items:center;justify-content:space-between;gap:5px;width:100%;min-height:36px;padding:5px 8px;border-radius:6px;text-align:start;font-size:14px;font-weight:600;line-height:1.4}
   .topnav-links button>span {min-width:0;overflow-wrap:anywhere}
   .topnav-link-arrow {flex:none;color:var(--v2-muted)}
-  .v2-topnav .topnav-tab:hover:not([data-current=true],[aria-current=page],[aria-expanded=true]) {background:var(--soft-field)}
-  .v2-topnav .topnav-links button:is(:hover,:focus-visible):not([aria-current=page]) {background:var(--v2-palette-selection);color:var(--v2-palette-accent-text)}
+  .v2-topnav .topnav-tab:hover:not(:disabled,[data-current=true],[aria-current=page],[aria-expanded=true]) {background:var(--soft-field)}
+  .v2-topnav .topnav-links button:is(:hover,:focus-visible):not(:disabled,[aria-current=page]) {background:var(--v2-palette-selection);color:var(--v2-palette-accent-text)}
+  .v2-topnav :is(.topnav-tab,.topnav-links button):disabled {color:var(--v2-muted);opacity:.64;cursor:not-allowed}
   .topnav-links button:is(:hover,:focus-visible,[aria-current=page]) .topnav-link-arrow {color:inherit}
   .v2-topnav button:focus-visible {outline:2px solid var(--v2-blue);outline-offset:-2px}
   @media(pointer:coarse){.v2-topnav :is(.topnav-tab,.topnav-links button){min-height:44px}}

@@ -297,13 +297,14 @@ async def prepare_notice_submission(controller, runtime, session, payload):
 
 async def preview_notice_convergence(controller, runtime, session, payload):
     from .module_access import require_module
+    from .plan_convergence_send import CHECKED_NOTICE_TYPES
     from .planned_notices import validate_source_scope
     from .portal_service import PortalError
 
     action = payload.get('action')
-    if (action not in {'start', 'update', 'end'} or payload.get('work_type') not in {'repair', 'change'}
+    if (action not in {'start', 'update', 'end'} or payload.get('work_type') not in CHECKED_NOTICE_TYPES
             or payload.get('command_format') != 'notice_command'):
-        raise PortalError('请选择要发送的变更或检修通告再核对。')
+        raise PortalError('请选择要发送的维保、变更或检修通告再核对。')
     require_module(runtime.auth_manager, session, payload['work_type'])
     payload, _ = await prepare_notice_submission(controller, runtime, session, payload)
 
@@ -311,7 +312,7 @@ async def preview_notice_convergence(controller, runtime, session, payload):
         normalized = trusted_notice_request(normalize_notice_identity_payload(payload))
         runtime.service.validate_manual_notice_type_consistency(normalized)
         normalized = runtime.service._normalize_request_notice_type(normalized)
-        if normalized['work_type'] not in {'repair', 'change'} or normalized['action'] != action:
+        if normalized['work_type'] not in CHECKED_NOTICE_TYPES or normalized['action'] != action:
             raise PortalError('通告类型或动作已变化，请重新预览。')
         require_module(runtime.auth_manager, session, normalized['work_type'])
         validate_source_scope(runtime.service, normalized)

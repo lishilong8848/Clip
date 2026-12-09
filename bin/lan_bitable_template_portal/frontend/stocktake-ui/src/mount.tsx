@@ -13,12 +13,13 @@ import {resolveStocktakeMonth,type StocktakeFilter} from './pages/InventoryManag
 import css from 'stocktake:css';
 
 export interface StocktakeHostOptions {
+  impersonationId?: string;
   readUrl:()=>string;
   navigate:(url:string,replace?:boolean)=>void;
   onBack:()=>void;
 }
 interface Session {principal:StocktakePrincipal; allowedBuildings:WarehouseBuilding[]; mode:string; readOnlyReason?:string; historyMissing?:boolean; historyRestoring?:boolean; canImportHistory?:boolean}
-function sessionData(value:Session):Session {
+function sessionData(value:Session,impersonating:boolean):Session {
   const principal=value?.principal;
   if (!principal?.accountId || !principal.role || !principal.effectiveAuthorization ||
       !Array.isArray(value.allowedBuildings) || value.allowedBuildings.some(b=>!WAREHOUSE_BUILDINGS.includes(b)))
@@ -27,8 +28,8 @@ function sessionData(value:Session):Session {
   if (!canUseStocktakeAction(principal,'read')) throw new Error('当前账号没有库存盘点查看权限');
   if (!allowedBuildings.length) throw new Error('当前账号没有可盘点的楼栋');
   const {mode,readOnlyReason}=value;
-  const stocktakeReadOnly=(mode!=='active' && mode!=='fixture') || readOnlyReason==='unverified-ledger';
-  return {principal:{...principal,stocktakeReadOnly},allowedBuildings,mode,readOnlyReason,
+  const stocktakeReadOnly=impersonating || (mode!=='active' && mode!=='fixture') || readOnlyReason==='unverified-ledger';
+  return {principal:{...principal,stocktakeReadOnly,stocktakeImpersonating:impersonating},allowedBuildings,mode,readOnlyReason,
     historyMissing:value.historyMissing===true,historyRestoring:value.historyRestoring===true,
     canImportHistory:mode==='readonly' && value.canImportHistory===true};
 }
@@ -135,6 +136,7 @@ function Workspace({options,session}:{options:StocktakeHostOptions;session:Sessi
   </PrincipalContext.Provider>;
 }
 function App({options}:{options:StocktakeHostOptions}){
+  const impersonating=!!options.impersonationId;
   const [session,setSession]=useState<Session|null>(null);
   const [error,setError]=useState('');
   const request=useRef<AbortController|null>(null);
@@ -145,15 +147,15 @@ function App({options}:{options:StocktakeHostOptions}){
       // The host may start the local engine before it can report the negotiated mode.
       const {data}=await stocktakeHttp.get('/api/inventory-management/stocktake/session',{signal:controller.signal,timeout:90_000,headers:{'Cache-Control':'no-cache'}});
       if(controller.signal.aborted)return;
-      const next=sessionData(data);
+      const next=sessionData(data,impersonating);
       setSession(next);setError('');
     }catch(cause){
       if(controller.signal.aborted)return;
       setSession(null);
       const status=(cause as {response?:{status?:number}})?.response?.status;
-      setError(status===401?'请先登录灯塔':status===403?'当前账号没有库存盘点权限':cause instanceof Error&& !status&& !('isAxiosError' in cause)?cause.message:'盘点身份读取失败，请重试');
+      setError(status===401?'请先登录灯塔':status===403?'当前账号没有库存盘点权限':status===409?'页面登录身份已变化，请刷新后重试':cause instanceof Error&& !status&& !('isAxiosError' in cause)?cause.message:'盘点身份读取失败，请重试');
     }
-  },[]);
+  },[impersonating]);
   useEffect(()=>{
     void reload(true);
     const verify=()=>{if(document.visibilityState!=='hidden')void reload()};
@@ -185,8 +187,12 @@ export function mountStocktake(host:HTMLElement,options:StocktakeHostOptions):()
   const panel=document.createElement('div');panel.className='lh-stocktake';
   const portal=document.createElement('div');portal.className='lh-stocktake';
   host.append(style,panel);document.body.append(portal);
+  const identity=stocktakeHttp.interceptors.request.use(config=>{
+    config.headers.set('X-Clipflow-Impersonation',options.impersonationId || '');
+    return config;
+  });
   const root=createRoot(panel);
   root.render(<PortalHost.Provider value={portal}><App options={options}/></PortalHost.Provider>);
-  return ()=>{root.unmount();portal.remove();style.remove();panel.remove()};
+  return ()=>{root.unmount();stocktakeHttp.interceptors.request.eject(identity);portal.remove();style.remove();panel.remove()};
 }
 

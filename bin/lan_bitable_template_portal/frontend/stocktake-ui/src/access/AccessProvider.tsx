@@ -1,6 +1,6 @@
 import {createContext,useContext} from 'react';
 import type {AccessPrincipal} from '@shared/access-control.interface';
-export type StocktakePrincipal = AccessPrincipal & { principalFingerprint?: string | null; stocktakeReadOnly?: boolean };
+export type StocktakePrincipal = AccessPrincipal & { principalFingerprint?: string | null; stocktakeReadOnly?: boolean; stocktakeImpersonating?: boolean };
 export const PrincipalContext = createContext<StocktakePrincipal | null>(null);
 export function useAccess() {
   const actor = useContext(PrincipalContext);

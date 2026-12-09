@@ -17,9 +17,9 @@
           </div>
         </header>
         <ImpersonationBanner v-if="user.impersonation" :info="user.impersonation" @expired="impersonationExpired=$event" @leaving="impersonationLeaving=true" />
-        <TopNavigation v-if="desktopNavigation && !impersonationBlocked && loggedIn && !publicLink && !printMode && user.role !== 'guest'" :key="identityKey" :groups="menuGroups" :selected="selectedMenu" @select="selectMenu">
+        <TopNavigation v-if="desktopNavigation && !impersonationBlocked && loggedIn && !publicLink && !printMode && user.role !== 'guest'" :groups="menuGroups" :selected="selectedMenu" @select="selectMenu" @open="loadAuth">
           <template #account>
-            <NPopover v-if="menuGroups.length>1" :show="appsOpen" trigger="click" placement="bottom-end" raw
+            <NPopover :show="appsOpen" trigger="click" placement="bottom-end" raw
               :show-arrow="false" :animated="false" @update:show="showApps">
               <template #trigger>
                 <button ref="appsTrigger" type="button" class="topnav-apps" aria-label="全部应用" title="全部应用"
@@ -57,7 +57,7 @@
           <NAlert v-if="authError" type="error" :bordered="false" class="v2-alert">{{ authError }} <NButton text type="primary" @click="loadAuth">重新读取</NButton></NAlert>
           <NAlert v-if="operationError" type="error" :bordered="false" closable role="alert" class="v2-alert" @close="operationError=''">{{ operationError }}</NAlert>
           <AsyncPageState v-if="checking" />
-          <NResult v-else-if="denied" status="403" title="没有该功能权限" description="当前账号未获授此功能，请申请权限或联系管理员。"><template #footer><NButton type="primary" @click="navigate('/?view=permission')">申请权限</NButton></template></NResult>
+          <NResult v-else-if="denied" status="403" title="没有该功能权限" description="如果管理员刚完成授权，可重新核验当前账号的权限。"><template #footer><NSpace justify="center"><NButton type="primary" :loading="checkingAuth" @click="loadAuth">重新核验权限</NButton><NButton @click="navigate('/?view=permission')">申请权限</NButton></NSpace></template></NResult>
           <NResult v-else-if="loggedIn && unsupportedScope" status="info" :title="scopeLabel + '尚未接入此业务'" description="原业务目前仅支持 A–E 楼，未使用其他楼栋的数据代替。"><template #footer><NButton v-if="user.role === 'admin' && ['drills','critical_guard'].includes(activeModule)" type="primary" @click="navigate(route.pathname+'?mode=admin')"><Settings :size="16" />管理员入口</NButton></template></NResult>
           <AccessRequest v-else-if="loggedIn && permissionPage" :key="String(user.open_id)" :user="user" @back="navigate('/?view=my')" @changed="loadAuth" />
           <AuthPanels v-else-if="!publicLink && (!loggedIn || passwordPage || !scopes.length && !['learning','knowledge','documents','eop_scenarios',zhihangDataModule.id,usageStatisticsModule.id].includes(activeModule) && !assignedRiskPage)"
@@ -82,7 +82,7 @@
                 :explicit-scope="route.searchParams.has('scope')" :toolbar="workbenchTools" @open="openWorkspaceModule($event,true)" />
             </KeepAlive>
             <template v-if="workbenchActive" />
-            <HomePage v-else-if="homeViews.includes(view) && route.pathname === '/' && !route.searchParams.get('mode')" :key="identityKey" :user="user" :scopes="scopes" :scope="currentScope" :view="view" :menu-groups="menuGroups" :initial-kind="route.searchParams.get('kind')||undefined" @select-menu="selectMenu" />
+            <HomePage v-else-if="homeViews.includes(view) && route.pathname === '/' && !route.searchParams.get('mode')" :key="view==='functions'?impersonationSession:identityKey" :user="user" :scopes="scopes" :scope="currentScope" :view="view" :menu-groups="menuGroups" :initial-kind="route.searchParams.get('kind')||undefined" @select-menu="selectMenu" />
             <AccountHome v-else-if="view==='my' && route.pathname==='/'" :user="user" :scopes="scopes" :level="levelLabel" :category="categoryLabel"
               :groups="menuGroups" :mobile="!desktopNavigation" :settings="!!visibleSettings.length" @open="navigate" @settings="selectAccountAction('settings')">
               <template #tools>
@@ -121,11 +121,11 @@ import { provideUsage } from '../usageNavigation';
 import { usageRoute } from '../usageRoutes';
 
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, watch } from 'vue';
-import { NAlert, NAvatar, NButton, NConfigProvider, NDialogProvider, NDropdown, NEmpty, NMenu, NMessageProvider, NModal, NPopover, NResult, NSelect, NTag, darkTheme, dateZhCN, zhCN } from 'naive-ui';
+import { NAlert, NAvatar, NButton, NConfigProvider, NDialogProvider, NDropdown, NEmpty, NMenu, NMessageProvider, NModal, NPopover, NResult, NSelect, NSpace, NTag, darkTheme, dateZhCN, zhCN } from 'naive-ui';
 import { Activity, ArrowLeft, Building2, ChevronDown, ChevronRight, ClipboardList, Droplets, Grid2X2, House, KeyRound, LogOut, Menu, MessageCircle, Settings, ShieldCheck, UserRound, Ellipsis } from 'lucide-vue-next';
 import { AUTH_EXPIRED_EVENT, ApiError, requestJson, setReadCacheIdentity, setImpersonationContext, invalidateReadCache, waitWithSignal, type Dict } from './client';
 import { NOTICE_LIST_TIMEOUT_MS, noticeListFilters, noticeListInitialQuery, noticeListPath } from './noticeListQuery';
-import { canReadStocktake, setModulePermissions } from '../api/modulePermissions';
+import { ACCOUNT_GRANTS_CHANGED, canReadStocktake, setModulePermissions } from '../api/modulePermissions';
 import { modules, moduleIcons, modulePermission, navigationModules, moduleForRoute, moduleUrl, NOTICE_IDS, SOP_IDS, beijingDate, canManageZhihangData, canReviewHandover, zhihangDataModule, usageStatisticsModule, settingsPermissions } from './modules';
 import { canViewInspectionHistory } from '../inspectionAccess';
 import { mopBuildingOptions } from '../mopSelectionUtils';
@@ -234,10 +234,12 @@ const printMedia=window.matchMedia('print'),printing=ref(printMedia.matches);
 const syncPrinting=()=>{printing.value=printMedia.matches;};
 onMounted(()=>printMedia.addEventListener('change',syncPrinting));
 onBeforeUnmount(()=>printMedia.removeEventListener('change',syncPrinting));
-let disposed = false, timer = 0, checkingAuth = false;
+const checkingAuth = ref(false);
+let disposed = false, timer = 0;
 let authRead:AbortController|undefined;
-function cancelAuth(){authRead?.abort();authRead=undefined;checkingAuth=false;window.clearTimeout(timer);}
+function cancelAuth(){authRead?.abort();authRead=undefined;checkingAuth.value=false;window.clearTimeout(timer);}
 function refreshAuth(){cancelAuth();void loadAuth();}
+function onAccountGrantsChanged(event:StorageEvent){if(event.key===ACCOUNT_GRANTS_CHANGED&&loggedIn.value)refreshAuth();}
 const watermarkDay=beijingDate();
 function preventSignatureDrag(event:DragEvent){const image=(event.target as Element)?.closest?.('img');if(image&&(image.src.includes('/api/signatures/')||image.alt.includes('签名')))event.preventDefault();}
 const identityKey = computed(() => JSON.stringify([user.value.open_id, user.value.level, user.value.category,
@@ -349,7 +351,7 @@ const visibleSettings = computed(() => {
 provide('workspace-visible-settings', visibleSettings);
 // The temporary session can only enter business pages whose reads are allowed by account_impersonation.
 const impersonationPages = new Set(['daily','water','work_handover','notices','plan_convergence','repair_management',
-  'engineer_mop','sops','event','drills','risk_inspection','critical_guard','cabinet','learning','links','life_guide']);
+  'engineer_mop','sops','event','drills','risk_inspection','tool_management','inventory_stocktake','critical_guard','cabinet','learning','links','life_guide']);
 const permittedModules = computed(() => {
   const entries = navigationModules(granted.value, toolManagementAvailable.value, inspectionHistory.value).filter(module =>
     module.id !== 'accounts' && (module.id !== 'handover' || canReviewHandover(user.value)) && (module.id !== 'notice_history' || user.value.role==='admin') &&
@@ -371,13 +373,23 @@ const selectedMenu = computed(() => activeModule.value === 'accounts'
   ? 'settings:' + (route.value.searchParams.get('tab') || 'permissions')
   : route.value.pathname === '/workbench-lite' ? 'notices'
   : activeLibrary.value ? libraryModules.value[0].id : activeModule.value || view.value);
-const menuGroups = computed(() => sidebarGroups([
-  ...permittedModules.value.filter(module=>!isLibraryModule(module.id)||module.id===libraryModules.value[0]?.id)
-    .map(module => ({ key: module.id,
-      label: isLibraryModule(module.id)&&libraryModules.value.length>1?'共享知识库与南通文件':module.id==='handover'?'交接班链接':module.label,
-      icon: moduleIcons[module.icon as keyof typeof moduleIcons] })),
-  ...visibleSettings.value.map(item => ({ key: 'settings:' + item.key, label: item.label })),
-], sidebarRole(user.value, scopes.value)));
+const menuModules = [
+  ...navigationModules([...modules.map(module=>module.permission||module.id), 'sops']),
+  zhihangDataModule, usageStatisticsModule,
+];
+const menuGroups = computed(() => {
+  const allowed = new Set(permittedModules.value.map(module=>module.id));
+  const settings = new Set(visibleSettings.value.map(tab=>tab.key));
+  const libraryKey = libraryModules.value[0]?.id || 'knowledge';
+  return sidebarGroups([
+    ...menuModules.filter(module=>!isLibraryModule(module.id)||module.id===libraryKey)
+      .map(module=>({key:module.id, disabled:!allowed.has(module.id),
+        label:isLibraryModule(module.id)?'共享知识库与南通文件':module.id==='handover'?'交接班链接':module.label,
+        icon:moduleIcons[module.icon as keyof typeof moduleIcons]})),
+    ...settingsTabs.filter(tab=>diagnosticsAvailable.value||!['status','pressure'].includes(tab.key))
+      .map(tab=>({key:'settings:'+tab.key,label:tab.label,disabled:!settings.has(tab.key)})),
+  ], sidebarRole(user.value, scopes.value));
+});
 const breadcrumb=computed(()=>{
   if(!activeModule.value || route.value.pathname==='/' && homeViews.includes(view.value) && !route.value.searchParams.has('mode'))return null;
   for(const group of menuGroups.value){
@@ -408,6 +420,7 @@ const workbenchTools=ref<HTMLElement>();
 async function showApps(open:boolean){
   appsOpen.value=open;
   if(!open)return;
+  void loadAuth();
   await nextTick();
   if(appsOpen.value)appsPanel.value?.querySelector<HTMLInputElement>('input')?.focus({preventScroll:true});
 }
@@ -419,7 +432,7 @@ function selectApp(key:string){
   closeApps();
   selectMenu(key);
 }
-watch([route,identityKey,desktopNavigation],()=>{appsOpen.value=false;});
+watch([route,()=>user.value.open_id,impersonationSession,desktopNavigation],()=>{appsOpen.value=false;});
 
 const accountOptions=computed(()=>[
  ...(desktopNavigation.value?[{key:'profile',label:'个人信息'}]:[]),
@@ -446,6 +459,7 @@ const mobileTabs = computed(() => [
   ...(!user.value.impersonation&&granted.value.includes('assistant')?[{value:'assistant',label:'助手',icon:MessageCircle}]:[]),{value:'my',label:'我的',icon:UserRound},
 ]);
 function selectMobileTab(value:string){
+ if(value==='functions')void loadAuth();
  const current=route.value;
  if(current.pathname==='/' && view.value===value && !current.searchParams.has('mode') && !current.searchParams.has('account'))return;
  const url=new URL('/',current);
@@ -531,12 +545,12 @@ const componentProps = computed(() => {
     case zhihangDataModule.id: return {};
     case usageStatisticsModule.id: return {};
     case 'dingtalk_sync': return {};
-    case 'inventory_stocktake': return {};
+    case 'inventory_stocktake': return {impersonationId:user.value.impersonation?.id || ''};
     case 'work_handover': return {handoverId:p.get('id')||''};
     case 'handover': return {scopes:scopes.value,scope:currentScope.value};
     case 'risk_inspection': return {releaseId:p.get('id')||'',view:p.get('view')||''};
     case 'tool_management': return {scope:p.get('scope')||'',toolView:p.get('tool_view')||'',
-      toolSession:p.get('tool_session')||'',toolAsset:p.get('tool_asset')||'',toolOrder:p.get('tool_order')||''};
+      toolSession:p.get('tool_session')||'',toolAsset:p.get('tool_asset')||'',toolOrder:p.get('tool_order')||'',readOnly:!!user.value.impersonation};
     case 'event': return {...common, refreshNonce:0, focusRecordId:p.get('event_id')||''};
     case 'notice_timeline': return {...common, user:user.value};
     case 'water': return {...common, initialView:p.get('water_view')==='records'?'records':'overview'};
@@ -554,9 +568,10 @@ const componentProps = computed(() => {
   }
 });
 async function loadAuth() {
-  if (checkingAuth || disposed || logoutBusy.value) return;
-  checkingAuth = true;
+  if (checkingAuth.value || disposed || logoutBusy.value) return;
+  checkingAuth.value = true;
   const controller=new AbortController();authRead=controller;
+  let recheckDelay=60000;
   const path='/api/auth/status?next='+encodeURIComponent(window.location.pathname+window.location.search);
   const read=()=>{
     const response=initialAuth?.path===path?initialAuth.response:undefined;
@@ -573,6 +588,7 @@ async function loadAuth() {
       data=await read();
     }
     if (disposed || controller.signal.aborted || authRead!==controller) return;
+    if(data.directory_pending)recheckDelay=3000;
     loggedIn.value = !!data.logged_in;
     const nextUser = data.user || {}, nextScopes = data.scope_options || [];
     if (JSON.stringify(user.value) !== JSON.stringify(nextUser)) user.value = nextUser;
@@ -583,7 +599,7 @@ async function loadAuth() {
     if (loggedIn.value && !user.value.impersonation && user.value.role !== 'guest' && user.value.open_id) saveVersion(String(user.value.open_id), 'workspace');
     if (user.value.role === 'guest' && route.value.pathname !== '/cabinet-power' && !publicLink.value) navigate('/cabinet-power', {replace:true,bypassGuard:true});
   } catch (e:any) { if (!disposed && !controller.signal.aborted) authError.value = e.message || '登录状态读取失败'; }
-  finally { if(authRead===controller){authRead=undefined;checking.value = false; checkingAuth = false; window.clearTimeout(timer); if (!disposed && loggedIn.value && !document.hidden) timer = window.setTimeout(loadAuth,60000);} }
+  finally { if(authRead===controller){authRead=undefined;checking.value = false; checkingAuth.value = false; window.clearTimeout(timer); if (!disposed && loggedIn.value && !document.hidden) timer = window.setTimeout(loadAuth,recheckDelay);} }
 }
 async function logout(target: string | Event = '/') {
   if(logoutBusy.value)return;logoutBusy.value=true;operationError.value='';cancelAuth();
@@ -606,8 +622,8 @@ watch(()=>[permissionPage.value,loggedIn.value,user.value.open_id],async(_value,
 });
 const handoverOpen=ref(false);
 watch([route,identityKey,loggedIn],()=>{handoverOpen.value=false;},{flush:'sync'});
-onMounted(()=>{void loadAuth();window.addEventListener('focus',visibility);window.addEventListener('popstate',routeChanged);window.addEventListener('auth-account-changed',refreshAuth);window.addEventListener('workspace-permissions-stale',refreshAuth);window.addEventListener(AUTH_EXPIRED_EVENT,expired);document.addEventListener('visibilitychange',visibility);});
-onBeforeUnmount(()=>{disposed=true;cancelAuth();window.removeEventListener('focus',visibility);window.removeEventListener('popstate',routeChanged);window.removeEventListener('auth-account-changed',refreshAuth);window.removeEventListener('workspace-permissions-stale',refreshAuth);window.removeEventListener(AUTH_EXPIRED_EVENT,expired);document.removeEventListener('visibilitychange',visibility);});
+onMounted(()=>{void loadAuth();window.addEventListener('focus',visibility);window.addEventListener('popstate',routeChanged);window.addEventListener('auth-account-changed',refreshAuth);window.addEventListener('storage',onAccountGrantsChanged);window.addEventListener('workspace-permissions-stale',refreshAuth);window.addEventListener(AUTH_EXPIRED_EVENT,expired);document.addEventListener('visibilitychange',visibility);});
+onBeforeUnmount(()=>{disposed=true;cancelAuth();window.removeEventListener('focus',visibility);window.removeEventListener('popstate',routeChanged);window.removeEventListener('auth-account-changed',refreshAuth);window.removeEventListener('storage',onAccountGrantsChanged);window.removeEventListener('workspace-permissions-stale',refreshAuth);window.removeEventListener(AUTH_EXPIRED_EVENT,expired);document.removeEventListener('visibilitychange',visibility);});
 
 watch(() => checking.value || !loggedIn.value ? 'public' : user.value.role === 'guest' ? 'guest' : 'member', setUsageAccess, {immediate:true,flush:'sync'});
 provideUsage('web_v2', () => {

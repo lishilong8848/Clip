@@ -259,14 +259,16 @@ class NoticeMessageFirstTests(unittest.TestCase):
         ).check
         controller = SimpleNamespace(_authorized_scope_or_error=lambda _, scope: scope, _get_ongoing=lambda _: [])
         session = {'user': {'open_id': 'isolated-preview-user'}}
-        self.fixture.auth.account_profile.return_value = {'modules': ['repair', 'change']}
+        self.fixture.auth.account_profile.return_value = {'modules': ['repair', 'change', 'maintenance']}
         before = self.store.list_documents(STATE_NS_ACTION_JOB)
-        for work, title in (('change', 'EA118_C01机房A楼隔离变更'), ('repair', 'EA118_C01机房A楼隔离空调检修')):
+        for work, title in (('change', 'EA118_C01机房A楼隔离变更'), ('repair', 'EA118_C01机房A楼隔离空调检修'),
+                            ('maintenance', 'EA118_C01机房A楼BAS-101隔离维保')):
             for action in ('start', 'update', 'end'):
                 request = {'command_format': 'notice_command', 'action': action, 'work_type': work, 'scope': 'A',
                            'operation_id': f'preview-test-{work}-{action}', 'manual': True, 'manual_binding_choice': 'unbound',
                            'patch': {'title': title, 'content': '隔离检查', 'building_codes': ['A'], 'location': 'A楼',
-                                     'execution_party': '厂维', 'repair_device': 'A-201空调'}}
+                                     'execution_party': '厂维', 'repair_device': 'A-201空调',
+                                     'start_time': '2026-12-08 09:00', 'end_time': '2026-12-08 10:00'}}
                 if action != 'start':
                     request.update(target_record_id=f'rec-{work}', active_item_id=f'rec-{work}')
                 result = asyncio.run(preview_notice_convergence(controller, self.runtime, session, request))
@@ -276,16 +278,17 @@ class NoticeMessageFirstTests(unittest.TestCase):
                 checked = matcher.call_count
                 self.service._notice_plan_guard(normalized)
                 self.assertEqual(matcher.call_count, checked)
-                self.service._notice_plan_guard({**normalized, 'solution': '预览后改过的内容'})
+                self.service._notice_plan_guard({**normalized, 'content': '预览后改过的内容'})
                 self.assertEqual(matcher.call_count, checked + 1)
-        self.assertEqual(matcher.call_count, 12)
+        self.assertEqual(matcher.call_count, 18)
+        self.assertEqual(matcher.call_args.args[1], 'maintenance_notices')
         self.assertEqual(self.store.list_documents(STATE_NS_ACTION_JOB), before)
         self.runtime.enqueue_action_job.assert_not_called()
         self.runtime.enqueue_message_job.assert_not_called()
         self.fixture.auth.account_profile.return_value = {'modules': ['adjust']}
         with self.assertRaises(PortalError):
             asyncio.run(preview_notice_convergence(controller, self.runtime, session, request))
-        self.assertEqual(matcher.call_count, 12)
+        self.assertEqual(matcher.call_count, 18)
 
     def test_personal_send_precedes_archive_and_restart_does_not_resend(self):
         executor = fixtures.ManualExecutor()

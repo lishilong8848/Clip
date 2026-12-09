@@ -111,8 +111,8 @@ try{
   await apps.click();
   await appsPanel.getByRole('heading',{name:'全部功能',exact:true}).waitFor();
   assert.equal(page.url(),beforeApps,'opening the directory leaves the current page in place');
-  assert.equal(await appsPanel.getByRole('button',{name:'账号与权限',exact:true}).count(),0);
-  const appSearch=appsPanel.getByRole('searchbox',{name:'搜索已授权功能'});
+  assert.equal(await appsPanel.getByRole('button',{name:'账号与权限',exact:true}).isDisabled(),true);
+  const appSearch=appsPanel.getByRole('searchbox',{name:'搜索功能'});
   await appSearch.fill('画像学练');
   await appsPanel.getByRole('button',{name:'画像学练',exact:true}).waitFor();
   await page.screenshot({path:path.join(output,'platform-navigation-desktop.png')});

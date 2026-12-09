@@ -4,7 +4,7 @@ import { personaFor, type Persona } from './persona';
 import { workbenchRole, type ScopeOption } from './workbench/recipes';
 import type { Dict } from './client';
 
-type Entry = { key: string; label: string; icon?: Component };
+type Entry = { key: string; label: string; icon?: Component; disabled?: boolean };
 type Branch = { key: string; label: string; entries: string[] };
 type Section = { label: string; icon: Component; branches: Branch[]; directoryOnly?: boolean };
 type SidebarRole = Persona | 'manager' | 'administrator';
@@ -19,7 +19,7 @@ const sections = {
     { key: 'shift', label: '当班任务', entries: ['daily_inspection'] },
     { key: 'readings', label: '运行台账', entries: ['cold_source', 'water', 'drills'] },
     { key: 'handover', label: '交接管理', entries: ['handover', 'work_handover', 'settings:handover'] },
-    { key: 'notice', label: '通告中心', entries: ['notices'] },
+    { key: 'notice', label: '通告中心', entries: ['notices', 'notice_timeline'] },
   ] },
   safety: { label: '应急保障', icon: ShieldCheck, branches: [
     { key: 'events', label: '事件处置', entries: ['event', 'repair_management'] },
@@ -37,12 +37,12 @@ const sections = {
   administration: { label: '平台运维', icon: Settings, branches: [
     { key: 'permissions', label: '人员与权限', entries: ['settings:permissions', 'signatures'] },
     { key: 'configuration', label: '业务配置', entries: ['settings:mop'] },
-    { key: 'channels', label: '消息推送', entries: ['settings:feishu', 'settings:dingtalk', 'settings:alarm-scan'] },
+    { key: 'channels', label: '消息推送', entries: ['settings:feishu', 'settings:dingtalk', 'settings:alarm-scan', 'dingtalk_sync'] },
     { key: 'system', label: '数据与系统', entries: ['usage_statistics', 'zhihang_data', 'notice_history', 'settings:development'] },
     { key: 'retiring', label: '待下架功能', entries: ['plan_convergence', 'daily'] },
   ] },
   otherApplications: { label: '其他应用', icon: Grid2X2, directoryOnly: true, branches: [
-    { key: 'other', label: '', entries: ['notice_timeline', 'dingtalk_sync', 'settings:status', 'settings:pressure'] },
+    { key: 'other', label: '', entries: ['settings:status', 'settings:pressure'] },
   ] },
 } satisfies Record<string, Section>;
 
@@ -85,5 +85,10 @@ export function sidebarGroups(entries: Entry[], role: SidebarRole): SidebarGroup
       groups.push({ key, label, icon, directoryOnly, branches: visible });
     }
   }
-  return groups;
+  return groups.sort((a, b) => Number(groupHasEnabled(b)) - Number(groupHasEnabled(a)));
+}
+
+function groupHasEnabled(group: SidebarGroup): boolean {
+  if (group.direct) return !group.direct.disabled;
+  return !group.branches || group.branches.some(branch => branch.entries.some(entry => !entry.disabled));
 }

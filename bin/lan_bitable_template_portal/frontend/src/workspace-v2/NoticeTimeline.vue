@@ -50,7 +50,8 @@ const mayResume = computed(()=>!props.user?.impersonation &&
   (detail.value?.editable || props.user?.modules?.includes('notice_time_edit')));
 const localDate = (field:Field) => {
   if (typeof field.value !== 'number') return '';
-  return new Date(field.value+8*3600000).toISOString().slice(0,19).replace(/:00$/, '');
+  const date=new Date(field.value+8*3600000);
+  return Number.isFinite(date.getTime()) ? date.toISOString().slice(0,19).replace(/:00$/, '') : '';
 };
 const edits = computed(()=>fields.value.filter(field=>field.id in draft.value && draft.value[field.id]!==localDate(field)));
 const typeLabel = (kind:string) => types.value.find(option=>option.value===kind)?.label || kind;
@@ -92,18 +93,32 @@ async function load(pageNumber=1) {
     warnings.value=[];
   }
   try {
-    const data=await readTimeline(api+'?'+params,request.signal) as Dict;
-    if(request.signal.aborted)return;
-    rows.value=data.items;
-    scopes.value=data.scope_options;
-    types.value=data.types;
-    professions.value=data.profession_options;
-    warnings.value=data.warnings || [];
-    total.value=data.total;
-    page.value=data.page;
-    pageSize.value=data.page_size;
-    currentScope.value=params.get('scope') || 'ALL';
-    if(page.value>pages.value)void load(pages.value);
+    const path=api+'?'+params;
+    const filtersAtRequest=JSON.stringify(filters);
+    let data=await readTimeline(path,request.signal);
+    for(const retryDelay of [1400,2800,0]){
+      if(request.signal.aborted)return;
+      rows.value=data.items;
+      scopes.value=data.scope_options;
+      types.value=data.types;
+      professions.value=data.profession_options;
+      warnings.value=data.warnings || [];
+      total.value=data.total;
+      page.value=data.page;
+      pageSize.value=data.page_size;
+      currentScope.value=params.get('scope') || 'ALL';
+      busy.value=false;
+      if(page.value>pages.value){void load(pages.value);return;}
+      if(!data.refreshing || !retryDelay)break;
+      await waitWithSignal(retryDelay,request.signal);
+      if(request.signal.aborted || filtersAtRequest!==JSON.stringify(filters))break;
+      try{
+        data=await requestJson(path,{signal:request.signal,cache:'no-store',timeoutMs:2500,background:true});
+      }catch(error){
+        if(error instanceof ApiError && [401,403].includes(error.status))throw error;
+        break;
+      }
+    }
   } catch(error) {
     if(!request.signal.aborted)listError.value=problem(error);
   } finally {
@@ -111,7 +126,7 @@ async function load(pageNumber=1) {
   }
 }
 
-async function readDetail() {
+async function readDetail(preferSnapshot=false) {
   const row=selected.value;
   if(!row)return;
   detailRequest?.abort();
@@ -120,7 +135,17 @@ async function readDetail() {
   detailBusy.value=true;
   detailError.value='';
   try {
-    const data=await readTimeline(api+'/detail?'+query,request.signal) as Detail;
+    const path=api+'/detail?'+query;
+    let data:Detail|null=null;
+    if(preferSnapshot){
+      try{
+        data=await requestJson(path+'&snapshot=1',{signal:request.signal,cache:'no-store',timeoutMs:1500,queueTimeoutMs:1500}) as Detail|null;
+      }catch(error){
+        if(request.signal.aborted || error instanceof ApiError && [401,403,404].includes(error.status))throw error;
+      }
+    }
+    if(request.signal.aborted || selected.value!==row)return;
+    data ??= await readTimeline(path,request.signal) as Detail;
     if(request.signal.aborted || selected.value!==row)return;
     detail.value=data;
     needsRefresh.value=false;
@@ -167,7 +192,7 @@ function open(row:Row) {
       }
     } catch { /* Optional recovery store. */ }
   }
-  void readDetail();
+  void readDetail(!attempt.value&&!Object.keys(draft.value).length);
 }
 function close() {
   if (saving.value)return;
@@ -298,8 +323,8 @@ onBeforeUnmount(()=>{listRequest?.abort();detailRequest?.abort();removeGuard();}
       <NDrawerContent :title="selected?.title || '通告详情'" :closable="!saving">
         <NAlert v-if="saved" type="success" role="status">{{ saved }}</NAlert>
         <NAlert v-if="detailError" type="error" role="alert">{{ detailError }}</NAlert>
-        <p v-if="detailBusy&&!detail" class="timeline-muted" role="status">正在核对最新字段和关联记录…</p>
-        <NButton v-if="detailError&&!detail" size="small" @click="readDetail">重新读取详情</NButton>
+        <p v-if="detailBusy&&!detail" class="timeline-muted" role="status">正在读取详情…</p>
+        <NButton v-if="detailError&&!detail" size="small" @click="readDetail()">重新读取详情</NButton>
         <section v-if="attempt" class="timeline-detail-section" aria-label="同步状态" role="status">
           <h2>{{ saving?'正在同步':stateLabel(attempt.result?.status || 'pending') }}</h2>
           <p>{{ attempt.result?.message || '保存结果待核验，继续原操作即可。' }}</p>
@@ -317,6 +342,9 @@ onBeforeUnmount(()=>{listRequest?.abort();detailRequest?.abort();removeGuard();}
           <dl class="timeline-fields"><div v-for="field in previewTimes" :key="field.name"><dt>{{ field.name }}</dt><dd>{{ field.display || '—' }}</dd></div></dl>
         </section>
         <template v-if="detail">
+          <div v-if="!detail.revision" class="timeline-detail-section">
+            <NButton size="small" :loading="detailBusy" @click="readDetail()">核对最新记录</NButton>
+          </div>
           <NAlert v-if="detail.warnings.length" type="warning">{{ detail.warnings.join(' · ') }}</NAlert>
           <section v-for="group in displayGroups" :key="group.key" class="timeline-detail-section">
             <h2>{{ group.label }}</h2>
@@ -326,6 +354,7 @@ onBeforeUnmount(()=>{listRequest?.abort();detailRequest?.abort();removeGuard();}
                 <dd v-if="field.editable&&group.key==='target'">
                   <input :id="group.key+field.id" type="datetime-local" step="1" :value="draft[field.id]??localDate(field)"
                     :disabled="saving||!!attempt" @input="draft[field.id]=($event.target as HTMLInputElement).value;persist()"/>
+                  <small v-if="draft[field.id]??field.display">{{ draft[field.id]?.replace('T',' ') ?? field.display }}（北京时间）</small>
                   <small v-if="field.affects.length">{{ field.affects.join('、') }}</small>
                 </dd>
                 <dd v-else :title="field.reason || undefined">{{ field.display || '—' }}</dd>
@@ -348,7 +377,7 @@ onBeforeUnmount(()=>{listRequest?.abort();detailRequest?.abort();removeGuard();}
           </section>
         </template>
         <template #footer>
-          <NButton v-if="(detailError||needsRefresh)&&!attempt&&detail" :disabled="saving||detailBusy" @click="readDetail">读取最新版本</NButton>
+          <NButton v-if="(detailError||needsRefresh)&&!attempt&&detail?.revision" :disabled="saving||detailBusy" @click="readDetail()">读取最新版本</NButton>
           <NButton v-if="confirming" @click="confirming=false">继续修改</NButton>
           <NButton v-if="confirming" type="primary" :disabled="!edits.length||detailBusy||needsRefresh" :loading="saving" @click="save">确认同步</NButton>
           <NButton v-else-if="detail?.editable&&!attempt" type="primary" :disabled="!edits.length||detailBusy||needsRefresh" @click="confirmSave">核对修改</NButton>

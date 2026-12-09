@@ -1,8 +1,10 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><link rel="modulepreload" href="/assets/workspace-v2/app-v2-Cjb1Rn2B.js"><link rel="modulepreload" href="/assets/workspace-v2/part-v2-DiTOc_xa.js"><link rel="preload" as="style" href="/assets/workspace-v2/res-v2-BkaS2vqV.css"><script>
+<html lang="zh-CN"><head><meta charset="utf-8"><link rel="modulepreload" href="/assets/workspace-v2/app-v2-BazdMaEm.js"><link rel="modulepreload" href="/assets/workspace-v2/part-v2-vdtZAhnr.js"><link rel="preload" as="style" href="/assets/workspace-v2/res-v2-C_i1CszZ.css"><script>
   const retryUrl = new URL(window.location.href);
   const retryMarker = retryUrl.searchParams.get('__reload');
-  const resourceRetries = Number(retryMarker?.match(/^([12])-\d+$/)?.[1] || 0);
+  const refreshingAfterRestart = /^2-\d+-restart$/.test(retryMarker || '');
+  const refreshingPage = refreshingAfterRestart || (retryMarker === null && performance.getEntriesByType?.('navigation')?.[0]?.type === 'reload');
+  const resourceRetries = Number(retryMarker?.match(/^([12])-\d+(?:-restart)?$/)?.[1] || 0);
   if (retryMarker !== null || history.state?.workspaceResourceRetries) {
     retryUrl.searchParams.delete('__reload');
     history.replaceState({ ...history.state, workspaceResourceRetries: resourceRetries }, '', retryUrl.href);
@@ -23,7 +25,7 @@
     : WorkspaceNoticeStartup.startInitialNoticeRead(new URL(location.href), initialAuthResponse, initialAuthControl.signal);
   function restartWorkspaceDocument(attempt) {
     const url = new URL(window.location.href);
-    url.searchParams.set('__reload', `${attempt}-${Date.now()}`);
+    url.searchParams.set('__reload', `${attempt}-${Date.now()}${refreshingAfterRestart ? '-restart' : ''}`);
     window.location.replace(url.href);
   }
   window.addEventListener('unhandledrejection', event => {
@@ -33,10 +35,11 @@
   for (const type of ['pageswap', 'pagereveal']) window.addEventListener(type, event => {
     for (const state of ['ready', 'finished', 'updateCallbackDone']) event.viewTransition?.[state]?.catch(() => {});
   });
-</script><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"><title>灯塔 · 个人工作台</title><link rel="icon" href="/assets/clipflow-favicon.svg"><link rel="stylesheet" href="/assets/page-navigation.css"><script src="/assets/connection-guard.js?v=6" defer></script>
+</script><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"><title>灯塔 · 个人工作台</title><link rel="icon" href="/assets/clipflow-favicon.svg"><link rel="stylesheet" href="/assets/page-navigation.css"><script src="/assets/connection-guard.js?v=9" defer></script>
 </head>
 <body><div id="app">
   <div class="portal-entry" role="status">
+    <div class="portal-refresh-progress" hidden>正在刷新页面…</div>
     <div class="portal-entry-preview" aria-label="页面加载中">
       <div class="portal-entry-header" aria-hidden="true"><i></i><i></i><i></i></div>
       <div class="portal-entry-content" aria-hidden="true">
@@ -46,14 +49,23 @@
     </div>
     <section class="portal-entry-error" hidden>
       <strong id="entry-status"></strong>
-      <button id="entry-retry" type="button">重新加载</button>
+      <button id="entry-retry" class="portal-refresh-button" type="button">刷新页面</button>
     </section>
   </div>
 </div>
 
+<script>
+  function showWorkspaceRefreshProgress(show) {
+    const entry = document.querySelector('#app > .portal-entry');
+    if (!entry) return;
+    entry.classList.toggle('is-refreshing', show);
+    entry.querySelector('.portal-refresh-progress').hidden = !show;
+  }
+  showWorkspaceRefreshProgress(refreshingPage);
+</script>
 <script type="module">
   const base = '/assets/workspace-v2/';
-  let manifest = {"entry":"app-v2-Cjb1Rn2B.js","imports":["part-v2-DiTOc_xa.js"],"css":["res-v2-BkaS2vqV.css"],"noticeImports":["part-v2-BAyFdP58.js","part-v2-mHGp3lD4.js","part-v2-old0cWQU.js","part-v2-IDrcMnXr.js","part-v2-COkhlK0D.js","part-v2-BE0ge60F.js","part-v2-bG0N8yDp.js","part-v2-C_n4AaBM.js","part-v2-B7dDRMkH.js","part-v2-BSQ0aYB5.js"],"noticeCss":["res-v2-BpIBIZUz.css","res-v2-hnUJifOp.css"]};
+  let manifest = {"entry":"app-v2-BazdMaEm.js","imports":["part-v2-vdtZAhnr.js"],"css":["res-v2-C_i1CszZ.css"],"noticeImports":["part-v2-EJ8twOcw.js","part-v2-DPmjgNxK.js","part-v2-C_fx1tuO.js","part-v2-CZEzVMW6.js","part-v2-BQa3rh4N.js","part-v2-grWDGxPo.js","part-v2-DaJhPdKS.js","part-v2-Be1HaWhx.js","part-v2-zFnUiIQV.js","part-v2-DeoSt-b-.js"],"noticeCss":["res-v2-DxZEUXaF.css","res-v2-hnUJifOp.css"]};
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), location.protocol === 'https:' ? 16000 : 8000);
   try {
@@ -121,12 +133,14 @@
     const restart = attempt => {
       if (!status?.isConnected || requested) return;
       requested = true;
+      if (refreshingPage) showWorkspaceRefreshProgress(true);
       restartWorkspaceDocument(attempt);
       pending = setTimeout(() => { requested = false; offerRetry(); }, 1800);
     };
     const offerRetry = () => {
       if (!status?.isConnected) return;
-      status.textContent = navigator.onLine ? '页面暂时无法打开，请重新加载。' : '当前设备已断网，请连接网络后重试。';
+      showWorkspaceRefreshProgress(false);
+      status.textContent = navigator.onLine ? '页面暂时无法打开，请刷新页面。' : '当前设备已断网，请连接网络后重试。';
       document.querySelector('.portal-entry-preview').hidden = true;
       status.parentElement.hidden = false;
       if (retry) {

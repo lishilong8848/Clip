@@ -16,7 +16,8 @@ function goBack() {
 <template>
   <ToolDeskSurface><section :ref="el=>r.root=el" class="td-page">
     <header class="td-heading td-page-title"><div><h1>{{ r.order?'办理详情':'工具管理' }}</h1>
-      <small v-if="r.order">{{ [r.order.tool_name,r.order.model,r.assignment(r.order)].filter(Boolean).join(' · ') }}</small></div>
+      <small v-if="r.order">{{ [r.order.tool_name,r.order.model,r.assignment(r.order)].filter(Boolean).join(' · ') }}</small>
+      <small v-else-if="r.props.readOnly">代登录 · 只读</small></div>
       <nav v-if="!r.order" class="td-tabs td-section-nav" aria-label="工具管理分区">
         <button :aria-current="r.view==='workspace'?'page':undefined" :disabled="r.busy || !!r.workspace?.busy" @click="r.selectView('workspace')">工作台</button>
         <button :aria-current="r.view==='followups'?'page':undefined" :disabled="r.busy || !!r.workspace?.busy" @click="r.selectView('followups')">办理记录</button>
@@ -33,7 +34,7 @@ function goBack() {
     <p v-if="r.openingInitialOrder" class="td-muted" role="status">正在读取工单详情…</p>
     <ToolDeskOrder v-else-if="r.order" :r="r"/>
     <template v-else-if="r.view==='workspace' || r.view==='followups'">
-      <section v-if="r.view==='followups'" class="td-panel tool-worklist">
+      <section v-if="r.view==='followups' && !r.props.readOnly" class="td-panel tool-worklist">
         <div class="td-heading">
           <div class="td-actions"><h2>检修与报废</h2><span v-if="r.repairCount+r.approvalCount" class="td-chip">{{ r.repairCount+r.approvalCount }} 项待处理</span></div>
           <div class="followup-filters">
@@ -57,7 +58,7 @@ function goBack() {
           <button :disabled="r.page<=1" @click="r.changePage(r.page-1)">上一页</button><button :disabled="r.page*r.pageSize>=r.visibleOrders.length" @click="r.changePage(r.page+1)">下一页</button>
           <button v-if="r.board?.can_download_month && r.board?.archived_at" :disabled="r.busy" @click="r.download('/archive/'+r.month)">下载月度归档</button></div></div>
       </section>
-      <ToolWorkspace :key="[r.view,r.linkedSession,r.linkedAsset,r.props.scope].join('/')" :ref="el=>r.workspace=el" :scope="r.props.scope==='CAMPUS'?'ALL':r.props.scope"
+      <ToolWorkspace :key="[r.view,r.linkedSession,r.linkedAsset,r.props.scope].join('/')" :ref="el=>r.workspace=el" :scope="r.props.scope==='CAMPUS'?'ALL':r.props.scope" :read-only="r.props.readOnly"
         :session-id="r.linkedSession" :asset-id="r.linkedAsset" :initial-kind="r.props.toolView==='external'?'external':'self'" :records-only="r.view==='followups'" :followup-order-ids="r.followupOrderIds"
         :inventory-warning="r.board?.inventory_error" @inventory-status="r.updateInventoryStatus" @records-refresh="r.loadBoard()"
         @asset-history="r.historyAsset=$event" @records="r.selectView('followups')" @choose="r.selectView('workspace')"/>

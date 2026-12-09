@@ -242,7 +242,7 @@ import NoticeCandidatePicker from './NoticeCandidatePicker.vue';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
 import {useNoticeSealConfirmation} from './noticeSeal';
 const {confirmation:sealConfirmation,primeNoticeSeal,confirmNoticeSeal,requestConfirmation,resolveConfirmation:resolveSealConfirmation}=useNoticeSealConfirmation();
-import { noticeListStatus } from './noticeListMeta';
+import { noticeLinkedActiveTarget, noticeListStatus } from './noticeListMeta';
 import { NOTICE_LIST_TIMEOUT_MS, noticeCurrentMonth, noticeListFilters, noticeListPages, noticeListPath, noticeListQuery, noticePageNumber } from './noticeListQuery';
 import type NoticePhotoUpload from './NoticePhotoUpload.vue';
 import { noticeBuildings,noticeIssueTarget,type NoticeIssue } from './noticeExperience';
@@ -433,8 +433,8 @@ const rowTitle=(row:Dict)=>{
 };
 const rowEnded=(row:Dict)=>noticeIsEnded({status:lanes.value[0].rows.includes(row)?noticeListStatus(row,'planned').label:row.status_label||row.status});
 const rowUnknown=(row:Dict)=>noticeListStatus(row,'planned').label==='状态未取得';
-const rowStarted=(row:Dict)=>!rowEnded(row)&&/进行中|已开始|^开始$|^更新$/.test(noticeListStatus(row,'planned').label);
-function rowAttention(row:Dict,lane:string){if(lane==='planned'&&rowUnknown(row))return '源表状态未取得，请重新读取';if(lane==='planned'&&rowStarted(row))return '先核验已发通告';if(lane==='ongoing'&&['maintenance','change','repair'].includes(row.work_type)&&row.site_photo_count!==undefined&&Number(row.site_photo_count)===0)return '结束前需现场照片';return '';}
+const rowStarted=(row:Dict)=>!rowEnded(row)&&(!!noticeLinkedActiveTarget(row)||/进行中|已开始|^开始$|^更新$/.test(noticeListStatus(row,'planned').label));
+function rowAttention(row:Dict,lane:string){if(lane==='planned'&&rowUnknown(row))return '源表状态未取得，请重新读取';if(lane==='planned'&&!noticeLinkedActiveTarget(row)&&rowStarted(row))return '先核验已发通告';if(lane==='ongoing'&&['maintenance','change','repair'].includes(row.work_type)&&row.site_photo_count!==undefined&&Number(row.site_photo_count)===0)return '结束前需现场照片';return '';}
 const actionLabel=(value:string)=>({start:'开始',update:'更新',end:'结束'}[value]||'');
 let listAbort:AbortController|undefined,detailAbort:AbortController|undefined,disposed=false,timer=0;
 const editing=ref(false),detailLoading=ref(false),form=ref<NoticeForm|null>(null),detailError=ref(''),busy=ref(false),saving=ref(false),uploading=ref(false),confirming=ref(false),ambiguous=ref(false);
@@ -566,7 +566,7 @@ const saved=ref('');
 let draftVersion=0,operationId='',frozen:Dict|null=null,formKey='',originalProgress='',progressBeforeEnd='';
 const planPreview=ref(''),planPreviewReason=ref('');
 const planPreviewKey=computed(()=>editing.value&&confirming.value
-  &&form.value&&['change','repair'].includes(form.value.values.work_type)
+  &&form.value&&['change','repair','maintenance'].includes(form.value.values.work_type)
   ?JSON.stringify(noticeCommand(form.value,action.value,'',draftVersion,sop.value,photos.value,aliPhotos.value)):'');
 let planPreviewOperationId='';
 watch(planPreviewKey,async(key,_previous,onCleanup)=>{
@@ -677,7 +677,7 @@ async function openRecord(row:Dict|null,initial=false,desiredAction='',parsedHtm
   const work=row?.work_type||manualType||kind.value;
   const q=new URLSearchParams({scope:row?._request_scope||props.scope,work_type:work,month:startChoice?.month||applied.value.month});
   if(row){
-    const activeId=row.active_item_id||row.target_record_id;
+    const activeId=noticeLinkedActiveTarget(row)?.target_record_id||row.active_item_id||row.target_record_id;
     q.set(activeId?'active_item_id':'record_id',activeId||rowKey(row));
   }else if(initial){for(const key of ['active_item_id','record_id','prefill_context_id','prefill_source_record_id','prefill_target_record_id','prefill_action'])if(params.value.has(key))q.set(key,params.value.get(key)!);}else q.set('manual','1');
   q.set('include_draft','1');

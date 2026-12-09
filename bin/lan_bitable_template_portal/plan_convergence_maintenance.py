@@ -53,6 +53,16 @@ def _as_time(v):
         return str(v)
 
 
+def maintenance_notice_draft(item):
+    raw = item.get('text') or item.get('content')
+    if not isinstance(raw, str) or not re.match(r'\s*【(?:维保|维护)通告】', raw):
+        return item
+    from .workbench_lite import parse_pasted_notice_to_draft
+    _, _, draft = parse_pasted_notice_to_draft(raw, fallback_work_type='maintenance')
+    return {**draft, **{key: value for key, value in item.items()
+                         if value not in (None, '', []) and (key != 'content' or value != raw)}}
+
+
 def ongoing_records(items, work_type='repair'):
     """Normalize the portal's shared local projection without querying remote records.
 
@@ -65,6 +75,8 @@ def ongoing_records(items, work_type='repair'):
             continue
         if is_notice_confirmed_ended(item):
             continue
+        if work_type == 'maintenance':
+            item = maintenance_notice_draft(item)
         fields = {}
         for key in ('raw_fields', 'fields', 'display_fields'):
             if isinstance(item.get(key), dict):

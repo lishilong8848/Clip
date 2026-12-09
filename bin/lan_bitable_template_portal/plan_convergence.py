@@ -360,7 +360,8 @@ class PlanConvergenceService:
                 cached['fingerprint'] == maintenance.business_fingerprint(record)
             hits = cached.get('hits')
             if fingerprint_ok and cached.get('check_status') == 'needs_review' and kind == 'maintenance':
-                record.update(check_status='needs_review', check_source='manual', checked_at=cached.get('checked_at'),
+                record.update(check_status='needs_review', check_source=cached.get('check_source') or 'manual',
+                              checked_at=cached.get('checked_at'),
                               check_error=cached.get('check_error', ''), review_candidates=cached.get('review_candidates', []))
                 return
             if fingerprint_ok:
@@ -376,6 +377,11 @@ class PlanConvergenceService:
                 'checked_at': cached.get('checked_at'),
                 'hits': hits if status == 'ready' else None,
             })
+        if kind == 'maintenance':
+            ref = self.store.get_document('notice_plan_checks', 'latest:maintenance:' + record['record_id']) or {}
+            job = self.store.get_document('notice_plan_checks', ref['job_id']) if ref.get('job_id') else None
+            if job and job.get('status') == 'pending':
+                record['auto_check_status'] = 'pending'
         if kind == 'repair':
             ref = self.store.get_document('notice_plan_checks', 'latest:' + record['record_id']) or {}
             job = self.store.get_document('notice_plan_checks', ref['job_id']) if ref else None

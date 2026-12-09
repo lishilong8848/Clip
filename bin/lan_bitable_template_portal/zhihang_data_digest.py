@@ -10,6 +10,7 @@ from datetime import datetime, time, timedelta
 
 from . import zhihang_data_cards as cards
 from . import zhihang_data_sources as sources
+from .learning_daily_report import REPORT_TIME
 from .zhihang_data_sync import NS, TASKS, SyncError, describe_error
 
 DAILY = "daily"
@@ -46,15 +47,24 @@ def _target(kind):
     return {"chat_id": chat_id, "chat_name": chat_name, "label": f"汇总通知群（{chat_id or chat_name}）"}
 
 
+def _group_layout(groups, unit):
+    counts = [(label, len(items), unit, color) for label, items, color in groups if items]
+    details = [f"{label} · {line}" if len(counts) > 1 else line
+               for label, items, _ in groups for line in items[:3]][:3]
+    return {"counts": counts, "details": details, "hidden": sum(row[1] for row in counts) - len(details)}
+
+
 def _daily_section(kind, rows, reference):
     if kind == "inspection":
         items, _ = cards._inspection_details(rows, reference, reference, report_day=reference.date())
-        return {"lines": [f"异常工单 {len(items)} 张", cards._detail(items, 20)], "important": bool(items)}
+        return {"lines": [f"异常工单 {len(items)} 张", cards._detail(items, 20)], "important": bool(items),
+                "group_layout": _group_layout([("异常工单", items, "orange")], "张")}
     if kind == "change":
         _, important, tips = cards._change_focus(rows, reference)
         return {"lines": [f"重要 {len(important)} 项｜普通提示 {len(tips)} 项",
                           cards._detail(important, 10), cards._detail(tips, 5)],
-                "important": bool(important), "warning": bool(tips)}
+                "important": bool(important), "warning": bool(tips),
+                "group_layout": _group_layout([("重要", important, "red"), ("普通提示", tips, "orange")], "项")}
     groups = {"I2": [], "已恢复待解决": [], "非真实": []}
     day = reference.date()
     for row in rows:
@@ -78,7 +88,9 @@ def _daily_section(kind, rows, reference):
     lines = ["｜".join(f"{label} {len(items)} 条" for label, items in groups.items())]
     lines.extend(f"**{label}**\n{cards._detail(items, 5)}" for label, items in groups.items() if items)
     return {"lines": lines, "important": bool(groups["I2"]),
-            "warning": bool(groups["已恢复待解决"] or groups["非真实"])}
+            "warning": bool(groups["已恢复待解决"] or groups["非真实"]),
+            "group_layout": _group_layout([(label, items, "red" if label == "I2" else "orange")
+                                           for label, items in groups.items()], "条")}
 
 
 def _build_card(kind, members, data, reference):
@@ -113,9 +125,10 @@ def _deliver(card, chat_id, identity):
 
 
 class ZhihangDigests:
-    def __init__(self, sync, *, pull=None, deliver=None, clock=None):
+    def __init__(self, sync, *, group_chat="", pull=None, deliver=None, clock=None):
         self.sync = sync
         self.store = sync.store
+        self.group_chat = group_chat
         self.pull = pull or _pull
         self.deliver = deliver or _deliver
         self.clock = clock or (lambda: datetime.now(cards.BEIJING))
@@ -141,13 +154,70 @@ class ZhihangDigests:
         configured = {name: self.sync.settings(name) for name in members}
         return [name for name in members if all(configured[name].get(flag) for flag in ("enabled", "confirmed", "notify"))]
 
+    def joins_group(self, kind=DAILY):
+        return bool(self.group_chat and _target(kind)["chat_id"] == self.group_chat)
+
+    def times(self, kind):
+        return [REPORT_TIME.strftime("%H:%M")] if self.joins_group(kind) else _times()
+
+    def group_report(self, now, *, waiting):
+        members = self.members(DAILY) if self.joins_group() else []
+        if not members:
+            return None
+        date = (now.date() - timedelta(days=1)).isoformat()
+        if self.group_receipt(now.date().isoformat()):
+            return None
+        state = self.store.get_document(NS, f"digest:{DAILY}:{date}") or {}
+        if state.get("status") in TERMINAL | {"sending"} or state.get("uncertain_at"):
+            return None
+        prepared = state.get("data", {})
+        if waiting and (not state.get("group_ready") or not all(member in prepared for member in members)):
+            raise SyncError("智航昨日汇总尚未准备完成")
+        sections = []
+        for member in members:
+            item = prepared.get(member) or {"error": "昨日数据尚未准备完成"}
+            error = item.get("error")
+            if not (error or item.get("important") or item.get("warning")):
+                continue
+            section = {"kind": member, "title": TASKS[member][0], "url": cards._table_url(member)}
+            if error:
+                section["error"] = cards._plain(error)
+            elif layout := item.get("group_layout"):
+                section.update(layout)
+            else:
+                # An overnight snapshot prepared by the old version can still be used.
+                summary, *lines = item["lines"]
+                details = [f"• {match[1]}" for block in lines for line in block.splitlines()
+                           if (match := re.match(r"\d+\\\.\s+(.+)", line))][:3]
+                total = sum(map(int, re.findall(r"(\d+) [项张条]", summary)))
+                section.update(text="\n".join([summary, *details]), hidden=max(0, total - len(details)))
+            sections.append(section)
+        return {"date": date, "sections": sections} if sections else None
+
+    def group_receipt(self, day):
+        receipt = self.store.get_document(NS, "digest-group-receipt:" + DAILY) or {}
+        return receipt if str(receipt.get("slot", "")).split("T", 1)[0] == day else None
+
+    def record_group_receipt(self, day, message_id):
+        slot = f"{day}T{REPORT_TIME.isoformat()}+08:00"
+        self.store.put_documents(NS, {"digest-group-receipt:" + DAILY: {
+            "slot": slot, "status": "sent", "message_id": message_id,
+            "message": "飞书已确认随灯塔运维与学练汇总发送。",
+        }})
+
     def status(self):
         result = []
         for kind, (title, key, names) in DIGESTS.items():
             if not cards._enabled(key + "_ENABLED"):
                 continue
             latest = self.store.get_document(NS, "digest-latest:" + kind) or {}
-            result.append({"kind": kind, "label": title, "times": _times(),
+            grouped = self.joins_group(kind)
+            if grouped:
+                receipt = self.store.get_document(NS, "digest-group-receipt:" + kind) or {}
+                if receipt.get("slot", "") >= latest.get("slot", "") and receipt:
+                    latest = receipt
+            result.append({"kind": kind, "label": title + (" · 随运维与学练汇总发送" if grouped else ""),
+                           "times": self.times(kind),
                            "prepare_at": _prepare_time(),
                            "start_day": None,
                            "modules": list(names), "enabled_modules": self.members(kind), "target": _target(kind),
@@ -171,26 +241,37 @@ class ZhihangDigests:
                 log.exception("智航汇总任务异常 kind=%s", kind)
 
     def _run(self, kind, members, now):
-        times = _times()
-        slot = _at(now, times[0])
+        grouped = self.joins_group(kind)
+        slot = _at(now, self.times(kind)[0])
         if now < _at(now, _prepare_time()) and now < slot:
             return
         reference = _at(slot, "00:00") - timedelta(microseconds=1)
         identity = reference.date().isoformat()
         key = f"digest:{kind}:{identity}"
-        state = self.store.get_document(NS, key) or {"kind": kind, "slot": slot.isoformat(), "data": {}}
-        if state.get("status") in TERMINAL:
+        if self.group_receipt(now.date().isoformat()):
             return
+        state = self.store.get_document(NS, key) or {"kind": kind, "slot": slot.isoformat(), "data": {}}
+        if state.get("status") in TERMINAL or (state.get("group_ready") and
+                (not grouped or all(member in state["data"] for member in members))):
+            return
+        if grouped and (state.get("uncertain_at") or state.get("status") == "sending"):
+            state.update(status="delivery_unknown", message="原智航群卡回执待核对，未再次发送。")
+            self._save(key, state)
+            return
+        if grouped:
+            # A pre-upgrade payload with no uncertain send can be replaced by the merged card.
+            state.pop("card", None)
+            state["slot"] = slot.isoformat()
         if state.get("card") and members != state["members"]:
             state.update(status="delivery_unknown" if state.get("uncertain_at") else "cancelled",
                          message="通知范围已变化，已停止本张汇总卡片的补发。")
             self._save(key, state)
             return
-        if now < (sources._date(state.get("next_attempt")) or slot.replace(hour=0, minute=0)):
+        if (not grouped or now < slot) and now < (sources._date(state.get("next_attempt")) or slot.replace(hour=0, minute=0)):
             return
         if not state.get("card"):
             due = now >= slot
-            if not due and all(state["data"].get(member) and not state["data"][member].get("error") for member in members):
+            if not grouped and not due and all(state["data"].get(member) and not state["data"][member].get("error") for member in members):
                 return
             if not due and state.get("prepare_attempts", 0) >= 3:
                 return
@@ -200,9 +281,16 @@ class ZhihangDigests:
             data = {member: state["data"][member] for member in members}
             errors = [f"{TASKS[member][0]} · {data[member]['error']}" for member in members if data[member].get("error")]
             state["prepare_attempts"] = state.get("prepare_attempts", 0) + 1
-            if not due:
+            if not due and (not grouped or errors):
                 state.update(status="failed" if errors else "prepared", message="；".join(errors) or "已准备，等候发送。",
                              next_attempt=(now + RETRY_DELAY).isoformat())
+                self._save(key, state)
+                return
+            if grouped:
+                has_content = any(item.get("important") or item.get("warning") or item.get("error")
+                                  for item in data.values())
+                state.update(group_ready=True, status="prepared" if has_content else "skipped", members=members,
+                             message="已准备，将随灯塔运维与学练汇总发送。" if has_content else "昨日无异常，本次省略智航栏目。")
                 self._save(key, state)
                 return
             state.update(card=_build_card(kind, members, data, reference), target=_target(kind), members=members,

@@ -41,7 +41,7 @@
             <h3 v-if="branch.label">{{ branch.label }}</h3>
             <div class="v2-feature-grid">
               <NButton v-for="entry in branch.entries" :key="entry.key" class="v2-feature-entry" :data-nav-entry="entry.key" :bordered="false"
-                quaternary @click="emit('selectMenu',entry.key)">
+                quaternary :disabled="entry.disabled" @click="emit('selectMenu',entry.key)">
                 <span>{{ entry.label }}</span><ChevronRight :size="16" />
               </NButton>
             </div>

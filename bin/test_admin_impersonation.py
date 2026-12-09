@@ -1,6 +1,7 @@
 """Independent impersonation boundary regressions, with SQLite/ASGI only."""
 import ast
 import asyncio
+import base64
 import copy
 import json
 import socket
@@ -22,6 +23,8 @@ from lan_bitable_template_portal import account_impersonation as imp
 from lan_bitable_template_portal.account_management import AccountManagement
 from lan_bitable_template_portal.account_policy import account_allowed
 from lan_bitable_template_portal.impersonation_context import CURRENT_IMPERSONATION
+from lan_bitable_template_portal import inventory_stocktake_portal as stocktake
+from lan_bitable_template_portal.risk_inspection_routes import add_status_access, install_risk_inspection_routes
 from lan_bitable_template_portal.module_access import require_module
 from lan_bitable_template_portal.personnel_password_login import PasswordLoginError
 from lan_bitable_template_portal.portal_auth import (
@@ -94,7 +97,8 @@ class AdminImpersonationTests(_TempDirTestCase, unittest.IsolatedAsyncioTestCase
         self.auth.sync_directory_permissions(list(self.h.login.snapshot['people'].values()), on_login=True)
         self.configure('a', modules=['maintenance', 'repair_management'])
         self.configure('b', modules=['maintenance', 'repair_management'])
-        self.runtime = SimpleNamespace(auth_manager=self.auth, state_store=self.store)
+        self.runtime = SimpleNamespace(auth_manager=self.auth, state_store=self.store,
+            service=SimpleNamespace(_critical_guard_public_base_url=lambda: ORIGIN))
         self.controller = controller_from_current_source(self.runtime)
         self.ops = []
         self.slow_hook = None
@@ -147,11 +151,16 @@ class AdminImpersonationTests(_TempDirTestCase, unittest.IsolatedAsyncioTestCase
     def make_app(self):
         app = FastAPI()
         imp.install(app, self.controller, self.runtime, lambda: self.h.login)
+        with patch.dict('os.environ', {'CLIPFLOW_TOOL_SELF_CHECK_ENABLED': '1'}):
+            install_risk_inspection_routes(app, self.controller, self.runtime)
 
         @app.get('/api/auth/status')
         async def status(request: Request):
             session = self.controller._current_session(request)
-            return {'ok': True, 'data': {'logged_in': bool(session), 'user': self.auth.public_user(session)}}
+            user = self.auth.public_user(session)
+            if session:
+                add_status_access(self.runtime, session, user)
+            return {'ok': True, 'data': {'logged_in': bool(session), 'user': user}}
 
         @app.get('/api/workbench')
         @app.get('/api/repair-management/records')
@@ -358,6 +367,110 @@ class AdminImpersonationTests(_TempDirTestCase, unittest.IsolatedAsyncioTestCase
         self.configure('a', modules=[])
         self.assertEqual((await self.post(grant_id, client=client)).status_code, 403)
         self.assertEqual(self.ops, [])
+
+    async def test_tool_grant_can_be_viewed_in_existing_impersonation_within_target_scope(self):
+        grant_id = await self.start()
+        headers = {HEADER: grant_id}
+        url = '/api/tool-self-check/workspace'
+        self.assertEqual((await self.client.get(url, headers=headers)).status_code, 403)
+        self.configure('a', modules=['maintenance', 'tool_management'])
+        user = (await self.client.get('/api/auth/status')).json()['data']['user']
+        self.assertIn('tool_management', user['modules'])
+        self.assertTrue(user['tool_management_enabled'])
+        self.assertFalse(user['tool_management_full_access'])
+        self.assertEqual(user['impersonation']['id'], grant_id)
+
+        stamp = '2026-12-08T09:00:00'
+        session_ids = {'A': 'a' * 32, 'B': 'b' * 32}
+        with self.runtime.tool_management().connect(True) as db:
+            for scope, identity in session_ids.items():
+                asset = {'id': 'recTool' + scope, 'name': 'fixture-tool-' + scope, 'scope': scope}
+                db.execute('INSERT INTO tool_inventory(id, source, active) VALUES(?, ?, 1)',
+                           (asset['id'], json.dumps(asset)))
+                db.execute("""INSERT INTO tool_workspace_sessions
+                    (id,owner,owner_name,operation,fingerprint,kind,status,created_at,updated_at)
+                    VALUES(?,?,?,?,?,'external','draft',?,?)""",
+                    (identity, self.rids['a'], 'fixture-a', identity, identity, stamp, stamp))
+                db.execute("""INSERT INTO tool_workspace_items
+                    (session_id,asset_id,position,asset,template_id,template_version,template_key,previous_template,draft)
+                    VALUES(?,?,0,?,'','','','','{}')""", (identity, asset['id'], json.dumps(asset)))
+
+        workspace = await self.client.get(url + '?legacy_templates=1', headers=headers)
+        self.assertEqual(workspace.status_code, 200, workspace.text)
+        assets = workspace.json()['data']['assets']
+        self.assertEqual([(asset['id'], asset['selectable']) for asset in assets], [('recToolA', False)])
+        self.assertEqual(workspace.json()['data']['templates'], [])
+        history = (await self.client.get(url + '/history', headers=headers)).json()['data']['sessions']
+        self.assertEqual([batch['id'] for batch in history], [session_ids['A']])
+        self.assertNotIn('operation_id', history[0])
+
+        own = url + '/' + session_ids['A']
+        detail = await self.client.get(own + '?compact=1', headers=headers)
+        self.assertEqual(detail.status_code, 200, detail.text)
+        self.assertFalse(detail.json()['data']['can_edit'])
+        self.assertEqual((await self.client.get(own + '/status', headers=headers)).status_code, 200)
+        self.assertEqual((await self.client.get(url + '/' + session_ids['B'], headers=headers)).status_code, 404)
+        for path in (own + '/people', own + '/download', own + '/report-file', '/api/tool-self-check/inventory'):
+            self.assertEqual((await self.client.get(path, headers=headers)).status_code, 403, path)
+        for path in (url + '/refresh', own + '/resume', own + '/submit', own + '/review'):
+            self.assertEqual((await self.client.post(path, headers=headers, json={})).status_code, 403, path)
+
+        public = self.client_for(self.parent, public=True)
+        public_headers = {HEADER: await self.start('a', public)}
+        public_workspace = await public.get(url, headers=public_headers)
+        self.assertEqual(public_workspace.status_code, 200, public_workspace.text)
+        self.assertEqual([asset['id'] for asset in public_workspace.json()['data']['assets']], ['recToolA'])
+
+        self.configure('a', modules=['maintenance'])
+        self.assertEqual((await self.client.get(url, headers=headers)).status_code, 403)
+        self.assertEqual((await public.get(url, headers=public_headers)).status_code, 403)
+
+    async def test_stocktake_manage_grant_opens_both_readonly_lists_under_impersonation(self):
+        self.configure('a', modules=['maintenance', 'inventory_stocktake_manage'])
+        seen = []
+
+        def upstream(request):
+            encoded = request.headers['x-stocktake-principal']
+            principal = json.loads(base64.urlsafe_b64decode(encoded + '=' * (-len(encoded) % 4)))['principal']
+            rule = principal['effectiveAuthorization']['baseline']['rules'][0]
+            self.assertEqual(principal['accountId'], self.ids['a'])
+            self.assertEqual(rule['actions'], ['read'])
+            self.assertEqual(rule['buildings'], ['A楼'])
+            seen.append((request.url.path.rsplit('/', 1)[-1], request.url.params.get('scope')))
+            if request.url.params.get('building', 'A楼') not in rule['buildings']:
+                return httpx.Response(403)
+            return httpx.Response(200, json={'lines': []})
+
+        engine = SimpleNamespace(connect=lambda: (27180, 'fixture-only', 'fixture'))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as backend:
+            with patch.object(stocktake.httpx, 'AsyncClient', return_value=backend):
+                stocktake.install_inventory_stocktake_portal(self.app, self.controller, self.runtime,
+                                                           engine=engine, mode='fixture')
+            client = self.client_for(self.parent, public=True)
+            headers = {HEADER: await self.start('a', client)}
+            url = stocktake.PREFIX
+            response = await client.get(url + '/session', headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()['allowedBuildings'], ['A楼'])
+            self.assertFalse(response.json()['canManage'])
+            self.assertEqual((await client.get(url + '/session')).status_code, 409)
+            self.assertEqual((await client.get(url + '/overview', headers=headers)).status_code, 200)
+            for scope in ('sample', 'review'):
+                args = {'scope': scope, 'building': 'A楼'}
+                self.assertEqual((await client.get(url + '/sheet', params=args, headers=headers)).status_code, 200)
+                self.assertEqual((await client.get(url + '/photo', params=args, headers=headers)).status_code, 200)
+                self.assertEqual((await client.get(url + '/sheet', params=args | {'building': 'B楼'},
+                                                   headers=headers)).status_code, 403)
+            self.assertEqual(seen, [('overview', None), ('sheet', 'sample'), ('photo', 'sample'), ('sheet', 'sample'),
+                                    ('sheet', 'review'), ('photo', 'review'), ('sheet', 'review')])
+            for path in ('export', 'people'):
+                self.assertEqual((await client.get(url + '/' + path, headers=headers)).status_code, 403)
+            for path in ('draft', 'confirm', 'photo', 'history-snapshot'):
+                self.assertEqual((await client.post(url + '/' + path, headers=headers, json={})).status_code, 403)
+            self.configure('a', modules=['maintenance'])
+            self.assertEqual((await client.get(url + '/session', headers=headers)).status_code, 403)
+            client.cookies.delete(imp.COOKIE)
+            self.assertEqual((await client.get(url + '/sheet', headers=headers)).status_code, 409)
 
     async def test_partial_module_and_scope_revocation_cannot_use_the_previous_overlay(self):
         grant_id = await self.start()

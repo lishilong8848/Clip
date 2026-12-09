@@ -14,6 +14,7 @@ from .learning_sharing import SharingExercises, assigned_participants, published
 from .learning_weekly_cards import key as weekly_ticket_key
 from .planned_notice_deadlines import MAINTENANCE_GROUP_CHAT_ID, NS as MAINTENANCE_NS
 from .planned_notice_deadlines import PlannedNoticeDeadlines, maintenance_deadline_card, notice_url
+from .zhihang_data_digest import DAILY as ZHIHANG_DAILY
 
 
 LOG = logging.getLogger(__name__)
@@ -25,34 +26,61 @@ def digest_key(day):
     return 'group-digest:' + day
 
 
-def render_digest(job, *, remaining=None):
+def render_digest(job, *, remaining=None, preview=False):
     url = job['url']
-    elements = [{'tag': 'markdown', 'content': f"**{job['date']}（北京时间）**"}]
-    buttons = []
+
+    def markdown(text):
+        return {'tag': 'markdown', 'content': text}
+
+    def muted(text):
+        return f'<font color="grey">{text}</font>'
+
+    elements = [markdown(muted(f"{job['date']}（北京时间）"))]
+    if preview:
+        elements.append(markdown(muted('以下为示例数据，仅用于查看卡片样式。')))
 
     def section(title, content):
-        elements.extend([{'tag': 'hr'}, {'tag': 'markdown', 'content': f'**{title}**'}, *content])
+        elements.extend([{'tag': 'hr'}, markdown(f'**{title}**'), *content])
 
-    def link(label, target):
-        buttons.append({'tag': 'column', 'width': 'auto', 'elements': [{'tag': 'button', 'type': 'default',
-            'text': {'tag': 'plain_text', 'content': label}, 'url': target}]})
+    def links(*actions):
+        return markdown(' · '.join(f'[{label}]({target})' for label, target in actions))
+
+    if report := job.get('zhihang'):
+        content = [markdown(muted(f"报告日期 {report['date']}"))]
+        for item in report['sections']:
+            lines = [f"**{item['title']}**"]
+            if error := item.get('error'):
+                lines.append(f'<font color="orange">**数据待核对**</font> · {error}')
+            elif counts := item.get('counts'):
+                lines.append(' · '.join(f'{label} <font color="{color}">**{count}**</font> {unit}'
+                                        for label, count, unit, color in counts))
+                lines.extend(f'• {detail}' for detail in item['details'])
+            else:
+                lines.append(item['text'])
+            hidden = item.get('hidden', 0)
+            overflow = muted(f'另有 {hidden} 项') + ' · ' if hidden else ''
+            lines.append(f"{overflow}[查看原表]({item['url']})")
+            content.append(markdown('\n'.join(lines)))
+        section('智航数据同步', content)
 
     if maintenance := job.get('maintenance'):
         items = list(maintenance['snapshot'].values()) if remaining is None else remaining
         if items:
             captured = dt.datetime.fromtimestamp(maintenance['attempted_at'], core.TZ)
-            card = maintenance_deadline_card(items, captured, token=maintenance['token'], links=maintenance['links'], limit=8)
-            section(f'维保通告到期未发 · <font color="orange">{len(items)} 项</font>', card['elements'][1:])
-            link('通告办理', url + '/workbench-lite?work_type=maintenance')
+            card = maintenance_deadline_card(items, captured, preview=preview, token=maintenance['token'],
+                                             links=maintenance['links'], limit=8)
+            section(f'维保通告到期未发 · <font color="orange">{len(items)} 项</font>', [*card['elements'][1:],
+                    links(('通告办理', url + '/workbench-lite?work_type=maintenance'))])
+        elif remaining is not None:
+            elements.append(markdown(muted('本卡维保提醒已处理。')))
 
     daily_offset = daily_length = 0
     if report := job.get('daily'):
-        card = daily.render_card(report, url)
+        card = daily.render_card(report, url, compact=True)
         daily_offset = len(elements)
         section('昨日学练汇总', card['elements'][:-1])
         daily_length = len(elements) - daily_offset
-        for button in card['elements'][-1]['actions']:
-            link(button['text']['content'], button['url'])
+        elements.append(links(*[(button['text']['content'], button['url']) for button in card['elements'][-1]['actions']]))
 
     if report := job.get('weekly'):
         items = report['items']
@@ -60,31 +88,30 @@ def render_digest(job, *, remaining=None):
         scores = [item['correct'] * 100 / item['choices'] for item in items if item['choices']]
         average = rate(round(sum(scores) / len(scores), 1) if scores else None)
         stats = f"参与 **{len(items)}** 人 · 首答 **{answered}** 题\n人均答题 **{answered / len(items):.1f}** 题 · 平均正确率 **{average}**"
-        section(f"每周学练汇总 · {report['date']} 至 {report['end']}", [{'tag': 'markdown', 'content': stats}])
-        link('本周明细', f"{url}/learning?view=overview&from={report['date']}&to={report['end']}")
+        section('每周学练汇总', [markdown(muted(f"{report['date']} 至 {report['end']}")), markdown(stats),
+                links(('查看周报明细', f"{url}/learning?view=overview&from={report['date']}&to={report['end']}"))])
 
     if report := job.get('sharing'):
-        card = sharing_weekly_group_card(report, url, limit=6)
-        section('分享会练习 · 每周汇总', card['elements'][:-1])
+        card = sharing_weekly_group_card(report, url, limit=3)
+        content = card['elements'][:-2]
+        note = card['elements'][-2]['elements'][0]['content']
         button = card['elements'][-1]['actions'][0]
-        link(button['text']['content'], button['url'])
+        section('分享会练习 · 每周汇总', [*content, markdown(muted(note)), links((button['text']['content'], button['url']))])
 
-    if buttons:
-        elements.extend([{'tag': 'hr'}, {'tag': 'column_set', 'flex_mode': 'flow', 'columns': buttons}])
-    elif remaining is not None:
-        elements.append({'tag': 'markdown', 'content': '本卡维保提醒已处理。'})
     if daily_length and len(json.dumps(elements, ensure_ascii=False).encode()) > 27000:
         report = job['daily']
         counts = f"排班日 {report['date']} · 未完成 {len(report['unfinished'])} 人次 · 未送达 {len(report['failed'])} 项 · 待核对 {len(report['unverified'])} 项"
-        elements[daily_offset + 2:daily_offset + daily_length] = [{'tag': 'markdown', 'content': counts}]
+        elements[daily_offset + 2:daily_offset + daily_length] = [markdown(counts)]
     return {'schema': '2.0', 'config': {'update_multi': True, 'wide_screen_mode': True},
-            'header': {'title': {'tag': 'plain_text', 'content': '灯塔运维与学练汇总'}, 'template': 'blue'},
+            'header': {'title': {'tag': 'plain_text', 'content': '灯塔运维与学练汇总' + ('（样式预览）' if preview else '')},
+                       'template': 'blue'},
             'body': {'elements': elements}}
 
 
 class GroupDigest:
-    def __init__(self, runtime, service):
+    def __init__(self, runtime, service, *, zhihang=None):
         self.runtime, self.service = runtime, service
+        self.zhihang = zhihang
         self.sharing_exercises = SharingExercises(service)
 
     def prior_share_attempt(self, job):
@@ -123,6 +150,8 @@ class GroupDigest:
         from .learning_shift_storage import current_directory
         service, runtime = self.service, self.runtime
         waiting = current.timestamp() - job['waiting_since'] < 600
+        if self.zhihang and (report := self.zhihang.group_report(current, waiting=waiting)):
+            job['zhihang'] = report
         weekly_enabled = weekly_due and settings['weekly_report_enabled']
         if not service._restored and waiting and (settings['enabled'] or weekly_enabled):
             raise RuntimeError('学练数据尚未恢复')
@@ -248,7 +277,7 @@ class GroupDigest:
                     return
                 job.pop('weekly', None)
                 job.pop('sharing', None)
-                if 'daily' in job or 'maintenance' in job:
+                if any(k in job for k in ('daily', 'maintenance', 'zhihang')):
                     job['card'] = render_digest(job)
                 else:
                     job.pop('card')
@@ -261,7 +290,7 @@ class GroupDigest:
                 job = {'id': identity, 'date': day, 'app_id': app_id, 'url': url, 'status': 'pending', 'waiting_since': waiting_since,
                        'uuid': str(uuid5(NAMESPACE_URL, identity + ':' + WEEKLY_CHAT_ID))}
                 self.collect(job, current, service.settings(), weekly_due=weekly_due)
-                if not any(k in job for k in ('maintenance', 'daily', 'weekly', 'sharing')):
+                if not any(k in job for k in ('maintenance', 'daily', 'weekly', 'sharing', 'zhihang')):
                     self.persist({**job, 'due_at': checked + RETRY_SECONDS})
                     return
                 job.update(card=render_digest(job), attempted_at=checked, due_at=checked + RETRY_SECONDS)
@@ -270,6 +299,9 @@ class GroupDigest:
             settings = service.settings()
             disabled = ('daily' in job and not settings['enabled']) or (
                 ('weekly' in job or 'sharing' in job) and not settings['weekly_report_enabled'])
+            if report := job.get('zhihang'):
+                disabled = disabled or not self.zhihang or not self.zhihang.joins_group() or (
+                    {item['kind'] for item in report['sections']} - set(self.zhihang.members(ZHIHANG_DAILY)))
             expired_retry = (checked - job['attempted_at'] > RETRY_WINDOW
                              and self.delivery_status(job['uuid']) in {'posting', 'pending', 'sending', 'uncertain'})
             if self.runtime.auth_manager.current_feishu_app_id() != job['app_id'] or disabled or expired_retry:
@@ -282,6 +314,8 @@ class GroupDigest:
             if (not receipt.get('message_id') or receipt.get('chat_id') != WEEKLY_CHAT_ID
                     or receipt.get('sender_app_id') != job['app_id'] or receipt.get('message_uuid') != job['uuid']):
                 raise ValueError('群卡回执与原任务不一致')
+            if job.get('zhihang'):
+                self.zhihang.record_group_receipt(day, receipt['message_id'])
             job.update(status='sent', sent_at=current.isoformat(timespec='seconds'), error='',
                        message_id=receipt['message_id'], receipt=receipt)
             self.persist(job)

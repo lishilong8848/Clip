@@ -120,6 +120,7 @@ for option in MODULE_OPTIONS:
                        else "系统管理" if option["value"] in SYSTEM_MODULES | {"accounts"} else "业务管理")
 MODULE_IDS = frozenset(item["value"] for item in MODULE_OPTIONS)
 NOTICE_MODULES = frozenset({"maintenance", "change", "repair", "polling", "adjust", "power"})
+STOCKTAKE_VIEW_MODULES = frozenset({"inventory_stocktake", "inventory_stocktake_read", "inventory_stocktake_manage"})
 PREFIXES = (
     ("/api/dingtalk-notices", "dingtalk_settings"),
     ("/api/risk-inspections", "risk_inspection"), ("/risk-inspections", "risk_inspection"),
@@ -166,7 +167,7 @@ def required_modules(path, work_type="", *, view="", tab="", method="GET"):
         # The note resolver checks the original business route and record.
         return frozenset()
     if path == "/stocktake" or path == "/api/inventory-management/stocktake" or path.startswith("/api/inventory-management/stocktake/"):
-        return frozenset({"inventory_stocktake", "inventory_stocktake_read"})
+        return STOCKTAKE_VIEW_MODULES
     if path == "/risk-inspections" and view == "tool-self-check":
         return frozenset({"tool_management"})
     if path == "/admin/settings":

@@ -37,6 +37,25 @@ def compact_workspace(data):
     return data
 
 
+def read_only_workspace(data):
+    def clear_actions(row):
+        for key in row:
+            if key.startswith('can_') and isinstance(row[key], bool):
+                row[key] = False
+
+    clear_actions(data)
+    for item in data.get('items', ()):
+        clear_actions(item)
+    for batch in data.get('sessions', ()):
+        clear_actions(batch)
+        batch.pop('operation_id', None)
+        for item in batch.get('history_items', ()):
+            clear_actions(item)
+    for asset in data.get('assets', ()):
+        asset.update(selectable=False, eligible_kinds=[], plan={})
+    return data
+
+
 def install_tool_self_check_routes(app, controller, service, read_actor, same_origin, response):
     base = '/api/tool-self-check'
 
@@ -57,16 +76,18 @@ def install_tool_self_check_routes(app, controller, service, read_actor, same_or
                 raise RiskError('月度工单已停用，请在工具工作台办理。', 410)
             if path == 'workspace' or path.startswith('workspace/'):
                 def workspace_response(data):
+                    if actor.get('_tool_impersonation'):
+                        read_only_workspace(data)
                     return response(compact_workspace(data) if request.query_params.get('compact') == '1' else data)
 
                 if request.method == 'GET':
                     if path == 'workspace':
-                        return response(await asyncio.to_thread(svc.workspace_list, actor,
+                        return workspace_response(await asyncio.to_thread(svc.workspace_list, actor,
                             legacy_templates=request.query_params.get('legacy_templates') == '1',
                             browse_all_professions=request.query_params.get('profession_view') == 'all'))
                     if path == 'workspace/history':
                         query = request.query_params
-                        return response(await asyncio.to_thread(svc.workspace_history, actor, query.get('before', ''),
+                        return workspace_response(await asyncio.to_thread(svc.workspace_history, actor, query.get('before', ''),
                                                                query.get('id', ''), query.get('kind', ''), query.get('asset_id', ''),
                                                                include_due=query.get('include_due') == '1',
                                                                q=query.get('q', ''), status=query.get('status', ''),
@@ -83,7 +104,7 @@ def install_tool_self_check_routes(app, controller, service, read_actor, same_or
                             'Cache-Control': 'no-store',
                         })
                     if path.endswith('/status'):
-                        return response(await asyncio.to_thread(svc.workspace_status, actor, identity, request.query_params.get('known', '')))
+                        return workspace_response(await asyncio.to_thread(svc.workspace_status, actor, identity, request.query_params.get('known', '')))
                     return workspace_response(await asyncio.to_thread(svc.workspace_get, actor, identity))
                 same_origin(request)
                 if path == 'workspace/refresh':

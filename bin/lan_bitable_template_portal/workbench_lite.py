@@ -2883,7 +2883,7 @@ def render_workbench_lite(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="stylesheet" href="/assets/page-navigation.css">
-  <script src="/assets/connection-guard.js?v=6" defer></script>
+  <script src="/assets/connection-guard.js?v=9" defer></script>
   <title>南通基地-运维灯塔工作台</title>
   <style>
     .notice-alert-tags {{ border-top:1px solid #dce5ef; margin-top:14px; padding-top:12px; font-size:13px; line-height:1.6; overflow-wrap:anywhere; }}
@@ -10204,7 +10204,7 @@ _WORK_ORDER_DOM_HELPERS = r"""function appendChildrenSafe(target,nodes){for(cons
 
 def render_polling_work_order_page() -> str:
     return r"""<!doctype html>
-<html lang="zh-CN"><head><script src="/assets/connection-guard.js?v=6" defer></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>轮巡工单总览</title><style>""" + _POLLING_WORK_ORDER_STYLE + r"""</style></head>
+<html lang="zh-CN"><head><script src="/assets/connection-guard.js?v=9" defer></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>轮巡工单总览</title><link rel="stylesheet" href="/assets/page-navigation.css"><style>""" + _POLLING_WORK_ORDER_STYLE + r"""</style></head>
 <body data-usage-module="work_order"><script type="module" referrerpolicy="no-referrer" src="/assets/usage-pages.js"></script><main class="shell"><section class="head"><span id="role">轮巡工单总览</span><h1 id="title">正在加载...</h1><p id="summary"></p></section><div id="status" class="status loading" role="status" aria-live="polite">正在读取工单状态...</div><button id="retry" class="action" type="button" hidden>重试上传工单附件</button><div class="toolbar"><button id="cancel-selection" class="secondary danger" type="button" hidden>取消当前选择</button></div><section id="overview" class="work-orders" aria-label="轮巡工单列表"></section><p class="links">选择一个未完成工单后，将进入独立步骤页面。</p></main>
 <script>
 const token=new URLSearchParams(location.search).get('token')||'';let current=null,timer=0,busy=false,loading=false;const q=id=>document.getElementById(id);const status=(text,type='')=>{q('status').textContent=text;q('status').className='status '+type+(!type&&/正在(?:读取|加载|进入|退出|取消|上传|处理)/.test(text)?' loading':'')};const stepsUrl=run=>`/polling-work-order/steps?token=${encodeURIComponent(token)}&run_index=${Number(run)}`;""" + _WORK_ORDER_DOM_HELPERS + r"""
@@ -10220,7 +10220,7 @@ q('retry').onclick=retryUpload;q('cancel-selection').onclick=cancelSelection;if(
 
 def render_polling_work_order_steps_page() -> str:
     return r"""<!doctype html>
-<html lang="zh-CN"><head><script src="/assets/connection-guard.js?v=6" defer></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>轮巡工单步骤</title><link rel="stylesheet" href="/assets/page-navigation.css"><style>""" + _POLLING_WORK_ORDER_STYLE + r"""</style></head>
+<html lang="zh-CN"><head><script src="/assets/connection-guard.js?v=9" defer></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>轮巡工单步骤</title><link rel="stylesheet" href="/assets/page-navigation.css"><style>""" + _POLLING_WORK_ORDER_STYLE + r"""</style></head>
 <body data-usage-module="work_order"><script type="module" referrerpolicy="no-referrer" src="/assets/usage-pages.js"></script><main class="shell"><section id="page-navigation" class="head"><div id="page-back-slot"><button id="back" class="vnet-back-button" type="button" aria-label="返回" title="返回工单总览"><span aria-hidden="true">&#8592;</span>返回</button></div><span id="role">轮巡工单步骤</span><h1 id="title">正在加载...</h1><p id="summary"></p></section><div id="status" class="status loading" role="status" aria-live="polite">正在读取工单状态...</div><section id="steps" class="steps" aria-label="当前工单步骤"></section><p class="links">页面会自动刷新；浏览器返回不会取消当前选择。</p></main>
 <dialog id="rollback-confirmation" class="work-confirm" aria-labelledby="rollback-title" aria-describedby="rollback-description">
   <form method="dialog">

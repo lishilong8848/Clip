@@ -8,7 +8,8 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.testclient import TestClient
 from fastapi.responses import JSONResponse
 
 from .test_personnel_password_login import (
@@ -16,7 +17,7 @@ from .test_personnel_password_login import (
 )
 from lan_bitable_template_portal.account_management import AccountManagement, install_account_management
 from lan_bitable_template_portal.personnel_password_login import (
-    PasswordLoginError, verify_password, install_personnel_password_login,
+    PasswordLoginError, hash_password, verify_password, install_personnel_password_login,
 )
 from lan_bitable_template_portal.portal_auth import BUILDING_OPEN_ID_MAP, REQUIRED_ADMIN_USERS, TARGET_APP_ID
 
@@ -124,6 +125,81 @@ class AccountManagementTests(_TempDirTestCase):
         self.assertEqual(edited['scopes'], ['A'])
         self.assertEqual(self.h.auth._state_store.get_document('fixture_history', 'history'), history_doc)
         self.assertEqual(self.h.auth._state_store.get_document('account_management', 'permissions_before_upgrade'), before)
+
+    def test_password_only_person_receives_bulk_grant_in_the_existing_session(self):
+        from lan_bitable_template_portal.module_access import module_denial
+        from lan_bitable_template_portal.risk_inspection_routes import add_status_access, install_risk_inspection_routes
+
+        rid, identity = 'recPasswordOnly', 'person:recPasswordOnly'
+        password = 'IsolatedGrantTest123'
+        self.h.service._records[rid] = {'姓名': '测试姓名登录', '机楼/专业': 'A楼', '体系岗位': '值班员',
+                                        '账号性质': '外部账号', '密码': hash_password(password)}
+        self.refresh()
+        auth = self.h.auth
+        _, target_session = self.h.login.login({'person_id': rid, 'password': password}, 'fixture')
+        item = self.item(rid)
+        self.assertEqual(item['open_id'], identity)
+        self.assertEqual([row['id'] for row in self.manager.accounts()['items'] if row['open_id'] == identity], [rid])
+        self.manager.update({'changes': [{'id': rid, 'revision': item['revision'], 'enabled': True, 'modules': []}]}, self.actor)
+
+        async def read_json(request, **kwargs):
+            return await request.json()
+
+        def current_session(request):
+            if request.cookies.get('fixture') == 'administrator':
+                return {'user': self.actor}
+            return auth.get_session(request.cookies.get('fixture', ''))
+
+        app = FastAPI()
+        controller = SimpleNamespace(_current_session=current_session, _read_json_request=read_json,
+            _request_base_url=lambda _: 'http://testserver', _clear_read_cache=lambda _: None)
+        runtime = SimpleNamespace(auth_manager=auth, state_store=auth._state_store,
+            service=SimpleNamespace(_critical_guard_public_base_url=lambda: 'http://testserver'))
+        install_account_management(app, controller, runtime, lambda: self.h.login)
+        with patch.dict('os.environ', {'CLIPFLOW_TOOL_SELF_CHECK_ENABLED': '1'}):
+            install_risk_inspection_routes(app, controller, runtime)
+
+        @app.middleware('http')
+        async def gate(request, call_next):
+            denial = await module_denial(request, controller, runtime)
+            return denial if denial is not None else await call_next(request)
+
+        @app.get('/api/auth/status')
+        def status(request: Request):
+            session = current_session(request)
+            data = auth.public_status(session)
+            add_status_access(runtime, session, data['user'])
+            return data
+
+        with TestClient(app) as member, TestClient(app) as administrator:
+            member.cookies.set('fixture', target_session)
+            administrator.cookies.set('fixture', 'administrator')
+            endpoint = '/api/tool-self-check/workspace'
+            self.assertFalse(member.get('/api/auth/status').json()['user']['tool_management_enabled'])
+            self.assertEqual(member.get(endpoint).status_code, 403)
+
+            item = self.item(rid)
+            reply = administrator.post('/api/auth/accounts/permissions', headers={'origin': 'http://testserver'},
+                json={'changes': [{'id': rid, 'revision': item['revision'], 'enabled': True, 'add_modules': ['tool_management']}]})
+            self.assertEqual(reply.status_code, 200, reply.text)
+            current = member.get('/api/auth/status').json()
+            self.assertEqual(current['user']['modules'], ['tool_management'])
+            self.assertTrue(current['user']['tool_management_enabled'])
+            self.assertFalse(current['user']['tool_management_full_access'])
+            self.assertEqual(current['allowed_scopes'], ['A'])
+            with runtime.tool_management().connect(True) as db:
+                for scope in ('A', 'B'):
+                    db.execute('INSERT INTO tool_inventory(id, source, active) VALUES(?, ?, 1)',
+                        (scope, json.dumps({'id': scope, 'scope': scope, 'name': '隔离工具 ' + scope})))
+            workspace = member.get(endpoint)
+            self.assertEqual(workspace.status_code, 200, workspace.text)
+            self.assertEqual([asset['id'] for asset in workspace.json()['data']['assets']], ['A'])
+            self.assertEqual(member.get('/api/tool-self-check/inventory').status_code, 403)
+
+            self.manager.update({'changes': [{'id': rid, 'revision': self.item(rid)['revision'],
+                                             'enabled': True, 'modules': []}]}, self.actor)
+            self.assertFalse(member.get('/api/auth/status').json()['user']['tool_management_enabled'])
+            self.assertEqual(member.get(endpoint).status_code, 403)
 
     def test_manual_revocation_tombstone_is_not_reactivated_by_login(self):
         person = self.h.login.snapshot['people']['recAccount']

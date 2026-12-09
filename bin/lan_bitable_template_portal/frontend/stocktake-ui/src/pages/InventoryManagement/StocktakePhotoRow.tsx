@@ -1,5 +1,6 @@
-import { stocktakeMutationId } from '../../runtime';
-import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from 'react';
+import { stocktakeHttp, stocktakeMutationId } from '../../runtime';
+import { useContext, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from 'react';
+import { PrincipalContext } from '../../access/AccessProvider';
 import { Camera, ImageOff, Images, Loader2, RotateCw, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -173,10 +174,28 @@ export function StocktakePhotoRow({
 }
 
 function EvidenceImage({ url, thumbnail = false }: { url: string; thumbnail?: boolean }) {
+  const impersonating = useContext(PrincipalContext)?.stocktakeImpersonating;
   const [failed, setFailed] = useState(false);
+  const [secured, setSecured] = useState<{ url: string; src: string }>();
+  useEffect(() => {
+    if (!impersonating || failed) return;
+    const request = new AbortController();
+    let objectUrl = '';
+    void stocktakeHttp.get<Blob>(url, { responseType: 'blob', signal: request.signal }).then(({ data }) => {
+      if (request.signal.aborted) return;
+      objectUrl = URL.createObjectURL(data);
+      setSecured({ url, src: objectUrl });
+    }).catch(() => { if (!request.signal.aborted) setFailed(true); });
+    return () => {
+      request.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [failed, impersonating, url]);
   if (failed) return thumbnail ? <ImageOff aria-hidden="true" /> : (
-    <div className="stocktake-evidence-status">照片加载失败 <Button variant="outline" onClick={() => setFailed(false)}>重新加载</Button></div>
+    <div className="stocktake-evidence-status">照片加载失败 <Button variant="outline" onClick={() => { setSecured(undefined); setFailed(false); }}>重新加载</Button></div>
   );
-  return <img src={url} alt={thumbnail ? '' : '带水印的盘点核验照片'} loading={thumbnail ? 'lazy' : undefined}
+  const src = impersonating ? secured?.url === url ? secured.src : '' : url;
+  if (!src) return <Loader2 className="animate-spin" aria-label="正在读取照片" />;
+  return <img src={src} alt={thumbnail ? '' : '带水印的盘点核验照片'} loading={thumbnail ? 'lazy' : undefined}
     decoding="async" onError={() => setFailed(true)} className={thumbnail ? '' : 'mx-auto max-h-[65dvh] max-w-full object-contain'} />;
 }

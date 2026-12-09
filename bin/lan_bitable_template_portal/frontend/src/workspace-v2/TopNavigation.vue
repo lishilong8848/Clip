@@ -14,7 +14,7 @@
       <button v-for="(group,index) in sections" :key="group.key" type="button" class="topnav-tab" :data-group="group.key" :data-nav-entry="group.direct?.key" :aria-label="tabLabel(group)"
         :data-overflow="index>=visibleCount?true:undefined" :aria-hidden="index>=visibleCount?true:undefined" :tabindex="index>=visibleCount?-1:undefined"
         :title="group.direct?.label || group.label" :aria-description="group.direct?.label"
-        :aria-current="group.direct?.key===selected?'page':undefined"
+        :disabled="group.direct?.disabled" :aria-current="!group.direct?.disabled && group.direct?.key===selected?'page':undefined"
         :data-current="currentGroup===group.key" :aria-expanded="group.branches?opened===group.key:undefined"
         :aria-controls="group.branches?'nav-panel-'+group.key:undefined" @click="toggle(group,$event.detail===0)" @keydown.down="focusPanel(group,$event)"
         @keydown.tab.exact="opened===group.key&&focusPanel(group,$event)">
@@ -27,7 +27,8 @@
         <p v-if="branch.label && ((group.branches?.length||0)>1 || ['retiring','stocktake'].includes(branch.key))" class="topnav-subtitle">{{ branch.label }}</p>
         <div class="topnav-links">
           <button v-for="entry in branch.entries" :key="entry.key" type="button" :data-nav-entry="entry.key"
-            :aria-current="entry.key===selected?'page':undefined" @click="choose(entry.key)">
+            :disabled="entry.disabled" :title="entry.disabled?'当前会话无访问权限':undefined"
+            :aria-current="!entry.disabled && entry.key===selected?'page':undefined" @click="choose(entry.key)">
             <span>{{ entry.label }}</span><ChevronRight class="topnav-link-arrow" :size="13" aria-hidden="true" />
           </button>
         </div>
@@ -42,15 +43,15 @@ import {ChevronDown, ChevronRight, LayoutDashboard} from 'lucide-vue-next';
 import vnetLogo from '../assets/vnet-logo-transparent.png?inline';
 import type {SidebarGroup} from './sidebarSections';
 const props=defineProps<{groups:SidebarGroup[];selected:string}>();
-const emit=defineEmits<{select:[key:string]}>();
+const emit=defineEmits<{select:[key:string];open:[]}>();
 const nav=ref<HTMLElement>(), tabs=ref<HTMLElement>(), opened=ref(''), anchor=ref(0),visibleCount=ref(Infinity);
 let observer:ResizeObserver|undefined;
 const sections=computed(()=>props.groups.filter(group=>group.key!=='home'&&!group.directoryOnly));
 const sectionPanels=computed(()=>sections.value.filter(group=>group.branches));
 const hasHome=computed(()=>props.groups.some(group=>group.key==='home'));
-const tabLabel=(group:SidebarGroup)=>group.direct?.key==='tool_management'?group.direct.label:group.label;
-const currentGroup=computed(()=>sections.value.find(group=>group.direct?.key===props.selected ||
-  group.branches?.some(branch=>branch.entries.some(entry=>entry.key===props.selected)))?.key);
+const tabLabel=(group:SidebarGroup)=>group.direct?.label || group.label;
+const currentGroup=computed(()=>sections.value.find(group=>!group.direct?.disabled && group.direct?.key===props.selected ||
+  group.branches?.some(branch=>branch.entries.some(entry=>!entry.disabled && entry.key===props.selected)))?.key);
 function groupButton(key:string){
   return nav.value?.querySelector<HTMLButtonElement>('[data-group="'+key+'"]');
 }
@@ -76,6 +77,7 @@ function fitTabs(){
   alignPanel();
 }
 function openPanel(group:SidebarGroup){
+  if(opened.value!==group.key)emit('open');
   opened.value=group.key;
   alignPanel();
 }
@@ -87,21 +89,25 @@ function toggle(group:SidebarGroup,keyboard=false){
 }
 async function focusPanel(group:SidebarGroup,event?:KeyboardEvent){
   if(!group.branches)return;
+  if(event?.key==='Tab' && !currentPanel()?.querySelector('button:not(:disabled)')){
+    closePanel();
+    return;
+  }
   event?.preventDefault();
   openPanel(group);await nextTick();
   if(opened.value!==group.key)return;
   const panel=currentPanel();
   const current=event?.key==='Tab'?undefined:panel?.querySelector<HTMLButtonElement>('button[aria-current=page]');
-  (current || panel?.querySelector<HTMLButtonElement>('button'))?.focus();
+  (current || panel?.querySelector<HTMLButtonElement>('button:not(:disabled)'))?.focus();
 }
 function onPanelTab(group:SidebarGroup,event:KeyboardEvent){
-  const buttons=currentPanel()?.querySelectorAll<HTMLButtonElement>('.topnav-links button');
+  const buttons=currentPanel()?.querySelectorAll<HTMLButtonElement>('.topnav-links button:not(:disabled)');
   if(!buttons?.length)return;
   const index=sections.value.findIndex(section=>section.key===group.key);
   let next:HTMLButtonElement|null|undefined;
   if(event.shiftKey && event.target===buttons[0])next=groupButton(group.key);
   if(!event.shiftKey && event.target===buttons[buttons.length-1] && index+1<visibleCount.value){
-    const following=sections.value[index+1];
+    const following=sections.value.slice(index+1,visibleCount.value).find(section=>!section.direct?.disabled);
     if(following)next=groupButton(following.key);
   }
   if(!next)return;

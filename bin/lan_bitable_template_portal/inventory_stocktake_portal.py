@@ -19,6 +19,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
 from .cabinet_guest import is_cabinet_guest
+from .module_access import STOCKTAKE_VIEW_MODULES
 from .stocktake_history_release import HISTORY_BYTES, HISTORY_SHA256, SEED_PATH, private_handoff, read_release_seed
 from inventory_stocktake_engine.stocktake_authority import bounded_buildings, stocktake_specialties
 
@@ -53,7 +54,7 @@ def session_access(controller, runtime, request, mode, *, history_import=False):
     delegated = topic_execution(auth, session)
     profile = auth.account_profile(identity)
     grants = set(delegated.modules if delegated is not None else profile.get("modules") or ())
-    if not grants.intersection({"inventory_stocktake", "inventory_stocktake_read"}):
+    if not grants.intersection(STOCKTAKE_VIEW_MODULES):
         return error(403, "当前账号没有盘点权限")
     buildings = bounded_buildings(auth.session_scopes(session))
     if not buildings:
@@ -63,12 +64,12 @@ def session_access(controller, runtime, request, mode, *, history_import=False):
     specialties = stocktake_specialties(profile)
     if specialties == []:
         return error(403, "请核对账号的盘点专业范围")
+    impersonating = bool(session.get("impersonation") or session.get("source") == "admin_impersonation")
     actions = ["read"]
-    if "inventory_stocktake" in grants or "inventory_stocktake_export" in grants:
+    if not impersonating and ("inventory_stocktake" in grants or "inventory_stocktake_export" in grants):
         actions.append("export")
     write_actions = []
-    if (mode in ("fixture", "active") and delegated is None and not session.get("impersonation")
-            and session.get("source") != "admin_impersonation"):
+    if mode in ("fixture", "active") and delegated is None and not impersonating:
         write_actions = [action for action in ("create", "update", "confirm", "delete")
                          if "inventory_stocktake_manage" in grants or "inventory_stocktake_" + action in grants]
         actions.extend(write_actions)
@@ -83,11 +84,13 @@ def session_access(controller, runtime, request, mode, *, history_import=False):
                      "overrides": {"rules": [], "allowPages": [], "denyPages": []}}}
     if specialties is not None:
         principal["specialties"] = specialties
+    if (delegated is None and request.method == "GET" and request.query_params.get("browse") == "1"
+            and request.url.path in {PREFIX + "/" + name for name in ("sheet", "overview", "photo", "pending-quantities")}):
+        principal["lighthouseStocktakeBrowse"] = True
     access = {"principal": principal, "allowedBuildings": buildings, "actions": actions,
               "canManage": bool(write_actions), "mode": mode}
     if history_import:
-        access["canImportHistory"] = (mode == "readonly" and delegated is None and not session.get("impersonation")
-                                      and session.get("source") != "admin_impersonation" and auth.is_admin(session))
+        access["canImportHistory"] = mode == "readonly" and delegated is None and not impersonating and auth.is_admin(session)
     return access
 
 

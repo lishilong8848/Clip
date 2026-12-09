@@ -52,6 +52,7 @@ import {
 } from './inventory-stocktake.api';
 import {
   filterStocktakeLines,
+  matchesStocktakeProfession,
   stocktakeError,
   stocktakeCurrentMonth,
   stocktakeGenerationErrors,
@@ -71,6 +72,7 @@ import { StocktakeMonthPicker } from './StocktakeMonthPicker';
 import { StocktakeBulkDialog } from './StocktakeBulkDialog';
 import { StocktakeUndoDialog } from './StocktakeUndoDialog';
 import { useAccess } from '@/access/AccessProvider';
+import { PROFESSIONAL_SPECIALTIES } from '@shared/professional-access';
 import { canUseStocktakeAction, canUseStocktakeLines, canUndoStocktakeBatch } from './stocktake-action-access';
 
 const PAGE_SIZE = 50;
@@ -101,11 +103,18 @@ export default function InventoryStocktakePage({
   readOnlyReason?: string;
 }) {
   const principal = useAccess();
+  const ownProfessions = principal.specialties || [];
+  const [profession, setProfession] = useState(() => ownProfessions.length ? 'own' : 'all');
+  const matchesProfession = useCallback((value?: string) =>
+    matchesStocktakeProfession(value, profession, principal.specialties || []), [profession, principal.specialties]);
   const snapshotOnly = principal.stocktakeReadOnly === true;
   const canCreate = canUseStocktakeAction(principal, 'create');
   const building = initialBuilding && allowedBuildings.includes(initialBuilding) ? initialBuilding : allowedBuildings[0];
   const [overview, setOverview] = useState<StocktakeOverview | null>(null);
   const [sheet, setSheet] = useState<StocktakeSheet | null>(null);
+  const includesActionScope = !!sheet && (sheet.lines.length > 0
+    ? sheet.lines.every(line => matchesProfession(line.inventory.specialty))
+    : !ownProfessions.length && profession === 'all');
   const canConfirm = canUseStocktakeLines(principal, 'confirm', sheet?.lines || []);
   const canUpdate = canUseStocktakeLines(principal, 'update', sheet?.lines || []);
   const canDelete = canUndoStocktakeBatch(principal, sheet);
@@ -176,19 +185,20 @@ export default function InventoryStocktakePage({
   const syncTotal = syncStatus ? syncStatus.pending + syncStatus.syncing + syncStatus.success + syncStatus.error : 0;
   const sheetIdentity = stocktakeSheetIdentity(sheet);
   const inventoryKey = JSON.stringify([principal.accountId, sheetIdentity, cacheKey]);
-  const canReadPendingInventory = !snapshotOnly && !!sheet && sheet.status === 'open' &&
+  const canReadPendingInventory = !snapshotOnly && !!sheet && (sheet.browseStatus || sheet.status) === 'open' &&
     sheet.month === month && sheet.building === building && sheet.scope === scope &&
-    month === currentMonth() && sheet.lines.some(line => line.status === 'draft');
+    month === currentMonth() && (sheet.lines.some(line => line.status === 'draft') || !!sheet.browseLines?.some(line => line.status === 'draft'));
   const liveInventory = canReadPendingInventory && inventory?.key === inventoryKey ? inventory : undefined;
   const displayedSheet = useMemo(() => {
     if (!sheet || !liveInventory?.value?.rows.length) return sheet;
     const byId = new Map(liveInventory.value.rows.map(row => [row.recordId, row]));
-    return { ...sheet, lines: sheet.lines.map(line => {
+    const withLiveQuantity = (line: StocktakeLine) => {
       const live = byId.get(line.inventory.recordId);
       return line.status === 'draft' && live && live.stockFingerprint === line.stockFingerprint &&
         Number.isFinite(live.quantity) && live.quantity >= 0 && live.quantity !== line.inventory.quantity
         ? { ...line, inventory: { ...line.inventory, quantity: live.quantity } } : line;
-    }) };
+    };
+    return { ...sheet, lines: sheet.lines.map(withLiveQuantity), browseLines: sheet.browseLines?.map(withLiveQuantity) };
   }, [sheet, liveInventory?.value]);
   syncSelection.current = cacheKey;
   useEffect(() => setExportFeedback(null), [cacheKey]);
@@ -509,14 +519,17 @@ export default function InventoryStocktakePage({
   const requestedFilter = useMemo(() => ({ filter, search }), [filter, search]);
   const appliedFilter = useDeferredValue(requestedFilter);
   const filtering = appliedFilter !== requestedFilter;
+  const professionLines = useMemo(() => [...(displayedSheet?.lines || []), ...(displayedSheet?.browseLines || [])]
+    .filter(line => matchesProfession(line.inventory.specialty)), [displayedSheet, matchesProfession]);
+  const professionConfirmed = professionLines.filter(line => line.status === 'confirmed').length;
   const visible = useMemo(
     () =>
       filterStocktakeLines(
-        displayedSheet?.lines || [],
+        professionLines,
         appliedFilter.filter,
         appliedFilter.search,
       ),
-    [displayedSheet, appliedFilter],
+    [professionLines, appliedFilter],
   );
   const totalPages = Math.max(1, Math.ceil(visible.length / PAGE_SIZE)),
     activePage = Math.min(page, totalPages);
@@ -631,7 +644,7 @@ export default function InventoryStocktakePage({
       ? generation.buildings.filter((b) => b.status === 'error') || []
       : [];
   const differences =
-    displayedSheet?.lines.filter(
+    professionLines.filter(
       (l) =>
         l.actualQuantity !== null && l.actualQuantity !== l.inventory.quantity,
     ).length || 0;
@@ -670,6 +683,9 @@ export default function InventoryStocktakePage({
         }
       />
       <main className="inventory-stocktake mx-auto w-full max-w-[1800px] px-4 py-6 md:px-8 [--stocktake-gap:0.75rem] [--stocktake-border:var(--color-blue-100)] [--stocktake-divider:var(--color-slate-100)]">
+        {principal.stocktakeImpersonating && (
+          <p className="mb-3 text-sm text-slate-600">代登录 · 只读</p>
+        )}
         {readOnlyReason === 'unverified-ledger' && (
           <p role="status" className="mb-3 rounded-lg border bg-white p-3">历史盘点只读，尚未核验接管</p>
         )}
@@ -700,20 +716,31 @@ export default function InventoryStocktakePage({
                   <ClipboardCheck className="h-5 w-5 text-blue-600" />
                   {scopeLabel}清单
                 </h2>
-                {sheet?.status === 'completed' && (
+                {!!professionLines.length && professionConfirmed === professionLines.length && (
                   <Badge variant="secondary">已完成</Badge>
                 )}
               </div>
               <div className="stocktake-command-actions">
+                <label className="inline-flex items-center gap-2 text-sm">
+                  专业
+                  <select aria-label="盘点专业" value={profession} disabled={navigationDisabled}
+                    className="rounded-md border bg-white px-2 py-1.5 text-slate-900"
+                    onChange={event => { setProfession(event.target.value); setPage(1); }}>
+                    {!!ownProfessions.length && <option value="own">本专业（{ownProfessions.join('、')}）及未填专业</option>}
+                    <option value="all">全部专业</option>
+                    {PROFESSIONAL_SPECIALTIES.map(name => <option key={name} value={name}>{name}</option>)}
+                    <option value="unassigned">未填专业</option>
+                  </select>
+                </label>
                 {exportAllowed && <Button
                   variant="outline"
                   size="sm"
                   disabled={!canExport || exporting || navigationDisabled || phase === 'loading'}
                   onClick={() => void exportSheet()}
-                  title="导出当前楼栋全部已保存记录，不受筛选和分页影响"
+                  title="导出当前楼栋有导出权限的全部记录"
                 >
                   {exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
-                  {exporting ? '导出中…' : `导出${building}全部记录`}
+                  {exporting ? '导出中…' : `导出${building}${ownProfessions.length?'本专业':'全部'}记录`}
                 </Button>}
                 <StocktakeMonthPicker
                   label="盘点月份"
@@ -768,12 +795,13 @@ export default function InventoryStocktakePage({
                       ? overview.buildings.find((s) => s.building === b)
                       : null;
                 const progress = scope === 'review' ? summary?.review : summary;
-                const total = cached?.lines.length ?? progress?.total ?? 0,
-                  done =
-                    cached?.lines.filter((l) => l.status === 'confirmed')
-                      .length ??
-                    progress?.confirmed ??
-                    0;
+                const lines = cached && [...cached.lines, ...(cached.browseLines || [])]
+                  .filter(line => matchesProfession(line.inventory.specialty));
+                const counts = progress?.professionCounts?.filter(row => matchesProfession(row.specialty));
+                const total = lines?.length ?? counts?.reduce((sum, row) => sum + row.total, 0)
+                  ?? (profession === 'all' ? progress?.total : undefined);
+                const done = lines?.filter(line => line.status === 'confirmed').length
+                  ?? counts?.reduce((sum, row) => sum + row.confirmed, 0) ?? progress?.confirmed ?? 0;
                 return (
                   <Button
                     key={b}
@@ -790,7 +818,7 @@ export default function InventoryStocktakePage({
                     <span>
                       {progress?.status === 'not_started' && !cached
                         ? '未生成'
-                        : `${done}/${total}`}
+                        : total === undefined ? '—' : `${done}/${total}`}
                     </span>
                   </Button>
                 );
@@ -935,10 +963,10 @@ export default function InventoryStocktakePage({
                     {building}
                     {scopeLabel}清单
                     <span className="stocktake-progress">
-                      已盘 <b>{confirmed}</b> / {sheet.lines.length}
+                      已盘 <b>{professionConfirmed}</b> / {professionLines.length}
                     </span>
                     <span className="stocktake-progress">
-                      待盘 <b>{sheet.lines.length - confirmed}</b>
+                      待盘 <b>{professionLines.length - professionConfirmed}</b>
                     </span>
                     <span
                       className={`stocktake-progress ${differences ? 'stocktake-difference' : ''}`}
@@ -980,7 +1008,7 @@ export default function InventoryStocktakePage({
                       ))}
                     </div>
                     {scope === 'review' &&
-                      canConfirm &&
+                      canConfirm && includesActionScope &&
                       editable &&
                       sheet.status === 'open' && (
                         <Button
@@ -994,11 +1022,11 @@ export default function InventoryStocktakePage({
                           {sheet.bulkTask &&
                           ['queued', 'running'].includes(sheet.bulkTask.status)
                             ? '查看处理结果'
-                            : '一键确认'}
+                            : ownProfessions.length ? '一键确认本专业' : '一键确认'}
                         </Button>
                       )}
                     {scope === 'review' &&
-                      canDelete &&
+                      canDelete && includesActionScope &&
                       editable &&
                       sheet.latestBulk?.status === 'confirmed' && (
                         <Button
@@ -1090,7 +1118,7 @@ export default function InventoryStocktakePage({
                 ))}
                 {!visible.length && (
                   <div className="stocktake-empty">
-                    {sheet.lines.length ? '暂无匹配条目' : '本楼本月无待盘条目'}
+                    {sheet.lines.length || sheet.browseLines?.length ? '当前筛选下没有匹配条目' : '本楼本月无盘点条目'}
                   </div>
                 )}
                 <div className="stocktake-footer">
@@ -1118,7 +1146,7 @@ export default function InventoryStocktakePage({
                     >
                       <ChevronRight />
                     </Button>
-                    {canConfirm && <Button
+                    {canConfirm && includesActionScope && <Button
                       disabled={
                         !editable ||
                         navigationDisabled ||
@@ -1130,7 +1158,7 @@ export default function InventoryStocktakePage({
                         ? '已完成'
                         : phase === 'submitting'
                           ? '保存中…'
-                          : '完成本楼盘点'}
+                          : ownProfessions.length ? '完成本专业盘点' : '完成本楼盘点'}
                     </Button>}
                   </div>
                 </div>
@@ -1154,7 +1182,8 @@ export default function InventoryStocktakePage({
               sheets.current.set(cacheKey, next);
               if (syncSelection.current === cacheKey) setSheet(next);
             }}
-            onSaved={(next) => {
+            onSaved={(saved) => {
+              const next = { ...saved, browseLines:saved.browseLines ?? sheet.browseLines, browseStatus:saved.browseStatus ?? sheet.browseStatus };
               sheets.current.set(cacheKey, next);
               if (syncSelection.current === cacheKey) {
                 fastSyncUntil.current = Date.now() + 3000;
@@ -1172,7 +1201,8 @@ export default function InventoryStocktakePage({
             onOpenChange={setUndoOpen}
             sheet={sheet}
             onSubmitting={(value) => { if (syncSelection.current === cacheKey) setPhase(value ? 'submitting' : 'ready'); }}
-            onSaved={(next) => {
+            onSaved={(saved) => {
+              const next = { ...saved, browseLines:saved.browseLines ?? sheet.browseLines, browseStatus:saved.browseStatus ?? sheet.browseStatus };
               const confirmed = new Set(sheet.lines.filter(line => line.status === 'confirmed').map(line => line.inventory.recordId));
               next.lines
                 .filter((l) => l.status === 'draft' && confirmed.has(l.inventory.recordId))

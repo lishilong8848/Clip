@@ -2,11 +2,12 @@
   <section class="tool-workspace" aria-label="工具工作台" data-v2-inline-feedback>
     <NAlert v-if="error" type="error" :bordered="false" role="alert">{{ error }}</NAlert>
     <NAlert v-for="warning in sourceWarnings" :key="warning" type="warning" :bordered="false" role="status">{{ warning }}</NAlert>
-    <div v-if="!session && !recordsOpen" class="workspace-grid">
+    <div v-if="!session && !recordsOpen" class="workspace-grid" :class="{ 'workspace-read-only': readOnly }">
       <section class="workspace-panel" aria-labelledby="tool-assets-title">
         <header class="panel-heading">
           <h3 id="tool-assets-title" tabindex="-1">工具台账</h3>
-          <small>已勾选 {{ selectedIds.length }} 台</small>
+          <NButton v-if="readOnly" size="small" @click="showRecords()">查看办理记录</NButton>
+          <small v-else>已勾选 {{ selectedIds.length }} 台</small>
         </header>
         <NRadioGroup :value="kind" size="small" aria-label="办理类型" :disabled="!!busy" @update:value="chooseKind">
           <NRadioButton value="self">维护</NRadioButton><NRadioButton value="external">送检</NRadioButton>
@@ -20,7 +21,7 @@
           <div v-if="visibleAssets.length" class="asset-list">
             <table class="assets">
               <thead><tr>
-                <th scope="col"><NCheckbox :checked="allVisibleSelected" :indeterminate="someVisibleSelected && !allVisibleSelected"
+                <th v-if="!readOnly" scope="col"><NCheckbox :checked="allVisibleSelected" :indeterminate="someVisibleSelected && !allVisibleSelected"
                   :disabled="!!busy || !visibleEligible.length" aria-label="选择筛选后的工具" @update:checked="toggleVisible" /></th>
                 <th scope="col">工具 / 楼栋</th><th scope="col">型号 / 品牌</th><th scope="col">周期</th>
               </tr></thead>
@@ -29,9 +30,9 @@
                   :class="{ 'is-selected': selected.has(asset.id),
                     'is-selectable': !busy && selectable(asset) }"
                   @click="chooseAssetRow(asset, $event)">
-                  <td><NCheckbox :checked="selected.has(asset.id)" :disabled="!!busy || !selectable(asset)"
+                  <td v-if="!readOnly"><NCheckbox :checked="selected.has(asset.id)" :disabled="!!busy || !selectable(asset)"
                     :aria-label="'选择工具 ' + asset.name" @update:checked="toggleAsset(asset.id, $event)" /></td>
-                  <td><strong>{{ asset.name }}</strong><small>{{ scopeLabel(asset.scope) }} · <NButton text size="tiny" @click="emit('asset-history', asset.id)">履历</NButton></small>
+                  <td><strong>{{ asset.name }}</strong><small>{{ scopeLabel(asset.scope) }}<NButton v-if="!readOnly" text size="tiny" @click="emit('asset-history', asset.id)"> · 履历</NButton></small>
                     <small>专业 {{ asset.profession || '未填写' }}</small>
                     <small v-if="asset.responsible_name">负责人 {{ asset.responsible_name }}</small>
                     <small v-if="kind === 'self' && asset.template_name">{{ asset.template_name }}</small>
@@ -53,7 +54,7 @@
         </NSpin>
       </section>
 
-      <aside class="workspace-panel opening-panel" aria-label="办理操作">
+      <aside v-if="!readOnly" class="workspace-panel opening-panel" aria-label="办理操作">
         <header class="panel-heading"><h3>本次办理</h3><NButton v-if="selectedIds.length" size="tiny" :disabled="!!busy" @click="clearSelection">取消全部</NButton></header>
         <NButton type="primary" :disabled="!!busy || !canOpen" :loading="busy === 'open'" @click="requestOpen">{{ kind === 'self' ? '打开填写' : '打开送检' }}</NButton>
         <span v-if="selectedIds.length" class="workspace-muted">本次 {{ selectedIds.length }} 台</span>
@@ -177,7 +178,8 @@
                 <NButton type="primary" :disabled="!!busy || (!reviewSignatures[item.id] && !savedSignature)" @click="reviewItems([item], true)">审核通过</NButton>
               </div>
               <p v-if="item.binding_pending" class="workspace-muted" role="status">正在核验本台工具与模板的关联…</p>
-              <div v-if="item.binding_error && item.order_status !== 'cancelled'" class="workspace-actions">
+              <p v-if="readOnly && item.binding_error">{{ item.binding_error }}</p>
+              <div v-else-if="item.binding_error && item.order_status !== 'cancelled'" class="workspace-actions">
                 <span>{{ item.binding_error }}</span>
                 <NButton :disabled="!!busy" @click="retryBindings">重试关联</NButton>
                 <NSelect v-model:value="replacementTemplate" size="small" :options="templates.map(row => ({label:row.label || row.name,value:row.id}))" placeholder="选择替换模板" />
@@ -294,8 +296,8 @@
             <ul class="archive-list"><li v-for="entry in session.items" :key="entry.id">{{ entry.asset.name }} · {{ scopeLabel(entry.asset.scope) }} · {{ entry.asset.model || '—' }}</li></ul>
             <div v-if="session.report_name" class="workspace-actions">
               <span role="status">{{ session.report_name }}</span>
-              <NButton v-if="session.report_available !== false" size="small" tag="a" :href="sessionUrl + '/report-file'" target="_blank" rel="noopener">查看报告</NButton>
-              <small v-else class="workspace-muted">报告包含当前账号无权查看的工具，仅显示已授权登记信息。</small>
+              <NButton v-if="!readOnly && session.report_available !== false" size="small" tag="a" :href="sessionUrl + '/report-file'" target="_blank" rel="noopener">查看报告</NButton>
+              <small v-else-if="session.report_available === false" class="workspace-muted">报告包含当前账号无权查看的工具，仅显示已授权登记信息。</small>
             </div>
             <div v-if="editable" class="workspace-actions">
               <label>实际检测日期 <input v-model="actualDate" aria-label="实际检测日期" type="date" :disabled="!!busy" /></label>
@@ -322,7 +324,7 @@
               {{ resubmitAsset ? '将「' + item?.asset.name + '」重新提交审核。' : session.kind === 'self' ? '提交待填写工具，由楼长或授权人员审核。' : '提交送检报告归档。' }}
             </NPopconfirm>
             <span v-if="session.status === 'opening'" class="workspace-muted">本批模板核验完成后可提交审核</span>
-            <NButton v-if="session.status === 'archived' && session.report_available !== false" tag="a" size="small" :href="sessionUrl + '/download'">下载归档</NButton>
+            <NButton v-if="!readOnly && session.status === 'archived' && session.report_available !== false" tag="a" size="small" :href="sessionUrl + '/download'">下载归档</NButton>
           </footer>
     </section>
     <NModal :show="!!photoPreview" preset="card" title="报废现场照片" class="tool-workspace-dialog" @update:show="show => { if (!show) photoPreview = '' }">
@@ -406,7 +408,7 @@ type Summary = { id: string; kind: Kind; status: string; revision?: number; item
 type Session = Summary & { revision: number; can_edit: boolean; items: Item[]; report_name?: string; actual?: string; legacy_draft?: boolean;
   inspection?: InspectionReport; inspection_expires_on?: string; layouts?: Record<string, Layout>; report_available?: boolean; binding_pending?: boolean };
 const emit = defineEmits<{ 'asset-history': [id: string]; 'inventory-status': [warning: string]; records: []; choose: []; 'records-refresh': [] }>();
-const props = defineProps<{ sessionId?: string; assetId?: string; initialKind?: Kind; scope?: string; recordsOnly?: boolean; followupOrderIds?: string[]; inventoryWarning?: string }>();
+const props = defineProps<{ sessionId?: string; assetId?: string; initialKind?: Kind; scope?: string; recordsOnly?: boolean; followupOrderIds?: string[]; inventoryWarning?: string; readOnly?: boolean }>();
 const reviewSignatures = reactive<Record<string, string>>({});
 const reviewDates = reactive<Record<string, string>>({});
 const reviewers = shallowRef<Record<string, { id: string; name: string }[]>>();
@@ -431,7 +433,7 @@ const api = '/api/tool-self-check/workspace';
 const board = shallowRef<Board>();
 const session = ref<Session>();
 const kind = ref<Kind>(props.initialKind || 'self');
-let pendingAssetId = !props.sessionId && kind.value==='external' ? props.assetId : undefined;
+let pendingAssetId = !props.readOnly && !props.sessionId && kind.value==='external' ? props.assetId : undefined;
 const scope = ref(props.scope && props.scope !== 'ALL' ? props.scope : '');
 const professionUser=useProfessionUser();
 const profession = ref(defaultProfessionView(professionUser?.value));
@@ -580,7 +582,7 @@ function eligible(asset: Asset) {
     && (asset.eligible_kinds?.includes(kind.value) ?? (onlyCycle(asset) === kind.value));
 }
 function selectable(asset: Asset) {
-  return eligible(asset);
+  return !props.readOnly && eligible(asset);
 }
 function reason(asset: Asset) {
   if (asset.disabled_reason) return asset.disabled_reason;
@@ -878,7 +880,7 @@ async function readBoard(refresh = false, legacyTemplates = false) {
     const params = new URLSearchParams();
     if (broad) params.set('profession_view','all');
     if (legacyTemplates) params.set('legacy_templates','1');
-    const refreshed = refresh ? await requestJson(api+'/refresh',{method:'POST',signal:controller.signal}) as Board : undefined;
+    const refreshed = refresh && !props.readOnly ? await requestJson(api+'/refresh',{method:'POST',signal:controller.signal}) as Board : undefined;
     const data = refreshed&&!broad ? refreshed : await read(api+(params.size?'?'+params:''),controller.signal) as Board;
     if (!controller.signal.aborted) {
       board.value = data;
@@ -1042,10 +1044,10 @@ function openSaved(id: string, assetId = '') {
     const targetAsset = assetId || (id === props.sessionId ? props.assetId : '');
     if (targetAsset && !data.items.some(entry => entry.id === targetAsset))
       throw new Error('当前账号无法查看链接里的自检记录，或该记录已移出原批次。');
-    if (data.legacy_draft) {
+    if (!props.readOnly && data.legacy_draft) {
       ask('接续旧草稿', '保留原表填写内容，审核签名由审核人确认。', () =>
         void perform('read', async () => applySession(await post(path + '/resume', {}, 120000) as Session)));
-    } else if (data.status === 'opening' && !data.binding_pending) {
+    } else if (!props.readOnly && data.status === 'opening' && !data.binding_pending) {
       try {
         data = await requestJson(compactPath(path + '/resume'), { method: 'POST', signal: lifetime.signal, timeoutMs: 120000 }) as Session;
       } catch (cause) {
@@ -1055,7 +1057,7 @@ function openSaved(id: string, assetId = '') {
     }
     clearSession();
     applySession(data);
-    if (data.status === 'opening' && !templates.value.length) void readBoard(false, true);
+    if (!props.readOnly && data.status === 'opening' && !templates.value.length) void readBoard(false, true);
     if (targetAsset) selectItem(targetAsset);
   }));
 }
@@ -1355,6 +1357,7 @@ useUsageOverlay('tool_management', 'tool_management/session', () => Boolean(sess
 .tool-workspace > .n-alert { margin-bottom: 10px; }
 .confirmation-summary { max-height: min(55vh, 340px); overflow: auto; white-space: pre-line; }
 .workspace-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(185px, 1fr); gap: 12px; align-items: start; }
+.workspace-grid.workspace-read-only { grid-template-columns: minmax(0, 1fr); }
 .workspace-panel { min-width: 0; padding: 11px; border: 1px solid var(--tool-border); border-radius: 8px; background: var(--v2-card, var(--cf-surface, transparent)); }
 .panel-heading, .workspace-actions, .review-line, .item-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .panel-heading { justify-content: space-between; min-height: 24px; margin-bottom: 8px; }

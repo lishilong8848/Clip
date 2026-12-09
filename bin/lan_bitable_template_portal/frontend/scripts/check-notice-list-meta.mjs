@@ -20,6 +20,16 @@ assert.equal(status({ ...row, source_progress: '', status: '已结束' }, 'plann
 assert.equal(status({ status: '未开始' }, 'planned').label, '状态未取得');
 assert.equal(status({ source_progress: '', source_status: '', display_fields: { '维护实施状态': '已结束' } }, 'planned').label, '状态未取得');
 assert.equal(status({ display_fields: { '维护实施状态': '进行中' } }, 'planned').label, '进行中');
+const active = { work_type: 'maintenance', source_record_id: 'recPlan', target_record_id: 'recNotice', status: '开始' };
+const plan = { ...row, record_id: 'recPlan' };
+assert.deepEqual(status({ ...plan, linked_ongoing: active }, 'planned'), status(active, 'ongoing'));
+assert.equal(status({ ...plan, source_progress: '', linked_ongoing: { ...active, status: '更新' } }, 'planned').label, '进行中');
+assert.equal(status({ ...plan, linked_ongoing: { ...active, phase: 'failed' } }, 'planned').label, '发送失败');
+for (const patch of [{source_record_id:'recAnotherPlan'}, {work_type:'change'}, {target_record_id:''},
+  {target_record_id:'local_draft'}, {target_record_id:'recPlan'}, {status:'未上传首条'},
+  {status:'已结束'}, {action:'end'}, {target_active:false}, {deleted_at:1}]) {
+  assert.equal(status({ ...plan, linked_ongoing: { ...active, ...patch } }, 'planned').label, '未开始');
+}
 assert.equal(cycle(row), '周期 半年');
 assert.equal(cycle({ ...row, display_fields: { '维护周期': '每月' } }), '周期 半年');
 assert.equal(cycle({ work_type: 'maintenance', display_fields: { '维护周期': '每月' } }), '周期 每月');

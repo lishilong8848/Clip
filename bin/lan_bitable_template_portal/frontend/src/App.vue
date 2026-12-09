@@ -160,7 +160,8 @@
     <EopScenarioPage v-else-if="isEopScenarioPage" @close="navigate('/?entry=special')" />
     <DailyInspectionPage v-else-if="routePath === '/daily-inspection'" :key="auth.user?.open_id" @close="navigate('/?entry=tools')" />
     <KnowledgeBasePage v-else-if="isKnowledgeBasePage" />
-    <InventoryStocktakePage v-else-if="routePath === '/stocktake'" :key="overviewKey(auth.user, auth.scopeOptions) + impersonationIdentity(auth.user)" />
+    <InventoryStocktakePage v-else-if="routePath === '/stocktake'" :key="overviewKey(auth.user, auth.scopeOptions) + impersonationIdentity(auth.user)"
+      :impersonation-id="auth.user?.impersonation?.id || ''" />
     <DocumentLibraryPage v-else-if="isDocumentLibraryPage" />
 
     <DailyTaskChecklistPage
@@ -228,6 +229,7 @@
       :key="[auth.user?.open_id, routeParams.get('scope'), routeParams.get('tool_session'), routeParams.get('tool_asset'), routeParams.get('tool_order'), routeParams.get('tool_view')].join(':')"
       :release-id="routeParams.get('id') || ''" :view="routeParams.get('view') || ''" :scope="routeParams.get('scope') || ''"
       :tool-view="routeParams.get('tool_view') || ''" :tool-session="routeParams.get('tool_session') || ''"
+      :read-only="!!auth.user?.impersonation"
       :tool-asset="routeParams.get('tool_asset') || ''" :tool-order="routeParams.get('tool_order') || ''" />
     <WorkHandoverPage v-else-if="routePath === '/work-handover'" :key="String(auth.user?.open_id)+':'+(routeParams.get('id')||'')" :handover-id="routeParams.get('id') || ''" />
 

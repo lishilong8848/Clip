@@ -9290,10 +9290,12 @@ class FastAPIPortalController:
                         or ""
                     ).strip()
                     guard = getattr(PortalRuntime.service, '_notice_plan_guard', None)
-                    if callable(guard):
+                    maintenance_archive = command == 'notice_archive' and (
+                        data_dict.get('work_type') == 'maintenance' or notice_type in {'维保通告', '维护通告'})
+                    if callable(guard) and not maintenance_archive:
                         from lan_bitable_template_portal.portal_service import PortalConfirmationRequiredError
                         try:
-                            await asyncio.to_thread(guard, {**data_dict, 'action': action_map[command]})
+                            await asyncio.to_thread(guard, {**data_dict, 'notice_type': notice_type, 'action': action_map[command]})
                         except PortalConfirmationRequiredError as exc:
                             return {'ok': True, 'data': {'ok': False, 'message': str(exc), 'details': exc.details,
                                 'confirmation_required': True, 'record_id': data_dict.get('record_id', '')}}
@@ -13878,7 +13880,7 @@ class FastAPIPortalController:
         digest = getattr(self, '_group_digest', None)
         if digest is None or digest.service is not learning:
             from lan_bitable_template_portal.learning_group_digest import GroupDigest
-            digest = self._group_digest = GroupDigest(PortalRuntime, learning)
+            digest = self._group_digest = GroupDigest(PortalRuntime, learning, zhihang=self._zhihang_data.digests)
         digest.tick(dt.datetime.now(dt.timezone(dt.timedelta(hours=8))))
 
     def _run_scheduled_daily_report_recipient_refresh(self) -> None:

@@ -11,8 +11,15 @@ import { readonly, reactive } from "vue";
 
 export type ModuleId = string;
 
+export const ACCOUNT_GRANTS_CHANGED = 'lighthouse:account-grants-changed';
+
+export function notifyAccountGrantsChanged(): void {
+  window.dispatchEvent(new Event('auth-account-changed'));
+  try { localStorage.setItem(ACCOUNT_GRANTS_CHANGED, String(Date.now())); } catch { /* Other tabs recheck on focus. */ }
+}
+
 export function canReadStocktake(grants: readonly string[]): boolean {
-  return grants.includes('inventory_stocktake') || grants.includes('inventory_stocktake_read');
+  return grants.includes('inventory_stocktake') || grants.includes('inventory_stocktake_read') || grants.includes('inventory_stocktake_manage');
 }
 
 export interface ModulePermissionState {

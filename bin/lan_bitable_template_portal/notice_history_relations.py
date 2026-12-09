@@ -23,6 +23,7 @@ an override; regular identities and drafts are never changed by this resolver.
 from __future__ import annotations
 
 from copy import deepcopy
+import datetime as dt
 import json
 import re
 
@@ -196,8 +197,22 @@ class _Relations:
         return life.get("finished") is True
 
     def timestamp(self, value):
-        return self.service._repair_management_datetime_ms(
-            self.service._repair_management_plain_text(value))
+        from .notice_history import ledger_timestamp
+        return ledger_timestamp(self.service, value)
+
+    def source_start_matches(self, value, expected, field):
+        from .notice_history import FULL_DAY, ZONE
+
+        actual = self.timestamp(value)
+        if actual is None or expected is None:
+            return False
+        if actual == expected:
+            return True
+        local = dt.datetime.fromtimestamp(actual / 1000, ZONE)
+        date_format = str((field.get('property') or {}).get('date_formatter') or '')
+        date_only = FULL_DAY.fullmatch(self.service._repair_management_plain_text(value)) or (
+            re.fullmatch(r'[yYMdD年月日/ .-]+', date_format) and local.time() == dt.time())
+        return bool(date_only and local.date() == dt.datetime.fromtimestamp(expected / 1000, ZONE).date())
 
     def verified_overrides(self, payload, base, table, row, schema, starts, expected):
         # Read only the cumulative baseline, never scan operations or trust a
@@ -224,14 +239,19 @@ class _Relations:
                     or main_name not in main_before or main_name not in main_after
                     or source_name not in source_before or source_name not in source_after):
                 continue
-            if (normalize(main_before[main_name]) != original or normalize(source_before[source_name]) != original
+            def matches_source(value, reference):
+                if key == "start_time":
+                    return self.source_start_matches(value, reference, metas[source_name])
+                return normalize(value) == reference
+
+            if (normalize(main_before[main_name]) != original or not matches_source(source_before[source_name], original)
                     or comparable(self.fields[main_name], self.target["fields"].get(main_name))
                     != comparable(self.fields[main_name], main_after[main_name])
                     or comparable(metas[source_name], raw.get(source_name))
                     != comparable(metas[source_name], source_after[source_name])
-                    or normalize(main_after[main_name]) != normalize(source_after[source_name])):
+                    or not matches_source(source_after[source_name], normalize(main_after[main_name]))):
                 continue
-            overrides[key] = normalize(source_after[source_name])
+            overrides[key] = normalize(main_after[main_name]) if key == "start_time" else normalize(source_after[source_name])
             if key == "start_time":
                 start_proofs.append(source_name)
                 overrides["start_field"] = source_name
@@ -284,8 +304,9 @@ class _Relations:
         start_field = overrides.get("start_field") or next((name for name in starts if raw.get(name) not in (None, "", [], {})), "")
         original_start = overrides.get("start_time", self.timestamp(payload.get("start_time")))
         main_start = "变更开始时间" if self.kind == "change" else "计划开始时间"
-        if (not start_field or (original_start is None and "start_time" not in overrides)
-                or self.timestamp(raw.get(start_field)) != original_start
+        metas = _schema(schema)
+        if (not start_field or original_start is None
+                or not self.source_start_matches(raw.get(start_field), original_start, metas.get(start_field, {}))
                 or self.timestamp(self.target["fields"].get(main_start)) != original_start):
             raise ValueError("原通告、主目标与源计划完整开始日期不一致，无法排除跨月/跨年复用")
         constraints.append(dict(field=start_field, value=raw.get(start_field)))
@@ -303,7 +324,7 @@ class _Relations:
             aliases.update({"内容": ("内容", "维护内容"), "维保周期": ("维护周期",)})
         elif self.kind == "change":
             aliases.update({"名称": ("变更简述",), "阿里-变更等级": ("变更等级（阿里）", "变更等级")})
-        metas, mappings, blocked = _schema(schema), {}, {}
+        mappings, blocked = {}, {}
         for source, candidates in aliases.items():
             if source not in self.fields:
                 continue
@@ -326,7 +347,7 @@ class _Relations:
                                                allow_desired=False))
             else:
                 blocked["变更结束时间"] = "源计划未确认对应本周期实际结束时间"
-        self.add("source_plan", "原源计划", base, table, row, schema, mappings, constraints,
+        self.add("source_plan", "源计划", base, table, row, schema, mappings, constraints,
                  blocked_mappings=blocked, snapshot_key=kind, snapshot_kind="source",
                  target_constraints=target_constraints)
 
@@ -443,5 +464,5 @@ def related_records(service, store, work_type, target_record, target_fields, ide
         if (resolver.identity.get("work_type") in {"maintenance", "change"}
                 and source_kind in {"maintenance", "change"}
                 and not is_local_record_id(source_id) and source_id != resolver.target_id):
-            resolver.attempt("原源计划", resolver.source)
+            resolver.attempt("源计划", resolver.source)
     return resolver.descriptors, resolver.warnings

@@ -1,4 +1,4 @@
-"""Durable post-send repair/change checks and connection recovery notifications."""
+"""Durable post-send notice checks and connection recovery notifications."""
 import asyncio
 import hashlib
 import logging
@@ -7,6 +7,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 from .plan_convergence_maintenance import ongoing_records, excluded_buildings, business_fingerprint
+from .plan_convergence_send import CHECKED_NOTICE_TYPES, NOTICE_TYPE_ALIASES
 
 CHANNEL = 'notice_plan_checks'
 LOG = logging.getLogger(__name__)
@@ -28,13 +29,18 @@ class NoticePlanChecks:
 
     def enqueue(self, notice, *, operation_id, target_record_id, request=None):
         action = {'upload': 'start', 'upload_replace': 'update'}.get(notice.get('action'), notice.get('action'))
-        kind = notice.get('work_type') or {'设备检修': 'repair', '检修通告': 'repair',
-            '变更通告': 'change', '设备变更': 'change'}.get(notice.get('notice_type'))
-        if kind not in {'repair', 'change'} or action not in {'start', 'update'}:
+        kind = notice.get('work_type') or NOTICE_TYPE_ALIASES.get(notice.get('notice_type'))
+        if notice.get('notice_type') == '设备变更' and not kind:
+            kind = 'change'
+        if kind not in CHECKED_NOTICE_TYPES or action not in {'start', 'update'}:
+            return
+        if kind == 'maintenance' and notice.get('action') == 'upload_replace':
             return
         if not operation_id or not target_record_id or notice.get('projection_superseded_by_terminal'):
             return
         scopes = notice.get('building_codes') or self.service._building_codes_from_value(notice.get('building') or (request or {}).get('scope'))
+        if kind == 'maintenance' and scopes and set(scopes) <= {'D', 'E'}:
+            return
         records = ongoing_records([{**notice, 'title': notice.get('title') or notice.get('name', ''),
             'work_type': kind, 'target_record_id': target_record_id}], work_type=kind)
         if not records:
@@ -43,11 +49,14 @@ class NoticePlanChecks:
         if excluded_buildings(snapshot):
             return
         # Preserve repair UUIDs already queued before the change-check upgrade.
-        identity = hashlib.sha256(f'{"change:" if kind == "change" else ""}{target_record_id}:{operation_id}'.encode()).hexdigest()
-        try:
-            _, recipients, warning = self.service._recipients_for_building_codes(scopes, fallback_building=notice.get('building', ''))
-        except Exception as exc:
-            recipients, warning = [], type(exc).__name__
+        prefix = '' if kind == 'repair' else kind + ':'
+        identity = hashlib.sha256(f'{prefix}{target_record_id}:{operation_id}'.encode()).hexdigest()
+        recipients, warning = [], ''
+        if kind != 'maintenance':
+            try:
+                _, recipients, warning = self.service._recipients_for_building_codes(scopes, fallback_building=notice.get('building', ''))
+            except Exception as exc:
+                warning = type(exc).__name__
         job = {'id': identity, 'target_record_id': target_record_id, 'record': snapshot,
                'action': action, 'status': 'pending', 'recipients': list(dict.fromkeys(recipients)),
                'duty_recipients': list(dict.fromkeys(recipients)),
@@ -60,7 +69,8 @@ class NoticePlanChecks:
 
     @staticmethod
     def _latest_key(job):
-        return 'latest:' + ('change:' if job.get('work_type') == 'change' else '') + job['target_record_id']
+        kind = job.get('work_type') or 'repair'
+        return 'latest:' + ('' if kind == 'repair' else kind + ':') + job['target_record_id']
 
     def recover(self):
         self.store.release_outbox_leases(CHANNEL)
@@ -107,7 +117,7 @@ class NoticePlanChecks:
         now = time.time()
         job.update(status='pending', error=type(exc).__name__, last_attempt_at=now,
                    check_attempts=int(job.get('check_attempts') or 0) + 1)
-        if isinstance(exc, IncompleteCheckResult):
+        if isinstance(exc, IncompleteCheckResult) or job.get('work_type') == 'maintenance':
             self.store.put_document(CHANNEL, job['id'], job)
             return
         outage = self.store.get_document(CHANNEL, OUTAGE_KEY) or {}
@@ -130,32 +140,39 @@ class NoticePlanChecks:
         self._process_alert({'id': event_id, 'payload': {'outage_id': ident}})
 
     @staticmethod
-    def _validate_result(result, record):
+    def _validate_result(result, record, *, allow_review=False):
         rows = result.get('records') if isinstance(result, dict) else None
         if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
                 or not isinstance(rows[0].get('hits'), list) or result.get('error')
-                or rows[0].get('check_status') not in (None, 'ready')
-                or rows[0].get('check_error')
                 or rows[0].get('record_id', record['record_id']) != record['record_id']):
             raise IncompleteCheckResult('计划收敛核对结果不完整，尚未取得匹配结论')
-        if any(not isinstance(hit, dict) or not hit.get('blockId') or not isinstance(hit.get('reason'), str)
-               for hit in rows[0]['hits']):
+        row = rows[0]
+        is_review = allow_review and row.get('check_status') == 'needs_review' and not row['hits'] and row.get('check_error')
+        if not is_review and (row.get('check_status') not in (None, 'ready') or row.get('check_error')):
+            raise IncompleteCheckResult('计划收敛核对结果不完整，尚未取得匹配结论')
+        hits = row.get('review_candidates', []) if is_review else row['hits']
+        if not isinstance(hits, list) or any(not isinstance(hit, dict) or not hit.get('blockId')
+                                            or not isinstance(hit.get('reason'), str) for hit in hits):
             raise IncompleteCheckResult('计划收敛候选记录不完整，尚未取得匹配结论')
 
-    def _publish_change_result(self, job):
-        if job.get('work_type') != 'change':
+    def _publish_notice_result(self, job):
+        kind = job.get('work_type')
+        if kind not in {'change', 'maintenance'}:
             return
         # Share the manual-check lock so a slower check cannot replace a newer result.
         lock = self.get_convergence()._persist_lock if self.get_convergence else self.store._lock
         with lock:
-            key = 'change:' + job['target_record_id']
+            key = kind + ':' + job['target_record_id']
             old = self.store.get_document('plan_convergence_checks', key) or {}
             if (old.get('checked_at') or 0) >= job['checked_at']:
                 return
-            self.store.put_document('plan_convergence_checks', key, {
-                'work_type': 'change', 'source': 'auto', 'check_source': 'auto', 'check_status': 'ready',
-                'checked_at': job['checked_at'], 'hits': job['result']['records'][0]['hits'],
-                'fingerprint': business_fingerprint(job['record'])})
+            row = job['result']['records'][0]
+            result = {'work_type': kind, 'source': 'auto', 'check_source': 'auto',
+                      'check_status': row.get('check_status') or 'ready', 'checked_at': job['checked_at'],
+                      'hits': row['hits'], 'fingerprint': business_fingerprint(job['record'])}
+            if result['check_status'] == 'needs_review':
+                result.update(check_error=row['check_error'], review_candidates=row.get('review_candidates', []))
+            self.store.put_document('plan_convergence_checks', key, result)
 
     def _deliver(self, document, message, *, can_send=None):
         complete = bool(document.get('recipients'))
@@ -249,6 +266,7 @@ class NoticePlanChecks:
         job = self.store.get_document(CHANNEL, row['payload']['job_id'])
         if not job or self.stopped:
             return
+        is_maintenance = job.get('work_type') == 'maintenance'
         if job['status'] == 'pending':
             latest = self.store.get_document(CHANNEL, self._latest_key(job)) or {}
             excluded = excluded_buildings(job['record'])
@@ -264,7 +282,7 @@ class NoticePlanChecks:
             try:
                 checked_at = time.time()
                 result = self.check(job['record'])
-                self._validate_result(result, job['record'])
+                self._validate_result(result, job['record'], allow_review=is_maintenance)
                 job['result'] = result
                 job['status'] = 'ready'
             except Exception as exc:
@@ -274,12 +292,18 @@ class NoticePlanChecks:
                 LOG.warning('通告自动核对未完成，通告不受影响: %s', type(exc).__name__)
                 return
             job.update(checked_at=checked_at, error='')
-            self.store.put_documents(CHANNEL, {job['id']: job, OUTAGE_KEY: {**outage, 'active': False,
-                'recovered_at': time.time()}})
+            if is_maintenance:
+                self.store.put_document(CHANNEL, job['id'], job)
+            else:
+                self.store.put_documents(CHANNEL, {job['id']: job, OUTAGE_KEY: {**outage, 'active': False,
+                    'recovered_at': time.time()}})
         if job['status'] != 'ready':
             self.store.mark_outbox_event(row['id'], 'done')
             return
-        self._publish_change_result(job)
+        self._publish_notice_result(job)
+        if is_maintenance:
+            self.store.mark_outbox_event(row['id'], 'done')
+            return
         ready = self._refresh_recipients(job)
         delivered = self._deliver(job, self.message(job), can_send=lambda person: self._can_send_result(job, person))
         # Newly assigned engineers may appear while earlier recipients are being sent.
@@ -296,6 +320,8 @@ def install_notice_plan_checks(app, runtime, get_service):
     from upload_event_module.services.process_lifetime import lower_current_thread_priority
     def check(record):
         service = get_service()
+        if record.get('work_type') == 'maintenance':
+            return service._check_records([record], 'maintenance_notices', refresh=False)
         method = service.change_check if record.get('work_type') == 'change' else service.maintenance_check
         return method(records=[record])
     checks = NoticePlanChecks(runtime.service, runtime.state_store, check,

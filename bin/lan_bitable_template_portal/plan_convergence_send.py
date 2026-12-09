@@ -5,10 +5,13 @@ import secrets
 import threading
 import time
 
-from .plan_convergence_maintenance import ongoing_records, business_fingerprint
+from .plan_convergence_maintenance import ongoing_records, business_fingerprint, maintenance_notice_draft
 from .portal_service import PortalConfirmationRequiredError
 
 NS = 'plan_convergence_send'
+CHECKED_NOTICE_TYPES = {'repair', 'change', 'maintenance'}
+NOTICE_TYPE_ALIASES = {'设备检修': 'repair', '检修通告': 'repair', '变更通告': 'change',
+                       '维保通告': 'maintenance', '维护通告': 'maintenance'}
 NOTICE_CONTENT_FIELDS = (
     'notice_type', 'building', 'building_codes', 'specialty', 'title', 'name', 'location',
     'content', 'reason', 'impact', 'progress', 'start_time', 'end_time', 'expected_time',
@@ -24,19 +27,25 @@ class NoticeConvergenceGuard:
         self.slots = threading.BoundedSemaphore(2)
 
     def check(self, payload, *, preview=False):
-        kind = payload.get('work_type') or {'设备检修': 'repair', '检修通告': 'repair', '变更通告': 'change'}.get(payload.get('notice_type'))
+        kind = payload.get('work_type') or NOTICE_TYPE_ALIASES.get(payload.get('notice_type'))
         action = {'upload': 'start', 'upload_replace': 'update'}.get(payload.get('action'), payload.get('action'))
-        if kind not in {'repair', 'change'} or action not in {'start', 'update', 'end'}:
+        if kind not in CHECKED_NOTICE_TYPES or action not in {'start', 'update', 'end'}:
             return {'state': 'not_required'} if preview else None
         source = dict(payload)
-        if source.get('text'):
+        if kind == 'maintenance':
+            source = maintenance_notice_draft(source)
+        elif source.get('text'):
             from .workbench_lite import parse_pasted_notice_to_draft
             _, _, draft = parse_pasted_notice_to_draft(source['text'], fallback_work_type=kind)
             source = {**draft, **{k: v for k, v in source.items() if v not in (None, '')}}
-        scopes = self.service._building_codes_from_value(source.get('building') or source.get('scope'))
-        scopes = sorted(set(scopes) - {'D', 'E'})
-        if not scopes and self.service._building_codes_from_value(source.get('building') or source.get('scope')):
+        building = (source.get('building_codes') if kind == 'maintenance' else None) or source.get('building') or source.get('scope')
+        original_scopes = set(self.service._building_codes_from_value(building))
+        eligible_scopes = original_scopes - {'D', 'E'}
+        if original_scopes and not eligible_scopes:
             return {'state': 'not_required'} if preview else None
+        scopes = sorted(original_scopes if kind == 'maintenance' else eligible_scopes)
+        if kind == 'maintenance':
+            source.update(building_codes=scopes)
         source.update(work_type=kind, building='、'.join(code + '楼' if code != '110' else '110站' for code in scopes),
                       record_id=source.get('target_record_id') or source.get('record_id') or 'preview',
                       title=source.get('title') or source.get('name') or '', status='开始' if action == 'start' else '更新')
@@ -66,9 +75,10 @@ class NoticeConvergenceGuard:
             cache_preview_failure = False
         else:
             try:
-                result = self.get_convergence()._check_records([record], kind, seconds=8, refresh=False)
-                matched = bool(result['records'][0]['hits'])
-                reason = '' if matched else '未匹配到有效的计划收敛。'
+                stat_key = 'maintenance_notices' if kind == 'maintenance' else kind
+                result = self.get_convergence()._check_records([record], stat_key, seconds=8, refresh=False)['records'][0]
+                matched = bool(result['hits']) and not result.get('check_error') and result.get('check_status') in (None, 'ready')
+                reason = '' if matched else result.get('check_error') or '未匹配到有效的计划收敛。'
             except Exception:
                 reason = '计划收敛核对未完成，请检查 VPN 和智航登录；不能判断为已匹配。'
             finally:

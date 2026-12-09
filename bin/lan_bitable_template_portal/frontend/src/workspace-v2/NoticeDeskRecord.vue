@@ -17,8 +17,8 @@
     <h3><span v-if="readOnly">{{ title }}</span><button v-else type="button" class="record-link" data-v2-navigation @click="emit('open')">{{ title }}</button></h3>
     <div v-if="!ongoing&&!readOnly" class="record-actions plan-action">
       <button type="button" :class="{ 'primary-action': !ended && !unknown }" data-v2-navigation
-        :disabled="unknown" @click="emit('open', started ? '' : 'start')">
-        {{ unknown ? '请重新读取' : ended ? '查看' : started ? '核验' : '开始' }}<ArrowRight v-if="!unknown" :size="14" />
+        :disabled="unknown" @click="emit('open', started || ended ? undefined : 'start')">
+        {{ unknown ? '请重新读取' : ended ? '查看' : linkedTarget ? '办理' : started ? '核验' : '开始' }}<ArrowRight v-if="!unknown" :size="14" />
       </button>
     </div>
     <div class="record-meta">
@@ -45,7 +45,7 @@ import { computed } from 'vue';
 import { ArrowRight, ArrowUpRight, CalendarDays, Camera, CircleAlert, Link2, MapPin } from 'lucide-vue-next';
 import type { Dict } from './client';
 import { activateCard } from './cardActivation';
-import { noticeListCycle, noticeListSpecialty, noticeListStatus, noticePlanWindow, noticeSourceMode } from './noticeListMeta';
+import { noticeLinkedActiveTarget, noticeListCycle, noticeListSpecialty, noticeListStatus, noticePlanWindow, noticeSourceMode } from './noticeListMeta';
 
 const props = defineProps<{
   row: Dict; lane: string; title: string; type: string; building: string;
@@ -53,6 +53,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ open: [action?: string]; bind: [] }>();
 const ongoing = computed(() => props.lane === 'ongoing');
+const linkedTarget = computed(() => noticeLinkedActiveTarget(props.row));
 const status = computed(() => noticeListStatus(props.row, props.lane));
 const planWindow = computed(() => noticePlanWindow(props.row));
 const startDate = computed(() => {

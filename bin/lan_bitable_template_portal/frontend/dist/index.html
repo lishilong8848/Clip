@@ -8,7 +8,9 @@
     <script>
       const retryUrl = new URL(location.href);
       const retryMarker = retryUrl.searchParams.get('__reload');
-      const resourceRetries = Number(retryMarker?.match(/^([12])-\d+$/)?.[1] || 0);
+      const refreshingAfterRestart = /^2-\d+-restart$/.test(retryMarker || '');
+      const refreshingPage = refreshingAfterRestart || (retryMarker === null && performance.getEntriesByType?.('navigation')?.[0]?.type === 'reload');
+      const resourceRetries = Number(retryMarker?.match(/^([12])-\d+(?:-restart)?$/)?.[1] || 0);
       if (retryMarker !== null || history.state?.workspaceResourceRetries) {
         retryUrl.searchParams.delete('__reload');
         history.replaceState({ ...history.state, workspaceResourceRetries: resourceRetries }, '', retryUrl.href);
@@ -24,15 +26,16 @@
     <link rel="icon" type="image/svg+xml" href="/assets/clipflow-favicon.svg" />
     <link rel="stylesheet" href="/assets/page-navigation.css" />
     <title>南通基地-运维灯塔工作台</title>
-    <script src="/assets/connection-guard.js?v=6" defer></script>
-    <script type="module" crossorigin src="/assets/index-DFfdR8mh.js"></script>
-    <link rel="modulepreload" crossorigin href="/assets/c-i1N8Lmnp.js">
+    <script src="/assets/connection-guard.js?v=9" defer></script>
+    <script type="module" crossorigin src="/assets/index-BcC_sbX5.js"></script>
+    <link rel="modulepreload" crossorigin href="/assets/c-DrQRlzyB.js">
     <link rel="stylesheet" crossorigin href="/assets/a-CZddtSMc.css">
     <link rel="stylesheet" crossorigin href="/assets/a-eDVnWnPa.css">
   </head>
   <body>
     <div id="app">
       <div class="portal-entry" role="status">
+        <div class="portal-refresh-progress" hidden>正在刷新页面…</div>
         <div class="portal-entry-preview" aria-label="页面加载中">
           <div class="portal-entry-header" aria-hidden="true"><i></i><i></i><i></i></div>
           <div class="portal-entry-content" aria-hidden="true">
@@ -42,7 +45,7 @@
         </div>
         <section class="portal-entry-error" hidden>
           <strong id="portal-entry-status"></strong>
-          <button id="portal-entry-retry" type="button">重新加载</button>
+          <button id="portal-entry-retry" class="portal-refresh-button" type="button">刷新页面</button>
         </section>
       </div>
     </div>
@@ -50,6 +53,13 @@
       (() => {
         const status = document.getElementById('portal-entry-status');
         const retry = document.getElementById('portal-entry-retry');
+        const entry = status.closest('.portal-entry');
+        const progress = entry.querySelector('.portal-refresh-progress');
+        function showProgress(show) {
+          entry.classList.toggle('is-refreshing', show);
+          progress.hidden = !show;
+        }
+        showProgress(refreshingPage);
         let pending = 0, failed = false, requested = false;
         const timeout = setTimeout(fail, 8000);
         const mounted = new MutationObserver(() => { if (!status.isConnected) cleanup(); });
@@ -66,14 +76,16 @@
         function restart(attempt) {
           if (!status.isConnected || requested) return;
           requested = true;
+          if (refreshingPage) showProgress(true);
           const url = new URL(location.href);
-          url.searchParams.set('__reload', `${attempt}-${Date.now()}`);
+          url.searchParams.set('__reload', `${attempt}-${Date.now()}${refreshingAfterRestart ? '-restart' : ''}`);
           location.replace(url.href);
           pending = setTimeout(() => { requested = false; offerRetry(); }, 1800);
         }
         function offerRetry() {
           if (!status.isConnected) return;
-          status.textContent = navigator.onLine ? '页面暂时无法打开，请重新加载。' : '当前设备已断网，请连接网络后重试。';
+          showProgress(false);
+          status.textContent = navigator.onLine ? '页面暂时无法打开，请刷新页面。' : '当前设备已断网，请连接网络后重试。';
           document.querySelector('.portal-entry-preview').hidden = true;
           status.parentElement.hidden = false;
           retry.onclick = () => { clearTimeout(pending); pending = 0; restart(2); };

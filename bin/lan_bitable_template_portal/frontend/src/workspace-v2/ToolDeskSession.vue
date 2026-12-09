@@ -23,16 +23,17 @@ const workbookControls=computed(()=>{
     <div class="td-row">
       <label class="td-field">当前工具<select data-native-select :value="r.itemId" @change="r.selectItem(($event.target as HTMLSelectElement).value)">
         <option v-for="entry in r.session.items" :key="entry.id" :value="entry.id">{{ entry.asset.name }} · {{ r.scopeLabel(entry.asset.scope) }} · {{ r.archiveStatus(entry.archive_status) }}</option></select></label>
-      <div class="td-actions"><button v-if="r.item" @click="r.emit('asset-history',r.item.asset_id)">工具履历</button>
+      <div class="td-actions"><button v-if="r.item && !r.props.readOnly" @click="r.emit('asset-history',r.item.asset_id)">工具履历</button>
         <button v-if="r.item?.can_withdraw" @click="r.confirmItemAction('withdraw')">撤回本台审核</button>
       <button v-if="r.item?.can_reassign" @click="r.startReassign()">改派审核人</button><button v-if="r.item?.can_release" @click="r.confirmItemAction('release')">取消本台办理</button>
         <button v-if="r.reviewable.length" @click="r.openBatchReview()">批量审核（{{ r.reviewable.length }}）</button>
-        <a v-if="['pending','archived'].includes(r.session.status) && r.session.report_available!==false" class="td-button" :href="r.sessionUrl+'/download'" download>下载批次归档</a>
+        <a v-if="!r.props.readOnly && ['pending','archived'].includes(r.session.status) && r.session.report_available!==false" class="td-button" :href="r.sessionUrl+'/download'" download>下载批次归档</a>
       </div>
     </div>
     <p v-if="r.item" class="td-muted">专业 {{ r.item.asset.profession || '未填写' }}<template v-if="r.item.asset.template_name"> · {{ r.item.asset.template_name }}</template></p>
     <p v-if="r.session.binding_pending" class="td-notice">正在核对工具与模板的关联。</p>
-    <div v-if="r.item?.binding_error && r.session.status==='opening'" class="td-stack">
+    <p v-if="r.props.readOnly && r.item?.binding_error" class="td-notice">{{ r.item.binding_error }}</p>
+    <div v-else-if="r.item?.binding_error && r.session.status==='opening'" class="td-stack">
       <p class="td-notice">{{ r.item.binding_error }}</p><label class="td-field">更换模板<select data-native-select v-model="r.replacementTemplate"><option :value="null">选择可用模板</option><option v-for="t in r.templates" :value="t.id" :key="t.id">{{ r.templateName(t.id) }}</option></select></label>
       <div class="td-actions"><button :disabled="!r.replacementTemplate" @click="r.resolveBinding(false)">重新关联</button><button @click="r.retryBindings()">重试核验</button><button @click="r.resolveBinding(true)">移出本批</button></div>
     </div>
@@ -51,7 +52,8 @@ const workbookControls=computed(()=>{
         </div>
         <div v-if="uploadedReport" class="td-uploaded-report">
           <span role="status">已上传 1 个文件</span>
-          <a class="td-button td-report-link" :href="r.sessionUrl+'/report-file'"
+          <span v-if="r.props.readOnly">{{ uploadedReport }}</span>
+          <a v-else class="td-button td-report-link" :href="r.sessionUrl+'/report-file'"
             target="_blank" rel="noopener">{{ uploadedReport }}</a>
         </div>
       </div>

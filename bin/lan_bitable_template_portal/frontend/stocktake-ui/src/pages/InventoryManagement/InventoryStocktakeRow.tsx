@@ -235,7 +235,7 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
       <div className="stocktake-item">
         <strong title={line.inventory.name}>{line.inventory.name}</strong>
         <small>
-          {[line.inventory.sku, line.inventory.specification]
+          {[line.inventory.sku, line.inventory.specification, line.inventory.specialty || '未填专业']
             .filter(Boolean)
             .join(' · ')}
         </small>

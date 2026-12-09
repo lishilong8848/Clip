@@ -294,13 +294,57 @@ function routes(app, options, services, inflight) {
   const get = (path, actions, handler) => route('get', path, actions, handler, 200);
   const post = (path, action, handler, status = 201, multipart = false) => route('post', path, [action], handler, status, multipart);
   const read = ['read'];
-  get('overview', read, ({ month }, p) => ({ ...sheets.overview(month, p), generation: generation.status(month, p) }));
-  get('sheet', read, ({ month, building, scope }, p) => sheets.get(month, building, p, scope));
+  // Only the authenticated host opts business reads into cross-specialty browsing.
+  // Keep the principal used by writes, exports and accepted tasks unchanged.
+  function browseReader(p) {
+    if (!p.lighthouseStocktakeBrowse || !p.specialties) return p;
+    const rule = {id:'stocktake-browse', module:'stocktake', actions:read, effect:'allow', buildings:p.buildings, specialties:null};
+    return {...p, effectiveAuthorization:{mode:'independent', baseline:{nativeRole:null, pages:[], rules:[rule]},
+      overrides:{rules:[], allowPages:[], denyPages:[]}}};
+  }
+  function snapshotReader() {
+    const state = services.store.read();
+    const { InventoryStocktakeService } = moduleOf('inventory-stocktake.service');
+    return new InventoryStocktakeService({read:() => state}, null, null);
+  }
+  function professionCounts(sheet) {
+    const counts = new Map();
+    for (const line of sheet?.lines || []) {
+      const specialty = line.inventory.specialty || '';
+      const entry = counts.get(specialty) || {specialty,total:0,confirmed:0};
+      entry.total++;
+      if (line.status === 'confirmed') entry.confirmed++;
+      counts.set(specialty, entry);
+    }
+    return [...counts.values()];
+  }
+  get('overview', read, ({ month }, p) => {
+    const reader = p.lighthouseStocktakeBrowse ? snapshotReader() : sheets;
+    const overview = reader.overview(month, p);
+    if (p.lighthouseStocktakeBrowse) {
+      const viewer = browseReader(p);
+      for (const row of overview.buildings) {
+        row.professionCounts = professionCounts(reader.get(month, row.building, viewer, 'sample'));
+        if (row.review) row.review.professionCounts = professionCounts(reader.get(month, row.building, viewer, 'review'));
+      }
+    }
+    return {...overview, generation:generation.status(month, p)};
+  });
+  get('sheet', read, ({ month, building, scope }, p) => {
+    const viewer = browseReader(p);
+    if (viewer === p) return sheets.get(month, building, p, scope);
+    const reader = snapshotReader();
+    const sheet = reader.get(month, building, p, scope);
+    if (!sheet) return null;
+    const ids = new Set(sheet.lines.map(line => line.inventory.recordId));
+    const all = reader.get(month, building, viewer, scope);
+    return {...sheet, browseLines:all.lines.filter(line => !ids.has(line.inventory.recordId)), browseStatus:all.status};
+  });
   get('pending-quantities', read, ({ month, building, scope, refresh }, p) =>
-    options.mode === 'readonly' ? { rows: [], unavailable: 0 } : sheets.pendingQuantities(month, building, p, scope, refresh === '1'));
+    options.mode === 'readonly' ? { rows: [], unavailable: 0 } : sheets.pendingQuantities(month, building, browseReader(p), scope, refresh === '1'));
   get('export', ['export'], ({ month, building, scope }, p) => sheets.get(month, building, p, scope));
   get('people', ['read', 'update', 'confirm'], ({ query = '', limit = '30' }, p) => sheets.searchPeople(query, Number(limit), p));
-  get('photo', read, (query, p) => photos.read(query, query.id, query.variant || 'original', p));
+  get('photo', read, (query, p) => photos.read(query, query.id, query.variant || 'original', browseReader(p)));
   get('bulk-status', ['confirm', 'read'], ({ month, building, id }, p) => bulk.status(month, building, id, p));
   get('sync-status', read, ({ month, building, scope = 'sample' }, p) => {
     const sheet = sheets.get(month, building, p, scope);

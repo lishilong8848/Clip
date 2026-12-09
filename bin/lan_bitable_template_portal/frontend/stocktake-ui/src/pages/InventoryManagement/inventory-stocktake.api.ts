@@ -28,7 +28,7 @@ export interface StocktakePhotoTarget {
 }
 
 export function stocktakePhotoUrl(target: StocktakePhotoTarget, id: string, variant: 'thumbnail' | 'original') {
-  const query = new URLSearchParams({ ...target, id, variant });
+  const query = new URLSearchParams({ ...target, id, variant, browse: '1' });
   return `${base}/photo?${query}`;
 }
 
@@ -78,10 +78,10 @@ export async function searchStocktakePeople(query: string): Promise<PurchaseAppl
 }
 
 export const getStocktakeOverview = (month: string) =>
-  read<StocktakeOverview>('overview', { month });
+  read<StocktakeOverview>('overview', { month, browse: '1' });
 export async function getStocktakePendingQuantities(month: string, building: WarehouseBuilding, scope: StocktakeScope, signal: AbortSignal, refresh = false) {
   const { data } = await axiosForBackend.get<StocktakePendingQuantities>(`${base}/pending-quantities`, {
-    params: { month, building, scope, ...(refresh && { refresh: '1' }) }, signal, timeout: 30_000,
+    params: { month, building, scope, browse: '1', ...(refresh && { refresh: '1' }) }, signal, timeout: 30_000,
   });
   if (!Array.isArray(data?.rows) || !Number.isSafeInteger(data.unavailable)) throw new Error('台账数据暂未读到');
   return data;
@@ -94,6 +94,7 @@ export async function getStocktakeSheet(
   scope: StocktakeScope = 'sample',
 ): Promise<StocktakeSheet | null> {
   const sheet = await read<StocktakeSheet | null | ''>('sheet', {
+    browse: '1',
     month,
     building,
     scope,

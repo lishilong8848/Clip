@@ -6,8 +6,9 @@ import {chromium} from 'playwright';
 
 const baseline=process.argv.includes('--baseline');
 const read=path=>readFile(new URL(path,import.meta.url),'utf8');
-const [legacy,workspace,source]=await Promise.all([
+const [legacy,workspace,source,guard,style]=await Promise.all([
   read('../index.html'),read('../src/workspace-v2/entry.html'),read('../src/pageResources.ts'),
+  read('../public/assets/connection-guard.js'),read('../public/assets/page-navigation.css'),
 ]);
 const {code}=await transform(source,{loader:'ts',format:'esm'});
 let mode='empty', requests=[];
@@ -17,6 +18,8 @@ const server=http.createServer((request,response)=>{
   const send=(status,contentType,body)=>{response.writeHead(status,{'Content-Type':contentType,'Cache-Control':'no-store'});response.end(body);};
   if(url.pathname==='/legacy')return send(200,'text/html; charset=utf-8',legacy);
   if(url.pathname.endsWith('/index.html'))return send(200,'text/html; charset=utf-8',workspace);
+  if(url.pathname==='/assets/connection-guard.js')return send(200,'text/javascript',guard);
+  if(url.pathname==='/assets/page-navigation.css')return send(200,'text/css',style);
   if(url.pathname.endsWith('/entry.json'))return send(200,'application/json','{"entry":"fixture-entry.js","css":[]}');
   if(url.pathname==='/src/main.ts'||url.pathname.endsWith('/fixture-entry.js')){
     return mode==='ready'
@@ -56,6 +59,7 @@ try {
       assert.equal(await page.locator(retry).isHidden(),true);
     }else{
       await page.locator(retry).waitFor({timeout:6000});
+      assert.equal(await page.getByRole('button',{name:'刷新页面',exact:true}).count(),1);
       assert.equal(requests.filter(url=>new URL(url).pathname===new URL(entry,origin).pathname).length,3,'two bounded automatic retries');
     }
     evidence[name]={emptyEntryReachedRetry:!baseline};
@@ -81,6 +85,64 @@ try {
     }
     evidence[name].reconnected= !baseline;
     await context.close();
+
+    if(!baseline){
+      const updated=await browser.newPage({viewport:{width:390,height:844}});
+      let releaseDocument,releaseModule;
+      const holdDocument=new Promise(resolve=>{releaseDocument=resolve;});
+      let holdModule=new Promise(resolve=>{releaseModule=resolve;});
+      try {
+        mode='ready';
+        await updated.goto(origin+entry);
+        await updated.getByText('隔离入口已打开',{exact:true}).waitFor();
+        await updated.route(url=>url.searchParams.get('__reload')?.endsWith('-restart')===true,async route=>{
+          await holdDocument;
+          await route.continue();
+        });
+        await updated.route(name==='legacy'?'**/src/main.ts':'**/fixture-entry.js',async route=>{
+          await holdModule;
+          await route.continue();
+        });
+        await updated.evaluate(()=>{
+          window.ClipFlowConnectionGuard.reachable('old');
+          window.ClipFlowConnectionGuard.reachable('updated');
+        });
+        await updated.getByRole('button',{name:'刷新页面',exact:true}).click();
+        const progressLayout=({selector,confirm})=>{
+          if(confirm) document.querySelector('#clipflow-connection-guard [data-confirm]').click();
+          const element=document.querySelector(selector);
+          const actions=element.parentElement.querySelectorAll('button');
+          return {text:element.textContent,style:getComputedStyle(element).font,rect:element.getBoundingClientRect().toJSON(),
+            buttons:Array.from(actions).filter(button=>button.getClientRects().length>0).length};
+        };
+        const before=await updated.evaluate(progressLayout,{selector:'#clipflow-connection-progress',confirm:true});
+        assert(before.rect.width>0,'the old document displays progress as soon as refresh is confirmed');
+        assert.equal(before.buttons,0);
+        releaseDocument();
+        const entryProgress=updated.locator('#app .portal-refresh-progress');
+        await entryProgress.waitFor();
+        const after=await updated.evaluate(progressLayout,{selector:'#app .portal-refresh-progress',confirm:false});
+        assert.deepEqual(after,before,'replacing the document keeps the same visible progress');
+        assert.equal(await updated.locator('.portal-entry-preview').isVisible(),false);
+        assert.equal(await updated.getByRole('button',{name:/刷新/}).count(),0);
+        releaseModule();
+        await updated.getByText('隔离入口已打开',{exact:true}).waitFor();
+        assert.equal(updated.url(),origin+entry);
+        assert.equal(await updated.getByText('正在刷新页面…',{exact:true}).count(),0);
+        evidence[name].updateRefreshContinuous=true;
+
+        holdModule=new Promise(resolve=>{releaseModule=resolve;});
+        await updated.reload({waitUntil:'commit'});
+        await entryProgress.waitFor();
+        assert.equal(await updated.locator('.portal-entry-preview').isVisible(),false);
+        releaseModule();
+        await updated.getByText('隔离入口已打开',{exact:true}).waitFor();
+        assert.equal(updated.url(),origin+entry);
+        evidence[name].browserRefreshUnified=true;
+      }finally{
+        releaseDocument();releaseModule();await updated.close();
+      }
+    }
   }
 
   const draft=await browser.newPage();

@@ -39,7 +39,8 @@ console.log(JSON.stringify([link(sheet),link({...sheet,status:'completed',lines:
 
 def check_grants(browser, origin, mode, building, report, output):
     matrix = {"reader":{"read","export"}, "both":{"read","export"}, "view":{"read"},
-              "only-action":set(), "only-manage":set(), "managed-view":{"read","create","update","confirm","delete"}}
+              "only-action":set(), "only-manage":{"read","create","update","confirm","delete"},
+              "managed-view":{"read","create","update","confirm","delete"}}
     matrix.update({a:{"read",a} for a in ("export","create","update","confirm","delete")})
     legacy=mode=="legacy"
     for actor, actions in matrix.items():
@@ -51,7 +52,12 @@ def check_grants(browser, origin, mode, building, report, output):
             menu=page.locator(".home-shell" if legacy else ".v2-functions")
             expect(menu).to_be_visible()
             entry=menu.get_by_role("button", name="选择盘点与预警" if legacy else "盘点与核盘", exact=True)
-            expect(entry).to_have_count(int(bool(actions)))
+            if actions:
+                expect(entry).to_be_enabled()
+            elif legacy:
+                expect(entry).to_have_count(0)
+            else:
+                expect(entry).to_be_disabled()
             link=origin+"/stocktake?"+urlencode({"month":MONTH,"building":building,"scope":"focus","filter":"pending"})
             page.goto(link+("&frontend=legacy" if legacy else ""))
             if not actions:

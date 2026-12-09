@@ -1,4 +1,5 @@
 import type { Dict } from './client';
+import { noticeIsEnded } from '../mopSelectionUtils';
 
 export function noticeSourceMode(row: Dict): { label: string; tone: 'info' | 'warning'; bound: boolean } {
   const source = String(row.source_record_id || '').trim();
@@ -7,8 +8,23 @@ export function noticeSourceMode(row: Dict): { label: string; tone: 'info' | 'wa
   return { label: bound ? '源表事项' : '纯手填', tone: bound ? 'info' : 'warning', bound };
 }
 
+export function noticeLinkedActiveTarget(row: Dict): Dict | undefined {
+  // The server supplies this row from the full authorized ongoing list, before pagination.
+  const linked = row.linked_ongoing;
+  const source = String(row.source_record_id || row.record_id || '').trim();
+  const target = String(linked?.target_record_id || '').trim();
+  if (!source || !/^rec[A-Za-z0-9]+$/.test(target) || target === source ||
+      linked.work_type !== row.work_type || linked.source_record_id !== source ||
+      linked.deleted || linked.deleted_at || linked.target_active === false || linked.target_finished || linked.action === 'end') return;
+  const targetStatus = String(linked.status || linked.status_label || '').trim();
+  if (noticeIsEnded({status:targetStatus}) || /^(结束|取消|已取消|已撤销|已删除|未上传首条|未开始|草稿|closed|ended|deleted|draft)$/.test(targetStatus)) return;
+  return linked;
+}
+
 export function noticeListStatus(row: Dict, lane: string): { label: string; tone: 'default' | 'info' | 'warning' | 'error' } {
   if (lane !== 'ongoing') {
+    const linked = noticeLinkedActiveTarget(row);
+    if (linked) return noticeListStatus(linked, 'ongoing');
     const fields = row.display_fields || {};
     const values = 'source_progress' in row || 'source_status' in row
       ? [row.source_progress, row.source_status] : [fields['维护实施状态'], fields['变更进度']];

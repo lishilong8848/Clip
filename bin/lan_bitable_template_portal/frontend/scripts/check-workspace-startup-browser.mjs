@@ -62,6 +62,7 @@ async function fixture(page,{dailyCard=false,allTabs=false}={}){
   if(url.origin!==origin)return route.abort();
   if(!url.pathname.startsWith('/api/'))return route.continue();
   if(url.pathname==='/api/usage/events')return route.fulfill({json:{ok:true,data:{accepted:route.request().postDataJSON().events.length}}});
+  if(url.pathname==='/api/workbench/item-note/previews')return route.fulfill({json:{ok:true,data:{notes:[]}}});
   if(dailyCard&&url.pathname==='/api/learning/papers/claim')return route.fulfill({json:{ok:true,data:{id:'isolated-paper'}}});
   assert.equal(route.request().method(),'GET','loading a page never replays a business submission');
   if(url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'startup-fixture'}});
@@ -133,7 +134,7 @@ try {
  const stopped=await fixture(failed);
  await failed.route('**'+digestPath,route=>route.fulfill({status:503}));
  await failed.goto(entry());
- await failed.getByRole('button',{name:'重新加载',exact:true}).waitFor();
+ await failed.getByRole('button',{name:'刷新页面',exact:true}).waitFor();
  assert.equal(stopped.length,3,'持续失败最多自动重开两次');
  await failed.close();
 

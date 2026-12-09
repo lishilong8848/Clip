@@ -4,7 +4,7 @@
       <div class="tool-title">
         <NButton v-if="!embedded || order" quaternary :aria-label="order ? '返回工具管理' : '返回专项功能'" :disabled="busy || !!workspace?.busy" @click="order ? leave(closeOrder) : back()"><ArrowLeft :size="19" /></NButton>
         <div>
-          <p>{{ order ? `${order.scope}楼 · ${kindLabel(order)}工单` : '专项功能' }}</p>
+          <p>{{ order ? `${order.scope}楼 · ${kindLabel(order)}工单` : readOnly ? '代登录 · 只读' : '专项功能' }}</p>
           <h2>{{ order ? order.tool_name : '工具管理' }}</h2>
         </div>
       </div>
@@ -36,7 +36,7 @@
 
     <NSpin v-if="!order" :show="openingInitialOrder || (loading && !linkedSession)">
       <p v-if="openingInitialOrder" role="status">正在读取工单详情…</p>
-      <template v-else-if="board || linkedSession">
+      <template v-else-if="board || linkedSession || readOnly">
         <nav class="tool-nav" aria-label="工具管理分区">
           <NButton v-for="tab in tabs" :key="tab.value" :type="view === tab.value ? 'primary' : 'default'" :bordered="false"
             :aria-pressed="view === tab.value" :disabled="busy || !!workspace?.busy" @click="selectView(tab.value)">
@@ -44,14 +44,14 @@
             <span v-if="tab.count" class="tool-nav-count">{{ tab.count }}</span>
           </NButton>
         </nav>
-        <ToolWorkspace v-if="view === 'workspace'" :key="linkedSession + ':' + linkedAsset" ref="workspace"
+        <ToolWorkspace v-if="view === 'workspace'" :key="linkedSession + ':' + linkedAsset" ref="workspace" :read-only="readOnly"
           :session-id="linkedSession" :asset-id="linkedAsset" :scope="scope" :initial-kind="toolView==='external'?'external':'self'" @asset-history="historyAsset = $event"
           @inventory-status="updateInventoryStatus" @records="selectView('followups')" />
-        <ToolWorkspace v-else key="records" ref="workspace" records-only :scope="scope"
+        <ToolWorkspace v-else key="records" ref="workspace" records-only :scope="scope" :read-only="readOnly"
           :followup-order-ids="followupOrderIds" :inventory-warning="board?.inventory_error"
           @records-refresh="loadBoard()" @inventory-status="updateInventoryStatus" @choose="selectView('workspace')">
         <template #followups>
-        <div class="tool-worklist" aria-label="检修与报废">
+        <div v-if="!readOnly" class="tool-worklist" aria-label="检修与报废">
           <div class="tool-list-head">
             <h4>检修与报废</h4>
             <div class="tool-counts">
@@ -287,7 +287,7 @@ import { toolProfessionOptions } from './tool-profession';
 import {defaultProfessionView,professionChoices,professionMatches,useProfessionUser} from '../workspace-v2/professionBrowse';
 const ToolManagementSettings = asyncResourceComponent(() => import('./ToolManagementSettings.vue'));
 
-const props = defineProps<{ scope?: string; embedded?: boolean; toolView?: string; toolSession?: string; toolAsset?: string; toolOrder?: string }>();
+const props = defineProps<{ scope?: string; embedded?: boolean; toolView?: string; toolSession?: string; toolAsset?: string; toolOrder?: string; readOnly?: boolean }>();
 const api = '/api/tool-self-check';
 interface Template {
   id: string; version: number; name: string; active: boolean; open_usage?: number; linked_tools_count?: number;
@@ -325,7 +325,7 @@ interface Board {
 const outcomeOptions = [{ value: 'normal', label: '正常' }, { value: 'repair', label: '转检修' }, { value: 'scrap', label: '报废' }];
 const outcomeLabels: Record<string, string> = { normal: '正常', repair: '检修中', repaired: '检修完成', scrap: '待报废审批',
   scrapped: '已批准报废', rejected: '报废未通过' };
-const initialOrderId = /^[a-f0-9]{32}$/.test(props.toolOrder || '') ? props.toolOrder : undefined;
+const initialOrderId = !props.readOnly && /^[a-f0-9]{32}$/.test(props.toolOrder || '') ? props.toolOrder : undefined;
 const openingInitialOrder = ref(!!initialOrderId);
 const view = ref(props.toolView === 'followups' || initialOrderId ? 'followups' : 'workspace');
 const responsibilityOpen = ref(false);
@@ -456,6 +456,7 @@ async function loadLibrary() {
   if (!disposed) library.value = data;
 }
 async function loadBoard(target = month.value) {
+  if (props.readOnly) return;
   reader?.abort();
   const request = reader = new AbortController();
   loading.value = true;
