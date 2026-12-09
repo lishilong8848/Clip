@@ -1,11 +1,12 @@
 <template>
-  <Teleport to="body">
+  <Teleport :to="parentModalHost || 'body'">
     <UiTransition name="ui-overlay" appear>
     <div
       v-if="open"
       class="record-picker-backdrop"
       role="presentation"
       @mousedown.self="emit('close')"
+      @keydown.esc="handleKeydown"
     >
       <section
         ref="dialogRef"
@@ -177,11 +178,11 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { RefreshCw, Search, X } from "lucide-vue-next";
 import { repairFieldValueToText } from "../repairManagementUtils";
 import type { LooseDict } from "../types";
-import { acquireModal } from "../modalState";
+import { acquireModal, recordPickerModalHostKey } from "../modalState";
 
 type RecordPickerColumn = {
   key: string;
@@ -236,6 +237,7 @@ const draftSelection = ref<string[]>([]);
 const page = ref(1);
 const dialogRef = ref<HTMLElement | null>(null);
 const searchInput = ref<HTMLInputElement | null>(null);
+const parentModalHost = inject(recordPickerModalHostKey, null);
 let modal: ReturnType<typeof acquireModal> | undefined;
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
 let returnFocusElement: HTMLElement | null = null;

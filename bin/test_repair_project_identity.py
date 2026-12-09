@@ -50,7 +50,7 @@ class RepairProjectIdentityTests(unittest.TestCase):
         }
         self.service._load_repair_management_project_records = Mock(return_value=([], {}, [self.project]))
         self.service._load_repair_management_event_records = Mock(return_value=([], {}, [self.event]))
-        self.service._current_repair_event_fields = Mock(return_value={"是否转检修": True})
+        self.service._current_repair_event_fields = Mock(return_value=self.event["display_fields"].copy())
         self.service.create_repair_management_record = Mock(return_value={"record_id": "rec_new_project"})
 
     def ensure(self, event=None):
@@ -70,6 +70,44 @@ class RepairProjectIdentityTests(unittest.TestCase):
 
     def test_next_day_backfill_does_not_requeue_linked_event_after_cause_edit(self):
         self.assertEqual(self.service.list_unlinked_transferred_events_for_repair(), [])
+
+    def test_beijing_cutoff_and_checkbox_apply_before_limit_and_again_at_execution(self):
+        self.service._load_repair_management_project_records.return_value = ([], {}, [])
+        events = []
+        for index, raw in enumerate([
+            {"事件发生时间": "2025-12-31 23:59:59"}, {"事件发生时间": None},
+            {"事件发生时间": "12-31"}, {"事件发生时间": 1767196799999},
+            {"是否转检修": False}, {"检修完成时间": 1767196800000},
+            {"事件发生时间": "2025-12-31T15:59:59Z"},
+            {"事件发生时间": 1767196800000},
+        ]):
+            row = copy.deepcopy(self.event)
+            row["record_id"] = f"rec_event_{index}"
+            row["raw_fields"].update(raw)
+            events.append(row)
+            self.service._current_repair_event_fields.return_value = {**row["display_fields"], **raw}
+            if index < 7:
+                self.assertTrue(self.ensure(row)["skipped"])
+        self.service.create_repair_management_record.assert_not_called()
+        self.service._load_repair_management_event_records.return_value = ([], {}, events)
+        jobs = self.service.list_unlinked_transferred_events_for_repair(limit=1)
+        self.assertEqual([job["event_record_id"] for job in jobs], ["rec_event_7"])
+        self.assertTrue(self.ensure(events[-1])["created"])
+
+    def test_legacy_link_blocks_only_when_original_event_is_unresolved(self):
+        self.project["display_fields"]["事件描述-L"] = "A楼-I3-2026/10/01-" + self.description
+        self.project["raw_fields"]["关联事件单-L"] = "rec_legacy"
+        event = self.event["display_fields"]
+        with self.assertRaisesRegex(PortalError, "原事件 ID"):
+            self.service._check_legacy_repair_links(event, [self.project])
+        self.service._load_repair_management_event_records.return_value = ([], {}, [self.event, {"record_id": "rec_legacy"}])
+        self.service._check_legacy_repair_links(event, [self.project])
+
+    def test_multiple_owners_do_not_pick_an_arbitrary_project(self):
+        self.service._load_repair_management_project_records.return_value = (
+            [], {}, [self.project, {**self.project, "record_id": "rec_duplicate"}])
+        self.assertTrue(self.ensure()["skipped"])
+        self.service.create_repair_management_record.assert_not_called()
 
     def test_different_event_ids_with_identical_title_time_building_are_independent(self):
         for event_id in ("rec_independent_one", "rec_independent_two"):
@@ -100,6 +138,31 @@ class RepairProjectIdentityTests(unittest.TestCase):
         self.assertFalse(result["created"])
         self.assertEqual(result["record_id"], "rec_deleted_project")
         self.service.create_repair_management_record.assert_not_called()
+
+    def test_replay_after_rebind_returns_the_surviving_original(self):
+        operation_id = f"event-end-transfer:{REPAIR_MANAGEMENT_TABLE_ID}:{self.event['record_id']}"
+        self.store.begin_repair_management_operation(operation_id, operation_type="project_create", scope="A", payload_hash="old")
+        self.store.update_repair_management_operation(operation_id, status="completed", record_id="rec_deleted_duplicate")
+        self.project["raw_fields"]["关联事件单"] = "rec_legacy"
+        self.assertEqual(self.ensure()["record_id"], self.project["record_id"])
+        self.service.create_repair_management_record.assert_not_called()
+
+    def test_locked_creation_rejects_stale_or_withdrawn_transfer(self):
+        service = self.service
+        service._repair_snapshots_enabled = True
+        service._load_repair_management_project_records.return_value = ([], {}, [])
+        service._create_record_fields = Mock()
+        service._state_store.get_repair_snapshot_meta = Mock(return_value={"status": "failed"})
+        with self.assertRaisesRegex(PortalError, "无法核实"):
+            service._create_repair_management_record_unlocked({}, source_event_id="rec_test")
+        service._load_repair_management_project_records.assert_called_once_with(force_refresh=True)
+        service._state_store.get_repair_snapshot_meta.return_value = {"status": "active"}
+        for current in ({"事件发生时间": "2025-12-31", "是否转检修": True},
+                        {"事件发生时间": "2026-01-01", "是否转检修": False}):
+            service._current_repair_event_fields.return_value = current
+            with self.assertRaisesRegex(PortalError, "已勾选"):
+                service._create_repair_management_record_unlocked({}, source_event_id="rec_test")
+        service._create_record_fields.assert_not_called()
 
     def test_event_id_reuse_is_durable_after_project_deletion_and_restart(self):
         first = self.ensure()
@@ -205,7 +268,7 @@ class RepairProjectIdentityTests(unittest.TestCase):
         self.service._load_repair_management_project_records.return_value = ([], {}, [])
         for progress in (0, .58, "99%", "已记录100次检查"):
             with self.subTest(progress=progress):
-                current = {"是否转检修": True, "检修进度": "检修中", "检修进展": progress}
+                current = {"是否转检修": True, "事件发生时间": "2026-10-01", "检修进度": "检修中", "检修进展": progress}
                 self.service._current_repair_event_fields.return_value = current
                 self.assertTrue(self.ensure()["created"])
 
@@ -241,7 +304,7 @@ class RepairProjectIdentityTests(unittest.TestCase):
     def test_transferred_unlinked_event_does_not_require_specific_status_or_fault_fields(self):
         self.service._load_repair_management_project_records.return_value = ([], {}, [])
         self.service._load_repair_management_event_records.return_value = ([], {}, [{
-            "record_id": "rec_minimal_transfer", "raw_fields": {"是否转检修": True}, "display_fields": {},
+            "record_id": "rec_minimal_transfer", "raw_fields": {"是否转检修": True, "事件发生时间": "2026-01-01"}, "display_fields": {},
         }])
         self.assertEqual([row["event_record_id"] for row in self.service.list_unlinked_transferred_events_for_repair()], ["rec_minimal_transfer"])
 

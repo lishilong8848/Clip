@@ -154,7 +154,7 @@ class _TestMaintenancePortalService(MaintenancePortalService):
         return
 
     def _current_repair_event_fields(self, record_id):
-        return {"是否转检修": True}
+        return {"是否转检修": True, "事件发生时间": "2026-07-17 09:30"}
 
 
 class _TargetLookupService(_TestMaintenancePortalService):

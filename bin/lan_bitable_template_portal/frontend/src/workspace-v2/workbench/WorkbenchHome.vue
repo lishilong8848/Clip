@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { recordPage } from '../../usageEvents';
 import { noticePage } from '../../usageRoutes';
-import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch, type VNode } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, watch, type VNode } from 'vue';
 import { NModal, NPopover, useMessage } from 'naive-ui';
 import { BookOpen, ChevronRight, CircleAlert, ClipboardList, Layers3, ListChecks, Search, ShieldCheck, Siren, Wrench, X } from 'lucide-vue-next';
 import type { Dict } from '../client';
@@ -16,6 +16,7 @@ import WorkbenchDailyLayout from './WorkbenchDailyLayout.vue';
 import WorkbenchTaskRows from './WorkbenchTaskRows.vue';
 import RecordViewSwitch from '../../components/RecordViewSwitch.vue';
 import AsyncPageState from '../../components/AsyncPageState.vue';
+import { recordPickerModalHostKey } from '../../modalState';
 import { recipes, workbenchModules, workbenchRole, workbenchScopes, type ScopeOption } from './recipes';
 import { scopedUrl, workbenchPlanSource, workbenchSources, type Source, type SourceId, type WorkItem } from './sources';
 import { readWorkbenchRequest, useLearningBootstrap, useReadOnlyLayout, useWorkbenchReads } from './useWorkbenchReads';
@@ -94,6 +95,9 @@ const casePanel=ref<HTMLElement>();
 const caseBody=ref<HTMLElement>();
 const caseEditor=ref<{guardNavigation:(proceed:()=>void)=>boolean}>();
 const caseListOpen=ref(false),caseSearch=ref('');
+// A picker opened from this dialog must stay inside its focus trap.
+const caseModalHost=ref<HTMLElement>();
+provide(recordPickerModalHostKey,caseModalHost);
 
 const {layout}=useReadOnlyLayout(()=>props.user,accessKey);
 const widgets=computed<Dict[]>(()=>{
@@ -689,7 +693,7 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
     </WorkbenchDailyLayout>
 
     <NModal :show="!!activeCase" :mask-closable="false" :close-on-esc="!caseListOpen" :auto-focus="false" @update:show="visible=>!visible&&closeCase()">
-      <div v-if="activeCase" class="task-dialog" :data-case="activeCase.mode" role="dialog" aria-modal="true" aria-label="待办办理窗口">
+      <div v-if="activeCase" ref="caseModalHost" class="task-dialog" :data-case="activeCase.mode" role="dialog" aria-modal="true" aria-label="待办办理窗口">
         <section ref="casePanel" class="case-panel" :class="{'choosing-case':caseListOpen}" tabindex="-1" :aria-label="(activeCase.mode==='read'?'查看 ':'办理 ')+activeCase.item.title" @keydown.esc="escapeCaseList">
           <div class="case-pick-anchor">
           <header class="case-header">

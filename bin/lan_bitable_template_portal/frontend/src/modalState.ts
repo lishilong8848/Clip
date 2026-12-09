@@ -1,3 +1,7 @@
+import type { InjectionKey, Ref } from "vue";
+
+export const recordPickerModalHostKey: InjectionKey<Ref<HTMLElement | undefined>> = Symbol("record-picker-modal-host");
+
 const owners = new Set<symbol>();
 let originalOverflow = "";
 

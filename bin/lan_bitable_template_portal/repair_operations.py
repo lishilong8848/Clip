@@ -126,6 +126,11 @@ class RepairOperationsMixin:
     @staticmethod
     def _repair_create_client_token(table_id, fields):
         context = _current.get()
+        if context and context["kind"] == "project_create":
+            event_id = context["request"].get("source_event_id")
+            if event_id and fields.get("关联事件单-L") == event_id:
+                from upload_event_module.services.feishu_service import _stable_uuid4_client_token
+                return _stable_uuid4_client_token(f"repair-event:{table_id}:{event_id}")
         if not context or context["kind"] != "followup_create":
             return ""
         from upload_event_module.services.feishu_service import _stable_uuid4_client_token

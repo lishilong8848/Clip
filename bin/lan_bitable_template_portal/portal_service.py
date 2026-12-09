@@ -16449,6 +16449,8 @@ class MaintenancePortalService(RepairOperationsMixin):
 
     @classmethod
     def _event_repair_is_completed(cls, fields: dict[str, Any]) -> bool:
+        if cls._repair_management_datetime_ms(fields.get("检修完成时间")):
+            return True
         for name in ("最终状态", "检修进度", "事件目前进展"):
             text = cls._repair_management_plain_text(fields.get(name)).strip()
             if text in {"事件闭环转检修完成", "检修完成", "维修完成"}:
@@ -16457,6 +16459,52 @@ class MaintenancePortalService(RepairOperationsMixin):
         return bool(re.fullmatch(r"\d+(?:\.\d+)?%?", progress)
                     and (cls._repair_followup_progress_percent(progress) or 0) >= 100)
 
+    @classmethod
+    def _repair_transfer_eligible(cls, fields: dict[str, Any]) -> bool:
+        from .notice_history import ZONE, ledger_timestamp
+
+        checked = cls._repair_management_plain_text(fields.get("是否转检修")).lower()
+        if checked not in {"true", "1", "是", "已勾选"} or cls._event_repair_is_completed(fields):
+            return False
+        occurred = ledger_timestamp(cls, fields.get("事件发生时间"))
+        return occurred is not None and occurred >= dt.datetime(2026, 1, 1, tzinfo=ZONE).timestamp() * 1000
+
+    @staticmethod
+    def _repair_transfer_fields(record: dict[str, Any]) -> dict[str, Any]:
+        raw = record.get("raw_fields") or {}
+        fields = {**raw, **(record.get("display_fields") or {})}
+        # A cleared checkbox/date must win over stale formatted text.
+        for name in ("事件发生时间", "是否转检修", "检修进展", "检修完成时间"):
+            if name in raw:
+                fields[name] = raw[name]
+        return fields
+
+    def _check_legacy_repair_links(
+        self, event: dict[str, Any], projects: list[dict[str, Any]]
+    ) -> None:
+        """A migrated event may have a different record ID. Never bind by text."""
+        alarm = self._repair_management_plain_text(event.get("告警描述"))
+        buildings = set(self._repair_building_codes_from_value(event.get("机楼")))
+        if not alarm or not buildings:
+            return
+        occurred = self._repair_management_datetime_ms(event.get("事件发生时间"))
+        candidates = []
+        for project in projects:
+            fields = self._repair_management_identity_fields(project)
+            description = self._repair_management_plain_text(fields.get("事件描述"))
+            if not description.endswith(alarm):
+                continue
+            if buildings != set(self._repair_building_codes_from_value(fields.get("所属数据中心/楼栋-使用"))):
+                continue
+            fault = self._repair_management_datetime_ms(fields.get("故障发生时间"))
+            if fault and occurred and abs(fault - occurred) < 60_000:
+                candidates.append(self._repair_management_event_ids_from_record(project))
+        if candidates:
+            _, _, events = self._load_repair_management_event_records()
+            current_ids = {row.get("record_id") for row in events}
+            if any(not ids or not current_ids.issuperset(ids) for ids in candidates):
+                raise PortalError("同楼同时间已有相同事件描述的维修单，原事件 ID 待核对，未重复创建。")
+
     def _current_repair_event_fields(self, record_id: str) -> dict[str, Any]:
         app_token, table_id, _source_key = self._event_source_config()
         _metas, meta_by_name, _records = self._load_repair_management_event_records()
@@ -16464,9 +16512,9 @@ class MaintenancePortalService(RepairOperationsMixin):
             app_token=app_token, table_id=table_id, meta_by_name=meta_by_name,
             work_type=WORK_TYPE_EVENT, notice_type=NOTICE_TYPE_EVENT, record_ids=[record_id],
         )
-        if not records:
+        if len(records) != 1 or records[0].get("record_id", record_id) != record_id:
             raise PortalError("来源事件已不存在，未自动补建维修单。")
-        return {**(records[0].get("raw_fields") or {}), **(records[0].get("display_fields") or {})}
+        return self._repair_transfer_fields(records[0])
 
     def ensure_repair_management_record_for_event_notice(
         self,
@@ -16483,28 +16531,32 @@ class MaintenancePortalService(RepairOperationsMixin):
         operation_id = f"event-end-transfer:{REPAIR_MANAGEMENT_TABLE_ID}:{event_record_id}"
         with self._repair_management_record_lock("repair-event:" + event_record_id):
             operation = self._state_store.get_repair_management_operation(operation_id)
-            if (operation and operation.get("operation_type") == "project_create"
-                    and operation.get("status") in {"completed", "sync_pending"}
-                    and str(operation.get("record_id") or "").startswith("rec")):
-                # Successful auto-creation is final, including an intentional deletion.
-                return {"record_id": operation["record_id"], "created": False,
-                        "idempotent_replay": True, "warnings": []}
-            if self._event_repair_is_completed(remote_fields or {}):
+            completed = (operation and operation.get("operation_type") == "project_create"
+                         and operation.get("status") in {"completed", "sync_pending"}
+                         and str(operation.get("record_id") or "").startswith("rec"))
+            if not completed and self._event_repair_is_completed(remote_fields or {}):
                 return {"record_id": "", "created": False, "skipped": True,
                         "reason": "来源事件已检修完成，不自动补建未开始维修单。"}
             transfer_value = (remote_fields or {}).get("是否转检修")
             if transfer_value in (None, "", [], {}):
                 transfer_value = (notice_data or {}).get("transfer_to_overhaul")
-            if not self._truthy_flag(transfer_value):
+            if not completed and not self._truthy_flag(transfer_value):
                 return {"record_id": "", "created": False, "skipped": True,
                         "reason": "事件未转检修，不自动补建。"}
             _metas, _project_meta_by_name, projects = (
                 self._load_repair_management_project_records()
             )
-            for project in projects:
-                linked_ids = self._repair_management_event_ids_from_record(project)
-                if event_record_id not in linked_ids:
-                    continue
+            owners = [row for row in projects if event_record_id in self._repair_management_event_ids_from_record(row)]
+            if len(owners) > 1:
+                return {"record_id": "", "created": False, "skipped": True,
+                        "reason": "来源事件已关联多张维修单，请先核对原单。"}
+            if completed:
+                # A migration may retire the auto-created duplicate. Prefer the
+                # unique current owner, never recreate a deliberately deleted row.
+                return {"record_id": owners[0]["record_id"] if owners else operation["record_id"],
+                        "created": False, "idempotent_replay": True, "warnings": []}
+            if owners:
+                project = owners[0]
                 record_id = str(project.get("record_id") or "").strip()
                 result = {"record_id": record_id, "created": False,
                           "idempotent_replay": True, "warnings": []}
@@ -16525,9 +16577,9 @@ class MaintenancePortalService(RepairOperationsMixin):
                 return result
             # A queued transfer may be older than the current completion state.
             current_fields = self._current_repair_event_fields(event_record_id)
-            if self._event_repair_is_completed(current_fields) or not self._truthy_flag(current_fields.get("是否转检修")):
+            if not self._repair_transfer_eligible(current_fields):
                 return {"record_id": "", "created": False, "skipped": True,
-                        "reason": "来源事件已检修完成或已取消转检修，不自动补建。"}
+                        "reason": "仅补建发生时间明确、2026 年起勾选转检修且尚未检修完成的事件。"}
             event_record = self._repair_management_event_from_notice_payload(
                 record_id=event_record_id, notice_data=notice_data,
                 remote_fields=current_fields, scope=scope,
@@ -16596,9 +16648,26 @@ class MaintenancePortalService(RepairOperationsMixin):
         )
         if len(source_repair_ids) > 1:
             raise PortalError("设备检修关联一次只能选择一条检修通告。")
-        metas, meta_by_name, existing_projects = (
-            self._load_repair_management_project_records()
-        )
+        source_event_id = str(source_event_id or "").strip()
+        # Both the manual path and the queue hold repair-project-create here.
+        # A stale snapshot can miss a project created by the other path.
+        if source_event_id and self._repair_snapshots_enabled:
+            metas, meta_by_name, existing_projects = self._load_repair_management_project_records(force_refresh=True)
+            if self._state_store.get_repair_snapshot_meta(REPAIR_SNAPSHOT_SOURCE_PROJECTS).get("status") != "active":
+                raise PortalError("无法核实最新维修项目，未创建维修单，请稍后重试。")
+        else:
+            metas, meta_by_name, existing_projects = self._load_repair_management_project_records()
+        owners = [row for row in existing_projects
+                  if source_event_id and source_event_id in self._repair_management_event_ids_from_record(row)]
+        if len(owners) > 1:
+            raise PortalError("事件已关联多张维修单，请先核对原单。")
+        if owners and not self._repair_management_fields_in_scope(self._repair_management_identity_fields(owners[0]), scope):
+            raise PortalError("无权访问该事件已关联的维修单。")
+        if source_event_id and not owners:
+            current = self._current_repair_event_fields(source_event_id)
+            if not self._repair_transfer_eligible(current):
+                raise PortalError("仅可为 2026 年起已勾选转检修且尚未检修完成的事件建单，请核对事件发生时间和状态。")
+            self._check_legacy_repair_links(current, existing_projects)
         has_repair_link = any(
             str(record_id or "").strip() for record_id in (source_repair_ids or [])
         )
@@ -16672,8 +16741,8 @@ class MaintenancePortalService(RepairOperationsMixin):
         business_identity = self._repair_management_business_identity(
             proposed_record
         )
-        if business_identity and sync_event_transfer_status:
-            semantic_matches = [
+        if owners or (business_identity and sync_event_transfer_status and not source_event_id):
+            semantic_matches = owners or [
                 item
                 for item in existing_projects
                 if self._repair_management_business_identity(item)
@@ -16717,8 +16786,8 @@ class MaintenancePortalService(RepairOperationsMixin):
                         [
                             *(auto.get("warnings") or []),
                             *write_warnings,
-                            "多维表中已存在同一故障、时间和楼栋的维修单，"
-                            "已复用原记录，未重复创建。",
+                            "该事件已关联维修单，已复用原记录，未重复创建。" if owners else
+                            "多维表中已存在同一故障、时间和楼栋的维修单，已复用原记录，未重复创建。",
                         ]
                     )
                 )
@@ -16758,6 +16827,8 @@ class MaintenancePortalService(RepairOperationsMixin):
                     "idempotent_replay": True,
                     "duplicate_prevented": True,
                 }
+        if source_event_id and self._repair_management_record_ids(prepared.get("关联事件单")) != [source_event_id]:
+            raise PortalError("无法写入唯一的来源事件 ID，未创建维修单。")
         prepared.update(repair_ledger.LINK_FIELDS)
         result = self._create_record_fields(
             app_token=REPAIR_SOURCE_APP_TOKEN,
@@ -21659,23 +21730,8 @@ class MaintenancePortalService(RepairOperationsMixin):
             event_id = str(event.get("record_id") or "").strip()
             if not event_id.startswith("rec") or is_local_record_id(event_id) or event_id in linked_event_ids:
                 continue
-            raw_fields = (
-                event.get("raw_fields")
-                if isinstance(event.get("raw_fields"), dict)
-                else {}
-            )
-            display_fields = (
-                event.get("display_fields")
-                if isinstance(event.get("display_fields"), dict)
-                else {}
-            )
-            if self._event_repair_is_completed({**raw_fields, **display_fields}):
-                continue
-            if not self._truthy_flag(
-                raw_fields.get("是否转检修")
-                if raw_fields.get("是否转检修") not in (None, "", [], {})
-                else display_fields.get("是否转检修")
-            ):
+            fields = self._repair_transfer_fields(event)
+            if not self._repair_transfer_eligible(fields):
                 continue
             item = self._repair_management_event_item(event)
             building_codes = list(item.get("building_codes") or [])
@@ -21695,7 +21751,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                         "reason": str(item.get("fault_reason") or ""),
                         "transfer_to_overhaul": True,
                     },
-                    "remote_fields": dict(display_fields),
+                    "remote_fields": fields,
                     "scope": (
                         building_codes[0]
                         if len(building_codes) == 1

@@ -81,6 +81,39 @@ class RepairLedgerIntegrationTests(unittest.TestCase):
         self.create(["rec_blank"])
         self.assertEqual(self.created, 1)
 
+    def test_d_building_multiple_devices_survive_followup_readback(self):
+        service = self.service
+        ids = ["rec_devD1", "rec_devD2"]
+        ledger.catalog(service).replace([
+            {"record_id": "rec_devB", "机楼": "B楼", "设备编号": "B-101", "scope_codes": ["B"]},
+            {"record_id": ids[0], "机楼": "D楼", "设备编号": "D-101", "scope_codes": ["D"]},
+            {"record_id": ids[1], "机楼": "D楼", "设备编号": "D-102", "scope_codes": ["D"]},
+        ])
+        self.assertEqual(ledger.candidates(service, scope="D", query="-101")["records"][0]["record_id"], ids[0])
+        self.assertEqual(ledger.candidates(service, scope="D", query="B-101")["total"], 0)
+        fields = {"维修进展描述": "D楼设备验收"}
+        with self.assertRaises(PortalError):
+            service.create_repair_followup_record(summary_record_id="rec_parent", scope="D",
+                                                  fields=fields, ledger_device_ids=[ids[0], "rec_devB"])
+        saved = service.create_repair_followup_record(summary_record_id="rec_parent", scope="D",
+                                                     fields=fields, ledger_device_ids=ids, operation_id="d-building")
+        self.assertEqual(self.created, 1)
+        service._state_store = LanPortalStateStore(self.store.db_path)
+        self.addCleanup(service._state_store.shutdown_write_worker)
+        service._repair_followup_catalog_cache_lock = threading.RLock()
+        service._repair_followup_catalog_cache = {}
+        service._load_repair_followup_brand_model_catalog = Mock(return_value={})
+        service._repair_followup_shared_fields = Mock(return_value=({}, []))
+        service._load_repair_followups_for_summary.return_value = ([], {}, [{
+            "record_id": saved["record_id"],
+            "raw_fields": {REPAIR_FOLLOWUP_PARENT_ID_FIELD_NAME: "rec_parent"},
+            "display_fields": fields,
+        }])
+        record, = service.get_repair_followup_records(summary_record_id="rec_parent", scope="D")["records"]
+        self.assertEqual(record["record_id"], saved["record_id"])
+        self.assertEqual(record["ledger_device_ids"], ids)
+        self.assertEqual([row["设备编号"] for row in record["ledger_devices"]], ["D-101", "D-102"])
+
     def test_edit_preserves_existing_selection_but_cannot_clear_it(self):
         self.create(['rec_devA'])
         self.assertEqual(ledger.validate_selection(self.service, 'rec_parent', None, 'A', followup_id='rec_followup1'), ['rec_devA'])

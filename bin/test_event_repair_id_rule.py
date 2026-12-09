@@ -48,7 +48,7 @@ class _TestMaintenancePortalService(MaintenancePortalService):
         return
 
     def _current_repair_event_fields(self, record_id):
-        return {"是否转检修": True}
+        return {"是否转检修": True, "事件发生时间": "2026-07-17 09:30"}
 
 
 class EventRepairIdRuleTests(unittest.TestCase):
@@ -193,9 +193,8 @@ class EventRepairIdRuleTests(unittest.TestCase):
         )
         self.assertTrue(result["fields"].get("所属数据中心/楼栋-使用"))
 
-    def test_manual_create_still_reuses_same_business_identity(self):
-        """Ordinary manual create with sync_event_transfer_status=True keeps
-        existing 故障/时间/楼栋 business dedupe even with a different event ID."""
+    def test_manual_create_reuses_event_even_after_description_changed(self):
+        """An edited cause must not create a second project for the same event."""
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         service = self._new_temp_service(Path(temporary.name))
@@ -205,11 +204,11 @@ class EventRepairIdRuleTests(unittest.TestCase):
         existing = {
             "record_id": "rec_existing_project",
             "display_fields": {
-                "故障维修原因": "巡检发现制冷单元压差异常",
+                "故障维修原因": "原单已核实传感器故障",
                 "故障发生时间": "2026-07-17 09:30",
                 "所属数据中心/楼栋-使用": "南通C楼",
             },
-            "raw_fields": {"关联事件单-L": "rec_event_archived"},
+            "raw_fields": {"关联事件单-L": "rec_event_current"},
         }
 
         service._load_repair_management_project_records = (  # type: ignore[method-assign]
@@ -236,8 +235,6 @@ class EventRepairIdRuleTests(unittest.TestCase):
                 source_event_id="rec_event_current",
             )
 
-        # Manual business dedupe is unchanged: identical semantic identity is
-        # reused regardless of the different event ID.
         self.assertEqual(result["record_id"], "rec_existing_project")
         self.assertTrue(result["duplicate_prevented"])
         self.assertTrue(result["idempotent_replay"])

@@ -10,14 +10,24 @@ const dist=path.resolve(process.argv[2]||path.join(root,'dist'));
 const output=path.resolve(process.env.CLIPFLOW_NOTICE_TEST_OUTPUT||path.resolve(root,'../../../output/workbench-processing-review/screens'));
 const pickerOnly=process.argv.includes('--candidate-picker');
 const agendaOnly=process.argv.includes('--agenda-completion');
+const ledgerPickerOnly=process.argv.includes('--ledger-picker');
+const directRepair=ledgerPickerOnly&&process.argv.includes('--repair-page');
+const desktop=agendaOnly||process.argv.includes('--desktop');
+const supervisor=ledgerPickerOnly&&process.argv.includes('--supervisor');
+const homeScope=supervisor?'D':'A';
 await mkdir(output,{recursive:true});
-const scopeOptions=['A','B'].map(value=>({value,label:value+'楼'}));
+const fixtureScopes=supervisor?['D']:['A','B'];
+const scopeOptions=fixtureScopes.map(value=>({value,label:value+'楼'}));
 const types={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.svg':'image/svg+xml','.png':'image/png'};
-const user={open_id:'work-status-processing-fixture',role:'admin',level:'L1',name:'工作台验收',category:'manager',
-  enabled:true,home_scope:'A',modules:['maintenance','repair_management']};
-const notices=['A','B'].flatMap(scope=>[1,2].map(n=>({scope,id:scope+'-notice-'+n,title:'隔离维保通告'+n,ended:false})));
-const repairs=['A','B'].flatMap(scope=>[1,2].map(n=>({scope,id:scope+'-repair-'+n,title:'隔离维修跟进'+n,
+const user={open_id:'work-status-processing-fixture',role:supervisor?'building':'admin',level:supervisor?'L3':'L1',
+  name:'工作台验收',category:supervisor?'supervisor':'manager',enabled:true,home_scope:homeScope,modules:['maintenance','repair_management']};
+const notices=fixtureScopes.flatMap(scope=>[1,2].map(n=>({scope,id:scope+'-notice-'+n,title:'隔离维保通告'+n,ended:false})));
+const repairs=fixtureScopes.flatMap(scope=>[1,2].map(n=>({scope,id:scope+'-repair-'+n,title:'隔离维修跟进'+n,
   endTime:n===1?'2026-11-18 10:23':'',followup:null})));
+const ledgerDevices=[...new Set([...fixtureScopes,'C'])].flatMap(scope=>(ledgerPickerOnly?[101,102]:[101]).map(number=>({
+  record_id:'ledger-'+scope+(ledgerPickerOnly?'-'+number:''),'设备编号':scope+'-'+number,'设备名称':'隔离配电柜','机楼':scope+'楼',
+})));
+const ledgerReads=[];
 const drafts=new Map(), jobs=new Map(), pendingRepairs=new Map(), creates=[], retries=[], saves=[], repairsRecovered=[], failures=[];
 const field=(field_name,field_type=1)=>({field_name,field_type,editable:true});
 const endedRepair=row=>Boolean(row.endTime&&Number(row.followup?.raw_fields['维修进度'])===1);
@@ -49,8 +59,10 @@ function form(row){
 }
 function saveFollowup(row,body){
   assert(!row.followup,'a repair recovery must only write one followup');
-  row.followup={record_id:'followup-'+row.id,summary_record_id:row.id,raw_fields:body.fields,display_fields:body.fields,
-    ledger_device_ids:body.ledger_device_ids,created_time:'2026-11-18 11:00',record_version:'followup-v1'};
+  row.followup={record_id:'followup-'+row.id,summary_record_id:row.id,title:body.fields['维修进展描述'],
+    raw_fields:body.fields,display_fields:body.fields,
+    ledger_device_ids:body.ledger_device_ids,ledger_devices:body.ledger_device_ids.map(id=>ledgerDevices.find(device=>device.record_id===id)),
+    created_time:'2026-11-18 11:00',record_version:'followup-v1'};
   return {record_id:row.followup.record_id,fields:body.fields,record_version:'followup-v1'};
 }
 
@@ -67,6 +79,7 @@ const server=createServer(async(req,res)=>{
       const file=await readFile(asset).catch(()=>null);
       return file?send(file,types[path.extname(asset)]||'application/octet-stream'):send('Unknown file','text/plain',404);
     }
+    if(ep==='/api/workbench/item-note/previews'&&req.method==='POST')return ok({notes:[]});
     if(req.method!=='GET'){
       const chunks=[];for await(const part of req)chunks.push(part);
       const body=JSON.parse(Buffer.concat(chunks).toString()||'{}');
@@ -107,11 +120,11 @@ const server=createServer(async(req,res)=>{
       if(ep==='/api/repair-management/followups'){
         const row=repairs.find(item=>item.scope===body.scope&&item.id===body.summary_record_id);
         assert(row&&!row.followup&&body.operation_id);
-        assert.deepEqual(body.ledger_device_ids,['ledger-'+row.scope]);
-        assert.equal(Number(body.fields['维修进度']),1);
+        assert.deepEqual(body.ledger_device_ids,ledgerPickerOnly?['ledger-'+row.scope+'-101','ledger-'+row.scope+'-102']:['ledger-'+row.scope]);
+        if(!ledgerPickerOnly)assert.equal(Number(body.fields['维修进度']),1);
         assert.equal(body.fields['维修进展描述'],'隔离跟进完成 '+row.id);
         saves.push({id:row.id,operation:body.operation_id});
-        if(row.id==='A-repair-1'&&saves.length===1){
+        if(!ledgerPickerOnly&&row.id==='A-repair-1'&&saves.length===1){
           pendingRepairs.set(body.operation_id,{row,body});
           return reject('隔离保存响应中断，请核验原任务',503);
         }
@@ -171,12 +184,15 @@ const server=createServer(async(req,res)=>{
     if(ep==='/api/repair-management/followups'){
       const row=repairs.find(item=>scoped(item)&&item.id===q.get('summary_record_id'));
       assert(row);
+      if(row.followup)ledgerReads.push({scope,id:row.id,devices:row.followup.ledger_device_ids});
       return ok({fields:[field('维修进展描述'),field('维修进度',2)],records:row.followup?[row.followup]:[],total:Number(!!row.followup)});
     }
-    if(ep==='/api/repair-management/ledger-candidates')return ok({
-      records:[{record_id:'ledger-'+scope,'设备编号':scope+'-101','设备名称':'隔离配电柜','机楼':scope+'楼'}],
-      total:1,page:1,options:{},cache:{ready:true},
-    });
+    if(ep==='/api/repair-management/ledger-candidates'){
+      if(!fixtureScopes.includes(scope))return reject('无权查看该楼栋',403);
+      const query=q.get('q')||'';
+      const records=ledgerDevices.filter(device=>device['机楼']===scope+'楼'&&device['设备编号'].includes(query));
+      return ok({records,total:records.length,page:1,options:{},cache:{ready:true}});
+    }
     if(ep==='/api/repair-management/sync-status')return ok({status:'completed'});
     if(ep.startsWith('/api/repair-management/operations/')){
       assert(pendingRepairs.has(ep.split('/').pop()));
@@ -191,7 +207,7 @@ const origin='http://127.0.0.1:'+server.address().port;
 const browser=await chromium.launch();
 try{
   const phone=devices['iPhone 13'];
-  const context=await browser.newContext(agendaOnly
+  const context=await browser.newContext(desktop
     ?{viewport:{width:1440,height:980},timezoneId:'Asia/Shanghai',reducedMotion:'reduce'}
     :{...phone,userAgent:phone.userAgent+' Lark/7.60',reducedMotion:'reduce'});
   await context.route('**/*',route=>route.request().url().startsWith(origin+'/')?route.continue():route.abort());
@@ -202,22 +218,24 @@ try{
   page.on('framenavigated',frame=>{if(frame===page.mainFrame())navigations++;});
   // Keep the fixture date while allowing Vue to order listeners and bubbling touch clicks.
   await page.clock.install({time:new Date('2026-11-18T03:00:00Z')});
-  await page.goto(origin+'/assets/workspace-v2/index.html?scope=A');
+  await page.goto(origin+'/assets/workspace-v2/index.html?scope='+homeScope+(directRepair?'&__page=/repair-management':''));
   const status=page.getByRole('region',{name:'工作状态',exact:true});
   const queue=page.getByRole('region',{name:'待办办理',exact:true});
   const filter=(name,count)=>status.getByRole('button',{name:name+' '+count,exact:true});
   const entry=title=>status.locator('.desk-record').filter({hasText:title});
   const panel=title=>page.getByRole('region',{name:'办理 '+title,exact:true});
   const tile=(kind,count)=>queue.locator('[data-group="'+kind+'"][data-count="'+count+'"]');
-  await status.locator('.desk-record-head').waitFor();
-  await page.locator('.work-queue-drawer > summary').click();
+  if(!directRepair){
+    await status.locator('.desk-record-head').waitFor();
+    await page.locator('.work-queue-drawer > summary').click();
+  }
   async function tap(button){
     await button.scrollIntoViewIfNeeded();
     assert(await button.evaluate(el=>{
       const rect=el.getBoundingClientRect(), target=document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2);
       return rect.left>=-1&&rect.right<=innerWidth+1&&rect.top>=-1&&rect.bottom<=innerHeight+1&&el.contains(target);
     }),await button.textContent()+' is usable inside the mobile viewport');
-    if(agendaOnly)await button.click();
+    if(desktop)await button.click();
     else await button.tap();
   }
   async function close(title){
@@ -231,7 +249,78 @@ try{
     else await queue.locator('[data-group="notices:维保"]').waitFor({state:'hidden'});
     await tile('repair_management',repairCount).waitFor();
   }
-  if(pickerOnly){
+  if(ledgerPickerOnly){
+    const row=repairs[0];
+    const editor=directRepair?page.locator('.v2-repair-detail'):panel(row.title);
+    async function openFollowup(){
+      if(directRepair){
+        await tap(page.locator('.repair-desk-record').getByText(row.title,{exact:true}));
+        await tap(editor.getByText(/^跟进记录 \d+$/));
+      }else{
+        await tap(entry(row.title).getByText(row.title,{exact:true}));
+      }
+    }
+    if(!directRepair)await counts(2,2);
+    await openFollowup();
+    const description=editor.getByRole('textbox',{name:'维修进展描述',exact:true});
+    const memo='隔离跟进完成 '+row.id;
+    await description.fill(memo);
+    const trigger=editor.getByRole('button',{name:'选择台账设备',exact:true});
+    await tap(trigger);
+    const picker=page.getByRole('dialog',{name:'选择台账设备',exact:true});
+    const search=picker.getByRole('searchbox');
+    async function searchFor(code){
+      await tap(search);
+      await page.keyboard.press('ControlOrMeta+A');
+      const results=page.waitForResponse(response=>{
+        const url=new URL(response.url());
+        return response.ok()&&url.pathname==='/api/repair-management/ledger-candidates'
+          &&url.searchParams.get('q')===code&&url.searchParams.get('scope')===row.scope;
+      });
+      await page.keyboard.type(code);
+      assert.equal(await search.inputValue(),code,'keyboard input stays in the equipment picker');
+      const data=(await (await results).json()).data;
+      assert.deepEqual(data.records.map(device=>device['设备编号']),[code]);
+    }
+    const codes=[row.scope+'-101',row.scope+'-102'];
+    await searchFor(codes[0]);
+    await page.keyboard.press('Escape');
+    await picker.waitFor({state:'hidden'});
+    assert(await editor.isVisible(),'Escape closes the picker and keeps the workbench editor');
+    if(desktop)assert(await trigger.evaluate(el=>document.activeElement===el),'closing the picker restores focus to its trigger');
+    await tap(trigger);
+    for(const code of codes){
+      await searchFor(code);
+      const device=picker.getByRole('checkbox',{name:'选择'+code,exact:true});
+      await tap(device);
+      assert(await device.isChecked(),'a regular pointer click selects the equipment');
+    }
+    await page.screenshot({path:path.join(output,'equipment-picker.png')});
+    await tap(picker.getByRole('button',{name:'确认',exact:true}));
+    await picker.waitFor({state:'hidden'});
+    const tags=editor.locator('.v2-repair-device-tags');
+    for(const code of codes)await tags.getByText(code,{exact:false}).waitFor();
+    assert.equal(await description.inputValue(),memo);
+    assert.equal(saves.length,0,'equipment selection does not submit a repair');
+    await tap(editor.getByRole('button',{name:'保存本次跟进',exact:true}));
+    await editor.getByText('维修跟进记录已新增。',{exact:false}).waitFor();
+    assert.equal(saves.length,1,'a single click creates one followup');
+    const savedReads=ledgerReads.length;
+    await page.reload();
+    await openFollowup();
+    await tap(editor.getByRole('button',{name:'历史跟进 · 1 条',exact:true}));
+    await tap(page.locator('.v2-repair-history').getByRole('button',{name:new RegExp(memo)}));
+    await editor.getByRole('heading',{name:'历史跟进详情',exact:true}).waitFor();
+    for(const code of codes)await tags.getByText(code,{exact:false}).waitFor();
+    assert.equal(await tags.locator('.n-tag').count(),2);
+    assert(ledgerReads.length>savedReads,'reopening requests the saved record from the server after reload');
+    assert.deepEqual(ledgerReads.at(-1),{scope:row.scope,id:row.id,devices:codes.map(code=>'ledger-'+code)});
+    assert.equal(saves.length,1,'reopening never creates another followup');
+    await page.screenshot({path:path.join(output,'followup-reopened.png')});
+    assert.deepEqual(errors,[]);
+    assert.deepEqual(failures,[]);
+    console.log('PASS: '+(directRepair?'repair page':'workbench')+' '+row.scope+' scope, keyboard search, two devices, one save, server readback after reload.');
+  }else if(pickerOnly){
     const picker=page.locator('.v2-candidate-dialog:visible');
     const results=[];
     for(const width of [390,320]){
