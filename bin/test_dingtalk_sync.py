@@ -158,6 +158,13 @@ class DrillTests(unittest.TestCase):
             self.confirm(p)
         self.assertFalse(self.target.writes)
 
+    def test_same_china_date_for_excel_epoch_and_fractional_iso_instant(self):
+        instant = "2026-11-09T16:10:00.123+00:00"
+        milliseconds = int(datetime.fromisoformat(instant).timestamp() * 1000)
+        self.assertEqual(drill.drill_date(instant), drill.drill_date(milliseconds))
+        self.assertEqual(drill.drill_date(instant).strftime("%Y/%m/%d"), "2026/11/10")
+        self.assertEqual(drill.drill_date("2026/11").strftime("%Y/%m/%d"), "2026/11/01")
+
     def test_source_contract(self):
         p = self.preview([ROW[:-1]], headers=list(drill.MAPPING)[:-1])
         self.assertNotIn("阿里打分", p["rows"][0]["fields"])
@@ -265,6 +272,14 @@ class DrillTests(unittest.TestCase):
             result = client.post(API + "/confirm?page=1", headers={"Origin":"http://testserver"},
                                  json={"preview_id":first["id"], "confirm":True}).json()["data"]
             self.assertEqual((result["remaining"], len(result["rows"]), len(self.target.writes)), (0, 30, 64))
+            self.assertEqual(result["outcomes"], {"written": 64})
+            filtered = client.get(API + "/preview", params={
+                "page": 1, "id": first["id"], "filter": "written", "q": str(last["rows"][-1]["key"]),
+            }).json()["data"]
+            self.assertEqual((filtered["total_rows"], filtered["visible_rows"]), (64, 1))
+            self.assertEqual(filtered["rows"][0]["row"], 65)
+            self.assertEqual(filtered["outcomes"], {"written": 64})
+            self.assertEqual(client.get(API + "/preview?filter=unknown").status_code, 400)
             session["user"]["open_id"] = "other"
             self.assertEqual(client.get(API + "/preview", params={"page": 2, "id": first["id"]}).status_code, 409)
 
@@ -293,6 +308,7 @@ class DrillTests(unittest.TestCase):
                 call.assert_called_once_with("actor")
             scopes[:] = ["D"]
             self.assertEqual(client.get(path).status_code, 403)
+            self.assertEqual(client.get(path + "/preview?page=1").status_code, 403)
             self.assertEqual(client.post(path + "/run", headers=headers, json={}).status_code, 403)
             self.assertEqual(auto.run_now.call_count, 1)
             session["impersonation"] = True
@@ -324,6 +340,8 @@ class DrillTests(unittest.TestCase):
             download = stack.enter_context(patch("lan_bitable_template_portal.dingtalk_export.download", side_effect=export))
             client, *_ = self.route_fixture(stack, full_admin=True, real_worker=True)
             stack.callback(release.set)
+            manual_before = client.post(API + "/preview?page=1", content=workbook(),
+                                        headers={**headers, "Content-Type": XLSX}).json()["data"]
             self.assertEqual(client.get(path).json()["data"]["enabled"], False)
             self.assertEqual(client.post(path + "/authorize", json={}, headers=headers).status_code, 202)
             self.assertTrue(entered.wait(2))
@@ -336,6 +354,14 @@ class DrillTests(unittest.TestCase):
             self.assertEqual(client.put(path, json=config, headers=headers).status_code, 200)
             result = wait_for_state(client, "success")
             self.assertEqual(result["last_counts"], {"create": 1})
+            self.assertTrue(result["owned_by_viewer"])
+            self.assertTrue(result["has_review"])
+            review = client.get(path + "/preview?page=1&filter=written").json()["data"]
+            self.assertEqual((review["total_rows"], review["outcomes"], review["remaining"]), (1, {"written": 1}, 0))
+            self.assertEqual(client.get(path + "/preview?page=1&id=outdated").status_code, 409)
+            manual_after = client.get(API + "?page=1").json()["data"]["preview"]
+            self.assertEqual(manual_after["id"], manual_before["id"])
+            self.assertEqual(manual_after["remaining"], 1)
             self.assertAlmostEqual(result["next_run"] - result["last_run"], 900, delta=2)
             self.assertEqual(client.put(path, json={**config, "enabled": False}, headers=headers).status_code, 200)
             self.assertEqual(client.post(path + "/run", json={}, headers=headers).status_code, 202)

@@ -85,13 +85,17 @@ def in_scope(label, scopes):
 
 def drill_date(value):
     if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=CHINA)
+        return value.astimezone(CHINA) if value.tzinfo else value.replace(tzinfo=CHINA)
     if isinstance(value, date):
         return datetime.combine(value, time(), CHINA)
     if type(value) in (int, float):
-        return datetime.fromtimestamp(value / 1000 if value > 10_000_000_000 else value, timezone.utc)
+        return datetime.fromtimestamp(value / 1000 if value > 10_000_000_000 else value, CHINA)
     try:
-        text = str(value).strip().replace("/", "-").replace(".", "-")
+        text = re.sub(
+            r"^(\d{4})[/.](\d{1,2})(?:[/.](\d{1,2}))?(?=$|[ T])",
+            lambda match: f"{int(match[1]):04d}-{int(match[2]):02d}-{int(match[3] or 1):02d}",
+            str(value).strip(),
+        )
         if re.fullmatch(r"\d{4}-\d{2}", text):
             text += "-01"
         return drill_date(datetime.fromisoformat(text))

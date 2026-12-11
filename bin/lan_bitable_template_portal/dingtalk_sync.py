@@ -22,6 +22,10 @@ class Refused(ValueError):
     """Known rejection before a record could be written."""
 
 
+class TargetPermissionRequired(Refused):
+    """The Feishu application needs explicit permission to the destination."""
+
+
 def digest(value):
     return sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
@@ -44,7 +48,7 @@ class DrillTarget:
             context="演练问题同步", headers=headers, params=params,
             json_payload=body, retries=1 if method == "GET" else 0)
         if result.get("code") in (1254302, 1254301, 99991672):
-            raise Refused(f"飞书拒绝访问指定演练表（{result['code']}）。请为灯塔应用授予目标表权限。")
+            raise TargetPermissionRequired(f"飞书拒绝访问指定演练表（{result['code']}）。请为灯塔应用授予目标表权限。")
         if result.get("code") != 0 or not isinstance(result.get("data"), dict):
             raise ValueError(f"飞书返回异常（{result.get('code', '缺少状态码')}），请核对后重试。")
         return result["data"]
@@ -117,15 +121,20 @@ class DrillSync:
         with closing(sqlite3.connect(path, timeout=0)) as db:
             try:
                 db.execute("BEGIN IMMEDIATE")
-            except sqlite3.OperationalError:
-                raise Conflict("另一项演练同步正在办理，请稍后再试。") from None
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise Conflict("另一项演练同步正在办理，请稍后再试。") from None
+                raise
             yield
 
     @staticmethod
     def result(job):
+        rows = job["rows"]
+        counts = Counter(row["action"] for row in rows)
+        outcomes = Counter(row.get("outcome") for row in rows if row.get("done") and row.get("outcome"))
         return {k: job[k] for k in ("id", "rows", "status", "expires", "source_sha256")} | {
-            "counts": dict(Counter(row["action"] for row in job["rows"])),
-            "remaining": sum(row["action"] in ("create", "fill") and not row.get("done") for row in job["rows"])}
+            "counts": dict(counts), "outcomes": dict(outcomes),
+            "remaining": sum(row["action"] in ("create", "fill") and not row.get("done") for row in rows)}
 
     def preview(self, owner, scopes, content):
         source = drill.read_export(content)
@@ -138,9 +147,10 @@ class DrillSync:
             self.store.put_document(self.namespace, owner, job)
         return self.result(job)
 
-    def current(self, owner, scopes):
+    def current(self, owner, scopes, *, include_expired=False):
         job = self.store.get_document(self.namespace, owner)
-        if job and job["expires"] > time.time() and all(drill.in_scope(row["building"], scopes) for row in job["rows"]):
+        if job and (include_expired or job["expires"] > time.time()) and all(
+                drill.in_scope(row["building"], scopes) for row in job["rows"]):
             return self.result(job)
         return None
 

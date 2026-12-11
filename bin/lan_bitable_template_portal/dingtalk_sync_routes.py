@@ -1,9 +1,10 @@
 """Authenticated drill export, preview and confirmation endpoints."""
 import asyncio
+import logging
 import sqlite3
 from urllib.parse import urlencode, urlsplit
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from . import dingtalk_drill as drill
@@ -16,15 +17,24 @@ MODULE = "dingtalk_sync"
 API = "/api/dingtalk-sync"
 PAGE = "/dingtalk-sync"
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+FILTERS = {"create", "fill", "skip", "conflict", "written", "verified"}
+LOG = logging.getLogger(__name__)
 
 
-def page_of(preview, number):
+def page_of(preview, number, action="", query=""):
     if preview is None or number is None:
         return preview
     rows = preview["rows"]
+    total = len(rows)
+    if action:
+        field = "outcome" if action in {"written", "verified"} else "action"
+        rows = [row for row in rows if row.get(field) == action]
+    if query:
+        rows = [row for row in rows if any(query in str(row.get(field) or "").casefold()
+                                         for field in ("key", "building", "row"))]
     pages = max(1, (len(rows) + 29) // 30)
     page = min(number, pages)
-    return {**preview, "total_rows": len(rows), "total_pages": pages, "page": page,
+    return {**preview, "total_rows": total, "visible_rows": len(rows), "total_pages": pages, "page": page,
             "rows": rows[(page - 1) * 30:page * 30]}
 
 
@@ -70,21 +80,31 @@ def install_dingtalk_sync(app, controller, runtime):
                 if not number.isascii() or not number.isdecimal() or not 0 < len(number) <= 5 or int(number) < 1:
                     raise ValueError("页码应为正整数。")
                 number = int(number)
+            action = request.query_params.get("filter", "")
+            query = request.query_params.get("q", "").strip().casefold()
+            if (action and action not in FILTERS) or len(query) > 80:
+                raise ValueError("预览筛选条件无效。")
             if request.method == "GET":
-                if automatic:
-                    data = await asyncio.to_thread(automation.status)
+                if path == API + "/automation/preview":
+                    preview = await asyncio.to_thread(automation.review, owner)
+                    expected = request.query_params.get("id")
+                    if expected and preview["id"] != expected:
+                        raise Conflict("自动同步回执已更新，请重新打开最近回执。")
+                    data = page_of(preview, number or 1, action, query)
+                elif automatic:
+                    data = await asyncio.to_thread(automation.status, owner)
                 elif path.endswith("/preview"):
                     preview = await asyncio.to_thread(sync.current, owner, scopes)
                     if not preview or preview["id"] != request.query_params.get("id"):
                         raise Conflict("预览已变化或过期，请重新读取。")
-                    data = page_of(preview, number or 1)
+                    data = page_of(preview, number or 1, action, query)
                 else:
                     preview = await asyncio.to_thread(sync.current, owner, scopes)
                     data = {"source": drill.SOURCE, "target": drill.TARGET, "sheet": drill.SHEET,
                             "can_automate": can_automate, "preview": page_of(preview, number)}
                     if can_automate:
                         try:
-                            data["automation"] = await asyncio.to_thread(automation.status)
+                            data["automation"] = await asyncio.to_thread(automation.status, owner)
                         except (sqlite3.Error, ValueError):
                             data["automation_error"] = "主机状态暂不可读，请稍后重新读取。"
             else:
@@ -106,11 +126,14 @@ def install_dingtalk_sync(app, controller, runtime):
                         await asyncio.to_thread(automation.authorize, owner)
                     else:
                         await asyncio.to_thread(automation.run_now, owner)
-                    data = await asyncio.to_thread(automation.status)
+                    data = await asyncio.to_thread(automation.status, owner)
                 elif path.endswith("/preview"):
                     if request.headers.get("content-type", "").split(";")[0] != XLSX:
                         raise ValueError("请选择钉钉导出的 .xlsx 文件。")
-                    content = await controller._read_bounded_body(request, drill.MAX_BYTES)
+                    try:
+                        content = await controller._read_bounded_body(request, drill.MAX_BYTES)
+                    except ValueError as exc:
+                        raise ValueError("Excel 文件接收失败，请确认文件大小不超过 16 MB。") from exc
                     data = page_of(await asyncio.to_thread(sync.preview, owner, scopes, content), number)
                 else:
                     body = await controller._read_json_request(request, max_bytes=256)
@@ -123,12 +146,18 @@ def install_dingtalk_sync(app, controller, runtime):
             return JSONResponse({"ok": False, "error": "主机自动同步授权已失效。"}, 403)
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, 409 if isinstance(exc, Conflict) else 400)
-        except Exception:
+        except HTTPException as exc:
+            if exc.status_code == 413:
+                return JSONResponse({"ok": False, "error": "Excel 文件超过 16 MB，请重新导出。"}, 413)
+            raise
+        except Exception as exc:
+            LOG.warning("钉钉同步接口失败 (%s %s, %s)", request.method, path, type(exc).__name__)
             return JSONResponse({"ok": False, "error": "请求未完成，请核对目标表权限和最近预览后重试。"}, 502)
 
     app.add_api_route(PAGE, endpoint, methods=["GET"])
     app.add_api_route(API, endpoint, methods=["GET"])
     app.add_api_route(API + "/preview", endpoint, methods=["GET"])
+    app.add_api_route(API + "/automation/preview", endpoint, methods=["GET"])
     app.add_api_route(API + "/automation", endpoint, methods=["GET", "PUT"])
     for suffix in ("/preview", "/confirm", "/automation/authorize", "/automation/run"):
         app.add_api_route(API + suffix, endpoint, methods=["POST"])

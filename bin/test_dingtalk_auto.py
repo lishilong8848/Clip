@@ -12,7 +12,7 @@ from test_dingtalk_sync import Target, workbook
 from lan_bitable_template_portal import dingtalk_drill as drill
 from lan_bitable_template_portal import dingtalk_export as exporter
 from lan_bitable_template_portal.dingtalk_auto import DrillAutomation
-from lan_bitable_template_portal.dingtalk_sync import Conflict, DrillSync
+from lan_bitable_template_portal.dingtalk_sync import Conflict, DrillSync, TargetPermissionRequired
 from lan_bitable_template_portal.state_store import LanPortalStateStore
 
 
@@ -85,6 +85,20 @@ class TestSchedule(unittest.TestCase):
         self.auto.tick()
         self.assertFalse(self.auto.status()["enabled"])
         self.assertFalse(self.target.writes)
+
+    def test_explicit_feishu_permission_failure_pauses_schedule_and_keeps_dingtalk_login(self):
+        self.authorize()
+        self.auto.configure("first", True, 15)
+        with patch.object(self.target, "all", side_effect=TargetPermissionRequired("请为灯塔应用授予目标表权限")):
+            self.auto.tick()
+        self.auto.tick()
+        status = self.auto.status("first")
+        self.assertEqual((status["state"], status["enabled"], status["next_run"]), ("needs_target_auth", False, 0))
+        self.assertTrue(status["authorized"])
+        self.assertTrue(status["owned_by_viewer"])
+        self.assertFalse(self.auto.status("other")["owned_by_viewer"])
+        self.assertNotIn("owner", status)
+        self.assertEqual(self.export.call_count, 2)
 
     def test_login_owner_and_process_lock(self):
         self.authorize()

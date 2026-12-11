@@ -10,7 +10,7 @@ import time
 
 from . import dingtalk_drill as drill
 from . import dingtalk_export
-from .dingtalk_sync import Conflict
+from .dingtalk_sync import Conflict, TargetPermissionRequired
 
 
 def can_automate(auth, profile, scopes):
@@ -39,7 +39,8 @@ class DrillAutomation:
     @staticmethod
     def default():
         return dict(owner="", enabled=False, interval_minutes=30, state="idle", message="尚未开启",
-                    busy=False, last_run=0, next_run=0, last_counts={}, action="", authorized=False)
+                    busy=False, last_run=0, next_run=0, last_counts={}, last_outcomes={},
+                    review_id="", action="", authorized=False)
 
     @contextmanager
     def settings(self, *, read_only=False):
@@ -70,9 +71,23 @@ class DrillAutomation:
                 db.execute("INSERT OR REPLACE INTO settings VALUES (1,?)", (json.dumps(state),))
             db.commit()
 
-    def status(self):
+    def status(self, viewer=None):
         with self.settings(read_only=True) as state:
-            return {k: v for k, v in state.items() if k not in ("owner", "action")}
+            return {k: v for k, v in state.items() if k not in ("owner", "action", "review_id")} | {
+                "owned_by_viewer": bool(viewer and state["owner"] == viewer),
+                "has_review": bool(state["review_id"]),
+            }
+
+    def review(self, viewer):
+        scopes = self.scopes(viewer)
+        with self.settings(read_only=True) as state:
+            owner, review_id = state["owner"], state["review_id"]
+        if not owner or not review_id:
+            raise Conflict("还没有可查看的自动同步回执。")
+        preview = self.sync.current("auto:" + owner, scopes, include_expired=True)
+        if not preview or preview["id"] != review_id:
+            raise Conflict("自动同步结果正在更新，请稍后重新查看。")
+        return preview
 
     def scopes(self, owner):
         scopes = automation_scopes(self.runtime.auth_manager, owner)
@@ -97,7 +112,7 @@ class DrillAutomation:
                 if not state["busy"]:
                     state.update(state="idle", message="定时同步已关闭")
         self.wake.set()
-        return self.status()
+        return self.status(owner)
 
     def authorize(self, owner):
         return self.queue(owner, "authorize")
@@ -113,12 +128,12 @@ class DrillAutomation:
             if state["owner"] != owner:
                 if state["enabled"]:
                     raise Conflict("请先关闭原账号的定时同步，再切换授权账号。")
-                state.update(owner=owner, authorized=False, last_counts={}, last_run=0)
+                state.update(owner=owner, authorized=False, last_counts={}, last_outcomes={}, last_run=0, review_id="")
             if action == "sync" and not state["authorized"]:
                 raise Conflict("请先在程序主机验证钉钉授权。")
             state.update(action=action, busy=True, state="queued", message="任务已受理")
         self.wake.set()
-        return self.status()
+        return self.status(owner)
 
     def start(self):
         if self.thread and self.thread.is_alive():
@@ -169,7 +184,7 @@ class DrillAutomation:
             self.execute(owner, login, manual)
 
     def execute(self, owner, login, manual):
-        counts = {}
+        preview, result = None, None
         try:
             self.scopes(owner)
             profile = self.directory / "profiles" / sha256(owner.encode()).hexdigest()
@@ -192,6 +207,8 @@ class DrillAutomation:
                 message = "本轮已核对；冲突行待处理" if counts.get("conflict") else "本轮已核对完成"
         except (dingtalk_export.AuthorizationNeeded, PermissionError) as exc:
             outcome, message = "needs_auth", str(exc)
+        except TargetPermissionRequired as exc:
+            outcome, message = "needs_target_auth", str(exc)
         except ValueError as exc:
             outcome, message = "error", str(exc)
         except Exception as exc:
@@ -200,9 +217,14 @@ class DrillAutomation:
         with self.settings() as state:
             if outcome == "needs_auth" or (login and outcome != "ready"):
                 state.update(authorized=False, enabled=False)
+            elif outcome == "needs_target_auth":
+                state["enabled"] = False
             elif login:
                 state["authorized"] = True
             now = time.time()
-            state.update(action="", busy=False, state=outcome, message=message, last_run=now,
-                         next_run=now + state["interval_minutes"] * 60 if state["enabled"] else 0,
-                         last_counts=counts)
+            state.update(action="", busy=False, state=outcome, message=message,
+                         next_run=now + state["interval_minutes"] * 60 if state["enabled"] else 0)
+            if not login:
+                latest = result or {}
+                state.update(last_run=now, last_counts=latest.get("counts", {}),
+                             last_outcomes=latest.get("outcomes", {}), review_id=(preview or {}).get("id", ""))
