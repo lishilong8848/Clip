@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .lighthouse_ai import AssistantError, BUSINESS_QUERY, CONTACT, MODEL_QUESTION, PRIVATE_REPLY, explicit_general_question, is_business_query, private_identifier, safe_data, safe_text
 from .lighthouse_sources import MODULE_HELP, SCOPES, codes, record_codes
-from .lighthouse_queries import COUNT, DETAIL, PENDING, EventQuery, PortalOperation, all_pending_modules, business_domains, collect_events, current_pending_query, date_window, effective_question, event_reply, read_only_question, semantic_context
+from .lighthouse_queries import COUNT, DATE_TOKEN, DETAIL, PENDING, EventQuery, PortalOperation, all_pending_modules, business_domains, collect_events, current_pending_query, date_window, effective_question, event_reply, read_only_question, semantic_context
 from .lighthouse_queries import collect_notice_sends, native_work_read, notice_sends_reply, sent_notice_question
 from .lighthouse_queries import past_action_question, query_result_state, read_filter, QUERY_TIME_GUIDANCE
 from .lighthouse_basics import calculate as calculate_value, CalculationError, calculation_request, date_time as time_value, time_request, public_capability_request, current_user_request, assistant_capability_request
@@ -37,12 +37,30 @@ def native_work_question(actor, turn):
             'file_ids', 'preview_file', 'submitted_commands', 'commands', '_command_context',
             '_research_mode', '_read_only_phase', '_private_request', '_clarification_reply')):
         return ''
-    filters = read_filter(question)
-    if filters and filters['floor'] and not filters['shift'] and filters['mode'] not in ('也看', '再加上'):
-        base, _, suffix = task_question(turn, actor).rpartition('\n本次条件:')
-        if suffix == question and base.strip() and not codes(base):
-            question = filters['floor'] + ' ' + base.strip()
-    elif turn.get('prompt') not in (None, '', question) or (turn.get('_task_context') or {}).get('continued'):
+    if (turn.get('_task_context') or {}).get('continued'):
+        # The task context already replaced old dates/floors and checked the actor,
+        # permissions and topic. Reuse only the question, never the previous answer.
+        parts = task_question(turn, actor).split('\n本次条件:')
+        if len(parts) < 2 or parts[-1] != safe_text(question) or not business_domains(parts[0]):
+            return ''
+        filters = []
+        for raw in parts[1:]:
+            condition = re.sub(r'^(?:那么|那)', '', raw.strip()).rstrip('呢的？?。！! ')
+            if condition in ('', '只看', '仅看', '换成'):  # A replaced filter leaves only its modifier.
+                continue
+            selected = read_filter(condition)
+            if selected and selected['floor'] and not selected['shift'] and selected['mode'] not in ('也看', '再加上'):
+                filters.append(selected['floor'])
+            elif DATE_TOKEN.fullmatch(condition):
+                filters.append(condition)
+            elif re.fullmatch(r'(?:具体|分别)?(?:是|有)?(?:哪些|哪几[条个项])|(?:看|展开)?明细|列出来|列一下', condition):
+                filters.append('明细')
+            else:
+                return ''
+        if not filters:
+            return ''
+        question = ' '.join([parts[0], *filters])
+    elif turn.get('prompt') not in (None, '', question):
         return ''
     return question if native_work_read(question) else ''
 

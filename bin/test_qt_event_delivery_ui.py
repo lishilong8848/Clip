@@ -14,6 +14,7 @@ from clipflow_backend.process_controller import BackendProcessPortalController
 from test_active_notice_model import _ReplaceRecordIdHarness
 from upload_event_module.ui.active_notice_model import ActiveNoticeModel
 from upload_event_module.ui.display_state import persistent_active_item_data
+from upload_event_module.ui.main_window_ui import MainWindowUiMixin
 
 
 class QtEventDeliveryTests(unittest.TestCase):
@@ -256,6 +257,113 @@ class QtEventDeliveryTests(unittest.TestCase):
         self.assertFalse(self.read().get("_event_wait_job_id"))
         self.assertEqual(ActiveNoticeModel.action_for_record(self.read()), "upload")
         self.assertTrue(any("请核对事件时间" in str(call) for call in self.window.show_message.call_args_list))
+
+    def prepare_local_retry(self):
+        w = self.window
+        w._active_model_view_visible = lambda: True
+        model = w._active_notice_model_for_list(w.list_active_event)
+        model.replace_records([self.data])
+        self.card = w._active_model_item_for_row(w.list_active_event, 0)
+        self.submit({"ok": False, "name": "上传", "record_id": self.local, "message": "隔离失败"})
+        self.assertEqual(ActiveNoticeModel.action_label_for_record(self.read()), "失败可重试")
+        w._dialog_block_reason = lambda _: ""
+        w._show_screenshot_dialog = MainWindowUiMixin._show_screenshot_dialog.__get__(w)
+        w.on_screenshot_cancelled = MainWindowUiMixin.on_screenshot_cancelled.__get__(w)
+        w._init_deferred_dialogs = w._position_screenshot_dialog = Mock()
+        w._set_delete_interaction_enabled = Mock()
+        w._pause_clipboard_timer = Mock()
+        w._resume_clipboard_timer = Mock()
+        w._flush_pending_cache_refresh = w._try_process_pending_force_uploads = w.show = Mock()
+        w.screenshot_dialog = Mock()
+        w.screenshot_dialog.isVisible.return_value = False
+        w.screenshot_dialog.isMinimized.return_value = False
+        w.screenshot_dialog._suppress_ocr_cancel_on_hide = False
+        self.client.create_qt_dialog_session.return_value = {"session_id": "fixture-dialog"}
+        return w
+
+    def test_retry_local_event_updates_model_and_reactivates_existing_dialog(self):
+        w = self.prepare_local_retry()
+        w.handle_action(self.read(), "upload")
+        self.assertTrue(self.read().get("_upload_pending_dialog"))
+        self.assertNotIn("_last_upload_error", self.read())
+        self.assertEqual(ActiveNoticeModel.action_label_for_record(self.read()), "返回确认")
+        cached = persistent_active_item_data(self.read())
+        self.assertNotIn("_upload_operation_id", cached)
+        self.assertTrue(cached["_has_unuploaded_changes"])
+        operation = self.read()["_upload_operation_id"]
+        w.screenshot_dialog.isVisible.return_value = True
+        w.handle_action(self.read(), ActiveNoticeModel.action_for_record(self.read()))
+        w.screenshot_dialog.raise_.assert_called()
+        w.screenshot_dialog.set_data.assert_called_once()
+        self.assertEqual(self.read()["_upload_operation_id"], operation)
+        w.on_screenshot_cancelled()
+        self.assertNotIn(self.local, w.pending_action_record_ids)
+        self.assertFalse(self.read().get("_upload_in_progress"))
+        w._resume_clipboard_timer.assert_called_once()
+        self.client.execute_qt_notice_upload.assert_called_once()
+
+    def test_failed_event_retry_recovers_orphan_marker_without_resending(self):
+        w = self.prepare_local_retry()
+        w.pending_action_record_ids.add(self.local)
+        w.pending_action_types[self.local] = "upload"
+        w.current_screenshot_record_id = self.local
+        w.current_screenshot_action_type = "upload"
+        w.handle_action(self.read(), "upload")
+        w.screenshot_dialog.set_data.assert_called_once()
+        self.assertTrue(self.read().get("_upload_pending_dialog"))
+        self.client.execute_qt_notice_upload.assert_called_once()
+
+    def test_failed_dialog_setup_releases_retry_and_clipboard(self):
+        w = self.prepare_local_retry()
+        w.screenshot_dialog.set_data.side_effect = ValueError("fixture")
+        w.handle_action(self.read(), "upload")
+        self.errors.assert_called_once_with("截图确认窗口打开失败: ValueError")
+        self.errors.reset_mock()
+        self.assertNotIn(self.local, w.pending_action_record_ids)
+        self.assertIsNone(w.current_screenshot_record_id)
+        w._resume_clipboard_timer.assert_called_once()
+        w._set_delete_interaction_enabled.assert_called_with(True)
+        self.assertEqual(ActiveNoticeModel.action_for_record(self.read()), "upload")
+        self.client.execute_qt_notice_upload.assert_called_once()
+
+    def test_failed_local_card_confirm_sends_once_then_waits_for_receipt(self):
+        w = self.prepare_local_retry()
+        w._pending_cache_refresh = False
+        w._dispatch_backend_notice_upload = lambda _, task, **kwargs: task()
+        w._resolve_upload_fields_from_cache = Mock(return_value={"buildings": ["B楼"], "level": "I3"})
+        self.client.upload_notice_attachment.return_value = {"upload_id": "isolated-image"}
+        w.handle_action(self.read(), "upload")
+        data, action = w.screenshot_dialog.set_data.call_args.args
+        self.op = data["_upload_operation_id"]
+        self.client.execute_qt_notice_upload.return_value = self.pending()
+        w.on_screenshot_upload_confirmed(data, b"fixture", action)
+        command = self.client.execute_qt_notice_upload.call_args.args[0]
+        self.assertEqual(command["operation_id"], self.op)
+        self.assertEqual(command["screenshot_upload_id"], "isolated-image")
+        self.assertEqual(ActiveNoticeModel.action_for_record(self.read()), "")
+        self.assertFalse(self.read().get("_upload_pending_dialog"))
+        w.handle_action(self.read(), "upload")
+        self.assertEqual(self.client.execute_qt_notice_upload.call_count, 2)  # failed preflight and one retry
+        w.screenshot_dialog.set_data.assert_called_once()
+        self.deliver(self.final())
+        self.assertEqual(ActiveNoticeModel.action_label_for_record(self.read()), "群消息已发送")
+        self.assertNotIn(self.local, w.pending_action_record_ids)
+
+    def test_retry_preserves_unverified_operation_and_ignores_another_active_card(self):
+        w = self.prepare_local_retry()
+        model = w._active_notice_model_for_list(w.list_active_event)
+        other = {**self.data, "record_id": "local_other", "active_item_id": "another-card",
+                 "_upload_operation_id": "qt_notice:other", "_upload_in_progress": True}
+        model.upsert_record(other)
+        w.pending_action_record_ids.update((self.local, "local_other"))
+        self.write({**self.read(), "_remote_written_pending_verification": True,
+                    "_upload_operation_id": self.op, "_remote_written_retry_action": "upload"})
+        w.handle_action(self.read(), "update")
+        data, action = w.screenshot_dialog.set_data.call_args.args
+        self.assertEqual((data["_upload_operation_id"], action), (self.op, "upload"))
+        self.assertEqual(persistent_active_item_data(self.read())["_upload_operation_id"], self.op)
+        self.assertEqual(model.record_by_active_item_id("another-card"), other)
+        self.assertIn("local_other", w.pending_action_record_ids)
 
     def test_late_receipt_cannot_finish_a_newer_operation(self):
         self.write({**self.read(), "_upload_operation_id":"qt_notice:new", "_event_wait_job_id":"qt_notice:new"})

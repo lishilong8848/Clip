@@ -214,7 +214,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { isAssistantEvent } from '../modalState';
 import { AlertTriangle, ChevronLeft, ChevronRight, ClipboardList, ClipboardPaste, Eye, FileText, Files, Loader2, Pencil, Plus, RefreshCw, Save, ScanText, Search, Trash2, Upload, X } from 'lucide-vue-next';
-import { requestJson, type Dict } from '../api/client';
+import { pendingReadDelay, requestJson, type Dict } from '../api/client';
 import { usePageReadRefresh } from '../api/usePageReadRefresh';
 import { randomHexId, resilientStorage } from '../browserStorage';
 import { navigate, registerNavigationGuard } from '../navigation';
@@ -665,9 +665,9 @@ async function loadList(page=1): Promise<void> {
 }
 function pollingActive(status:Dict=batch.value):boolean{return ['recognizing','running'].includes(String(status.status||''))||(status.images||[]).some((item:Dict)=>!item.deleted_at&&item.status==='recognizing');}
 usePageReadRefresh(url => url.pathname === '/api/cabinet-power/batches' && url.searchParams.get('scope') === listScope.value, () => loadList(Number(list.value.page || 1)), () => !batchId && mode !== 'new' && !disposed && !loading.value);
-async function pollBatchStatus():Promise<void>{
+async function pollBatchStatus(attempt = 0):Promise<void>{
   if(disposed||!batchId)return;
-  if(textFillOpen.value){schedulePoll();return;}
+  if(textFillOpen.value){schedulePoll(2);return;}
   try{
     const status=await read(`batches/${batchId}/status`,{},15000);
     if(Number(status.version)!==Number(batch.value.version)&&!saving.value&&!saveConflicts.value.length){
@@ -675,10 +675,13 @@ async function pollBatchStatus():Promise<void>{
       if(!textFillOpen.value && Number(fresh.version)>=Number(batch.value.version))rebaseBatch(fresh);
       if(dirtyCount.value&&!saveConflicts.value.length)queueAutoSave();
     }
-    if(pollingActive(status)||Number(status.version)!==Number(batch.value.version))schedulePoll();
-  }catch{if(pollingActive())window.clearTimeout(pollTimer),pollTimer=window.setTimeout(pollBatchStatus,4000);}
+    if(pollingActive(status)||Number(status.version)!==Number(batch.value.version))schedulePoll(attempt+1);
+  }catch{if(pollingActive())window.clearTimeout(pollTimer),pollTimer=window.setTimeout(()=>void pollBatchStatus(2),4000);}
 }
-function schedulePoll(): void { window.clearTimeout(pollTimer); if (!disposed) pollTimer=window.setTimeout(pollBatchStatus,document.hidden?4000:1500); }
+function schedulePoll(attempt = 0): void {
+  window.clearTimeout(pollTimer);
+  if (!disposed) pollTimer=window.setTimeout(()=>void pollBatchStatus(attempt),document.hidden?4000:pendingReadDelay(attempt,1500));
+}
 async function reload(): Promise<void> { if (batchId) { if(await saveChanges())await loadBatch(); } else await loadList(list.value.page || 1); }
 function toggleVisible(event: Event): void { const ids=pagedRows.value.filter(row=>row.editable||row.confirmable||row.restorable).map(row=>row.row_id); if ((event.target as HTMLInputElement).checked) selectedRows.value=[...new Set([...selectedRows.value,...ids])]; else selectedRows.value=selectedRows.value.filter(id=>!ids.includes(id)); }
 async function applyBulk():Promise<void>{

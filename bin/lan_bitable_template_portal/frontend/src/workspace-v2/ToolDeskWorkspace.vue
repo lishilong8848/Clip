@@ -13,7 +13,7 @@ const recordCount=computed(()=>groups.value.reduce((total,group)=>total+group.hi
 <template>
   <ToolDeskSurface>
     <div class="td-stack">
-      <p v-if="r.error" role="alert" class="td-notice td-error">{{ r.error }}</p>
+      <p v-if="r.error && !['open','save','report','submit'].includes(r.failedAction)" role="alert" class="td-notice td-error">{{ r.error }}</p>
       <p v-for="w in r.sourceWarnings" :key="w" class="td-notice">{{ w }}</p>
       <p v-if="r.busy" role="status" class="td-muted">正在处理，请稍候…</p>
       <fieldset :disabled="!!r.busy" class="td-stack">

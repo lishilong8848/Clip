@@ -28856,6 +28856,12 @@ class MaintenancePortalService(RepairOperationsMixin):
         event_records, _unknown_time_count = self._event_records_in_month(
             event_records, self._normalize_event_month(default_month), "occurrence_time"
         )
+        # All scopes share the same day's snapshot. Only the finished count is
+        # rendered here, so no action history copies or sorting are needed.
+        with self._summary_lock:
+            day_items = list(self._load_day_summary_locked(None).get("items") or [])
+        closed = [item for item in day_items if isinstance(item, dict) and item.get("status") == "已结束"
+                  and professional_record_visible(professions, item)]
         overview: dict[str, dict[str, Any]] = {}
         prepared_workbenches: dict[str, dict[str, Any]] = {}
         has_scope_filter = scopes is not None
@@ -28873,9 +28879,6 @@ class MaintenancePortalService(RepairOperationsMixin):
             if professions is not None:
                 records = [item for item in records if professional_record_visible(professions, item)]
                 merged_ongoing = [item for item in merged_ongoing if professional_record_visible(professions, item)]
-            daily_summary = self.get_daily_summary(
-                scope=scope, ongoing_items=merged_ongoing, **({'professions': professions} if professions is not None else {})
-            )
             pending_counts = self._pending_work_type_counts(
                 records,
                 merged_ongoing,
@@ -28905,7 +28908,6 @@ class MaintenancePortalService(RepairOperationsMixin):
                         "title": title,
                     }
                 )
-            stats = daily_summary.get("stats") or {}
             overview[scope] = {
                 "scope": scope,
                 "scope_label": self._scope_label(scope),
@@ -28925,7 +28927,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                 "event_processing": int(event_stats.get("processing") or 0),
                 "ongoing_title_count": len(merged_ongoing),
                 "ongoing_titles": ongoing_titles,
-                "closed_today": int(stats.get("ended") or 0),
+                "closed_today": sum(1 for item in closed if self._scope_matches_item(scope, item)),
             }
             if include_prepared:
                 prepared_workbenches[scope] = self.get_bootstrap(
@@ -40088,6 +40090,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         ]
         limited = filtered if all_people else filtered[: max(1, min(500, int(limit or 80)))]
         if operator_open_id:
+            statuses = None
             for person in limited:
                 signer_record_id = str(person.get("record_id") or "").strip()
                 signer_open_id = str(person.get("open_id") or "").strip()
@@ -40098,12 +40101,11 @@ class MaintenancePortalService(RepairOperationsMixin):
                 )
                 usage_status = "confirmed" if confirmed else ""
                 if notice_key and not confirmed and signer_record_id and signer_open_id:
-                    usage_status = self._state_store.mop_signature_usage_status(
-                        scope=scope,
-                        notice_key=notice_key,
-                        signer_record_id=signer_record_id,
-                        requested_by_openid=operator_open_id,
-                    )
+                    if statuses is None:
+                        statuses = self._state_store.mop_signature_usage_statuses(
+                            scope=scope, notice_key=notice_key, requested_by_openid=operator_open_id,
+                        )
+                    usage_status = statuses.get(signer_record_id, "")
                     confirmed = usage_status == "confirmed"
                 rejected = usage_status == "rejected"
                 pending = usage_status == "pending"
@@ -40242,7 +40244,10 @@ class MaintenancePortalService(RepairOperationsMixin):
 
     def drill_signature_people(self, *, refresh: bool = False) -> list[dict[str, Any]]:
         result = []
-        for row in self.signature_management.directory(refresh=refresh)["people"]:
+        directory = self.signature_management.directory(refresh=refresh)
+        if refresh and any(not status["ok"] for status in directory["sources"].values()):
+            raise PortalExternalError("演练签名人员目录刷新不完整，请稍后重试。")
+        for row in directory["people"]:
             person = dict(row)
             rid = str(person["record_id"])
             person["source_record_id"] = rid

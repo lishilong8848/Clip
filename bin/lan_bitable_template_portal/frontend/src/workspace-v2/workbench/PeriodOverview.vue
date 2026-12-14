@@ -2,8 +2,9 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { affectsScope, BUSINESS_COMMITTED, type BusinessChange } from '../../api/businessChanges';
 import { readIdentityVersion } from '../../api/readCache';
+import { isCardTask } from './panoramaTasks';
 import TeamLearningDetail from './TeamLearningDetail.vue';
-import { BookOpenCheck, ChevronRight, Pencil, ShieldCheck } from 'lucide-vue-next';
+import { BookOpenCheck, ChevronRight, ExternalLink, Pencil, ShieldCheck } from 'lucide-vue-next';
 import RecordViewSwitch from '../../components/RecordViewSwitch.vue';
 import type { Dict } from '../client';
 import { beijingDate } from '../eventPeriod';
@@ -12,14 +13,15 @@ import WorkbenchQuestionReview from './WorkbenchQuestionReview.vue';
 import WorkItemNote from './WorkItemNote.vue';
 import { useWorkItemNotePreviews } from './workItemNotes';
 import type { Role, ScopeOption } from './recipes';
-import type { WorkItem } from './sources';
+import type { SourceId, WorkItem } from './sources';
 import { visibleInWorkStatus, noticeTileLabel, statusTone, taskDeadline, taskIsRunning, taskPeriodRange, taskStart, taskStatus, taskTileKey, taskTilePriority, taskTileStyle, type TaskPeriod } from './taskTiles';
 
 const props=defineProps<{user:Dict;scope:string;scopeLabel:string;scopes:ScopeOption[];role:Role;clock:number;tasks:WorkItem[];
   planState?:'loading'|'ok'|'stale'|'down'|'deny';sealCount:number;partial:boolean;learningRevision:number;
+  issues:ReadonlyArray<{id:SourceId;label:string}>;reading:boolean;
   action:(item:WorkItem)=>string}>();
 export type OverviewMetric='today'|'late'|'soon'|'running'|'repairs';
-const emit=defineEmits<{task:[item:WorkItem];retry:[];metrics:[counts:Record<OverviewMetric,number>];showSeals:[]}>();
+const emit=defineEmits<{task:[item:WorkItem];retry:[id:SourceId];metrics:[counts:Record<OverviewMetric,number>];showSeals:[]}>();
 const period=defineModel<TaskPeriod>('period',{required:true});
 const view=ref<'cards'|'table'>('table');
 const periods=[{id:'day',label:'今日'},{id:'week',label:'本周'},{id:'month',label:'本月'}] as const;
@@ -42,7 +44,7 @@ const learningIdentity=computed(()=>JSON.stringify([props.user.open_id,props.use
 const range=computed(()=>taskPeriodRange(period.value,props.clock));
 const labels:Partial<Record<WorkItem['kind'],string>>={
   notices:'通告',events:'事件',event_notices:'事件',repair_management:'维修跟进',critical_guard:'重保',
-  risk_inspection:'专项排查',water:'水耗',drills:'演练',inspection:'巡检',cabinet:'上下电',learning:'画像学练',accounts:'权限审批',tool_management:'工具自检',tool_external:'工具送检',pre_shift:'班前检查',
+  panorama:'全景待办',signatures:'个人签名',ali_confirmation:'变更确认',risk_inspection:'专项排查',water:'水耗',drills:'演练',inspection:'巡检',cabinet:'上下电',learning:'画像学练',accounts:'权限审批',tool_management:'工具自检',tool_external:'工具送检',pre_shift:'班前检查',
 };
 const label=(item:WorkItem)=>item.kind==='notices'?noticeTileLabel(item):labels[item.kind]||'待办';
 const scopeName=(scope:string)=>/^[A-EH]$/.test(scope)?scope+'楼':scope==='110'?'110站':['ALL','CAMPUS'].includes(scope)?'园区':scope;
@@ -74,10 +76,10 @@ function timing(item:WorkItem){
   return start===undefined?'':dateOnly(raw)?dateFormat.format(start):timeText(start);
 }
 const highLevel=new Set(['events','event_notices','critical_guard','risk_inspection']);
-const personalKinds=new Set(['learning','signatures','inspection','pre_shift']);
+const personalKinds=new Set(['learning','signatures','inspection','pre_shift','panorama']);
 const isPersonal=(row:WorkItem)=>personalKinds.has(row.kind)||[props.user.open_id,props.user.union_id]
   .some(id=>typeof id==='string'&&!!id&&row.actorIds?.includes(id));
-const active=computed(()=>[...new Map(props.tasks.filter(item=>visibleInWorkStatus(item,today.value)).map(item=>[item.key,item])).values()].sort(sortRows));
+const active=computed(()=>[...new Map(props.tasks.filter(item=>visibleInWorkStatus(item,range.value)).map(item=>[item.key,item])).values()].sort(sortRows));
 const noteItem=computed(()=>noteKey.value ? active.value.find(item=>item.key===noteKey.value) : undefined);
 watch(()=>props.scope,()=>{noteKey.value='';});
 watch(noteItem,item=>{if(!item)noteKey.value='';});
@@ -144,7 +146,11 @@ const periodModules=computed(()=>visibleCards.value.flatMap(card=>{
   }
   return modules;
 }).sort((a,b)=>a.priority-b.priority));
-const workRows=computed(()=>visibleCards.value.flatMap(card=>card.rows).sort(sortRows));
+const workRows=computed(()=>{
+  // The complete list is already in priority order. Apply the same membership as the cards.
+  const visible=new Set(visibleCards.value.flatMap(card=>card.rows));
+  return active.value.filter(item=>visible.has(item));
+});
 const visibleModules=computed(()=>view.value==='cards'?periodModules.value:periodModules.value.filter(block=>!block.rows.length));
 const categories=computed(()=>{
   const entries=new Map<string,{key:string;label:string;count:number;icon:ReturnType<typeof taskTileStyle>[0];hue:number}>();
@@ -178,7 +184,7 @@ const tableRows=computed(()=>{
   return rows.map((row,index)=>{
     const tone=row.status.tone;
     const heading=(tone==='late'||tone==='soon')&&first[tone]===index?counts[tone]:0;
-    return {...row,heading};
+    return {...row,key:row.item.key,heading};
   });
 });
 const incomplete=computed(()=>props.partial||['loading','stale','down'].includes(props.planState||''));
@@ -259,11 +265,11 @@ function applyTeamSummary(summary:Dict){
   const pending=count(summary?.['待答'])+count(summary?.['答题中'])+late;
   team.value={done,total:done+pending,pending,late,checking:count(summary?.['待核对']),upcoming:count(summary?.['未到时'])};
 }
-watch([()=>props.scope,period,today,canReadTeam,canReadPersonalLearning,canSeePersonal,revision,learningIdentity,()=>props.learningRevision],async(_current,_previous,onCleanup)=>{
+watch([dateStart,today,canReadTeam,revision,learningIdentity,()=>props.learningRevision],async(_current,_previous,onCleanup)=>{
   const request=new AbortController();
   onCleanup(()=>request.abort());
   team.value=undefined;teamError.value='';
-  const from=beijingDate(range.value.start),to=today.value,scope=props.scope,signal=request.signal;
+  const from=dateStart.value,to=today.value,signal=request.signal;
   const read=(path:string,params:Record<string,string>)=>readWorkbenchRequest(path+'?'+new URLSearchParams(params),signal);
   const requests:Promise<unknown>[]=[];
   if(canReadTeam.value)requests.push(read('/api/learning/workbench-summary',{scope:'ALL',from,to}).then(data=>{
@@ -273,7 +279,7 @@ watch([()=>props.scope,period,today,canReadTeam,canReadPersonalLearning,canSeePe
   }).catch(cause=>{if(!signal.aborted)teamError.value=[401,403].includes(cause?.status)?'当前账号无权查看学练汇总':'学练汇总读取失败';}));
   await Promise.allSettled(requests);
 },{immediate:true});
-const {previews,updatePreview}=useWorkItemNotePreviews(workRows,computed(()=>JSON.stringify([props.scope,learningIdentity.value])));
+const {previews,updatePreview}=useWorkItemNotePreviews(computed(()=>workRows.value.filter(row=>row.kind!=='panorama')),computed(()=>JSON.stringify([props.scope,learningIdentity.value])));
 watch(counts,value=>emit('metrics',value),{immediate:true});
 </script>
 
@@ -299,31 +305,36 @@ watch(counts,value=>emit('metrics',value),{immediate:true});
       </button>
     </div>
     <div ref="body" class="period-body" role="region" aria-label="事项列表" tabindex="0">
-    <p v-if="planState==='down'||planState==='stale'" class="period-muted" role="status">计划通告待更新 <button type="button" @click="$emit('retry')">重试</button></p>
-    <p v-else-if="incomplete" class="period-muted" role="status">{{ planState==='loading'?'正在读取计划通告…':'部分数据待更新' }}</p>
+    <div v-if="planState==='down'||planState==='stale'||issues.length" class="period-muted issue-retries" role="status">
+      <span v-if="planState==='down'||planState==='stale'">计划通告待更新 <button type="button" @click="$emit('retry','notice_plans')">重试</button></span>
+      <span v-for="issue in issues" :key="issue.id">{{ issue.label }}待更新 <button type="button"
+        :aria-label="'重新读取'+issue.label" @click="$emit('retry',issue.id)">重试</button></span>
+    </div>
+    <p v-else-if="incomplete && (!reading || !workRows.length)" class="period-muted" role="status">{{ reading?'正在读取待办…':'部分数据待更新' }}</p>
     <p v-if="!periodModules.length&&!incomplete" class="period-empty" role="status">
       本周期暂无此类事项
     </p>
     <div v-if="view==='table'&&workRows.length" class="desk-record-list" aria-label="工作状态明细">
       <div class="desk-record-head" aria-hidden="true"><span>事项</span><span>备注</span><span class="record-kind">类别</span><span>楼栋</span><span>状态</span><span/></div>
-      <template v-for="{item,status,heading} in tableRows" :key="item.key">
+      <template v-for="{key,item,status,heading} in tableRows" :key="key"
+        v-memo="[item,heading,status.tone,status.text,today,needsAttention(item),action(item),previews[item.key]]">
       <h3 v-if="heading" class="desk-record-heading" :data-tone="status.tone">{{ status.text }} <span>{{ heading }}</span></h3>
-      <div class="desk-record-row">
+      <div class="desk-record-row" @click="$emit('task',item)">
       <button type="button" class="period-entry desk-record"
         :data-urgent="needsAttention(item)" :data-tone="status.tone"
-        :title="[item.title,rowMeta(item),timing(item)].filter(Boolean).join('\n')"
-        :aria-label="[action(item),item.title,label(item),rowScope(item),status.text].filter(Boolean).join(' ')"
-        @click="$emit('task',item)">
+        :title="[item.title,rowMeta(item),timing(item),item.kind==='panorama'&&isCardTask(item.url)?'打开全景飞书机器人，在原卡片办理':''].filter(Boolean).join('\n')"
+        :aria-label="[action(item),item.title,label(item),rowScope(item),status.text].filter(Boolean).join(' ')">
         <span class="record-title"><i aria-hidden="true"/><span>{{ item.title }}</span></span>
-        <span aria-hidden="true"/>
-        <span class="record-kind">{{ label(item) }}</span>
-        <span class="record-scope" :title="rowScope(item)">{{ rowScope(item) }}</span>
-        <span class="record-status" :data-tone="status.tone">{{ status.text }}</span>
-        <ChevronRight :size="16" aria-hidden="true"/>
       </button>
-      <button type="button" class="note-key" :class="{'has-note':!!previews[item.key]}" :aria-label="(previews[item.key]?'查看备注 ':'添加备注 ')+item.title" :title="previews[item.key]||'添加备注'" @click="noteKey=item.key">
+      <span v-if="item.kind==='panorama'" aria-hidden="true"></span>
+      <button v-else type="button" class="note-key" :class="{'has-note':!!previews[item.key]}" :aria-label="(previews[item.key]?'查看备注 ':'添加备注 ')+item.title" :title="previews[item.key]||'添加备注'" @click.stop="noteKey=item.key">
         <span v-if="previews[item.key]" class="note-preview">{{ previews[item.key] }}</span><Pencil v-else :size="14" aria-hidden="true"/>
       </button>
+      <span class="record-kind">{{ item.kind==='panorama'&&isCardTask(item.url)?'飞书卡片':label(item) }}</span>
+      <span class="record-scope" :title="rowScope(item)">{{ rowScope(item) }}</span>
+      <span class="record-status" :data-tone="status.tone">{{ status.text }}</span>
+      <ExternalLink v-if="item.kind==='panorama'" class="external-task" :size="15" aria-hidden="true"/>
+      <ChevronRight v-else :size="16" aria-hidden="true"/>
       </div>
       </template>
     </div>
@@ -340,16 +351,18 @@ watch(counts,value=>emit('metrics',value),{immediate:true});
 
         <section v-if="block.rows.length" :id="'period-'+block.key" class="period-group">
           <ul class="period-entries">
-            <li v-for="item in block.rows" :key="item.key" class="record-with-note">
+            <li v-for="item in block.rows" :key="item.key" :class="{'record-with-note':item.kind!=='panorama'}">
               <button type="button" class="period-entry" :data-urgent="needsAttention(item)" :data-tone="urgency(item)===0?'late':urgency(item)<3?'soon':undefined"
                 :aria-label="[needsAttention(item)?'紧急':'',action(item),item.title,taskStatus(item)].filter(Boolean).join(' ')"
                 :title="[item.title, rowMeta(item), timing(item)].filter(Boolean).join('\n')" @click="$emit('task',item)">
                 <span class="period-title">{{ item.title }}</span>
                 <small class="period-meta"><span class="entry-scope">{{ rowScope(item) }}</span>
                   <span class="entry-status" :data-wb-state="statusTone(taskStatus(item))">{{ taskStatus(item) }}</span></small>
-                <small v-if="timing(item)" class="period-time">{{ timing(item) }}</small><ChevronRight :size="13" aria-hidden="true"/>
+                <small v-if="timing(item)" class="period-time">{{ timing(item) }}</small>
+                <ExternalLink v-if="item.kind==='panorama'" class="external-task" :size="13" aria-hidden="true"/>
+                <ChevronRight v-else :size="13" aria-hidden="true"/>
               </button>
-              <button type="button" class="note-key" :class="{'has-note':!!previews[item.key]}" :aria-label="(previews[item.key]?'查看备注 ':'添加备注 ')+item.title" :title="previews[item.key]||'添加备注'" @click="noteKey=item.key">
+              <button v-if="item.kind!=='panorama'" type="button" class="note-key" :class="{'has-note':!!previews[item.key]}" :aria-label="(previews[item.key]?'查看备注 ':'添加备注 ')+item.title" :title="previews[item.key]||'添加备注'" @click="noteKey=item.key">
                 <span v-if="previews[item.key]" class="note-preview">{{ previews[item.key] }}</span><Pencil v-else :size="14" aria-hidden="true"/>
               </button>
             </li>
@@ -459,6 +472,7 @@ button.personal-duty-row{cursor:pointer}
 }
 @keyframes period-urgent-breath{0%,100%{opacity:.28}50%{opacity:1}}
 @media(prefers-reduced-motion:reduce){.period-card [data-urgent=true]::before{animation:none;opacity:.55}}
+:is(.desk-record-row,.period-entry)>svg.external-task{color:var(--desk-blue)}
 .period-empty{padding:10px 12px;border:1px solid var(--desk-line);border-radius:8px;color:var(--desk-muted);font-size:.8rem}
 @container period-card (min-width:400px){
   .period-entry{grid-template-columns:minmax(0,1fr) auto auto auto}
@@ -477,17 +491,19 @@ button.personal-duty-row{cursor:pointer}
 .period-switch{gap:0;padding:0;border:1px solid var(--desk-line);border-radius:8px}
 .period-switch button{border:0;border-radius:7px;background:transparent;color:var(--desk-ink)}
 .period-switch button[aria-pressed=true]{background:var(--desk-blue-wash);color:var(--desk-blue);box-shadow:inset 0 0 0 1px var(--desk-blue)}
-.overview-categories{display:flex;align-items:center;flex-wrap:wrap;gap:0;border-top:1px solid var(--desk-line)}
-.overview-categories button{display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:0 12px;border:0;border-radius:0;background:transparent;color:var(--desk-ink);font-size:.875rem;white-space:nowrap}
+.overview-categories{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:10px 0;border-top:1px solid var(--desk-line)}
+.overview-categories button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:34px;padding:0 9px;border:0;border-radius:6px;background:var(--desk-well);color:var(--desk-muted);font-size:.875rem;white-space:nowrap}
 .overview-categories svg{color:hsl(var(--category-hue) 65% 37%)}
 :global([data-v2-theme="dark"]) .overview-categories svg{color:hsl(var(--category-hue) 65% 70%)}
 .overview-categories button[aria-pressed=true],.overview-categories button:hover{background:var(--desk-blue-wash);color:var(--desk-blue)}
-.overview-categories b{font-variant-numeric:tabular-nums}
-.overview-categories{gap:6px;padding:9px 0}
-.overview-categories button{min-height:32px;padding-inline:8px;border-radius:6px;background:var(--desk-well);color:var(--desk-muted)}
+.overview-categories button[aria-pressed=true]{box-shadow:inset 0 0 0 1px currentColor}
+.overview-categories b{font-variant-numeric:tabular-nums;color:var(--desk-ink)}
+.overview-categories :is([aria-pressed=true],.seal-key) b{color:inherit}
 .overview-categories .seal-key{color:var(--cf-warning,#8a4d11);background:var(--desk-amber-wash,#fff4dc);border-color:color-mix(in srgb,currentColor 28%,transparent)}
 .overview-categories .seal-key svg{color:inherit}
 :global([data-v2-theme="dark"]) .overview-categories .seal-key{color:#ffd58a;background:#392f20}
+.issue-retries{display:flex;flex-wrap:wrap;gap:4px 14px}
+.issue-retries>span{display:inline-flex;align-items:center;gap:6px}
 .desk-record-list{min-width:0}
 .period-entries .record-with-note{display:grid;grid-template-columns:minmax(0,1fr) minmax(36px,min(10rem,32%));align-items:stretch}
 .note-key{display:flex;align-items:center;min-width:0;min-height:32px;padding:4px 5px;border:0;border-radius:4px;color:var(--desk-muted);background:transparent;cursor:pointer;text-align:left;font:inherit;font-size:.8rem}
@@ -499,27 +515,30 @@ button.personal-duty-row{cursor:pointer}
   :is(.desk-record-row,.record-with-note):not(:hover) .note-key:not(.has-note):not(:focus-visible){opacity:0}
 }
 @media(pointer:coarse){.note-key,.overview-categories .seal-key{min-height:44px}}
-.desk-record-list{--desk-columns:minmax(0,1fr) [note] minmax(60px,min(10rem,21%)) minmax(53px,11%) minmax(42px,8%) minmax(60px,10%) 16px;--desk-column-gap:8px;--desk-row-edge:10px}
-.desk-record-head,.desk-record-row,.desk-record.period-entry{display:grid;grid-template-columns:var(--desk-columns);column-gap:var(--desk-column-gap);align-items:center}
-.desk-record-head,.desk-record-row{padding-inline:var(--desk-row-edge)}
-.desk-record-row{border-bottom:1px solid var(--desk-line)}
-.desk-record-row .desk-record.period-entry{grid-column:1/-1;grid-row:1;padding:0}
-.desk-record-row .note-key{grid-column:note;grid-row:1;z-index:1}
-.desk-record-head{position:sticky;inset-block-start:0;z-index:2;min-height:31px;border-radius:5px;background:var(--desk-well);font-size:.77rem;color:var(--desk-muted)}
+.desk-record-list{--note-width:clamp(60px,18%,10rem);--desk-columns:minmax(0,1fr) [note] var(--note-width) minmax(64px,11%) minmax(48px,8%) minmax(66px,10%) 16px;--desk-column-gap:8px;--desk-row-edge:10px}
+.desk-record-list:not(:has(.note-key.has-note)){--note-width:clamp(44px,8%,76px)}
+.desk-record-head,.desk-record-row{display:grid;grid-template-columns:var(--desk-columns);column-gap:var(--desk-column-gap);align-items:center;padding-inline:var(--desk-row-edge)}
+.desk-record-row{border-bottom:1px solid var(--desk-line);cursor:pointer;font-size:.875rem}
+.desk-record-row .desk-record.period-entry{grid-template-columns:minmax(0,1fr);padding:0}
+.desk-record-head{position:sticky;inset-block-start:0;z-index:2;min-height:32px;border-radius:5px;background:var(--desk-well);font-size:.8rem;color:var(--desk-muted);font-weight:550}
+.desk-record-head>span:first-child{padding-inline-start:16px}
+.desk-record-head>span:nth-child(2){padding-inline-start:4px}
+.desk-record-head>span:nth-child(5){padding-inline-start:8px}
+.period-body{scroll-padding-block:36px 6px}
 .desk-record-heading{display:flex;align-items:center;gap:8px;margin:0;padding:5px 10px;color:var(--cf-danger,#a24440);background:color-mix(in srgb,currentColor 7%,var(--desk-paper));font-size:.78rem;font-weight:650}
 .desk-record-heading::before{content:"";inline-size:3px;block-size:.8em;border-radius:2px;background:currentColor}
 .desk-record-heading[data-tone=soon]{color:var(--cf-warning,#916623)}
 .desk-record.period-entry{width:100%;min-height:42px;border:0;border-radius:0;background:transparent;box-shadow:none;color:var(--desk-ink);font:inherit;font-size:.875rem;text-align:left}
-.desk-record.period-entry:hover,.desk-record.period-entry:focus-visible{background:var(--desk-blue-wash)}
-.desk-record.period-entry[data-tone=soon]:hover{background:color-mix(in srgb,var(--cf-warning,#b96b17) 9%,transparent)}
+.desk-record-row:is(:hover,:focus-within){background:var(--desk-blue-wash)}
+.desk-record-row:has(.desk-record[data-tone=soon]):hover{background:color-mix(in srgb,var(--cf-warning,#b96b17) 9%,transparent)}
 .desk-record.period-entry[data-urgent=true] .record-title{font-weight:650}
-.desk-record.period-entry svg,.record-kind,.record-scope{color:var(--desk-muted)}
+.desk-record-row>svg,.record-kind,.record-scope{color:var(--desk-muted)}
 .record-title{display:flex;gap:9px;align-items:center;min-width:0}
 .record-title i{width:7px;height:7px;flex:none;border-radius:50%;background:currentColor;visibility:hidden}
 .desk-record[data-urgent=true] .record-title i,.desk-record:is([data-tone=late],[data-tone=soon]) .record-title i{visibility:visible;color:var(--cf-danger,#aa2922)}
 .desk-record[data-tone=soon] .record-title i{color:var(--cf-warning,#99591d)}
 .record-title>span,.record-kind,.record-scope,.record-status{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
-.record-title>span,.period-entry .period-title{max-inline-size:28em}
+.record-title>span,.period-entry .period-title{max-inline-size:36em}
 .record-status{justify-self:start;max-width:100%;padding:3px 8px;border-radius:6px;background:var(--desk-well);font-size:.78rem}
 .record-status[data-tone=late]{color:var(--cf-danger,#a92924);background:color-mix(in srgb,currentColor 12%,transparent)}
 .record-status[data-tone=soon]{color:var(--cf-warning,#985517);background:color-mix(in srgb,currentColor 12%,transparent)}
@@ -529,17 +548,43 @@ button.personal-duty-row{cursor:pointer}
 .period-grid[data-view=table] .period-card[data-module=team]{background:transparent;box-shadow:none;border:1px solid var(--desk-line);border-inline-start:3px solid var(--tile-accent);padding:5px 9px}
 .period-grid[data-view=table] .period-card[data-module=team] .learning-open{color:var(--desk-blue)}
 .period-grid[data-view=table] .period-card[data-module=team] :is(.learning-kpis,meter){display:none}
-@container work-state (max-width:690px){
+@container work-state (min-width:790px) and (max-width:940px){
+  .overview-categories button{font-size:.81rem;gap:4px;padding-inline:6px}
+}
+@container work-state (max-width:789px){
+  .overview-categories{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,110px),1fr))}
+  .overview-categories:has(>:nth-child(7)){grid-template-columns:repeat(4,minmax(0,1fr))}
+  .overview-categories button{min-width:0;padding:4px;white-space:normal;flex-wrap:wrap;row-gap:0}
+}
+@container work-state (max-width:730px){
   .period-tools{grid-template-columns:minmax(0,1fr) auto auto;gap:6px}
   .period-tools :slotted(.work-metrics){grid-row:2;grid-column:1/-1}
 }
 @container work-state (max-width:520px){
-  .overview-categories button{min-height:42px;padding:0 8px;font-size:.78rem}
-  .desk-record-list{--desk-columns:minmax(0,1fr) [note] minmax(48px,min(8rem,23%)) 36px minmax(49px,18%) 13px;--desk-column-gap:5px;--desk-row-edge:4px}
-  .desk-record-head .record-kind,.desk-record .record-kind{display:none}
-  .desk-record.period-entry{font-size:.81rem}
-  .desk-record.period-entry{min-height:44px}
+  .period-tools{padding-bottom:8px}
+  .overview-categories{grid-template-columns:repeat(auto-fit,minmax(26%,1fr));padding:8px 0;gap:5px}
+  .overview-categories button{min-height:40px;padding:3px 2px;font-size:.78rem;column-gap:4px}
+  .overview-categories:has(>:nth-child(7)) svg{display:none}
+  .overview-categories:has(>:nth-child(9)){grid-template-columns:repeat(3,minmax(0,1fr))}
+  .desk-record-list{--note-width:clamp(48px,18%,78px);--desk-columns:minmax(0,1fr) [note] var(--note-width) 38px minmax(55px,18%) 13px;--desk-column-gap:4px;--desk-row-edge:4px}
+  .desk-record-list:not(:has(.note-key.has-note)){--note-width:36px}
+  .desk-record-head>span:first-child{padding-inline-start:11px}
+  .desk-record-head>span:nth-child(5){padding-inline-start:4px}
+  .desk-record-list .record-kind{display:none}
+  .desk-record-row{font-size:.82rem}
+  .desk-record.period-entry{font-size:.82rem;min-height:50px}
   .record-title{gap:4px}
+  .record-title>span{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-height:1.35;white-space:normal;overflow-wrap:anywhere}
   .record-status{padding:3px 4px;font-size:.7rem}
+}
+@container work-state (max-width:335px){
+  .period-tools{grid-template-columns:auto minmax(0,1fr) auto;column-gap:4px}
+  .period-tools h2{font-size:16px;padding-inline-start:5px}
+  .period-switch{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+  .period-switch button{padding-inline:1px;min-width:0;font-size:12px}
+  .period-tools :deep(.rvs-btn){width:36px}
+  .overview-categories:has(>:nth-child(7)){grid-template-columns:repeat(3,minmax(0,1fr))}
+  .desk-record-list{--desk-columns:minmax(0,1fr) [note] var(--note-width) 37px 56px}
+  .desk-record-row>svg,.desk-record-head>span:last-child{display:none}
 }
 </style>

@@ -353,7 +353,7 @@ function morningModel(date = day()) { return { date, generated: false, weather_c
 function dailyFixture(url, method, data, parts) {
   if (!parts.length && method === 'GET') {
     const scope = url.searchParams.get('scope'), categories = dailyCategories.map(c => ({ ...c, tasks: !scope || scope === 'ALL' || scope === 'H' ? c.tasks : c.tasks.filter(t => t.building === scope) })).map(c => ({ ...c, count: c.tasks.length }));
-    const tasks = categories.flatMap(c => c.tasks); return ok({ date: url.searchParams.get('date') || day(), generated_at: now(), categories, warnings: [],
+    const tasks = categories.flatMap(c => c.tasks); return ok({ scope, date: url.searchParams.get('date') || day(), generated_at: now(), categories, warnings: [],
       stats: { total: tasks.length, ongoing: tasks.filter(t => t.status_tone === 'ongoing').length, completed: tasks.filter(t => t.status_tone === 'completed').length, attention: 0 } });
   }
   if (parts[0] === 'morning-meeting' && ['preview', 'print-model'].includes(parts[1]) && method === 'GET') return ok(morningModel(url.searchParams.get('date') || day()));

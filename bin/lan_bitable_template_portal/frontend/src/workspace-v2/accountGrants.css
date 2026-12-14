@@ -1,0 +1,133 @@
+/* Shared by the directory and its teleported dialogs. */
+.access-page,.account-scrim .account-dialog {
+  --access-blue:var(--v2-primary,var(--soft-accent,#285dcc));
+  --access-muted:var(--v2-muted,#63748b);
+  --access-edge:var(--soft-edge,#dae2ec);
+  --access-wash:color-mix(in srgb,var(--access-blue) 8%,transparent);
+  --access-shade:color-mix(in srgb,var(--access-muted) 7%,transparent);
+}
+.access-page .account-queries {
+  display:grid;grid-template-columns:minmax(180px,1.65fr) repeat(5,minmax(0,1fr)) auto;
+  gap:8px;padding:12px 0;border-block:1px solid var(--access-edge);
+}
+.access-page .account-queries :is(.serenity-search,select,input) {min-width:0;width:100%;box-sizing:border-box}
+.access-page .account-queries select{font-size:13px;text-overflow:ellipsis}
+.access-page .access-tools{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px;padding:4px 0}
+.access-page .access-tools label{display:inline-flex;align-items:center;gap:6px;font-size:13px}
+.access-page .access-tools strong{font-size:16px}
+.access-page .access-tools b,.access-page .access-tools small{color:var(--access-blue);font-variant-numeric:tabular-nums}
+.access-page .access-tools .serenity-segment{margin-inline-start:auto}
+.access-page .access-tools .serenity-pager{margin:0;padding:0;display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:13px;color:var(--access-muted)}
+.access-page .access-tools .serenity-pager span{margin:0 5px 0 0}
+.access-page .access-directory.access-directory .serenity-actions{margin-block-start:0}
+.access-page .access-tools>button,.access-page .access-reset,.access-page .access-directory .serenity-actions button{
+  background:transparent;color:var(--access-blue);font-size:13px;border:0;box-shadow:none;padding:4px;min-height:32px
+}
+.access-page .access-tools>button:disabled,.access-page .access-reset:disabled{color:var(--access-muted)}
+.access-page .access-directory{display:block;border:1px solid var(--access-edge);border-radius:10px;overflow:clip}
+.access-page.accounts .account-directory.access-directory>:is(header,article){
+  display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr) minmax(0,.85fr) minmax(0,1.15fr) minmax(76px,.7fr) 151px;
+  margin:0;align-items:center;gap:12px;padding:7px 16px;min-width:0;
+  background:transparent;box-shadow:none;border:0;border-radius:0;
+}
+.access-page.accounts .account-directory.access-directory>header{
+  background:var(--access-shade);color:var(--access-muted);font-size:13px;font-weight:500;padding-block:10px
+}
+.access-page .access-directory header span:last-child{text-align:right;padding-right:5px}
+.access-page.accounts .account-directory.access-directory>article{border-top:1px solid var(--access-edge)}
+.access-page.accounts .account-directory.access-directory>article:is(.access-picked,:hover){background:var(--access-wash)}
+.access-page .access-directory .access-identity{min-height:32px;overflow-wrap:anywhere}
+.access-page .access-identity strong{font-weight:550;font-size:14px}
+.access-page :is(.access-placeholder,input[type=checkbox]){flex:none;width:16px;height:16px;margin:0;accent-color:var(--access-blue)}
+.access-page .access-directory article>span{font-size:13px;color:inherit}
+.access-page .access-directory .serenity-actions{justify-content:flex-end;margin:0;gap:9px}
+.access-page .access-directory .serenity-actions button+button{color:var(--access-muted)}
+.access-page .access-directory .serenity-actions button:hover:enabled{text-decoration:underline}
+.access-page .access-directory article>.access-state{
+  --state-color:var(--access-muted);
+  padding:3px 9px;border-radius:5px;justify-self:start;white-space:nowrap;
+  font-weight:500;font-size:12px;color:var(--state-color);background:color-mix(in srgb,var(--state-color) 10%,transparent)
+}
+.access-page .access-directory article>.access-state[data-status="已授权"]{--state-color:var(--cf-success,#138061)}
+.access-page .access-directory article>.access-state[data-status="待核对"]{--state-color:var(--cf-warning,#ab6207)}
+.access-page .access-directory article>.access-state[data-status="已停用"]{--state-color:var(--cf-danger,#bd4b45)}
+.account-scrim .account-dialog .access-subtitle{font-size:13px;font-weight:400;color:var(--access-muted);margin-left:6px}
+.account-scrim .account-dialog {width:min(900px,100%);max-height:calc(100dvh - 36px);box-sizing:border-box}
+.account-scrim .account-dialog>header{padding-bottom:10px;border-bottom:1px solid var(--access-edge)}
+.account-scrim .account-dialog.account-grant-dialog{width:min(1140px,100%);gap:12px}
+.account-scrim .account-dialog.grant-one-column{width:min(860px,100%)}
+.account-scrim .account-dialog .account-grant-content{min-height:0}
+.account-scrim .account-dialog .account-grant-layout{grid-template-columns:minmax(0,1.12fr) minmax(0,1fr);gap:20px}
+.account-scrim .account-dialog .account-grant-picker{min-width:0;gap:10px}
+.account-scrim .account-dialog .account-grant-picker+.account-grant-picker{border-left:1px solid var(--access-edge);padding-left:18px}
+.account-scrim .account-dialog .grant-actions strong{font-size:16px}
+.account-scrim .account-dialog :is(.grant-person-title,.grant-function-title) small{margin-left:auto;margin-right:0;color:var(--access-blue)}
+.account-scrim .account-dialog .grant-actions button{min-height:32px;padding:4px 8px;font-size:13px;box-shadow:none}
+.account-scrim .account-dialog .grant-filters{grid-template-columns:minmax(0,1.3fr) repeat(2,minmax(0,1fr));gap:6px}
+.account-scrim .account-dialog .grant-filters input{grid-column:auto}
+.account-scrim .account-dialog .grant-filters :is(input,select){box-sizing:border-box;min-width:0;height:34px;font-size:13px;text-overflow:ellipsis}
+.account-scrim .account-dialog .account-grant-picker p{margin:0;font-size:13px}
+.account-scrim .account-grant-picker .catalog-list{max-height:clamp(220px,calc(76dvh - 146px),552px)}
+.account-scrim .account-grant-people{max-height:clamp(180px,calc(76dvh - 204px),500px);gap:0;scrollbar-width:thin}
+.account-scrim .account-grant-people>.grant-person{display:grid;grid-template-columns:16px minmax(64px,.7fr) minmax(0,1.25fr) auto;align-items:center;gap:9px;
+  font-size:14px;padding:6px 9px;border-bottom:1px solid var(--access-edge);border-radius:0;min-height:43px;box-sizing:border-box;cursor:pointer}
+.account-scrim .account-grant-people>.grant-person:is(:has(input:checked),:hover){background:var(--access-wash)}
+.account-scrim .account-grant-people>.grant-person input{width:16px;height:16px;margin:0;accent-color:var(--access-blue)}
+.account-scrim .grant-person-name{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.account-scrim .grant-person-meta,.account-scrim .grant-person small{color:var(--access-muted);font-size:12px}
+.account-scrim .grant-person:not(.grant-locked) small{color:var(--access-blue)}
+.account-scrim .grant-person.grant-locked{color:var(--access-muted);cursor:default}
+.account-scrim .account-dialog .grant-total{font-size:14px;color:var(--access-muted);margin-right:auto}
+.account-scrim .account-dialog footer{border-top:1px solid var(--access-edge);padding-top:10px}
+.account-scrim .account-dialog .grant-review ul{list-style:none;background:var(--access-shade);box-shadow:none;border-radius:8px;padding:0 14px}
+.account-scrim .account-dialog .grant-review li{padding:10px 0;overflow-wrap:anywhere}
+.account-scrim .grant-review li+li{border-top:1px solid var(--access-edge)}
+.account-scrim .account-dialog .grant-review small{display:block;color:var(--access-muted);margin-top:4px}
+.account-scrim .account-dialog .account-grants{border:0;padding:0;margin:14px 0;min-width:0}
+.account-scrim .account-grants>legend{font-size:16px;margin-bottom:8px;font-weight:600}
+.account-scrim .account-grants .catalog-list{max-height:clamp(216px,calc(100dvh - 486px),490px)}
+.account-scrim .account-dialog .account-building-grants label{padding:2px 7px}
+.account-scrim .account-dialog .account-decisions{border-bottom:0;padding:10px 0 0}
+@media(max-width:1150px){
+  .access-page .account-queries{grid-template-columns:repeat(4,minmax(0,1fr))}
+  .access-page .account-queries .serenity-search{grid-column:span 2}
+}
+@media(max-width:900px){
+  .account-scrim .account-dialog .grant-filters{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .account-scrim .account-dialog .grant-filters input{grid-column:1/-1}
+  .account-scrim .account-dialog .account-grant-layout{grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px}
+  .account-scrim .account-dialog .account-grant-picker+.account-grant-picker{padding-left:10px}
+  .access-page.accounts .account-directory.access-directory>article{gap:7px;padding-inline:9px}
+}
+@media(max-width:760px){
+  .access-page .account-queries{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .access-page .access-tools{gap:4px 10px}
+  .access-page .access-tools>strong{order:-2}
+  .access-page .access-tools>.serenity-segment{order:-1;margin-inline-start:auto}
+  .access-page .access-tools label{font-size:13px}
+  .access-page .access-tools .serenity-pager{width:100%;justify-content:flex-end}
+  .access-page .access-tools .serenity-pager span{margin-right:auto}
+  .access-page.accounts .account-directory.access-directory>header{display:none}
+  .access-page.accounts .account-directory.access-directory>article{
+    grid-template-columns:auto minmax(0,1fr) auto;gap:7px 12px;padding:10px 12px;
+    grid-template-areas:"name name status" "job level level" "building btn btn"
+  }
+  .access-page.accounts .account-directory.access-directory>article:first-of-type{border:0}
+  .access-page .access-identity{grid-area:name}
+  .access-page .access-level{grid-area:level}
+  .access-page .access-building{grid-area:building}
+  .access-page .access-directory .access-state{grid-area:status;justify-self:end}
+  .access-page .access-job{grid-area:job;max-width:30vw}
+  .access-page .access-directory .serenity-actions{grid-area:btn}
+  .account-scrim .account-dialog{padding:13px;max-height:calc(100dvh - 20px)}
+  .account-scrim .account-dialog .account-grant-layout{grid-template-columns:minmax(0,1fr);gap:16px}
+  .account-scrim .account-dialog .account-grant-picker+.account-grant-picker{padding:12px 0 0;border:0;border-top:1px solid var(--access-edge)}
+  .account-scrim .account-grant-layout .catalog-list{max-height:clamp(160px,29dvh,280px)}
+  .account-scrim .account-grant-people{max-height:36dvh}
+  .account-scrim .account-grant-people>.grant-person{grid-template-columns:16px minmax(0,1fr) auto;gap:2px 9px;padding-block:6px;min-height:55px;height:auto}
+  .account-scrim .grant-person input,.account-scrim .grant-person small{grid-row:1 / span 2}
+  .account-scrim .grant-person small{grid-column:3}
+  .account-scrim .grant-person-meta{grid-column:2;grid-row:2}
+  .account-scrim .account-dialog .account-grants .catalog-list{max-height:40dvh}
+  .account-scrim .account-dialog .grant-total{font-size:12px}
+}

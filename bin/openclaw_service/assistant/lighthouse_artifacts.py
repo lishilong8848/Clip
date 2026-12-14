@@ -18,7 +18,6 @@ CODE_EXTENSIONS = {'.py', '.js', '.ts', '.jsx', '.tsx', '.html', '.css', '.sql',
 OFFICE_EXTENSIONS = {'.docx', '.xlsx', '.pptx', '.pdf'}
 MAX_CONTENT = 512 * 1024
 LONG_REPLY = 3500
-INLINE_REPLY = 12000
 PREVIEW_CHARS = 80000
 _WORKERS = ThreadPoolExecutor(max_workers=2, thread_name_prefix='assistant-documents')
 
@@ -232,8 +231,7 @@ def package_long_reply(files, actor, result):
     source_numbers = sorted({source['number'] for source in result.get('sources', [])
                              if isinstance(source, dict) and type(source.get('number')) is int
                              and source['number'] in cited})
-    return {**result, 'answer': text if len(text) <= INLINE_REPLY else
-            f'完整内容已保存为「{file["name"]}」，请打开附件查看。',
+    return {**result, 'answer': f'完整内容已保存为「{file["name"]}」，共 {len(text)} 字，请打开附件查看。',
             'answer_document': {'id': file['id'], 'characters': len(text), 'threshold': LONG_REPLY,
                                 'sha256': digest, 'source_numbers': source_numbers},
             'output_files': outputs,

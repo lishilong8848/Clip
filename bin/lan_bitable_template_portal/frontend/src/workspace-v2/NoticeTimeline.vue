@@ -68,7 +68,7 @@ async function readTimeline(path:string, signal:AbortSignal) {
     return await read();
   } catch(error) {
     if(signal.aborted || !(error instanceof ApiError) || !(error.offline || [502,503,504].includes(error.status)))throw error;
-    await waitWithSignal(1500,signal);
+    await waitWithSignal(250,signal);
     return read();
   }
 }
@@ -96,7 +96,7 @@ async function load(pageNumber=1) {
     const path=api+'?'+params;
     const filtersAtRequest=JSON.stringify(filters);
     let data=await readTimeline(path,request.signal);
-    for(const retryDelay of [1400,2800,0]){
+    for(const retryDelay of [240,1100,2800,0]){
       if(request.signal.aborted)return;
       rows.value=data.items;
       scopes.value=data.scope_options;

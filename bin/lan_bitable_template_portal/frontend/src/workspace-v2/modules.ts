@@ -1,5 +1,5 @@
 import { Activity, BookOpen, Bot, CircleAlert, ClipboardList, Droplets, FolderOpen, Library, Link, ScanLine, Server, Settings, ShieldCheck, Signature, Wrench } from 'lucide-vue-next';
-import { canReadStocktake } from '../api/modulePermissions';
+import { allowedSettingsFor, hasModuleGrant } from '../api/modulePermissions';
 import { NOTICE_IDS } from './noticeListQuery';
 export { NOTICE_IDS } from './noticeListQuery';
 
@@ -50,17 +50,41 @@ export { settingsPermissions } from '../adminToolsUtils';
 export function navigationModules(permitted: string[], toolManagement = permitted.includes('tool_management'), _inspectionHistory = false): ModuleEntry[] {
   const notices=NOTICE_IDS.filter(id=>permitted.includes(id));
   return modules.flatMap(item=>{
-    const allowed=item.id==='inventory_stocktake' ? canReadStocktake(permitted) : permitted.includes(item.permission||item.id);
+    const allowed=hasModuleGrant(permitted,item.permission||item.id);
     if(!allowed || item.id==='tool_management'&&!toolManagement || item.id==='assistant')return [];
     if(!NOTICE_IDS.includes(item.id))return [item];
     if(item.id!==notices[0])return [];
     return [{id:'notices',label:'通告办理',group:'运行管理',path:'/workbench-lite?work_type='+(notices.length===1?notices[0]:'all'),icon:'notice'}];
   }).concat(permitted.includes('sops')?[{id:'sops',label:'SOP 步骤编辑',group:'运行管理',path:'/?view=sops',icon:'task'}]:[]);
 }
+// Keep the same restrictions on the menu, direct links and embedded business pages.
+const impersonationPages = new Set(['daily','water','work_handover','notices','plan_convergence','repair_management',
+  'engineer_mop','sops','event','drills','risk_inspection','tool_management','inventory_stocktake','critical_guard','cabinet','learning','links','life_guide','pre_shift']);
+
+type PageUser = {role?:string;level?:string;modules?:string[];impersonation?:unknown;tool_management_enabled?:boolean;can_manage_accounts?:boolean};
+
+export function availableForUser(user:PageUser, id:string):boolean {
+  if (user.impersonation && !impersonationPages.has(id)) return false;
+  switch (id) {
+    case 'accounts': return allowedSettingsFor(user).includes('permissions');
+    case 'notice_history': return user.role === 'admin';
+    case 'handover': return canReviewHandover(user);
+    case 'tool_management': return user.tool_management_enabled === true;
+    case 'signatures': return user.role !== 'guest';
+    case 'pre_shift': return !['guest','temporary'].includes(user.role || '');
+    default: return true;
+  }
+}
+
+export function userNavigationModules(user:PageUser):ModuleEntry[] {
+  return navigationModules(Array.isArray(user.modules) ? user.modules : [],user.tool_management_enabled === true)
+    .filter(entry => availableForUser(user,entry.id));
+}
+
 export function moduleForRoute(url: URL): string {
   if (url.pathname.replace(/\/$/, '') === zhihangDataModule.path) return zhihangDataModule.id;
   if (url.pathname === '/risk-inspections' && url.searchParams.get('view') === 'tool-self-check') return 'tool_management';
-  if (url.pathname === '/workbench-lite') return url.searchParams.get('work_type') || 'maintenance';
+  if (url.pathname === '/workbench-lite') return url.searchParams.get('work_type') || 'all';
   if (url.pathname === '/') {
     if (url.searchParams.get('mode') === 'events') return 'event';
     if (['handover', 'assistant', 'sops', usageStatisticsModule.id].includes(url.searchParams.get('view') || '')) return url.searchParams.get('view')!;

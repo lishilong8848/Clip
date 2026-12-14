@@ -27,10 +27,12 @@ API_ROOTS = frozenset(('auth assistant admin bootstrap scope-overview records wo
 API_ROOTS |= frozenset(prefix.split('/')[2] for prefix, _ in PREFIXES
                        if prefix.startswith('/api/') and not prefix.endswith('-'))
 API_ROOTS |= {'alarm-scan'}
-WORKBENCH_READS = {('GET', '/api/personal-calendar'), ('GET', '/api/personal-calendar/weather')}
+WORKBENCH_READS = {('GET', '/api/personal-calendar'), ('GET', '/api/personal-calendar/weather'),
+                   ('GET', '/api/personal-todos/panorama')}
 USAGE_VISIT = ('POST', '/api/usage/events')
 USAGE_SUMMARY = ('GET', '/api/usage/summary')
-EXACT_API_ROUTES = WORKBENCH_READS | {USAGE_VISIT, USAGE_SUMMARY}
+TODO_PUBLIC_KEY = ('GET', '/api/personal-todos/peer-key')
+EXACT_API_ROUTES = WORKBENCH_READS | {USAGE_VISIT, USAGE_SUMMARY, TODO_PUBLIC_KEY}
 RESOURCE_SLOTS = 24
 RESOURCE_WAITERS = 64
 ENTRY_SLOTS = 6
@@ -40,6 +42,7 @@ PROBE_TIMEOUT = 4
 # Only these two endpoints bypass portal login. Event submission validates the QR signature.
 ALARM_SCAN_PUBLIC = {('GET', '/api/alarm-scan/health'), ('POST', '/api/alarm-scan/events')}
 ANONYMOUS = {
+    TODO_PUBLIC_KEY,  # Ephemeral public key only. Personal tasks still require a session.
     USAGE_VISIT,  # The collector itself restricts signed-out visits to named public pages.
     ('GET', '/api/auth/status'), ('GET', '/api/auth/login'), ('GET', '/api/auth/feishu/callback'),
     ('GET', '/api/auth/password/people'), ('POST', '/api/auth/password/login'),

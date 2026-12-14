@@ -53,6 +53,10 @@ const modules = [
   ['documents', '南通文件', '业务管理'],
   ['sops', 'SOP 步骤编辑', '业务管理'],
   ['pre_shift', '班前检查', '业务管理'],
+  ['inventory_stocktake_read', '库存盘点 · 仅查看', '业务管理'],
+  ['inventory_stocktake_confirm', '库存盘点 · 确认及完成', '业务管理'],
+  ['notice_time_edit', '通告时间更正', '业务管理'],
+  ['notice_timeline', '通告时间台账', '业务管理'],
   ['zhihang_data', '智航数据拉取', '系统管理', true],
   ['dingtalk_settings', '钉钉推送', '系统管理', true],
   ['handover_settings', '交接班链接配置', '系统管理', true],
@@ -64,7 +68,7 @@ const modules = [
   ['backend_diagnostics', '高级诊断', '系统管理', true],
 ].map(([value, label, group, admin_only = false]) => ({ value, label, group, admin_only }));
 const actorModules = modules.map(option => option.value).filter(id => id !== 'backend_diagnostics');
-const l4Modules = modules.filter(option => actorModules.includes(option.value) && !option.admin_only && option.value !== 'accounts').map(option => option.value);
+const l1Modules = actorModules.filter(id=>!id.startsWith('inventory_stocktake'));
 let user = { open_id: 'ou_fixture', name: '测试管理员', role: 'admin', level: 'L0', home_scope: 'A', category: 'manager',
   modules: actorModules, can_manage_accounts: true };
 const target = { id: 'rec_fixture', record_id: 'rec_fixture', open_id: 'ou_target', name: '测试人员', employee_no: 'fixture',
@@ -80,6 +84,7 @@ async function newPage() {
     if (url.origin !== origin) return route.abort();
     if (!url.pathname.startsWith('/api/')) return req.method() === 'GET' ? route.continue() : route.abort();
     calls.push(url.pathname);
+    if (url.pathname === '/api/usage/events' && req.method() === 'POST') return route.fulfill({json:{ok:true,data:{accepted:true}}});
     if (req.method() !== 'GET' && !(req.method() === 'POST' && url.pathname === '/api/auth/accounts/permissions')) {
       throw new Error('Unexpected write ' + req.method() + ' ' + url.pathname);
     }
@@ -89,6 +94,7 @@ async function newPage() {
     if (url.pathname === '/api/auth/permissions') return ok({ users: [], scope_options: scopes });
     if (url.pathname === '/api/auth/accounts') return ok({ items: [target], scope_options: scopes, module_options: modules,
       level_options: ['L0', 'L1', 'L2', 'L3', 'L4'].map(value => ({ value, label: value })),
+      module_defaults: {L1:l1Modules,L2:['learning','event'],L3:[]},
       category_options: [{ value: 'operator', label: '值班员' }, { value: 'engineer', label: '工程师' }],
       policy: { level: 'L0', scope_rules: scopes.map(x => x.value), modules: actorModules, can_manage_accounts: true, can_view_accounts: true } });
     if (req.method() === 'POST' && url.pathname === '/api/auth/accounts/permissions') {
@@ -103,28 +109,63 @@ async function newPage() {
 try {
   const page = await newPage();
   await page.goto(entry + '?__page=/admin/settings&tab=permissions');
+  await page.getByRole('button',{name:'按功能授权',exact:true}).click();
+  const bulk = page.locator('.account-grant-dialog');
+  await bulk.locator('input[value="inventory_stocktake_confirm"]').check();
+  await bulk.locator('input[value="notice_time_edit"]').check();
+  await bulk.locator('.account-grant-people input').first().check();
+  await bulk.getByRole('button',{name:'预览调整'}).click();
+  await bulk.getByText(/1 人 · 库存盘点需另授/).waitFor();
+  await bulk.getByText(/1 人 · 通告时间更正需同时授予/).waitFor();
+  await bulk.getByRole('button',{name:'关闭批量授权'}).click();
+  assert.equal(saves.length,0,'preview must not add read grants or submit changes');
   await page.locator('.account-directory article').filter({ has: page.getByText(target.name, { exact: true }) })
     .getByRole('button', { name: '查看账号', exact: true }).click();
   const editor = page.getByRole('dialog', { name: target.name + ' 账号详情', exact: true });
   const level = editor.getByRole('combobox', { name: '权限等级', exact: true });
   const grants = editor.locator('.account-grants');
   const scopeGrants = editor.getByRole('group', { name: '授权楼栋', exact: true });
-  const checked = group => group.locator('input:checked').evaluateAll(nodes => nodes.map(input => input.value).sort());
+  // Only individual permissions and building checkboxes carry values. Group controls do not.
+  const checked = group => group.locator('input[type="checkbox"][value]:checked').evaluateAll(nodes => nodes.map(input => input.value).sort());
   assert.deepEqual(await checked(grants), ['learning'], 'opening preserves explicit grants');
-  assert.equal(await grants.getByRole('checkbox').count(), modules.length, 'full module catalog is visible');
+  assert.deepEqual(await grants.locator('.grant-option input').evaluateAll(nodes => nodes.map(n => n.value).sort()),
+    modules.map(m => m.value).sort(), 'full module catalog is visible without duplicates');
   await level.selectOption('L1');
   assert.deepEqual(await checked(scopeGrants), scopes.map(x => x.value).sort());
-  assert.deepEqual(await checked(grants), [...actorModules].sort(), 'L1 receives exactly the modules held by the administrator');
+  assert.deepEqual(await checked(grants), [...l1Modules].sort(), 'L1 does not default to inventory grants');
   assert.equal(await grants.getByLabel('高级诊断', { exact: true }).isDisabled(), true);
   assert.equal(await grants.getByLabel('签名管理', { exact: true }).isEnabled(), true);
+  await level.selectOption('L2');
+  assert.deepEqual(await checked(grants), ['event','learning']);
+  await level.selectOption('L3');
+  assert.deepEqual(await checked(grants), [], 'explicit empty default is respected');
   await level.selectOption('L4');
-  assert.deepEqual(await checked(grants), [...l4Modules].sort());
+  assert.deepEqual(await checked(grants), ['learning'], 'return to original level restores original grants');
+  const noticeIds = modules.filter(m => m.group === '通告办理').map(m => m.value);
+  const notices = grants.getByRole('checkbox', { name: '选择通告办理全部模块', exact: true });
+  await notices.check();
+  assert.deepEqual(await checked(grants), ['learning', ...noticeIds].sort(), 'event access is separate');
+  await grants.locator('[value="event"]').check();
+  const search = grants.getByRole('searchbox');
+  await search.fill('维保通告');
+  await notices.uncheck();
+  await search.clear();
+  assert.deepEqual(await checked(grants), ['learning', 'event', ...noticeIds.filter(id => id !== 'maintenance')].sort(),
+    'filtered changes preserve hidden notice and event permissions');
+  await notices.check();
+  await grants.locator('[value="inventory_stocktake_confirm"]').check();
+  await editor.getByText(/单项操作权限不会开放盘点入口/).waitFor();
+  await grants.locator('[value="inventory_stocktake_read"]').check();
+  await editor.getByText(/单项操作权限不会开放盘点入口/).waitFor({state:'hidden'});
+  await grants.locator('[value="notice_time_edit"]').check();
+  await editor.getByText(/通告时间更正需同时授予/).waitFor();
+  await grants.locator('[value="notice_time_edit"]').uncheck();
   for (const opt of modules.filter(x => x.admin_only || x.value === 'accounts')) {
     assert.equal(await grants.locator(`input[value="${opt.value}"]`).isDisabled(), true, opt.label + ' is unavailable to L4');
   }
   assert.deepEqual(await checked(scopeGrants), ['A']);
   await editor.getByLabel('B楼', { exact: true }).check();
-  await editor.getByLabel('签名管理', { exact: true }).uncheck();
+  assert.equal(await editor.getByLabel('签名管理', { exact: true }).isChecked(),false);
   await page.screenshot({ path: path.join(output, 'account-access.png'), fullPage: true });
   const box = await editor.boundingBox();
   const viewport = page.viewportSize();
@@ -134,7 +175,9 @@ try {
   await page.getByText('已保存 1 个账号的权限', { exact: true }).first().waitFor();
   assert.equal(saves.length, 1);
   assert.deepEqual(saves[0].changes, [{ id: 'rec_fixture', revision: 'v1', level: 'L4', category: 'operator',
-    role: 'building', enabled: true, scopes: ['A', 'B'], modules: l4Modules.filter(id => id !== 'signatures') }]);
+    role: 'building', enabled: true, scopes: ['A', 'B'],
+    modules: ['learning', ...noticeIds.filter(id => id !== 'maintenance'), 'event', 'maintenance',
+      'inventory_stocktake_confirm','inventory_stocktake_read'] }]);
   assert.ok(!calls.includes('/api/auth/permissions'), 'V2 never loads the unrestricted legacy directory');
   const beforeDeniedTab = calls.length;
   await page.goto(entry + '?__page=/admin/settings&tab=pressure');

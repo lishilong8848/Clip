@@ -11,6 +11,11 @@ const moduleOptions = [
   ['plan_convergence', '计划收敛审查'], ['signatures', '签名管理'], ['knowledge', '共享知识库'],
   ['links', '多维表导航'], ['life_guide', '参考人生指南'], ['handover', '交接班审核'],
   ['work_handover', '人员工作交接'], ['assistant', '灯塔助手'], ['accounts', '账号与设置'],
+  ['inventory_stocktake','库存盘点 · 查看及导出'], ['inventory_stocktake_manage','库存盘点 · 全部办理'],
+  ['inventory_stocktake_read','库存盘点 · 仅查看'], ['inventory_stocktake_export','库存盘点 · 导出'],
+  ['inventory_stocktake_create','库存盘点 · 生成清单'], ['inventory_stocktake_update','库存盘点 · 填写及照片'],
+  ['inventory_stocktake_confirm','库存盘点 · 确认及完成'], ['inventory_stocktake_delete','库存盘点 · 撤销批量确认'],
+  ['notice_timeline','通告时间台账'], ['notice_time_edit','通告时间更正'],
 ].map(([value, label], index) => ({value, label, group: index < 6 ? '通告办理' : '业务管理'}));
 const modules = moduleOptions.map(row => row.value);
 const categoryOptions = [
@@ -38,7 +43,9 @@ function account(index, scope, category, level = 'L4') {
     position: categoryOptions.find(row => row.value === category)?.label || '其他', category, home_scope: scope,
     own_scopes: [scope], scopes: ['L0', 'L1'].includes(level) ? [...scopes] : [scope], level,
     role: ['L0', 'L1'].includes(level) ? 'admin' : 'building', enabled: true, authorized: true, locked: level === 'L0',
-    modules: modules.filter(module => level !== 'L4' || module !== 'accounts'), blocked_reason: '',
+    modules: modules.filter(module => (level !== 'L4' || module !== 'accounts')
+      && (!module.startsWith('inventory_stocktake') || index===0 || index%4===1 || module==='inventory_stocktake_read')
+      && (module!=='notice_time_edit'||index%2===0)), blocked_reason: '',
     can_edit: level !== 'L0', can_edit_access: level !== 'L0' && category !== 'duty',
     can_set_password: index % 3 === 0 && level !== 'L0' && category !== 'duty', can_delete: level !== 'L0' && category !== 'duty',
     can_impersonate: level !== 'L0', password_set: index % 4 !== 0, revision: 'audit-revision-1',
@@ -200,6 +207,7 @@ export async function accountFixture({url, method = 'GET', body} = {}) {
       Object.assign(target, pick(change, ['enabled', 'level', 'category', 'role']));
       if (Array.isArray(change.scopes)) target.scopes = codes(change.scopes);
       if (Array.isArray(change.modules)) target.modules = modules.filter(module => change.modules.includes(module));
+      if (Array.isArray(change.add_modules)) target.modules = [...new Set([...target.modules,...change.add_modules.filter(id=>modules.includes(id))])];
       target.revision = nextId('audit-revision-');
       addAudit('access_update', target);
     }

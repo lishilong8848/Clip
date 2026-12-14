@@ -24,6 +24,8 @@ try{
       if(url.origin!==origin)return route.abort();
       if(p==='/assets/vnet-logo.png')return route.fulfill({contentType:'image/png',body:await readFile(path.join(root,'public/assets/vnet-logo.png'))});
       if(!p.startsWith('/api/'))return route.continue();
+      if(p==='/api/usage/events' && req.method()==='POST')
+        return route.fulfill({json:{ok:true,data:{accepted:req.postDataJSON().events.length}}});
       assert.equal(req.method(),'GET','No real writes in cabinet verification');
       reads.push(url);const ok=data=>route.fulfill({json:{ok:true,data}});
       if(p==='/api/auth/status')return ok({logged_in:true,user:{open_id:'cabinet-fixture',name:'隔离机柜验收',role:guest?'guest':'admin',level:guest?'L4':'L0',modules:['cabinet']},scope_options:[{value:'A',label:'A楼'}]});
@@ -70,6 +72,27 @@ try{
       await page.getByRole('button',{name:'查看完整历史',exact:true}).click();
       await drawer.getByText('上正式电 · 成功',{exact:true}).waitFor();await drawer.getByRole('button',{name:'关闭历史',exact:true}).click();
       await page.getByRole('button',{name:'包间汇总',exact:true}).click();
+      const grid=page.getByRole('table',{name:'全部机柜包间汇总'});
+      assert.equal(await grid.locator('tbody tr').count(),2);
+      assert.deepEqual((await grid.locator('tfoot td').allTextContents()).slice(0,7),['3','1','33.3%','1','0','2','0']);
+      await grid.getByRole('button',{name:'总数',exact:true}).click();
+      assert((await grid.locator('tbody tr').first().innerText()).includes('201机房'));
+      await grid.getByRole('button',{name:'总数',exact:true}).click();
+      assert((await grid.locator('tbody tr').first().innerText()).includes('202机房'));
+      const search=page.getByRole('searchbox',{name:'搜索包间',exact:true});
+      await search.fill('201');
+      assert.equal(await grid.locator('tbody tr').count(),1);
+      assert.deepEqual((await grid.locator('tfoot td').allTextContents()).slice(0,3),['2','1','50.0%']);
+      await search.fill('');
+      await page.getByRole('button',{name:'网络机柜',exact:true}).click();
+      const network=page.getByRole('table',{name:'网络机柜包间汇总'});
+      assert.equal(await network.locator('tfoot td').nth(1).innerText(),'—','incomplete classifications must not imply zero');
+      await network.getByRole('button',{name:'202包间全部机柜'}).click();
+      const details=page.getByRole('table',{name:'机柜状态明细'});
+      await details.getByText('B01').waitFor();
+      assert.equal(await details.locator('tbody tr').count(),1);
+      await page.getByRole('button',{name:'包间汇总',exact:true}).click();
+      await page.getByRole('button',{name:'全部机柜',exact:true}).click();
       await page.getByRole('button',{name:'201包间已上电',exact:true}).click();
       assert.equal(await page.getByRole('table',{name:'机柜状态明细'}).locator('tbody tr').count(),1);
     }

@@ -519,10 +519,20 @@ class PackagingIntegrationTests(unittest.TestCase):
     def test_midrun_change_automatically_rechecks_stable_new_inputs(self):
         after = copy.deepcopy(self.state)
         after['files'][LEARNING] = 'new-source'
-        self.run_preflight(snapshot=[self.state, after, after, after])
+        # Other suites may already have imported the reminder module in this process.
+        loaded = preflight.loaded_project_sources(self.state['root'])
+        with patch.object(preflight, 'loaded_project_sources', return_value=loaded - {LEARNING}):
+            self.run_preflight(snapshot=[self.state, after, after, after])
         receipt = json.loads((self.build / '.preflight-coverage.json').read_text())['payload']
         self.assertEqual(receipt['files'][LEARNING], 'new-source')
         self.assertGreater(self.executed.count('bin.test_learning'), 1)
+
+    def test_already_imported_helper_change_requires_new_process(self):
+        after = copy.deepcopy(self.state)
+        after['files'][LEARNING] = 'new-source'
+        with patch.object(preflight, 'loaded_project_sources', return_value={LEARNING}):
+            with self.assertRaisesRegex(preflight.PreflightChanged, '重新运行'):
+                self.run_preflight(snapshot=[self.state, after])
 
     def test_packager_or_environment_change_requires_new_process(self):
         for kind in ('environment', 'packager'):

@@ -38,13 +38,16 @@ async function scan([profile,width,height]){
         await page.goto(auditUrl(origin.origin,'v2',logical),{waitUntil:'domcontentloaded',timeout:15000});
         if(id==='morning-print')await page.getByRole('table',{name:'EA118 H楼晨会'}).waitFor();
         if(id==='drill-print')await page.locator('.print-sheet').waitFor();
-        await page.waitForFunction(()=>[...document.querySelectorAll('.v2-main > *')].some(el=>
+        // The fixed mobile workbook gives its parent zero height. Check the actual sheet and reading.
+        if(id==='inspection' && width<=430){
+          await page.locator('.v2-main .ins-workbook.full-height .book-scroll').getByText('210',{exact:true}).first().waitFor();
+        }else await page.waitForFunction(()=>[...document.querySelectorAll('.v2-main > *')].some(el=>
           !el.matches('.v2-breadcrumb,.portal-loading-lines,.v2-alert,.v2-duty-tabs,.guest-session,.v2-workbench-return,.async-page-state') &&
           el.getBoundingClientRect().height>0 && (el.innerText?.trim().length>3 || el.querySelector('iframe,canvas'))));
         await page.waitForTimeout(180);
         const result=await page.evaluate(()=>{
           const main=document.querySelector('.v2-main'),root=document.documentElement;
-          const rendered=[...main.children].filter(el=>el.getBoundingClientRect().height>0);
+          const rendered=[...main.querySelectorAll(':scope > *, .ins-workbook.full-height')].filter(el=>el.getBoundingClientRect().height>0);
           const box=main.getBoundingClientRect();
           const sparseBars=innerWidth<1100?[]:[...main.querySelectorAll('header,nav,[role=toolbar],[class*="toolbar"],[class*="actions"]')].flatMap(el=>{
             const bounds=el.getBoundingClientRect();

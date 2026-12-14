@@ -43,6 +43,35 @@ class _Item:
 
 
 class PerformanceGuardTests(unittest.TestCase):
+    def test_notice_steps_reuse_only_idle_connections_on_the_same_worker(self):
+        with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(max_workers=1) as other:
+            store = LanPortalStateStore(Path(folder) / 'fixture.sqlite3')
+            store.put_document('fixture', 'first', {'n': 1})
+            with patch.object(store, '_connect', wraps=store._connect) as opened:
+                with store.keep_wal_open():
+                    store.put_document('fixture', 'first', {'n': 2})
+                    self.assertEqual(store.get_document('fixture', 'first'), {'n': 2})
+                    self.assertEqual(opened.call_count, 1)
+                    self.assertEqual(other.submit(store.get_document, 'fixture', 'first').result(5), {'n': 2})
+                    self.assertEqual(opened.call_count, 2)
+                    with store._operation_connection() as conn:
+                        conn.execute("DELETE FROM json_documents WHERE namespace='fixture'")
+                        self.assertEqual(store.get_document('fixture', 'first'), {'n': 2})
+                        self.assertTrue(conn.in_transaction)
+                    self.assertFalse(conn.in_transaction)
+                    self.assertEqual(store.get_document('fixture', 'first'), {'n': 2})
+                    with self.assertRaises(sqlite3.OperationalError):
+                        with store._operation_connection() as failed:
+                            failed.execute("DELETE FROM json_documents WHERE namespace='fixture'")
+                            failed.execute("INSERT INTO no_such_table VALUES(1)")
+                    self.assertFalse(failed.in_transaction)
+                    self.assertEqual(store.get_document('fixture', 'first'), {'n': 2})
+                    self.assertEqual(opened.call_count, 4)
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    conn.execute("SELECT 1")
+                self.assertEqual(store.get_document('fixture', 'first'), {'n': 2})
+                self.assertEqual(opened.call_count, 5)
+
     def test_heavy_maintenance_is_separate_from_time_sensitive_jobs(self):
         from clipflow_backend.main import FastAPIPortalController
         from apscheduler.schedulers.background import BackgroundScheduler
@@ -50,6 +79,7 @@ class PerformanceGuardTests(unittest.TestCase):
         controller = object.__new__(FastAPIPortalController)
         controller._scheduler = None
         controller._write_runtime_heartbeat = Mock()
+        controller._zhihang_data = Mock()
         with patch.object(BackgroundScheduler, 'start'):
             controller._start_scheduler()
         scheduler = controller._scheduler

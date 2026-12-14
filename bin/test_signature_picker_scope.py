@@ -28,8 +28,36 @@ class SignaturePickerScopeTests(unittest.TestCase):
             _maybe_start_daily_attachment_cache_refresh=lambda: None,
             _load_signature_people=Mock(return_value=self.staff),
             _load_external_signature_people=Mock(return_value=self.external),
-            _state_store=SimpleNamespace(mop_signature_usage_status=Mock(return_value="pending")),
+            _state_store=SimpleNamespace(mop_signature_usage_statuses=Mock(return_value={"staff-601": "pending"})),
         )
+
+    def test_one_read_per_notice_preserves_latest_status_and_requester(self):
+        import tempfile
+        import time
+        from contextlib import closing
+        from lan_bitable_template_portal.state_store import LanPortalStateStore
+        with tempfile.TemporaryDirectory() as folder:
+            store = LanPortalStateStore(Path(folder) / 'test.sqlite3')
+            self.service._state_store = store
+            now = time.time()
+            with closing(store._connect()) as db, db:
+                store._ensure_schema_locked(db)
+                for i, (scope, notice, actor, signer, status, expires) in enumerate([
+                    ('A','n','ou-0',1,'confirmed',600), ('A','n','ou-0',1,'rejected',600),
+                    ('A','n','ou-0',2,'confirmed',600), ('A','n','ou-0',3,'confirmed',-60),
+                    ('B','n','ou-0',1,'confirmed',600), ('A','other','ou-0',1,'confirmed',600),
+                    ('A','n','ou-5',1,'confirmed',600),
+                ]):
+                    db.execute("""INSERT INTO mop_signature_usage_confirmations
+                        (confirmation_id,scope,notice_key,requested_by_openid,role,signer_record_id,status,
+                         token_hash,payload_json,created_at,expires_at) VALUES(?,?,?,?,'implementer',?,?,?,'{}',?,?)""",
+                        (str(i),scope,notice,actor,f'staff-{signer}',status,str(i),now-20+i,now+expires))
+            store._connect = Mock(wraps=store._connect)
+            result = MaintenancePortalService.signature_people(self.service, scope='A', notice_key='n',
+                operator_open_id='ou-0', all_people=True)
+            self.assertEqual(result['returned'], 602)
+            self.assertEqual([x['usage_status'] for x in result['people'][:4]], ['confirmed','rejected','confirmed',''])
+            store._connect.assert_called_once()
 
     def test_all_staff_without_truncation_preserves_task_consent(self):
         result = MaintenancePortalService.signature_people(
@@ -41,8 +69,8 @@ class SignaturePickerScopeTests(unittest.TestCase):
         self.assertFalse(result["people"][-1]["usage_confirmed"])
         self.assertTrue(result["people"][-1]["usage_confirmation_pending"])
         self.assertNotIn("raw_fields", result["people"][-1])
-        self.service._state_store.mop_signature_usage_status.assert_called_with(
-            scope="A", notice_key="critical_guard:task-a", signer_record_id="staff-601", requested_by_openid="ou-0",
+        self.service._state_store.mop_signature_usage_statuses.assert_called_once_with(
+            scope="A", notice_key="critical_guard:task-a", requested_by_openid="ou-0",
         )
         self.directory.assert_called_once_with(refresh=False)
 

@@ -23,7 +23,7 @@
     <template v-else-if="state">
       <CheckHistory v-if="historyOpen" :key="String(user.open_id)" :scope="scope" @edit="recordId=$event" />
       <CheckOverview v-else-if="overviewOpen&&state.can_manage" :rows="state.overview?.rows||[]" :disabled="busy||uploading||saving" @select="openBuilding" />
-      <div v-else class="v2-check-workspace">
+      <div v-else class="v2-check-workspace" :class="{ 'has-check-rail': compact && !workbench && !headerToolsId && visibleTasks.length && task?.can_submit && !task.submitted }">
       <div v-if="visibleTasks.length" class="v2-check-shifts" data-v2-navigation><strong v-if="compact" class="ps-shifts-label">检查班次 <small>{{ visibleTasks.length }}</small></strong><button v-for="row in visibleTasks" :key="row.id" type="button" class="v2-check-choice" :class="{'is-selected':task?.id===row.id,'is-done':row.submitted}" :aria-pressed="task?.id===row.id" :disabled="busy||uploading||saving" @click="selectedId=row.id"><span>{{ row.shift }}班<CheckCircle2 v-if="row.submitted" :size="14" /></span><small class="v2-check-window">{{compact?shortDate(row.due*1000):dateLabel(row.due*1000)}} 至 {{compact?shortDate(row.deadline*1000):dateLabel(row.deadline*1000)}}</small><small v-if="row.submitted">{{completionLabel(row)}} · {{row.actor_name}} · {{row.items.length}} 项</small><small v-else>{{row.due>serverNow?(compact?'可提前检查':'未到时间，可提前检查'):row.deadline<=serverNow?(compact?'逾期待补做':'已逾期，可补做'):'待检查'}} · {{row.items.length}} 项</small></button></div>
       <div class="v2-check-task">
       <template v-if="task">

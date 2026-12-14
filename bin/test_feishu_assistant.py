@@ -924,6 +924,43 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('直接回复', (await self.channel.answer({**message, 'parent_id': '', 'root_id': ''}))['text'])
         read.assert_not_called()
 
+    async def test_digest_queries_select_one_section_without_loading_the_conversation(self):
+        payload = event(chat_type='group', content='@_user_1 @_user_2 这张卡里E楼有哪些维保没发？')
+        raw = payload['event']['message']
+        raw.update(parent_id='om_Card', root_id='om_Card')
+        raw['mentions'].append({'key':'@_user_2','id':{'open_id':'ou_Other'},'name':'其他同事'})
+        message = parse_message(payload, 'cliTest', 'ouBot')
+        self.assertNotIn('其他同事', message['question'])
+        request = SimpleNamespace(state=SimpleNamespace(feishu_message_route=message))
+        actor = {'id':'ou_Test','channel':'feishu:oc_Chat','scopes':['E']}
+        self.channel._request_context = AsyncMock(return_value=(request,actor))
+        self.channel._call = AsyncMock(return_value={'conversation_id':'fixture','turns':[]})
+        card = ('灯塔运维与学练汇总\n智航数据同步\n维保通告到期未发 · 3 项\n'
+                'B楼 · 1 项\nB楼维护（联系E楼）　已过截止 · 12月06日\n'
+                'E楼 · 2 项\nE楼电池　已过截止 · 12月06日\n'
+                'E楼冷机　今日到期 · 12月07日 17:00\n已完成\n'
+                '昨日学练汇总\n不相关内容　今日到期 · 12月07日\n每周学练汇总')
+        read = AsyncMock(return_value=('interactive',card))
+        self.channel._reference_reader = SimpleNamespace(reference_text=read)
+        result = (await self.channel.answer(message))['text']
+        for part in ('E楼电池','E楼冷机','17:00','2 项','出卡时'):
+            self.assertIn(part,result)
+        for part in ('B楼','不相关内容','其他同事'):
+            self.assertNotIn(part,result)
+        self.channel._call.assert_awaited_once()
+        invocation = self.channel._call.await_args
+        self.assertEqual(invocation.args[2], 'conversation')
+        self.assertRegex(invocation.kwargs['params']['operation_id'], r'^feishu_[a-f0-9]{40}$')
+        info = (await self.channel.answer({**message,'question':'这是啥'}))['text']
+        for section in ('昨日学练汇总','每周学练汇总','智航数据同步','维保通告到期未发'):
+            self.assertIn(section,info)
+        self.assertNotIn('分享会练习',info)
+        read.return_value = ('interactive',card.replace('3 项','12 项'))
+        self.assertIn('名单可能不全', (await self.channel.answer(message))['text'])
+        read.return_value = ('interactive','灯塔运维与学练汇总\n昨日学练汇总\n全部已完成')
+        self.assertNotIn('维保通告', (await self.channel.answer({**message,'question':'这啥'}))['text'])
+        self.assertTrue(all(call.args[2]=='conversation' for call in self.channel._call.await_args_list))
+
     async def test_maintenance_completion_feedback_replies_in_original_topic_without_writing(self):
         from datetime import datetime
         from lan_bitable_template_portal.feishu_workpartner import message_projection

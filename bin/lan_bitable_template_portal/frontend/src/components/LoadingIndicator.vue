@@ -10,4 +10,5 @@ import { LoaderCircle } from "lucide-vue-next";
 .loading-indicator { display: inline-flex; align-items: center; gap: 7px; color: inherit; vertical-align: middle; }
 .loading-spinner { flex: 0 0 auto; animation: loading-turn 1s linear infinite; }
 @keyframes loading-turn { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .loading-spinner { animation: none; } }
 </style>

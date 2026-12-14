@@ -1,0 +1,303 @@
+/* Shared screen geometry. Saved GridStack layouts, print sheets, signature ink
+   and spreadsheet cell dimensions keep their own sizing. */
+@media screen {
+  html.workspace-v2 .v2-main {
+    --desk-card-gap: 12px;
+    --desk-card-pad: 12px;
+  }
+
+  /* This desk is mounted under the portal navigation, not at the viewport origin. */
+  .workspace-v2 .v2-main .lh-stocktake .stocktake-page { min-height: 0 }
+  .workspace-v2 .v2-main .lh-stocktake .inventory-stocktake {
+    max-width: none;
+    padding-inline: 0;
+    padding-top: var(--desk-card-gap);
+  }
+
+  /* Top-level toolbars share the same left and right edges as the content. */
+  html.workspace-v2[data-v2-theme] .v2-shell:not(.is-print) .v2-main
+  :is(.usage-header, .timeline-head, .sync-head, .scene-desk > .serenity-heading,
+      .transfer-desk > .serenity-heading, .guard-station > .gd-top,
+      .v2-functions > .serenity-heading, .zh-console > .zh-mast,
+      .platform-desk > .console-heading, .mop-desk-bar, .sop-desk__toolbar) {
+    box-sizing: border-box;
+    min-width: 0;
+    border: 1px solid var(--workbench-line);
+    border-radius: var(--workbench-panel-radius);
+    background: var(--workbench-surface);
+    padding: 10px var(--desk-card-pad);
+    box-shadow: none;
+    gap: 8px 12px;
+    align-items: center;
+  }
+  .workspace-v2 .v2-main :is(.usage-header, .timeline-head, .sync-head, .gd-top, .console-heading) {
+    flex-wrap: wrap;
+  }
+  .workspace-v2 .v2-main :is(.usage-header, .timeline-head, .sync-head, .console-heading) > div:first-child {
+    min-width: 0;
+    flex: 1 1 11rem;
+  }
+  .workspace-v2 .v2-main :is(.usage-header, .timeline-head, .sync-head, .scene-desk, .gd-top) h1 { margin: 0 }
+  .workspace-v2 .v2-main :is(.usage-dashboard, .drill-sync, .timeline) {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }
+
+  /* Short collections share spare columns. Keep upload and action rows together. */
+  .workspace-v2 .v2-main :is(.guard-index, .guard-checks, .drd-screen .drd-shortlist,
+      .transfer-ledger, .scene-catalog) {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--tile-width, 235px)), 1fr));
+    align-items: stretch;
+    gap: var(--desk-card-gap);
+  }
+  .workspace-v2 .transfer-ledger { --tile-width: 338px }
+  .workspace-v2 .scene-catalog { --tile-width: 265px }
+  .workspace-v2 .v2-main :is(.guard-index, .guard-checks, .drd-shortlist, .transfer-ledger, .scene-catalog,
+    .account-directory, .people, .repair-desk-records) > :is(article,button,div) {
+    min-width: 0;
+    box-sizing: border-box;
+    overflow-wrap: anywhere;
+  }
+  .workspace-v2 .v2-main :is(.account-directory > article, .ssig .person-card, .guard-checks > div) {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .workspace-v2 .v2-main :is(.account-directory .serenity-actions, .ssig .person-card .ssig-actions,
+      .guard-checks > div > .serenity-segment) { margin-block-start: auto }
+  .workspace-v2 .v2-main .guard-checks > div > .serenity-segment { align-self: flex-start }
+  .workspace-v2 .v2-main :is(.gd-index, .guard-checks) { margin-bottom: 0 }
+  .workspace-v2 .v2-main :is(.identity-body, .access-grid, .overview-grid, .pair-columns, .zh-task-detail) {
+    gap: var(--desk-card-gap);
+    align-items: stretch;
+  }
+  .workspace-v2 .v2-main .zh-task-detail .zh-receipt {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .workspace-v2 .v2-main .zh-receipt .zh-receipt-row { align-items: baseline }
+  .workspace-v2 .v2-main .pair-columns .pair-batch > .td-primary { margin-top: auto }
+  .workspace-v2 .v2-main .pair-columns .pair-batch > .td-muted:only-of-type { margin-block: auto }
+  .workspace-v2 .v2-main .pair-columns .pair-assets { display: flex; flex-direction: column }
+  .workspace-v2 .v2-main .pair-columns .pair-asset-list { min-width: 0 }
+  .workspace-v2 .v2-main .usage-dashboard .usage-filters {
+    display: grid;
+    grid-template-columns: repeat(3,minmax(0,1fr));
+    gap: var(--desk-card-gap);
+    margin: var(--desk-card-gap) 0;
+  }
+  .workspace-v2 .usage-dashboard .usage-filters label {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    min-width: 0;
+  }
+  .workspace-v2 .usage-dashboard .usage-filters .v2-single-select { min-width: 0; width: 100% }
+  .workspace-v2 .v2-main .usage-dashboard .usage-metrics {
+    grid-template-columns: repeat(3,minmax(0,1fr));
+    gap: var(--desk-card-gap);
+    margin: var(--desk-card-gap) 0;
+  }
+  .workspace-v2 .usage-dashboard .usage-metrics button {
+    min-width: 0;
+    padding: var(--desk-card-pad);
+    overflow-wrap: anywhere;
+  }
+
+  /* Only default desktop lanes get independent list scrolling. A saved
+     layout continues to scroll in the viewport supplied by its editor. */
+  @container notice-desk (min-width: 761px) {
+    .workspace-v2 .notice-desk .v2-flow-grid .desk-lane {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      max-height: clamp(390px, calc(100dvh - 300px), 880px);
+      min-width: 0;
+    }
+    .workspace-v2 .notice-desk .v2-flow-grid .v2-responsive-body {
+      display: flex;
+      flex-direction: column;
+      overflow: visible;
+    }
+    .workspace-v2 .notice-desk .v2-flow-grid .v2-module-block { flex: 1 1 auto }
+    .workspace-v2 .notice-desk .v2-flow-grid .desk-lane > :not(.desk-records) { flex: none }
+    .workspace-v2 .notice-desk .v2-flow-grid .desk-records {
+      min-height: 0;
+      overflow-y: auto;
+      align-content: start;
+      scrollbar-width: thin;
+      scroll-padding-block: 6px;
+      padding: 2px;
+    }
+    .workspace-v2 .notice-desk .v2-flow-grid .lane-pagination {
+      margin-top: auto;
+      padding-block: 8px 0;
+    }
+  }
+  .workspace-v2 .v2-main .desk-record.is-ongoing footer { margin-top: auto }
+  .workspace-v2 .v2-mop-workspace .v2-flow-grid .mop-desk-panelbar { min-height: 38px }
+  @media (min-width: 901px) {
+    .workspace-v2 .v2-mop-workspace .v2-flow-grid :is(.mop-desk-ledger, .mop-desk-notice-grid, .mop-desk-file-grid) {
+      max-height: max(310px, 55dvh);
+      overflow: auto;
+      scrollbar-width: thin;
+    }
+    .workspace-v2 .v2-mop-workspace .v2-flow-grid .mop-desk-notices:has(.mop-desk-ledger > :nth-child(3)) {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+    }
+    .workspace-v2 .v2-mop-workspace .v2-flow-grid .v2-module-block:has(> .mop-desk-notices) { height: 100% }
+    .workspace-v2 .v2-mop-workspace .v2-flow-grid .mop-desk-ledger {
+      display: grid;
+      flex: 1;
+      grid-auto-rows: minmax(min-content, 1fr);
+    }
+    .workspace-v2 .v2-mop-workspace .v2-flow-grid .mop-desk-ledger .mop-desk-notice {
+      align-content: center;
+      row-gap: 6px;
+    }
+  }
+  .workspace-v2 .v2-main .desk-records:focus-visible {
+    outline: 2px solid var(--v2-blue);
+    outline-offset: 1px;
+  }
+
+  @media (min-width: 761px) {
+    .workspace-v2 .v2-main .identity-body { grid-template-columns: minmax(285px, 1fr) minmax(0, 2fr) }
+    .workspace-v2 .v2-main .identity-access { display: flex; flex-direction: column }
+    .workspace-v2 .v2-main .identity-facts {
+      flex: 1;
+      grid-template-columns: minmax(0,1fr);
+      align-content: space-evenly;
+      gap: 8px;
+    }
+    .workspace-v2 .identity-facts > div {
+      display: grid;
+      grid-template-columns: 6em minmax(0,1fr);
+      align-items: baseline;
+      gap: 8px;
+    }
+    .workspace-v2 .v2-main .identity-facts dd { margin: 0 }
+    .workspace-v2 .identity-module-row { padding-block: 6px }
+    .workspace-v2 .v2-main .access-settings { align-content: start }
+    .workspace-v2 .v2-main .access-grid:has(.access-empty) { grid-template-columns: minmax(0,1fr) }
+    .workspace-v2 .access-grid:has(.access-empty) .access-settings {
+      grid-template-columns: repeat(2,minmax(0,1fr));
+      align-items: start;
+    }
+    .workspace-v2 .access-grid:has(.access-empty) .access-settings > :is(h2,p,label:last-child) { grid-column: 1 / -1 }
+    .workspace-v2 .v2-main .access-grants:has(.access-empty) {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .workspace-v2 .access-grants .access-empty { padding: 0; margin: 0 }
+
+    /* Use the available space for more records until a detail is opened. */
+    .workspace-v2 .sp-review:has(.sp-review-main > .sp-card:first-child > .sp-empty) {
+      grid-template-columns: minmax(0, 1.42fr) minmax(330px, 1fr);
+      align-items: stretch;
+    }
+    .workspace-v2 .sp-review:has(.sp-review-main > .sp-card:first-child > .sp-empty) .sp-record-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+      max-height: clamp(235px, 33dvh, 370px);
+      gap: 6px;
+      align-content: start;
+    }
+    .workspace-v2 .sp-review-main:has(> .sp-card:first-child > .sp-empty) {
+      grid-template-rows: 1fr auto;
+      align-content: stretch;
+    }
+    .workspace-v2 .sp-review-main:has(> .sp-card:first-child > .sp-empty) .sp-checks {
+      grid-template-columns: minmax(0,1fr);
+    }
+    .workspace-v2 .sp-review-main > .sp-card:first-child:has(> .sp-empty) { grid-template-rows: auto 1fr }
+    .workspace-v2 .sp-review .sp-record-panel { min-width: 0 }
+  }
+
+  /* Put the chart next to the summary when there are too few records for a side column. */
+  @media (min-width: 821px) {
+    .workspace-v2 .v2-main .personal-summary {
+      gap: var(--desk-card-gap);
+      align-items: stretch;
+    }
+    .workspace-v2 .v2-main .personal-summary > section {
+      box-sizing: border-box;
+      background: var(--workbench-surface);
+      border: 1px solid var(--workbench-line);
+      border-radius: var(--workbench-panel-radius);
+      padding: 8px 14px 12px;
+    }
+    .workspace-v2 .personal-summary:not(:has(.personal-records > :nth-child(4))) {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .workspace-v2 .personal-summary:not(:has(.personal-records > :nth-child(4))) > section:first-child {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr);
+      grid-template-rows: auto 1fr;
+      gap: 0 24px;
+    }
+    .workspace-v2 .personal-summary .v2-motion-chart { grid-column: 2; grid-row: 1 / 3 }
+    .workspace-v2 .personal-summary .personal-metrics { align-self: center }
+    .workspace-v2 .personal-summary .personal-records { max-height: 320px; overflow-y: auto }
+    .workspace-v2 .personal-summary .personal-records:not(:has(> :nth-child(4))) {
+      display: grid;
+      grid-template-columns: repeat(auto-fit,minmax(min(100%, 315px), 1fr));
+      gap: 6px 18px;
+      margin: 0;
+    }
+    .workspace-v2 .personal-summary .personal-records li { border-bottom: 0; border-top: 1px solid var(--workbench-line) }
+  }
+  @media (min-width: 981px) {
+    .workspace-v2 .water-overview .building-book { display: flex; flex-direction: column }
+    .workspace-v2 .water-overview .building-list {
+      display: grid;
+      flex: 1;
+      grid-auto-rows: 1fr;
+    }
+    .workspace-v2 .water-overview .building-entry { height: 100%; padding-block: 8px }
+  }
+
+  /* In the standalone check, keep the handover files beside the form and
+     under the shift choices. Leave embedded and read-only views alone. */
+  @container shift-check (min-width: 980px) {
+    .workspace-v2 .v2-main .ps-desk .v2-check-workspace.has-check-rail {
+      display: grid;
+      grid-template-columns: minmax(285px, 1fr) minmax(0, 2.6fr);
+      grid-template-rows: auto auto 1fr;
+      gap: var(--desk-card-gap);
+    }
+    .workspace-v2 .has-check-rail > .v2-check-shifts { grid-column: 1; grid-row: 1 / 3 }
+    .workspace-v2 .ps-desk .v2-check-workspace.has-check-rail > .v2-check-task { display: contents }
+    .workspace-v2 .ps-desk .has-check-rail .ps-receipt { grid-column: 2; grid-row: 1 }
+    .workspace-v2 .ps-desk .has-check-rail .v2-check-form { grid-column: 2; grid-row: 2 / 4 }
+    .workspace-v2 .ps-desk .has-check-rail .ps-evidence { grid-column: 1; grid-row: 3; min-width: 0 }
+  }
+  @media (min-width: 541px) and (max-width: 960px) {
+    .workspace-v2 .v2-main .cab-desk .cab-metrics:has(> .cab-rate) { grid-template-columns: repeat(4,minmax(0,1fr)) }
+    .workspace-v2 .v2-main .cab-desk .cab-metrics:has(> :last-child:nth-child(7)) .cab-rate { grid-row: span 2 }
+  }
+  @media (max-width: 760px) {
+    html.workspace-v2 .v2-main { --desk-card-gap: 8px; --desk-card-pad: 10px }
+    .workspace-v2 .usage-dashboard .usage-filters label { grid-template-columns: minmax(0,1fr); gap: 4px }
+    .workspace-v2 .v2-main .usage-metrics button { padding: 9px 7px; font-size: 13px }
+    .workspace-v2 .v2-main .usage-metrics strong { font-size: 19px }
+    .workspace-v2 .v2-main .usage-metrics small { font-size: 11px }
+    .workspace-v2 .v2-main .guest-session { gap: 6px; flex-wrap: wrap }
+    .workspace-v2 .guest-session > .n-button { margin-left: auto }
+    .workspace-v2 .v2-main .guest-session .v2-brand { min-width: 0; gap: 6px; white-space: normal }
+    .workspace-v2 .v2-main .guest-session .v2-brand img { flex: none }
+  }
+  @media (max-width: 540px) {
+    .workspace-v2 .v2-main .usage-dashboard .usage-filters { grid-template-columns: repeat(2,minmax(0,1fr)) }
+    .workspace-v2 .usage-dashboard .usage-filters label:last-child { grid-column: 1 / -1 }
+    .workspace-v2 .v2-main .cab-desk .cab-metrics { grid-template-columns: repeat(2,minmax(0,1fr)) }
+    .workspace-v2 .v2-main .cab-desk .cab-metrics > :last-child:nth-child(odd) { grid-column: 1 / -1 }
+  }
+}

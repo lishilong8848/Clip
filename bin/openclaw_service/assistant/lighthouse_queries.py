@@ -171,7 +171,7 @@ def named_clarification_reply(question, previous):
 
 _FLOOR_FILTER = r'(?:[A-EH](?:\s*[、,，/和与]\s*[A-EH])*\s*[楼栋]|110(?:KV)?站|园区|全部楼栋|所有楼栋)'
 _SHIFT_FILTER = r'(?:长白班|白班|夜班|早班|晚班|中班)'
-_READ_FILTER = re.compile(rf'(?:那么|那)?(?P<mode>只看|仅看|也看|再加上)?\s*(?P<floor>{_FLOOR_FILTER})?'
+_READ_FILTER = re.compile(rf'(?:那么|那)?(?P<mode>只看|仅看|换成|也看|再加上)?\s*(?P<floor>{_FLOOR_FILTER})?'
                           rf'\s*(?P<shift>{_SHIFT_FILTER})?(?:的)?(?:呢)?[?？。！!\s]*', re.I)
 
 
@@ -823,8 +823,11 @@ def event_reply(data, *, details=False, status_details=False):
 
 
 def sent_notice_question(text):
-    """Only count questions, never an instruction to send or modify a notice."""
-    if not COUNT.search(text) or not business_domains(text) <= {"notices", "repair_notices", "history"}:
+    """Only completed sends. Preserve complex filters for the semantic reader."""
+    if not COUNT.search(text) and not (DETAIL.search(text) and past_action_question(text)
+                                       and not _NATIVE_READ_TERMS.sub('', text)):
+        return False
+    if not business_domains(text) <= {"notices", "repair_notices", "history"}:
         return False
     if not business_domains(text) or PENDING.search(text):
         return False

@@ -8,12 +8,15 @@
 .repair-desk-filters {display:flex;align-items:center;gap:5px;flex-wrap:wrap}
 .repair-desk-filters button,.repair-desk-record h3 button {font:inherit;cursor:pointer;color:var(--v2-ink)}
 .repair-desk-filters button {display:inline-flex;align-items:center;gap:7px;border:1px solid var(--soft-edge);border-radius:10px;padding:5px 11px;background:var(--soft-face);font-size:13px}
-.repair-desk-filters button[aria-pressed=true] {background:var(--repair-desk-mint);box-shadow:var(--soft-inset)}
+.repair-desk-filters button[aria-pressed=true] {background:var(--v2-palette-selection);color:var(--v2-palette-accent-text);border-color:currentColor}
 .repair-desk-filters b {font-variant-numeric:tabular-nums}
 .repair-desk-list {min-width:0;container:repair-records / inline-size}
 .repair-desk-list-head {padding:2px 0 8px}
 .repair-desk .repair-desk-list-head .v2-repair-list-caption {font-weight:650;color:var(--v2-ink)}
-.repair-desk-records {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(285px,100%),1fr));gap:8px}
+.repair-desk-records {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(285px,100%),1fr));gap:10px}
+@container repair-records (min-width:1170px){
+  .repair-desk-records:has(>:nth-child(3):last-child){grid-template-columns:repeat(3,minmax(0,1fr))}
+}
 .repair-desk-record {min-width:0;display:flex;flex-direction:column;align-items:stretch;gap:6px;padding:11px 12px;background:var(--soft-face);border:1px solid var(--soft-edge);border-radius:12px;box-shadow:var(--soft-key);cursor:pointer;color:var(--v2-ink)}
 .repair-desk-record:hover,.repair-desk-record:focus-within,.repair-desk-record.chosen {border-color:var(--v2-blue)}
 .repair-desk-record :is(header,footer) {display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
@@ -45,7 +48,20 @@
 .repair-desk-history .v2-repair-history {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr));gap:6px}
 .repair-desk-history .v2-repair-history button {min-width:0;border:1px solid var(--soft-edge);border-radius:9px;background:var(--soft-field)}
 @media(max-width:900px){.repair-desk-modal .repair-desk-project{grid-template-columns:minmax(0,1fr)}}
-@media(max-width:600px){.repair-desk .repair-desk-bar{padding:9px;gap:6px}.repair-desk .repair-desk-bar>.n-input{flex:1 1 140px}.repair-desk-filters button{min-height:40px}.repair-desk-layout:empty{display:none}.repair-desk-records{grid-template-columns:1fr}}
+@media(max-width:600px){
+  .repair-desk .repair-desk-bar{padding:9px;gap:6px}
+  .repair-desk .repair-desk-bar>.n-input{flex:1 1 46%;min-width:0;max-width:none}
+  .repair-desk .repair-desk-bar>.repair-profession-filter{width:clamp(112px,36%,150px)}
+  .repair-desk-filters{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+  .repair-desk-filters button{min-height:40px;justify-content:center;flex-wrap:wrap;gap:2px 5px;padding:4px;font-size:13px}
+  .repair-desk-layout:empty{display:none}
+  .repair-desk-records{grid-template-columns:1fr}
+}
+@media(max-width:375px){
+  .repair-desk .repair-desk-bar>.v2-repair-refresh{order:-1;margin-inline-start:auto}
+  .repair-desk .repair-desk-bar>:is(h1,.v2-local-scope){order:-2}
+  .repair-desk .repair-desk-bar>.n-input{flex-basis:42%}
+}
 
 
 .repair-desk-history-bar {display:flex;align-items:center;flex-wrap:wrap;gap:10px}.repair-desk-history-bar strong {white-space:nowrap}.repair-desk-history-bar .n-input {min-width:110px;flex:1 1 150px}

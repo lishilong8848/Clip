@@ -14,6 +14,7 @@ import {
 import type {
   StocktakeBulkRequest,
   StocktakeSheet,
+  StocktakeLine,
   StocktakeBulkTask,
   StocktakeBulkFailure,
 } from '@shared/inventory-stocktake.interface';
@@ -25,6 +26,7 @@ import {
 } from './StocktakeEmployeePicker';
 import {
   bulkConfirmStocktake,
+  getStocktakeBulkTask,
   waitStocktakeBulkTask,
 } from './inventory-stocktake.api';
 import {
@@ -37,6 +39,10 @@ export function StocktakeBulkDialog({
   open,
   onOpenChange,
   sheet,
+  pending,
+  currentMatches,
+  profession,
+  search,
   drafts,
   searchPeople,
   onSubmitting,
@@ -46,6 +52,10 @@ export function StocktakeBulkDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   sheet: StocktakeSheet;
+  pending: StocktakeLine[];
+  currentMatches: StocktakeLine[];
+  profession: string;
+  search: string;
   drafts: Map<string, StocktakeLocalDraft>;
   searchPeople: StocktakePeopleSearch;
   onSubmitting: (value: boolean) => void;
@@ -73,8 +83,15 @@ export function StocktakeBulkDialog({
     signature: string;
     request: StocktakeBulkRequest;
   } | null>(validRestored ? restored?.retry || null : null);
-  const pending = sheet.lines.filter((line) => line.status === 'draft');
-  const canConfirm = canUseStocktakeLines(useAccess(), 'confirm', pending);
+  const [confirmedCount, setConfirmedCount] = useState(0);
+  const previous = retry.current?.request;
+  const recovering = Boolean(previous || accepted.current);
+  const count = previous?.lines.length ?? accepted.current?.count ?? pending.length;
+  const principal = useAccess();
+  const professions = principal.specialties || [];
+  const canConfirm = canUseStocktakeLines(principal, 'confirm', pending);
+  const scopeText = profession === 'unassigned' ? '未填专业'
+    : profession === 'all' || profession === 'own' ? professions.join('、') || '全部专业' : profession;
   useEffect(() => {
     if (open) {
       setPhase('ready');
@@ -96,7 +113,8 @@ export function StocktakeBulkDialog({
       ? accepted.current.failures ?? []
       : result.latestBulk?.failures ?? [];
     const submittedIds = retry.current?.request.lines.map(line => line.recordId)
-      ?? pending.map(line => line.inventory.recordId);
+      ?? result.latestBulk?.recordIds ?? [];
+    setConfirmedCount(accepted.current?.confirmedCount ?? submittedIds.length - failures.length);
     for (const id of confirmedStocktakeBulkDraftIds(result.lines, submittedIds, failures)) {
       drafts.delete(keyFor(id));
     }
@@ -119,6 +137,22 @@ export function StocktakeBulkDialog({
         setPhase('accepted');
         onAccepted?.(task);
       };
+      const original = retry.current?.request;
+      const expected = original?.lines ?? pending.map(line => ({
+        recordId: line.inventory.recordId, expectedVersion: line.version,
+      }));
+      const current = new Map(currentMatches.map(line => [line.inventory.recordId, line.version]));
+      const sameSelection = expected.length === current.size && expected.every(
+        item => current.get(item.recordId) === item.expectedVersion);
+      // With a changed filter an earlier request may be queried, never posted again.
+      if (original && !accepted.current && !sameSelection) {
+        lock.current = true;
+        setPhase('accepted');
+        onSubmitting(true);
+        const task = await getStocktakeBulkTask({ ...original, id: original.clientMutationId });
+        if (task.status === 'error') throw new Error('原批次未完成，请恢复原筛选范围后重试。');
+        accepted.current = task;
+      }
       if (accepted.current) {
         lock.current = true;
         setPhase('accepted');
@@ -127,10 +161,11 @@ export function StocktakeBulkDialog({
         finish(result);
         return;
       }
+      if (!sameSelection || !pending.length) throw new Error('筛选结果已变化，请关闭后重新核对。');
       if (!retry.current && pending.some(line => drafts.get(keyFor(line.inventory.recordId))?.retry)) throw new Error('请先核对原单条盘点请求，再办理批量确认');
       if (!canConfirm) throw new Error('当前权限不能确认所选盘点条目');
       if (!person) throw new Error('请从在职员工中选择确认人');
-      const lines = retry.current?.request.lines || buildStocktakeBulkLines(sheet, drafts);
+      const lines = retry.current?.request.lines || buildStocktakeBulkLines({ ...sheet, lines: pending }, drafts);
       const payload = {
         scope: 'review' as const,
         month: sheet.month,
@@ -189,13 +224,13 @@ export function StocktakeBulkDialog({
             : '一键确认库存核盘'}
         </DialogTitle>
         <DialogDescription className="sr-only">
-          确认当前楼栋全部待确认库存条目
+          {recovering ? '核对上次批量确认的结果' : '确认当前筛选范围内所有分页的待盘条目'}
         </DialogDescription>
         {phase === 'success' ? (
           bulkFailures.length ? (
             <div className="space-y-2">
               <p role="status" className="text-sm text-amber-700">
-                {sheet.building}库存核盘部分确认：{bulkFailures.length} 项未确认，仍为草稿可单独重试；已确认项飞书同步中
+                {sheet.building}本次已确认 {confirmedCount} 项，{bulkFailures.length} 项未确认，已保留草稿供重试。
               </p>
               <ul className="max-h-40 space-y-1 overflow-y-auto rounded-md border border-amber-200 bg-amber-50 p-2 text-xs text-amber-900">
                 {bulkFailures.map((failure) => (
@@ -207,7 +242,7 @@ export function StocktakeBulkDialog({
             </div>
           ) : (
             <p role="status" className="text-sm text-green-700">
-              {sheet.building}库存核盘已确认，飞书同步中
+              {sheet.building}库存核盘已确认 {confirmedCount} 项，飞书同步中
             </p>
           )
         ) : (
@@ -216,11 +251,17 @@ export function StocktakeBulkDialog({
               <span>
                 {sheet.month} · {sheet.building}
               </span>
-              <strong>{pending.length} 项待确认</strong>
+              <strong>{recovering ? `原批次 ${count} 项` : `${count} 项待确认`}</strong>
             </div>
-            <p className="text-sm text-slate-600">
-              确认本楼全部待确认条目（含其他分页）。手填数量保留，空白数量按台账补齐。
-            </p>
+            {recovering ? (
+              <p className="text-sm text-slate-600">正在核对原批次。筛选范围变化后只查询原结果，不提交新记录。</p>
+            ) : (
+              <div className="space-y-1 text-sm text-slate-600">
+                <p className="break-all">{scopeText}{search && ` · 搜索“${search}”`}</p>
+                <p>仅确认当前筛选命中的可办理待盘项，包含其他分页。已盘和筛选外的记录保持不变。</p>
+                <p>保留手填数量，空白数量按台账补齐。</p>
+              </div>
+            )}
             <label className="space-y-2 text-sm">
               <span>批量确认人</span>
               <StocktakeEmployeePicker
@@ -256,7 +297,7 @@ export function StocktakeBulkDialog({
               disabled={
                 phase === 'submitting' ||
                 phase === 'accepted' ||
-                (!accepted.current && !canConfirm) ||
+                (!recovering && !canConfirm) ||
                 (!pending.length && !accepted.current && !retry.current)
               }
               onClick={() => void submit()}
@@ -267,7 +308,7 @@ export function StocktakeBulkDialog({
                   ? '正在提交…'
                   : accepted.current
                     ? '查询处理结果'
-                    : retry.current ? '核对原批量请求' : '确认本楼全部条目'}
+                    : retry.current ? '核对原批量请求' : `确认这 ${count} 项`}
             </Button>
           )}
         </DialogFooter>

@@ -25,7 +25,6 @@ for (const marker of [
   "statusPollKey",
   "preserveDraft",
   "requestDiscardChanges",
-  "refreshSignatureDirectory",
   "stepSignerOptionLabels",
   "commanderPersonOptionLabels",
   'v-model="uploadForm.assigned_scopes"',
@@ -41,6 +40,9 @@ for (const marker of [
 ]) {
   if (!page.includes(marker)) throw new Error(`DrillManagementPage 缺少稳定性保护: ${marker}`);
 }
+const refreshBlock = page.slice(page.indexOf("async function refreshSignaturePeople"), page.indexOf("async function loadExecution"));
+assert(refreshBlock.includes("loadPeople({ force: true, refresh: true })"), "刷新签名应读取完整演练人员目录");
+assert(!page.includes("refreshSignatureDirectory"), "签名管理分页列表不能替换演练人员库");
 if (page.includes("window.confirm")) throw new Error("演练页面仍使用原生确认框");
 if (page.includes("MopSignaturePadModal") || page.includes("sendMissingSignatureLink")) throw new Error("演练页面仍含分散签名采集入口");
 if (/signature\.image_data_url|signer\.image_url|signer\.signature_url/.test(page)) throw new Error("演练预览仍尝试渲染签名图片");

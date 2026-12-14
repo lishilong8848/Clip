@@ -71,6 +71,7 @@ class TaskAccessTests(unittest.TestCase):
         original = {'user': {'open_id': 'ou_alice', 'modules': modules, 'scope_rules': ['C']}, 'allowed_scopes': ['C']}
         session = {'user': {'open_id': 'ou_alice'}}
         controller = SimpleNamespace(_current_session=lambda request: session,
+            _read_frontend_entry=asyncio.to_thread,
             _request_target=lambda request: '/', _request_base_url=lambda request: 'http://testserver',
             _json_response=lambda request, session, payload: SimpleNamespace(headers={}, payload=payload))
         tasks = SimpleNamespace(has_task_access=Mock(return_value=granted))

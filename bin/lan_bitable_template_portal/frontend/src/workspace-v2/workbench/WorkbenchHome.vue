@@ -20,11 +20,12 @@ import { recordPickerModalHostKey } from '../../modalState';
 import { recipes, workbenchModules, workbenchRole, workbenchScopes, type ScopeOption } from './recipes';
 import { scopedUrl, workbenchPlanSource, workbenchSources, type Source, type SourceId, type WorkItem } from './sources';
 import { readWorkbenchRequest, useLearningBootstrap, useReadOnlyLayout, useWorkbenchReads } from './useWorkbenchReads';
+import { isCardTask, openPanorama, panoramaSource } from './panoramaTasks';
 import { deskActionOrder, deskRole, deskSources, deskTaskVisible, inDeskScope } from './deskPolicy';
 import { todoTimestamp } from '../businessTodos';
 import { eventLevelTone } from '../../eventManagementUtils';
 import { beijingDate, eventPeriodRange } from '../eventPeriod';
-import { noticeTileLabel, statusTone, taskDeadline, taskIsRunning, taskStart, taskStatus, taskTileKey, taskTilePriority, taskTileStyle, type TaskPeriod } from './taskTiles';
+import { currentAction, noticeTileLabel, statusTone, taskDeadline, taskIsRunning, taskStart, taskStatus, taskTileKey, taskTilePriority, taskTileStyle, type TaskPeriod } from './taskTiles';
 
 const props=withDefaults(defineProps<{user:Dict;scopes:ScopeOption[];scope:string;explicitScope?:boolean;toolbar?:HTMLElement}>(),{explicitScope:true});
 const emit=defineEmits<{open:[url:string]}>();
@@ -35,7 +36,7 @@ const clock=ref(Date.now());
 const authorizedScopes=computed(()=>workbenchScopes(props.scopes));
 const accessKey=computed(()=>JSON.stringify([props.user.open_id,props.user.union_id,props.user.level,props.user.role,
   props.user.category,props.user.specialties,props.user.home_scope,props.user.modules,props.user.scope_rules,props.user.impersonation,
-  props.user.tool_management_enabled,props.user.tool_management_full_access,props.user.can_manage_accounts,props.user.enabled,props.scopes]));
+  props.user.panorama_todos_enabled,props.user.tool_management_enabled,props.user.tool_management_full_access,props.user.can_manage_accounts,props.user.enabled,props.scopes]));
 const concreteScopes=computed(()=>authorizedScopes.value.filter(option=>/^[A-EH]$|^110$/.test(option.value)));
 const ownScope=computed(()=>concreteScopes.value.find(option=>option.value===props.user.home_scope)?.value
   || (concreteScopes.value.length===1?concreteScopes.value[0]?.value:'' )||'');
@@ -146,6 +147,7 @@ const sources=computed<Source[]>(()=>[
   ...workbenchSources(sourceContext.value,(path,signal)=>path==='/api/learning/bootstrap'
     ?readBootstrap(signal):readWorkbenchRequest(path,signal)),
   ...workbenchPlanSource(sourceContext.value,planMonths.value,readWorkbenchRequest),
+  ...panoramaSource(props.user,dataScope.value,concreteScopes.value.map(s=>s.value)),
   ...(canReadPreShift.value?[{
     id:'pre_shift' as const,label:'班前检查',section:'operations' as const,url:scopedUrl('/',{scope:checkScope.value}),
     async load(signal:AbortSignal){
@@ -201,11 +203,14 @@ const readIdentity=(item:WorkItem)=>JSON.stringify([item.kind,item.scope,item.ke
 const isRead=(item:WorkItem)=>readKeys.value.has(readIdentity(item));
 const inQueueScope=(row:WorkItem)=>composite(selectedScope.value)||inDeskScope(row,selectedScope.value);
 const queueTasks=computed(()=>allTasks.value.filter(inQueueScope));
+const panoramaCount=computed(()=>queueTasks.value.filter(item=>item.kind==='panorama').length);
 const periodPlans=computed(()=>(states.value.notice_plans?.result?.rows||[]).filter(item=>
   inQueueScope(item)&&deskTaskVisible(accountLevel.value,props.user,item,ownScope.value)));
-const periodTasks=computed(()=>{
+const periodTasks=computed<WorkItem[]>(previous=>{
   const current=new Set(queueTasks.value.flatMap(item=>item.sourceKey?[item.sourceKey]:[]));
-  return [...queueTasks.value,...periodPlans.value.filter(item=>!item.planEvidenceOnly&&(!item.sourceKey||!current.has(item.sourceKey)))];
+  const rows=[...queueTasks.value,...periodPlans.value.filter(item=>!item.planEvidenceOnly&&(!item.sourceKey||!current.has(item.sourceKey)))];
+  // An empty partition changes progress but not the agenda, counts or note lookups.
+  return previous && rows.length===previous.length && rows.every((row,i)=>row===previous[i]) ? previous : rows;
 });
 const unreadTasks=computed(()=>queueTasks.value.filter(item=>!isRead(item)));
 watch(context,()=>{
@@ -226,6 +231,7 @@ const groupPlacement=ref<'top-start'|'bottom-start'>('bottom-start');
 const groupMaxHeight=ref<number>();
 let tileTrigger: HTMLButtonElement | null=null;
 const queueSources=computed(()=>orderedSources.value.filter(source=>source.id!=='notice_plans'&&states.value[source.id]?.status!=='deny'));
+const overviewIssues=computed(()=>queueSources.value.filter(({id})=>['stale','down'].includes(states.value[id]?.status||'')));
 const sourcesForQueue=computed(()=>queueSources.value.filter(source=>
   taskView.value!=='previous-repairs'||source.id==='repair_management'));
 const isOverdue=(row:WorkItem)=>!!row.dueAt&&row.dueAt<=clock.value;
@@ -249,7 +255,8 @@ function scheduledToday(row:WorkItem) {
   return onDeskDay(start)||onDeskDay(end)||(start!==undefined&&start<dayStart.value&&end!==undefined&&end>dayStart.value);
 }
 function isTodayTask(row:WorkItem) {
-  return taskIsRunning(row)||scheduledToday(row);
+  if(row.kind==='panorama'&&row.dueAt!==undefined)return row.dueAt<dayEnd.value;
+  return taskIsRunning(row)||currentAction(row)||scheduledToday(row);
 }
 function isPreviousRepair(row:WorkItem) {
   const start=taskStart(row);
@@ -259,7 +266,7 @@ const hasPreviousRepairs=computed(()=>queueTasks.value.some(isPreviousRepair)||s
 const taskScopeLabel=(scope:string)=>/^[A-EH]$/.test(scope)?scope+'楼':scope==='110'?'110站':scope==='ALL'||scope==='CAMPUS'?'园区':scope;
 const taskModuleLabels:Partial<Record<SourceId,string>>={
   notices:'通告',events:'事件',event_notices:'事件',repair_management:'维修',critical_guard:'重保',risk_inspection:'专项排查',
-  water:'水耗',cabinet:'机柜',drills:'演练',accounts:'权限',ali_confirmation:'阿里确认',
+  panorama:'全景待办',water:'水耗',cabinet:'机柜',drills:'演练',accounts:'权限',ali_confirmation:'阿里确认',
   tool_management:'工具自检',tool_external:'工具送检',inspection:'巡检',learning:'学练',signatures:'签名',pre_shift:'班前检查',
 };
 const taskModuleLabel=(kind:SourceId)=>taskModuleLabels[kind]||sourceLabels.value.get(kind);
@@ -414,6 +421,7 @@ function taskWhen(item:WorkItem){
 let trigger:HTMLElement|null=null;
 const readOnly=(item:WorkItem)=>!!item.readOnly||sources.value.some(source=>source.id===item.kind&&source.readOnly);
 function actionLabel(item:WorkItem) {
+  if (item.kind==='panorama') return isCardTask(item.url)?'打开全景飞书机器人，在原卡片办理':'去全景办理';
   if (readOnly(item)) return '查看';
   if (item.kind==='accounts'&&globalDesk.value) return '授权审核';
   if (item.kind==='ali_confirmation') return '确认截图';
@@ -425,6 +433,13 @@ function canOpenNoticeDeletion(item:WorkItem){
     && item.kind==='notices'&&item.ongoing===true&&!readOnly(item);
 }
 function openItem(item:WorkItem){
+  if(item.kind==='panorama'){
+    const current=queueTasks.value.find(row=>row.kind==='panorama'&&row.key===item.key);
+    if(!current)return;
+    markRead(current);
+    openPanorama(current);
+    return;
+  }
   if(activeCase.value?.item.key===item.key){caseListOpen.value=false;focusCasePanel();return;}
   if (readOnly(item)) {
     changeCase({item,mode:'read',url:item.url,scope:item.scope});
@@ -612,7 +627,7 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
       </template>
 
       <details ref="queueDrawer" class="work-queue-drawer">
-      <summary><ClipboardList :size="16" aria-hidden="true"/><span>按模块办理</span><small v-if="queueIssues.length">{{ queueIssues.length }} 类待更新</small><ChevronRight :size="14" aria-hidden="true"/></summary>
+      <summary><ClipboardList :size="16" aria-hidden="true"/><span>按模块办理</span><span v-if="panoramaCount" class="panorama-count">全景待办 {{ panoramaCount }}</span><small v-if="queueIssues.length">{{ queueIssues.length }} 类待更新</small><ChevronRight :size="14" aria-hidden="true"/></summary>
       <section v-if="priorities.length" class="priority-board" aria-label="紧急事项">
         <header><h2><CircleAlert :size="17" aria-hidden="true" />紧急事项 <span>{{ priorities.length }}</span></h2>
           <RecordViewSwitch v-model="priorityView"/>
@@ -677,10 +692,10 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
       </details>
       <template #overview="{sealCount,showSeals}"><PeriodOverview :key="accessKey" :user="user" :scope="dataScope" :scope-label="currentScopeLabel"
         :scopes="concreteScopes" :role="role" :clock="clock" :tasks="periodTasks"
-        :plan-state="states.notice_plans?.status"
+        :plan-state="states.notice_plans?.status" :issues="overviewIssues" :reading="overviewReadNote.startsWith('统计中')"
         :seal-count="sealCount" :partial="!!queueNote && queueNote!=='暂无待办'" :action="actionLabel"
         v-model:filter="overviewFilter" v-model:period="overviewPeriod" :learning-revision="learningRevision"
-        @metrics="overviewCounts=$event" @task="openItem" @retry="load('notice_plans',true)" @show-seals="showSeals">
+        @metrics="overviewCounts=$event" @task="openItem" @retry="load($event,true)" @show-seals="showSeals">
         <template #metrics>
           <div class="work-metrics" role="group" aria-label="待办概览" :aria-busy="overviewReadNote.startsWith('统计中')">
             <button v-for="metric in metricItems" :key="metric.id" type="button" class="work-metric" :data-metric="metric.id"
@@ -738,8 +753,13 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
 .task-desk .work-metric:is([aria-pressed=true],:hover){background:var(--desk-blue-wash);color:var(--desk-blue)}
 .work-metric[aria-pressed=true] strong{color:inherit}
 .task-desk .work-metric:focus-visible{outline-offset:-3px}
+@container work-state (max-width:730px){
+  .task-desk .work-metric{justify-items:center;align-content:center;padding:6px 0;font-size:clamp(11px,3.45cqw,13px)}
+  .work-metric strong{font-size:clamp(17px,5cqw,20px)}
+}
 .work-queue-drawer{min-width:0;color:var(--desk-ink)}
 .work-queue-drawer>summary{display:flex;align-items:center;gap:6px;min-height:37px;width:max-content;max-width:100%;padding:4px 7px;color:var(--desk-blue);font-size:.82rem;cursor:pointer}
+.panorama-count{border-radius:6px;padding:2px 7px;background:var(--desk-blue-wash);font-weight:600;font-variant-numeric:tabular-nums}
 .work-queue-drawer>summary small{color:var(--desk-muted)}
 .work-queue-drawer[open]>summary svg:last-child{transform:rotate(90deg)}
 .work-queue-drawer[open]>.priority-board{margin-bottom:9px}

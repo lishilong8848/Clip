@@ -24,6 +24,7 @@ export function adaptAccounts(source) {
   for(const [start,end,text] of edits.sort((a,b)=>b[0]-a[0])) source=source.slice(0,start)+text+source.slice(end);
   source=source.replace('<script setup lang="ts">',`<script setup lang="ts">
 import { ShieldCheck } from 'lucide-vue-next';
+import '../workspace-v2/accountGrants.css';
 import { useDialog as useV2Dialog, useMessage as useV2Message } from 'naive-ui';
 import PermissionReview from '../workspace-v2/PermissionReview.vue';
 import { navigate as v2Navigate, registerNavigationGuard } from '../workspace-v2/navigation';`);

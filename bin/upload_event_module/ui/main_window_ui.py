@@ -921,9 +921,7 @@ class MainWindowUiMixin:
         # 截图界面打开期间暂停剪贴板监听，避免替换逻辑与截图流程冲突
         self._pause_clipboard_timer()
         # 标记为处理中，避免截图期间触发替换
-        list_widget, item = self._find_active_item_by_record_id(
-            self.current_screenshot_record_id
-        )
+        list_widget, item = self._find_upload_card(data)
         if item and not self._is_valid_list_item(item):
             item = None
             list_widget = None

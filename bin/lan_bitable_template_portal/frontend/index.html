@@ -9,7 +9,7 @@
       const retryUrl = new URL(location.href);
       const retryMarker = retryUrl.searchParams.get('__reload');
       const refreshingAfterRestart = /^2-\d+-restart$/.test(retryMarker || '');
-      const refreshingPage = refreshingAfterRestart || (retryMarker === null && performance.getEntriesByType?.('navigation')?.[0]?.type === 'reload');
+      const refreshingPage = /^2-\d+(?:-restart)?$/.test(retryMarker || '') || (retryMarker === null && performance.getEntriesByType?.('navigation')?.[0]?.type === 'reload');
       const resourceRetries = Number(retryMarker?.match(/^([12])-\d+(?:-restart)?$/)?.[1] || 0);
       if (retryMarker !== null || history.state?.workspaceResourceRetries) {
         retryUrl.searchParams.delete('__reload');
@@ -26,7 +26,7 @@
     <link rel="icon" type="image/svg+xml" href="/assets/clipflow-favicon.svg" />
     <link rel="stylesheet" href="/assets/page-navigation.css" />
     <title>南通基地-运维灯塔工作台</title>
-    <script src="/assets/connection-guard.js?v=9" defer></script>
+    <script src="/assets/connection-guard.js?v=10" defer></script>
   </head>
   <body>
     <div id="app">
@@ -40,6 +40,7 @@
           </div>
         </div>
         <section class="portal-entry-error" hidden>
+          <h1>未能打开页面</h1>
           <strong id="portal-entry-status"></strong>
           <button id="portal-entry-retry" class="portal-refresh-button" type="button">刷新页面</button>
         </section>
@@ -52,6 +53,7 @@
         const entry = status.closest('.portal-entry');
         const progress = entry.querySelector('.portal-refresh-progress');
         function showProgress(show) {
+          document.documentElement.toggleAttribute('data-portal-refresh', show);
           entry.classList.toggle('is-refreshing', show);
           progress.hidden = !show;
         }
@@ -72,7 +74,7 @@
         function restart(attempt) {
           if (!status.isConnected || requested) return;
           requested = true;
-          if (refreshingPage) showProgress(true);
+          showProgress(true);
           const url = new URL(location.href);
           url.searchParams.set('__reload', `${attempt}-${Date.now()}${refreshingAfterRestart ? '-restart' : ''}`);
           location.replace(url.href);
@@ -84,6 +86,7 @@
           status.textContent = navigator.onLine ? '页面暂时无法打开，请刷新页面。' : '当前设备已断网，请连接网络后重试。';
           document.querySelector('.portal-entry-preview').hidden = true;
           status.parentElement.hidden = false;
+          if (retry && document.activeElement === document.body) retry.focus({preventScroll:true});
           retry.onclick = () => { clearTimeout(pending); pending = 0; restart(2); };
         }
         function reconnect() {

@@ -150,12 +150,34 @@ function eventsFor(url) {
 const eventStats = records => ({ total: records.length, under_repair: records.filter(row => row.under_repair).length, i2_or_higher: records.filter(row => row.level === 'I2').length, i3: records.filter(row => row.level === 'I3').length });
 
 function racksFor(scope) {
+  if (process.env.RESPONSIVE_ROOM_MATRIX === '1') {
+    return Array.from({length:18},(_,i)=>Array.from({length:24+i},(_,j)=>({
+      room:String(201+i),rack:scope+(i+1)+'-'+String(j+1).padStart(2,'0'),
+      rack_type:j%4===0?'网络机柜':'服务器机柜',
+      state:j===1&&i%5===0?'unknown':j<21-i%7?'formal':j<23-i%6?'test':'off',
+      positions:[],power:null,
+    }))).flat();
+  }
   return [0, 1, 2].map(i => ({ room: i === 2 ? '202' : '201', rack: scope + '0' + (i + 1), state: ['formal', 'test', 'off'][i], rack_type: i === 1 ? '网络机柜' : '服务器机柜', power: i === 2 ? null : 4200, positions: [scope + (i + 1)] }));
 }
 function cabinetOverview(scope) {
   const racks = racksFor(scope), counts = { total: 3, powered: 2, formal: 1, test: 1, off: 1, unknown: 0 };
   const rooms = ['201', '202'].map((id, i) => ({ id, name: id + '机房', sheet: id, total: i ? 1 : 2, counts: { formal: i ? 0 : 1, test: i ? 0 : 1, off: i ? 1 : 0, unknown: 0 },
     types: { '服务器机柜': 1, '网络机柜': i ? 0 : 1 } }));
+  if (process.env.RESPONSIVE_ROOM_MATRIX === '1') {
+    function values(list) {
+      const total=list.length, n=state=>list.filter(r=>r.state===state).length;
+      return {total,formal:n('formal'),test:n('test'),off:n('off'),unknown:n('unknown'),powered:n('formal')+n('test')};
+    }
+    rooms.length=0;
+    for(const id of new Set(racks.map(r=>r.room))){
+      const group=racks.filter(r=>r.room===id), totals=values(group);
+      const byType=Object.fromEntries(['网络机柜','服务器机柜'].map(t=>[t,values(group.filter(r=>r.rack_type===t))]));
+      rooms.push({id,name:id+' 包间',sheet:id,total:group.length,counts:totals,type_counts:byType,type_summary:byType,
+        types:Object.fromEntries(Object.entries(byType).map(([type,item])=>[type,item.total]))});
+    }
+    Object.assign(counts,values(racks));
+  }
   return { version: 1, updated_at: stamp, record_count: 3, inventory_only: 0, issues: [], counts, rooms, racks,
     sheet_formats: [{ sheet: '机柜上电时间统计', groups: [{}], columns: [{ column: 1, field: 'room', label: '包间', width: 100 }, { column: 2, field: 'rack', label: '机柜', width: 100 }, { column: 3, field: 'rack_type', label: '类型', width: 160 }] }] };
 }
@@ -339,7 +361,14 @@ export async function coreFixture({ url, method = 'GET', body }) {
     if (p === '/workbench-lite') return { status: 200, contentType: 'text/html; charset=utf-8', body: page.html };
     if (p === '/api/workbench') {
       if (q.get('work_type') !== 'all') return ok(page.payload);
-      const all = Object.values(pages); return ok({ records: all.flatMap(v => v.payload.records), ongoing: all.flatMap(v => v.payload.ongoing), records_pagination: { total: 18, page: 1, page_size: 30, total_pages: 1 }, ongoing_pagination: { total: 18, page: 1, page_size: 30, total_pages: 1 } });
+      const requested = q.get('scope') || scope;
+      const all = ['ALL','CAMPUS'].includes(requested)
+        ? (await Promise.all(codes.map(code => noticesFor(code)))).flatMap(group => Object.values(group))
+        : Object.values(pages);
+      const records = all.flatMap(v => v.payload.records), ongoing = all.flatMap(v => v.payload.ongoing);
+      const paging = rows => ({ total: rows.length, page: 1, page_size: rows.length, total_pages: 1 });
+      return ok({ scope:requested, source_snapshot_ready:true, records, ongoing,
+        records_pagination:paging(records), ongoing_pagination:paging(ongoing) });
     }
     const id = q.get('active_item_id') || q.get('record_id');
     const detail = page.details[q.get('manual') === '1' ? '_manual' : id] || page.details['audit-plan-' + scope + '-' + kind + '-0'];
@@ -352,6 +381,7 @@ export async function coreFixture({ url, method = 'GET', body }) {
     if (method === 'PUT') { const draft = { ...data, version: (drafts.get(key)?.version || 0) + 1 }; drafts.set(key, draft); return ok({ draft }); }
     return null;
   }
+  if (p === '/api/workbench/dingtalk-options' && method === 'GET') return ok({robots:[],selected_robot_ids:[]});
   if (p === '/api/workbench/planned-notice-prefill') return ok({ selected: { source_record_id: q.get('record_id') }, draft: {}, recommendations: [{ work_type: q.get('work_type') || 'maintenance', source_building: scope === 'A' ? 'B' : 'A', source_title: '同类通告历史参考（隔离数据）', source_updated_at: stamp,
     suggested_values: { content: scope + '楼设备运行状态与资料核对', reason: '按周期开展核查', impact: '现场核实后填写实际影响范围', execution_party: '自维' }, needs_site_confirmation: ['impact'] }] });
   if (p === '/api/workbench/source-options') return ok({ items: [0, 1, 2].map(i => ({ source_record_id: 'audit-plan-' + scope + '-maintenance-' + i, title: scope + '楼源表事项' + (i + 1), building: scope + '楼', maintenance_cycle: i === 2 ? '' : '每月', progress: '未开始' })) });
@@ -408,6 +438,11 @@ export async function coreFixture({ url, method = 'GET', body }) {
   if (p === '/api/engineer/mop/upload-signed') return ok({ uploaded_at: stamp, notice_key: data.notice_key, source_record_id: data.source_record_id });
 
   if (p === '/api/repair-management/stream') return blank();
+  if (p === '/api/repair-management/overview' && method === 'GET') {
+    const counts=rows=>({pending:rows.filter(row=>row.workflow==='未开始').length,
+      in_progress:rows.filter(row=>row.workflow==='维修中').length,month_total:rows.length,year_total:rows.length});
+    return ok({aggregate:counts(projects),scopes:Object.fromEntries(codes.map(code=>[code,counts(projects.filter(row=>row.scope===code))]))});
+  }
   if (p === '/api/repair-management/changes') return ok({ changes: [], cursor: 0 });
   if (p === '/api/repair-management/status') { const records = projects.filter(row => inScope(row, q.get('scope'))), offset=Number(q.get('offset'))||0, limit=Number(q.get('limit'))||50; return ok({ stats: { total: records.length, without_followup: records.filter(row => !row.followup_count).length, in_progress: records.filter(row => row.followup_count).length, completed_total: 0 }, records: records.slice(offset,offset+limit), total: records.length }); }
   if (p === '/api/repair-management/records' && method === 'GET') return ok({ fields: projectFields, ...paginate(projects.filter(row => inScope(row, q.get('scope')) && (q.get('state') !== 'completed' || row.is_completed)), url) });

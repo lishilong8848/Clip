@@ -25,6 +25,13 @@ const confirmation = ref<InstanceType<typeof ReloadPageConfirmation> | null>(nul
 .assistant-entry-fallback.assistant-fallback-above-nav { bottom: calc(88px + env(safe-area-inset-bottom, 0px)); }
 .assistant-entry-fallback.assistant-fallback-inline { position: static; width: auto; height: auto; min-height: 44px; flex-direction: row; gap: 8px; padding: 8px 14px; border-radius: 10px; }
 .assistant-entry-fallback:focus-visible { outline: 3px solid #14b8a6; outline-offset: 3px; }
+.assistant-entry-fallback:not(.assistant-fallback-inline) {
+  width: 54px; height: 54px; right: 16px; gap: 0;
+  background: var(--v2-palette-accent,#1859d6); color: var(--v2-palette-on-accent,#fff);
+  border: 2px solid #ffffffb3; box-shadow: 0 4px 15px #15366729;
+}
+.assistant-entry-fallback:not(.assistant-fallback-inline) span { display:none }
+.assistant-entry-fallback:not(.assistant-fallback-inline):disabled { pointer-events:none }
 .spin { animation: loading-spin 1s linear infinite; }
 @keyframes loading-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }

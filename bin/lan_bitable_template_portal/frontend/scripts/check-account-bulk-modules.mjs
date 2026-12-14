@@ -100,7 +100,7 @@ app.component('LoadingIndicator', LoadingIndicator).component('UiTransition', Ui
           if (state.readDelay) await new Promise(resolve => setTimeout(resolve, state.readDelay));
           if (state.readFail) return send('隔离目录读取失败', 503);
           return send({ items: state.people, policy: state.policy, scope_options: scopeOptions,
-            category_options: [{ value: 'operator', label: '值班员' }, { value: 'shift_leader', label: '值班长' }, { value: 'supervisor', label: '主管' }], module_options: modules,
+            category_options: [{ value: 'operator', label: '值班员' }, { value: 'shift_leader', label: '值班长' }, { value: 'supervisor', label: '主管' }], module_options: state.options || modules,
             level_options: ['L1', 'L2', 'L3', 'L4'].map(value => ({ value, label: value })), loaded_at: 1700000000 });
         }
         if (url.pathname === '/api/repair-management/people') {
@@ -222,6 +222,48 @@ try {
     assert.equal(state.posts.length, 0);
     await page.keyboard.press('Escape');
     await picker.waitFor({ state: 'hidden' });
+
+    // Real per-person workflow. One functional group must never grant its parent business group.
+    state = fixture();
+    const stocktake=['','_manage','_read','_export','_create','_update','_confirm','_delete'].map((suffix,i)=>({
+      value:'inventory_stocktake'+suffix,label:'库存盘点 · '+['查看及导出','全部办理','仅查看','导出','生成清单','填写及照片','确认及完成','撤销批量确认'][i],group:'业务管理'}));
+    state.options=[...modules,...stocktake,{value:'notice_timeline',label:'通告时间台账',group:'业务管理'},
+      {value:'notice_time_edit',label:'通告时间更正',group:'业务管理'},{value:'locked',label:'受限功能',group:'通告办理',admin_only:true}];
+    state.policy.modules=state.options.map(o=>o.value).filter(key=>key!=='inventory_stocktake_delete');
+    state.people[0].modules.push('inventory_stocktake_read');
+    await page.goto(origin+'/__account-bulk-fixture?groups');
+    const manage = v2 ? page.locator('.account-directory article').first().getByRole('button',{name:'查看账号'})
+      : page.getByRole('button',{name:'管理隔离人员0',exact:true});
+    await manage.click();
+    const editor=page.getByRole('dialog');
+    const box = name=>editor.getByRole('checkbox',{name,exact:true});
+    const inventory=box('选择库存盘点全部模块');
+    assert(await inventory.evaluate(el=>el.indeterminate));
+    await inventory.check();
+    assert(await box('库存盘点 · 撤销批量确认').isDisabled());
+    assert(!(await box('库存盘点 · 撤销批量确认').isChecked()));
+    assert(!(await box('水耗管理').isChecked()));
+    await box('选择通告办理全部模块').check();
+    assert(await box('受限功能').isDisabled());
+    assert(!(await box('受限功能').isChecked()));
+    await box('选择通告办理全部模块').uncheck();
+    await box('选择通告时间台账全部模块').check();
+    const search=editor.getByRole('searchbox',{name:'搜索授权功能'});
+    await search.fill('填写及照片');
+    await editor.getByRole('button',{name:'清空匹配项'}).click();
+    await search.fill('');
+    assert(await inventory.evaluate(el=>el.indeterminate));
+    assert(await box('库存盘点 · 确认及完成').isChecked());
+    await inventory.check();
+    assert.equal(state.posts.length,0);
+    await editor.getByRole('button',{name:v2?'保存授权':'保存权限',exact:true}).click();
+    await editor.waitFor({state:'hidden'});
+    assert.equal(state.posts.length,1);
+    assert.deepEqual(new Set(state.posts[0].changes[0].modules),new Set(['event','links','notice_timeline','notice_time_edit',...stocktake.slice(0,7).map(o=>o.value)]));
+    await manage.click();
+    assert(await inventory.isChecked());
+    await page.keyboard.press('Escape');
+    await editor.waitFor({state:'hidden'});
     state = fixture();
     if (v2) {
       await page.goto(origin + '/__account-bulk-fixture?test_cache');

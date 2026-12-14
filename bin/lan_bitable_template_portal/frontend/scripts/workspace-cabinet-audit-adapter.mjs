@@ -21,28 +21,8 @@ export function adaptCabinetAudit(source,kind){
     const heading=one(code,node=>node.tag==='header'&&hasClass(node,'heading'),'heading');
     const actions=one(heading.loc.source,node=>hasClass(node,'actions'),'actions');
     code=code.replace(actions.loc.source,actions.loc.source.replace('class="actions"', 'class="actions v2-cabinet-actions"'));
-    const summary=one(code,node=>node.tag==='section'&&node.props.some(prop=>prop.name==='if'&&prop.exp?.content==="tab === 'overview'"),'room summary');
-    code=code.replace('</script>',`function v2RoomRate(room: Dict): string {
-  const powered=v2CabinetKnownSum([room.counts?.formal,room.counts?.test]);
-  return typeof powered==='number'&&typeof room.total==='number'&&room.total>0 ? (powered/room.total*100).toFixed(1)+'%' : '—';
-}
-</script>`);
-    const cards=`<div class="v2-room-cards">
-      <article v-for="room in overview.rooms" :key="room.id" class="v2-room-card">
-        <header><button class="link" @click="showRoomRecords(room.id)">{{ room.carrier ? 'B-' + room.id + '运营商机房' : room.name }}<small>{{ room.id }} 包间</small></button><button class="link" @click="showStateRacks('total',room.id)">总数 {{ room.total }}</button></header>
-        <dl class="v2-room-key-counts"><div><dt>已上电</dt><dd><button class="link" @click="showStateRacks('powered',room.id)">{{ room.counts.formal + room.counts.test }}</button></dd></div><div><dt>未上电/已下电</dt><dd><button class="link" @click="showStateRacks('off',room.id)">{{ room.counts.off }}</button></dd></div><div><dt>上电率</dt><dd>{{ v2CabinetRateText({...room.counts,total:room.total}) }}</dd></div></dl>
-        <div class="v2-room-links"><button class="link" @click="showStateRacks('unknown',room.id)">待核实 {{ room.counts.unknown }}</button><button v-if="room.carrier && !room.sheet" class="link" @click="tab = 'carrier'; rackRoom = room.id; rackState = ''">运营商机房</button><button v-else class="link" @click="tab = 'layout'; selectRoom(room.id)">{{ room.sheet ? '查看平面图' : '查看目录' }}</button></div>
-        <details><summary>电源与机柜分类</summary><div class="v2-room-power"><button v-for="state in ['formal','test']" :key="state" class="link" @click="showStateRacks(state,room.id)">{{ stateLabels[state] }} {{ room.counts[state] }}</button></div><dl v-for="type in ['网络机柜','服务器机柜']" :key="type" class="v2-room-type"><dt>{{ type }}</dt><dd>总数 {{ room.types[type] ?? '—' }} · 已上电 {{ room.type_summary?.[type]?.powered ?? ((room.type_counts?.[type]?.formal || 0) + (room.type_counts?.[type]?.test || 0)) }} · 未上电 {{ room.type_summary?.[type]?.off ?? room.type_counts?.[type]?.off ?? '—' }}</dd></dl></details>
-      </article>
-      <details class="v2-room-totals"><summary>全部包间合计 · {{ roomTotals.total }} 柜</summary><p>已上电 {{ roomTotals.counts.formal + roomTotals.counts.test }} · 未上电/已下电 {{ roomTotals.counts.off }} · 待核实 {{ roomTotals.counts.unknown }}</p><p>正式电 {{ roomTotals.counts.formal }} · 测试电 {{ roomTotals.counts.test }}</p><p v-for="type in ['网络机柜','服务器机柜']" :key="type">{{ type }}：总数 {{ roomTotals.types[type] }} · 已上电 {{ roomTotals.type_summary[type].powered }} · 未上电 {{ roomTotals.type_summary[type].off }}</p></details>
-    </div>`;
-    const knownCards=cards.replaceAll('room.counts.formal + room.counts.test','v2CabinetKnownSum([room.counts?.formal,room.counts?.test])')
-      .replace('v2CabinetRateText({...room.counts,total:room.total})','v2RoomRate(room)')
-      .replaceAll('((room.type_counts?.[type]?.formal || 0) + (room.type_counts?.[type]?.test || 0))','v2CabinetKnownSum([room.type_counts?.[type]?.formal,room.type_counts?.[type]?.test])')
-      .replaceAll('{{ room.total }}',"{{ room.total ?? '—' }}")
-      .replace(/{{ room\.counts\.(off|unknown) }}/g,"{{ room.counts?.$1 ?? '—' }}")
-      .replace('{{ room.counts[state] }}',"{{ room.counts?.[state] ?? '—' }}");
-    code=code.replace(summary.loc.source,summary.loc.source.replace('class="table-wrap mobile-card-table"','class="table-wrap mobile-card-table v2-room-summary"').replace('<table>',knownCards+'<table>'));
+    code=code.replace('<script setup lang="ts">',`<script setup lang="ts">
+import CabinetRoomTable from '../workspace-v2/CabinetRoomTable.vue';`);
   }else{
     const scope=one(code,node=>node.tag==='select'&&node.props.some(prop=>prop.name==='model'&&prop.exp?.content==='listScope'),'batch scope');
     // The page-header ScopePicker controls the same route/props; keep one scope input.

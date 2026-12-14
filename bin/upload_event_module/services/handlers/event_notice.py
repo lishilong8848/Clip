@@ -41,6 +41,18 @@ class EventNoticeHandler(BaseNoticeHandler):
     EVENT_LEVEL_OPTIONS = set(EVENT_LEVEL_OPTIONS)
 
     def build_create_fields(self, payload: NoticePayload) -> dict:
+        # Set only by the archive worker after a verified external deletion.
+        baseline = getattr(payload, "_qt_restored_fields", None)
+        if baseline:
+            fields = {field: baseline[field] for key, field in EVENT_NOTICE_FIELDS.items()
+                      if field in baseline and key not in {"end_time", "end_snapshot"}}
+            for key in ("response_snapshot", "progress_snapshot", "recover_snapshot"):
+                name = EVENT_NOTICE_FIELDS[key]
+                if name in fields:
+                    fields[name] = [{"file_token": f["file_token"]} for f in fields[name] or [] if f.get("file_token")]
+            if not payload._qt_restore_only:
+                fields.update(self.build_update_fields(payload))
+            return fields
         info = extract_event_info(payload.text) or {}
         time_str = payload.occurrence_date or info.get("time_str", "")
         occurrence_dt = self._parse_event_datetime(time_str)

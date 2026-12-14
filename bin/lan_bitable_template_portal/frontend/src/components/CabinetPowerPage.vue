@@ -67,7 +67,7 @@
         <button v-for="item in tabs" :key="item.key" :class="{ active: tab === item.key }" @click="changeTab(item.key)">{{ item.label }}</button>
         <span>{{ overview.record_count }} 条台账</span>
       </nav>
-      <section v-if="tab === 'overview'" class="table-wrap mobile-card-table">
+      <section v-if="tab === 'overview'" class="table-wrap legacy-room-summary">
         <p v-if="typeWarningRooms.length" class="summary-type-warning">{{ typeWarningRooms.join('、') }} 包间的机柜类型目录待核对；总数按模板固定，分类上下电数仅统计已识别类型。</p>
         <table><thead><tr><th>包间</th><th>总数</th><th>已上电</th><th>正式电</th><th>测试电</th><th>未上电/已下电</th><th>待核实</th><th>网络机柜总数</th><th>网络已上电</th><th>网络未上电</th><th>服务器机柜总数</th><th>服务器已上电</th><th>服务器未上电</th><th>平面图</th></tr></thead><tbody>
           <tr v-for="room in overview.rooms" :key="room.id">
@@ -233,7 +233,7 @@ import { useUsagePage } from '../usageNavigation';
 import { randomHexId, resilientStorage } from "../browserStorage";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { ArrowUpRight, Building2, ChevronLeft, ChevronRight, ClipboardList, CloudUpload, Download, FileCheck2, FileSpreadsheet, Files, HardDrive, History, Loader2, Pencil, Plus, RefreshCw, Save, Search, Settings2, Trash2, TriangleAlert, X, ZoomIn, ZoomOut } from 'lucide-vue-next';
-import { downloadFile, invalidateReadCache, requestJson, type Dict } from '../api/client';
+import { downloadFile, invalidateReadCache, pendingReadDelay, requestJson, type Dict } from '../api/client';
 import { usePageReadRefresh } from '../api/usePageReadRefresh';
 import { navigate, registerNavigationGuard } from '../navigation';
 import { isAssistantEvent } from '../modalState';
@@ -315,18 +315,23 @@ const roomTotals = computed(() => {
 });
 const typeWarningRooms = computed(() => (overview.value.rooms || []).filter((room: Dict) => Object.values(room.type_warnings || {}).some(Boolean)).map((room: Dict) => room.id));
 const tab = ref('overview'), tabs = computed(() => [{ key: 'overview', label: '包间汇总' }, { key: 'layout', label: '原始平面图' }, { key: 'records', label: '机柜台账' }, { key: 'racks', label: '机柜状态' }, ...(props.scope === 'B' ? [{ key: 'carrier', label: '运营商机房' }] : [])]);
-const rackState = ref(''), rackRoom = ref(''), rackSearch = ref(''), rackPage = ref(1);
+const rackType = ref(''), rackState = ref(''), rackRoom = ref(''), rackSearch = ref(''), rackPage = ref(1);
 const racksLoading = ref(false);
 const rackRooms = computed(() => (overview.value.rooms || []).filter((r: Dict) => tab.value !== 'carrier' || r.carrier));
 const rackRoomIds = computed(() => new Set(rackRooms.value.map((room: Dict) => room.id)));
-const stateRacks = computed(() => (overview.value.racks || []).filter((r: Dict) => (!rackState.value || r.state === rackState.value || rackState.value === 'powered' && ['formal','test'].includes(r.state)) && (!rackRoom.value || r.room === rackRoom.value) && r.rack.includes(rackSearch.value.toUpperCase()) && rackRoomIds.value.has(r.room)));
+const stateRacks = computed(() => (overview.value.racks || []).filter((r: Dict) => (!rackType.value || r.rack_type === rackType.value) && (!rackState.value || r.state === rackState.value || rackState.value === 'powered' && ['formal','test'].includes(r.state)) && (!rackRoom.value || r.room === rackRoom.value) && r.rack.includes(rackSearch.value.toUpperCase()) && rackRoomIds.value.has(r.room)));
 const paginationPages = (current: number,total: number) => [...new Set([1,total,...Array.from({length:5},(_,i)=>current+i-2)])].filter(p=>p>=1 && p<=total).sort((a,b)=>a-b);
 const rackPageNumbers = computed(() => paginationPages(rackPage.value,Math.max(1,Math.ceil(stateRacks.value.length/50))));
 watch(() => tab.value === 'racks' || tab.value === 'carrier' ? stateRacks.value.length : 0, n => { rackPage.value = Math.min(rackPage.value,Math.max(1,Math.ceil(n/50))); });
-const unnumberedCount = (room: Dict) => room.unlocated_counts?.[rackState.value || 'total'] || 0;
+const unnumberedCount = (room: Dict) => {
+  // Only carrier-room gaps are attributed to the network inventory in cabinet_power.overview.
+  if (rackType.value && !(room.carrier && rackType.value==='网络机柜')) return 0;
+  return room.unlocated_counts?.[rackState.value || 'total'] || 0;
+};
 const unnumberedRooms = computed(() => rackRooms.value.filter((room: Dict) => !rackSearch.value && (!rackRoom.value || room.id === rackRoom.value) && unnumberedCount(room)));
-watch([rackState,rackRoom,rackSearch,tab],() => { rackPage.value = 1; });
-function showStateRacks(state: string, room = ''): void { rackState.value = state === 'total' ? '' : state; rackRoom.value = room; rackSearch.value = ''; tab.value = 'racks'; }
+watch(()=>props.scope,()=>{rackType.value='';});
+watch([rackState,rackRoom,rackSearch,rackType,tab],() => { rackPage.value = 1; });
+function showStateRacks(state: string, room = '', type = ''): void { rackType.value=type; rackState.value = state === 'total' ? '' : state; rackRoom.value = room; rackSearch.value = ''; tab.value = 'racks'; }
 async function locateRack(rack: Dict): Promise<void> { tab.value = 'layout'; mapSearch.value = rack.rack; await selectRoom(rack.room); await nextTick(); viewport.value?.querySelector('.found')?.scrollIntoView({ block: 'center', inline: 'center' }); }
 function registerCarrier(room: string): void { openEditor(); Object.assign(form,{ room, rack: '', rack_type: '网络机柜', add_inventory: true }); editBaseline = JSON.stringify(form); }
 const metricItems = [{ key: 'total', label: '机柜总数' }, { key: 'powered', label: '已上电' }, { key: 'formal', label: '正式电' }, { key: 'test', label: '测试电' }, { key: 'off', label: '未上电 / 已下电' }, { key: 'unknown', label: '待核实' }];
@@ -436,7 +441,7 @@ async function startJob(path: string): Promise<void> {
   } catch (exc: any) { if (requestId && (!exc?.status || exc.status >= 500)) error.value = '导出启动响应未确认，后台可能仍在执行。请点击“继续上次导出”核验原任务。'; else fail(exc); }
   finally { startingJob.value = false; startingKind.value = ''; }
 }
-async function pollJob(): Promise<void> {
+async function pollJob(attempt = 0): Promise<void> {
   if (disposed) return;
   try {
     const id = job.value.job_id;
@@ -450,7 +455,7 @@ async function pollJob(): Promise<void> {
         void downloadExport(current.result.export_id);
       }
     }
-    if (['pending', 'running'].includes(job.value.status)) { pollTimer = scheduleVisible(pollJob,1800); return; }
+    if (['pending', 'running'].includes(job.value.status)) { pollTimer = scheduleVisible(()=>void pollJob(attempt+1),pendingReadDelay(attempt,1800)); return; }
     taskStorage.removeItem(storageKey);
     if (job.value.kind === 'export' && job.value.status === 'succeeded') { pendingExportRequest.value = ''; taskStorage.removeItem(exportRequestKey); }
     if (job.value.status === 'succeeded') {
@@ -459,7 +464,7 @@ async function pollJob(): Promise<void> {
       if (tab.value === 'records') await loadRecords(records.value.page || 1);
       if (tab.value === 'layout') await selectRoom(currentRoom.value);
     }
-  } catch (exc) { fail(exc); if (!disposed) pollTimer = scheduleVisible(pollJob,4000); }
+  } catch (exc) { fail(exc); if (!disposed) pollTimer = scheduleVisible(()=>void pollJob(2),4000); }
 }
 function saveAllExportState(): void {
   if (!allExportBatchId.value) return;
@@ -477,13 +482,14 @@ function applyAllExportBatch(batch: Dict): void {
 async function pollAllExports(): Promise<void> {
   if (!allExportBatchId.value || disposed) return;
   allExportBusy.value = true;
+  let attempt = 0;
   while (!disposed && allExportBatchId.value) {
     try {
       const batch = await read('export-batches/' + allExportBatchId.value,{},12000);
       applyAllExportBatch(batch); saveAllExportState();
       if (batch.status === 'interrupted') { await write('export-batches/' + allExportBatchId.value + '/resume',{}); continue; }
       if (['failed','succeeded'].includes(batch.status)) break;
-      await new Promise(resolve => setTimeout(resolve,1800));
+      await new Promise(resolve => setTimeout(resolve,pendingReadDelay(attempt++,1800)));
     } catch (exc: any) {
       allExportStatus.value = 'checking'; error.value = exc?.message || '批次状态暂未确认，请继续核验原批次。'; break;
     }
@@ -557,7 +563,7 @@ async function loadRecords(page = 1): Promise<void> {
   try { const data = await read('operations', { ...query, issues: String(onlyIssues.value), page, page_size: 50 },90000,recordAbort.signal); if (seq === recordSequence) records.value = data; } catch (exc) { if (!cancelled(exc)) fail(exc); } finally { if (seq === recordSequence) recordsLoading.value = false; }
 }
 function resetFilters(): void { Object.assign(query, { q: '', room: '', direction: '', from: '', to: '' }); onlyIssues.value = false; void loadRecords(1); }
-async function changeTab(key: string): Promise<void> { tab.value = key; if (key === 'carrier') { rackRoom.value = ''; rackState.value = ''; rackSearch.value = ''; } if (key === 'records') await loadRecords(1); if (key === 'layout') await selectRoom(currentRoom.value || overview.value.rooms[0]?.id); }
+async function changeTab(key: string): Promise<void> { tab.value = key; if (key === 'carrier') { rackType.value = ''; rackRoom.value = ''; rackState.value = ''; rackSearch.value = ''; } if (key === 'records') await loadRecords(1); if (key === 'layout') await selectRoom(currentRoom.value || overview.value.rooms[0]?.id); }
 function showRoomRecords(room: string): void { query.room = room; tab.value = 'records'; void loadRecords(1); }
 const mapSearch = ref(''), currentRoom = ref(''), layout = ref<Dict>({}), layoutLoading = ref(false), viewport = ref<HTMLElement>(), zoom = ref(1);
 const layoutCache = new Map<string,Dict>();
@@ -724,7 +730,7 @@ async function refreshSavedViews(): Promise<void> {
   layoutCache.clear();
   await Promise.all([loadPending(),...(tab.value === 'records' ? [loadRecords(records.value.page || 1)] : []),...(tab.value === 'layout' ? [selectRoom(currentRoom.value)] : []),...(historyOpen.value ? [openHistory(historyRoom.value,historyRack.value)] : [])]);
 }
-async function pollSave(id: string): Promise<void> {
+async function pollSave(id: string, attempt = 0): Promise<void> {
   if (disposed) return;
   try {
     const state = await read('writes/' + id,{},8000); if (disposed) return;
@@ -737,11 +743,11 @@ async function pollSave(id: string): Promise<void> {
     }
     if (state.status === 'cancelled') { if (taskStorage.getItem(saveStorageKey) === id) taskStorage.removeItem(saveStorageKey); saving.value = false; await loadPending(); return; }
     if (['pending','conflict'].includes(state.status)) { saving.value = false; saveError.value = state.error || '上传尚未完成，输入已保留'; await loadPending(); return; }
-    savePollTimer = scheduleVisible(() => void pollSave(id),900);
+    savePollTimer = scheduleVisible(() => void pollSave(id, attempt+1),pendingReadDelay(attempt,900));
   } catch (e: any) {
     if (disposed) return;
     if (e.status === 404) { saving.value = false; saveError.value = '暂未查到上传记录，输入已保留，请使用原操作再次保存。'; if (taskStorage.getItem(saveStorageKey) === id) taskStorage.removeItem(saveStorageKey); return; }
-    saveQueryError.value = true; savePollTimer = scheduleVisible(() => void pollSave(id),4000);
+    saveQueryError.value = true; savePollTimer = scheduleVisible(() => void pollSave(id,2),4000);
   }
 }
 function resolveRecordDelete(confirmed: boolean): void { deleteRecordConfirmOpen.value = false; if (confirmed) void saveRecord(true); else void focusModal(); }
@@ -846,6 +852,9 @@ useUsagePage('cabinet', () => 'cabinet/' + tab.value);
 @media(max-width:1100px){.group-editor{grid-template-columns:75px minmax(0,1fr) minmax(0,1fr) 36px}.group-editor>b{grid-column:1;grid-row:1 / span 2}.group-editor>button{grid-column:4;grid-row:1 / span 2}.group-editor>label{grid-column:auto}.editor{width:calc(100vw - 32px);max-height:calc(100dvh - 32px)}}
 @media(max-width:820px){
   .all-export-items{grid-template-columns:repeat(2,minmax(0,1fr))}.all-export-items small{grid-column:1/-1}.all-export-items a{min-height:44px}
+  .legacy-room-summary{max-width:100%;overflow:auto}
+  .legacy-room-summary table{white-space:nowrap}
+  .legacy-room-summary tr>:first-child{position:sticky;left:0;z-index:1;background:var(--cf-surface,#fff)}
   .mobile-card-table{max-height:none!important;overflow-x:hidden;background:transparent}
   .mobile-card-table>table,.mobile-card-table>table>tbody{display:block;width:100%!important;min-width:0!important}
   .mobile-card-table colgroup,.mobile-card-table thead{display:none}

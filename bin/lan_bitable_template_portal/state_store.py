@@ -225,6 +225,7 @@ class LanPortalStateStore:
         self._initialized = False
         self._initialized_db_identity: tuple[int, int] | None = None
         self._wal_initialized = False
+        self._wal_scope = threading.local()
         self._verified_backup: tuple | None = None
         self._write_queue: queue.Queue[dict[str, Any] | None] | None = None
         self._write_thread: threading.Thread | None = None
@@ -255,8 +256,29 @@ class LanPortalStateStore:
         return conn
 
     @contextmanager
+    def _operation_connection(self):
+        """Borrow only the current worker's idle connection between committed steps."""
+        idle = getattr(self._wal_scope, "idle", None)
+        if idle is None or idle[1] != self._database_file_identity():
+            with closing(self._connect()) as conn:
+                yield conn
+            return
+        conn = idle[0]
+        # Nested storage calls must never commit an outer transaction.
+        self._wal_scope.idle = None
+        try:
+            yield conn
+        finally:
+            if conn.in_transaction:
+                conn.rollback()
+        # Discard this lease on error. The surrounding scope still closes it.
+        self._wal_scope.idle = idle
+
+    @contextmanager
     def keep_wal_open(self):
         """Keep short-lived connections from closing the WAL between steps."""
+        previous = getattr(self._wal_scope, "idle", None)
+        self._wal_scope.idle = None
         connection = None
         try:
             try:
@@ -265,11 +287,15 @@ class LanPortalStateStore:
                     # Closing the cursor leaves no open read transaction across network calls.
                     with closing(connection.execute("SELECT name FROM sqlite_schema LIMIT 1")) as cursor:
                         cursor.fetchone()
+                    identity = self._database_file_identity()
+                    if identity is not None:
+                        self._wal_scope.idle = connection, identity
             except (sqlite3.Error, OSError):
                 # This connection is optional. Normal reads and writes still report their errors.
                 pass
             yield
         finally:
+            self._wal_scope.idle = previous
             if connection is not None:
                 with suppress(sqlite3.Error):
                     connection.close()
@@ -522,7 +548,7 @@ class LanPortalStateStore:
         lease_until = now + max(10.0, float(ttl_seconds or 180.0))
         payload_json = json.dumps(payload or {}, ensure_ascii=False)
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
@@ -572,7 +598,7 @@ class LanPortalStateStore:
         if not lock_key:
             return False
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 if owner:
                     cursor = conn.execute(
@@ -682,7 +708,7 @@ class LanPortalStateStore:
         request_hash = hashlib.sha256(request_json.encode("utf-8")).hexdigest()
         now = time.time()
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 conn.execute("BEGIN IMMEDIATE")
                 existing_row = conn.execute(
@@ -754,7 +780,7 @@ class LanPortalStateStore:
             raise ValueError("notice remote operation_id is required")
         now = time.time()
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 conn.execute("BEGIN IMMEDIATE")
                 existing_row = conn.execute(
@@ -832,7 +858,7 @@ class LanPortalStateStore:
         if not normalized_operation_id or not self.db_path.exists():
             return None
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 row = conn.execute(
                     "SELECT * FROM notice_remote_operations WHERE operation_id = ?",
@@ -936,7 +962,7 @@ class LanPortalStateStore:
             return []
         limit = max(1, min(int(limit or 1000), 1000))
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 rows = conn.execute(
                     """
@@ -8529,7 +8555,7 @@ class LanPortalStateStore:
             return None
         table = self._document_table_for_namespace(namespace)
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 if table:
                     payload = self._get_table_document_locked(conn, table, key)
@@ -8638,7 +8664,7 @@ class LanPortalStateStore:
         normalized = dict(payload or {})
         table = self._document_table_for_namespace(namespace)
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 if table:
                     self._put_table_document_locked(conn, table, key, normalized)
@@ -8869,7 +8895,7 @@ class LanPortalStateStore:
             return []
         table = self._document_table_for_namespace(namespace)
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 if table:
                     documents = self._list_table_documents_locked(
@@ -8997,7 +9023,7 @@ class LanPortalStateStore:
             return []
         table = self._document_table_for_namespace(namespace)
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 if table:
                     if key_prefix:
@@ -9247,7 +9273,7 @@ class LanPortalStateStore:
         if not self.db_path.exists():
             return []
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 clauses = [] if include_deleted else ['deleted_at IS NULL']
                 if events_only:
@@ -10263,7 +10289,7 @@ class LanPortalStateStore:
         if not isinstance(payload, dict):
             return None
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 identity = self._upsert_notice_identity_locked(
                     conn,
@@ -10375,7 +10401,7 @@ class LanPortalStateStore:
         if not self.db_path.exists():
             return None
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 row = self._notice_identity_lookup_locked(
                     conn,
@@ -11697,6 +11723,24 @@ class LanPortalStateStore:
 
     def reject_mop_signature_usage(self, *, token: str) -> dict[str, Any]:
         return self.decide_mop_signature_usage(token=token, decision="rejected")
+
+    def mop_signature_usage_statuses(self, *, scope: str, notice_key: str, requested_by_openid: str) -> dict[str, str]:
+        """Latest unexpired receipt per signer for one operator and notice."""
+        owner = self._text(requested_by_openid)
+        if not owner or not self._text(notice_key):
+            return {}
+        with self._lock, self._operation_connection() as conn:
+            self._ensure_schema_locked(conn)
+            rows = conn.execute(
+                """SELECT signer_record_id, status FROM mop_signature_usage_confirmations
+                   WHERE scope=? AND notice_key=? AND requested_by_openid=? AND expires_at>=?
+                   ORDER BY created_at DESC""",
+                (self._text(scope), self._text(notice_key), owner, time.time()),
+            )
+            statuses = {}
+            for row in rows:
+                statuses.setdefault(row["signer_record_id"], self._text(row["status"]))
+            return statuses
 
     def mop_signature_usage_status(
         self,
@@ -15154,7 +15198,7 @@ class LanPortalStateStore:
             return False
         now = time.time()
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 cursor = conn.execute(
                     """

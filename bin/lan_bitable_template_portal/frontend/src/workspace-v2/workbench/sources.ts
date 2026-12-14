@@ -4,10 +4,11 @@ import { beijingDate } from '../modules';
 import { noticeListSpecialty, noticeListStatus, noticePlanWindow } from '../noticeListMeta';
 import { plannedNoticeTodo, todoOptions, todoSources, sortTodos, todoTimestamp, type TodoContext, type TodoRead, type TodoRow } from '../businessTodos';
 import { NOTICE_IDS } from '../modules';
-import { ApiError, type Dict } from '../client';
+import { ApiError, checkReadSignal, type Dict } from '../client';
 import type { Role, Section } from './recipes';
+import { inDeskScope } from './deskPolicy';
 
-export type SourceId = TodoRow['kind'] | 'events' | 'event_notices' | 'drills' | 'engineer_mop' | 'cabinet' | 'tool_management' | 'tool_external' | 'accounts' | 'ali_confirmation' | 'inspection' | 'notice_plans' | 'pre_shift';
+export type SourceId = TodoRow['kind'] | 'events' | 'event_notices' | 'drills' | 'engineer_mop' | 'cabinet' | 'tool_management' | 'tool_external' | 'accounts' | 'ali_confirmation' | 'inspection' | 'notice_plans' | 'pre_shift' | 'panorama';
 export type WorkItem = Omit<TodoRow, 'kind'> & { kind: SourceId; readOnly?:boolean; urgentEvent?:string; planOutcome?:'已完成'|'未完成'|'待核对'; planEvidenceOnly?:boolean; drillShiftExpiry?:number; sourceStatus?:string };
 export type SourceResult = { rows: WorkItem[]; more?: boolean; delayed?: boolean; restricted?: boolean; note?: string; snapshot?: Dict };
 type Publish = (partial:SourceResult)=>void;
@@ -39,6 +40,34 @@ const array = (value: unknown): Dict[] => {
   return value;
 };
 
+// Only the first page is shared. A new source load always has a fresh abort signal.
+function deskBuildingRead(get:TodoRead, scopes:string[]):TodoRead {
+  if(scopes.length<2)return get;
+  const pending=new WeakMap<AbortSignal,{key:string;first:string;response:Promise<Dict>}>();
+  return async(path,signal)=>{
+    const [url,params]=path.split('?');
+    const query=new URLSearchParams(params);
+    const scope=query.get('scope')||'';
+    if(!scopes.includes(scope)||(query.get('page')||'1')!=='1')return get(path,signal);
+    query.delete('scope');
+    const key=url+'?'+query;
+    let batch=pending.get(signal);
+    if(!batch){
+      batch={key,first:scope,response:get(path+'&desk_scopes='+encodeURIComponent(scopes.join(',')),signal)};
+      pending.set(signal,batch);
+    }
+    if(batch.key!==key)return get(path,signal);
+    const result=await batch.response;
+    checkReadSignal(signal);
+    // Older servers ignore desk_scopes and return only the explicitly requested building.
+    if(!result.partitions)return batch.first===scope?result:get(path,signal);
+    const part=result.partitions[scope];
+    if(part?.status===403)throw new ApiError('当前账号无权读取该楼栋。',{status:403});
+    if(part?.status!==200||part.scope!==scope||!part.data)return get(path,signal);
+    return part.data;
+  };
+}
+
 function deskNoticeRead(get:TodoRead, scopes:string[], section:'records'|'ongoing'):TodoRead {
   // Share only within one source load. Refreshes and login changes get new requests.
   const batches=new Map<string,Promise<Dict|null>>();
@@ -56,7 +85,7 @@ function deskNoticeRead(get:TodoRead, scopes:string[], section:'records'|'ongoin
       batches.set(month,batch);
     }
     const data=await batch;
-    signal.throwIfAborted();
+    checkReadSignal(signal);
     if(data===null)return get(path,signal);
     const part=data.partitions?.[scope];
     if(part?.status===403)throw new ApiError('当前账号无权读取该楼栋。',{status:403});
@@ -128,7 +157,9 @@ export function workbenchSources(ctx: HomeContext, get: TodoRead): Source[] {
     water:link('/water-management',{water_view:'records'}), learning:'/learning?view=practice', signatures:'/signature-management?self=1',
   };
   const sources: Source[] = todoOptions(ctx.user).flatMap(({value:id}) => {
-    if (ctx.pending&&!ctx.pending.includes(id) || id==='learning'&&ctx.user.category==='duty') return [];
+    // The business role list is separate from a person's own signature requirement.
+    if (id!=='signatures' && ctx.pending && !ctx.pending.includes(id)) return [];
+    if ((id==='learning'||id==='signatures') && ctx.user.category==='duty') return [];
     if (!scoped && ['critical_guard','water'].includes(id)) return [];
     if (id==='signatures' && ctx.user.impersonation) return [];
     const readOnly=(ctx.role==='manager'&&id==='notices'&&!ctx.accessLevel)||!!ctx.user.impersonation&&id==='learning';
@@ -138,7 +169,10 @@ export function workbenchSources(ctx: HomeContext, get: TodoRead): Source[] {
         ? ctx.scopes.map(option=>option.value).filter(scope=>/^[A-EH]$/.test(scope))
         : ctx.selectedScopes;
     const todoContext={...ctx,selectedScopes,home:true};
-    const available = todoSources(id,todoContext,get);
+    const multi=['ALL','CAMPUS'].includes(ctx.scope)&&(id==='critical_guard'||id==='water');
+    const scopeList=multi?ctx.scopes.map(o=>o.value).filter(code=>/^[A-EH]$/.test(code)
+      &&(id==='water'||code!=='H')&&(!selectedScopes||selectedScopes.includes(code))):[];
+    const available = todoSources(id,todoContext,deskBuildingRead(get,scopeList));
     if (!available.length) return [];
     const firstPart=id==='notices'&&selectedScopes?.includes(ctx.user.home_scope)
       ?available.findIndex(part=>part.id.startsWith(ctx.user.home_scope+':')):-1;
@@ -152,14 +186,14 @@ export function workbenchSources(ctx: HomeContext, get: TodoRead): Source[] {
         const parts=id==='notices'&&ctx.scope==='CAMPUS'&&scopes.length>1&&!ctx.noticeTypes
           ?todoSources(id,todoContext,deskNoticeRead(get,scopes,'ongoing')):available;
         const matches = (row: TodoRow) => id!=='signatures' || ['ALL','CAMPUS'].includes(ctx.scope)
-          || row.scope.replace(/楼|栋|站/g,'').trim()===ctx.scope;
+          || inDeskScope(row,ctx.scope);
         return readParts(parts.map(source=>async()=>{
           const rows: TodoRow[] = [];
           let result;
           let partial=false;
           // A partial read can offer real actions, but must not become a total.
           for (let page=1; page<=pages; page++) {
-            signal.throwIfAborted();
+            checkReadSignal(signal);
             try { result = await source.load(page,signal); }
             catch(error) {
               if (!result||signal.aborted||accessDenied(error)) throw error;
@@ -255,8 +289,10 @@ export function workbenchSources(ctx: HomeContext, get: TodoRead): Source[] {
   }
   const drillScopes=operated.filter(scope=>(!ctx.selectedScopes?.length||ctx.selectedScopes.includes(scope))
     &&(ctx.user.category!=='duty'||scope===ctx.user.home_scope));
+  const readDrill=deskBuildingRead(get,drillScopes);
+  const readCabinet=deskBuildingRead(get,operated);
   if (enabled('drills')) add('drills',link('/drill-management',{scope:drillScopes[0]}),drillScopes,async(scope,signal)=>{
-    const data=await get(link('/api/drills/workbench',{scope}),signal);
+    const data=await readDrill(link('/api/drills/workbench',{scope}),signal);
     const expires=todoTimestamp(data.valid_until);
     if(data.scope!==scope||!data.date||!['白','夜'].includes(data.shift)||!expires||!/^\d{4}-\d{2}$/.test(data.month))
       throw new Error('演练待办班次未核验。');
@@ -273,7 +309,7 @@ export function workbenchSources(ctx: HomeContext, get: TodoRead): Source[] {
     const rows:WorkItem[]=[];
     let more=false;
     for (let page=1;page<=pages;page++) {
-      const data=await get(link('/api/cabinet-power/batches',{scope,status:'todo',page:String(page),page_size:'30'}),signal);
+      const data=await readCabinet(link('/api/cabinet-power/batches',{scope,status:'todo',page:String(page),page_size:'30'}),signal);
       for (const item of array(data.items)) {
         if (!item.batch_id||!item.is_todo||item.source_notice_deleted) continue;
         rows.push(row('cabinet',item.batch_id,scope,item.name||item.title||item.notice_title||'机柜上下电批次','待确认',
@@ -360,9 +396,9 @@ async function readParts(reads:(()=>Promise<SourceResult>)[], signal:AbortSignal
   const queue = parts.values();
   async function worker(){
     for(const [index,read] of queue){
-      signal.throwIfAborted();
+      checkReadSignal(signal);
       try {finished.set(index,await read());} catch(error){errors.push(error);}
-      signal.throwIfAborted();
+      checkReadSignal(signal);
       if(publish&&finished.size+errors.length<reads.length)publish(combine(true));
     }
   }

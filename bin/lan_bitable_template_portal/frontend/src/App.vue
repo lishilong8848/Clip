@@ -1,5 +1,6 @@
 <template>
-  <main :key="impersonationSession" class="app-shell" :class="{ 'has-impersonation': !!auth.user?.impersonation, 'signature-link-shell': signatureLinkMode, 'drill-print-shell': isDrillPrintPage, 'morning-print-shell': isMorningMeetingPrintPage }" @dragstart.capture="preventSignatureImageDrag">
+  <AsyncPageState v-if="authChecking" startup />
+  <main v-else :key="impersonationSession" class="app-shell" :class="{ 'has-impersonation': !!auth.user?.impersonation, 'signature-link-shell': signatureLinkMode, 'drill-print-shell': isDrillPrintPage, 'morning-print-shell': isMorningMeetingPrintPage }" @dragstart.capture="preventSignatureImageDrag">
     <ImpersonationBanner v-if="auth.user?.impersonation" :info="auth.user.impersonation" @expired="impersonationExpired=$event" @leaving="impersonationLeaving=true" />
     <div v-if="!isWorkbenchLitePage && !isDrillPrintPage && !isMorningMeetingPrintPage && !isLifeGuidePage" class="security-watermark" aria-hidden="true">
       <span v-for="index in 30" :key="index">{{ watermarkText }}</span>
@@ -122,7 +123,7 @@
       v-else-if="isAdminSettingsPage && canManageAccounts"
       :open="true"
       :system-admin="isAdmin"
-      :allowed-tabs="Object.keys(settingsPermissions).filter(key => hasModule(settingsPermissions[key]))"
+      :allowed-tabs="allowedSettings"
       :initial-tab="adminInitialTab"
       :scope-options="requestableScopes"
       @close="navigate('/')"
@@ -299,7 +300,7 @@ import { LighthouseAssistant } from './lighthouseEntry';
 import AsyncPageState from "./components/AsyncPageState.vue";
 import NoticeHistory from './components/NoticeHistory.vue';
 import { AUTH_EXPIRED_EVENT, ApiError, requestJson, setReadCacheIdentity, setImpersonationContext, preferredLoginUrl, rememberLoginMethod, waitWithSignal } from "./api/client";
-import { canReadStocktake, setModulePermissions } from "./api/modulePermissions";
+import { ACCOUNT_GRANTS_CHANGED, allowedSettingsFor, hasModuleGrant, setModulePermissions } from "./api/modulePermissions";
 import { settingsPermissions, type AdminTabKey } from "./adminToolsUtils";
 import { canReloadPage, navigate, navigateHard, registerNavigationGuard } from "./navigation";
 import { loadResource } from './pageResources';
@@ -508,7 +509,9 @@ const criticalGuardScope = computed(() => {
 const drillScope = computed(() => normalizeScopeValue(routeParams.value.get("scope") || "", ""));
 const signatureLinkMode = computed(() => isSignaturePage.value && Boolean(routeParams.value.get("request_id") || routeParams.value.get("record_id") || routeParams.value.get("temporary_id")));
 const isAdmin = computed(() => String(auth.user?.role || "").toLowerCase() === "admin");
-const canManageAccounts = computed(() => isAdmin.value || auth.user?.can_manage_accounts === true);
+const diagnosticsAvailable = ref(true);
+const allowedSettings = computed(() => allowedSettingsFor(auth.user, diagnosticsAvailable.value));
+const canManageAccounts = computed(() => allowedSettings.value.length > 0);
 const isGuest = computed(() => auth.user?.role === 'guest');
 const assignedRiskPage = computed(() => routePath.value === '/risk-inspections' && auth.user?.risk_inspection_assigned === true);
 
@@ -518,12 +521,14 @@ const userModules = computed(() => {
   return Array.isArray(raw) ? raw.filter((item: unknown): item is string => typeof item === "string") : [];
 });
 function hasModule(moduleId: string): boolean {
-  if (!moduleId) return true;
-  if (moduleId === "inventory_stocktake") return canReadStocktake(userModules.value);
-  return userModules.value.includes(moduleId);
+  return hasModuleGrant(userModules.value, moduleId);
 }
 const MODULE_LABELS: Record<string, string> = {
-  inventory_stocktake: "盘点与预警", alarm_scan_status: "告警扫码中转",
+  inventory_stocktake: "盘点与核盘", alarm_scan_status: "告警扫码中转",
+  pre_shift: "班前检查", daily_inspection: "日常巡检", tool_management: "工具管理",
+  documents: "南通文件", eop_scenarios: "EOP 场景维护", notice_history: "通告历史记忆",
+  backend_status: "后台状态", backend_diagnostics: "高级诊断", release_journal: "开发问题与更新记录",
+  handover_settings: "交接班链接配置", mop_settings: "MOP 配置", feishu_settings: "飞书智能体", dingtalk_settings: "钉钉推送",
   maintenance: "维护管理", change: "变更管理", repair: "检修通告管理", polling: "设备轮巡",
   adjust: "设备调整", power: "上/下电通告", event: "事件管理", engineer_mop: "维护单管理",
   repair_management: "检修管理", cabinet: "机柜上下电", daily: "每日任务", water: "水耗管理",
@@ -534,6 +539,7 @@ const MODULE_LABELS: Record<string, string> = {
 function homeEntryModule(entry: string): string {
   switch (entry) {
     case "event": return "event";
+    case "pre_shift": return "pre_shift";
     case "maintenance": return "maintenance";
     case "change": return "change";
     case "repair_management": return "repair_management";
@@ -583,8 +589,9 @@ function moduleForCurrentRoute(): string {
   if (path === "/signature") return signatureLinkMode.value ? "" : "signatures";
   if (path === "/daily-tasks" || path === "/daily-tasks/morning-meeting/print") return "daily";
   if (path === "/workbench-lite") {
-    const workType = String(routeParams.value.get("work_type") || "maintenance").toLowerCase();
+    const workType = String(routeParams.value.get("work_type") || "all").toLowerCase();
     switch (workType) {
+      case "event": return "event";
       case "all": return ["maintenance", "change", "repair", "polling", "adjust", "power"].find(hasModule) || "maintenance";
       case "change": return "change";
       case "repair": return "repair";
@@ -600,6 +607,7 @@ const pageAccessDenied = computed(() => {
   if (!auth.loggedIn || authChecking.value) return "";
   if (routePath.value==='/risk-inspections' && routeParams.value.get('view')==='tool-self-check' && auth.user?.tool_management_enabled!==true) return 'tool_management';
   const required = moduleForCurrentRoute();
+  if (isAdminSettingsPage.value && !allowedSettings.value.includes(routeParams.value.get('tab') || 'permissions')) return required || 'accounts';
   if (!required) return "";
   return hasModule(required) ? "" : required;
 });
@@ -902,7 +910,7 @@ async function loadAuthStatus(options: { silent?: boolean } = {}): Promise<void>
   if (!options.silent) authChecking.value = true;
   const wasLoggedIn = auth.loggedIn;
   try {
-    const data = await portalRequest(`/api/auth/status?next=${encodeURIComponent(window.location.pathname + window.location.search)}`);
+    const data = await portalRequest(`/api/auth/status?next=${encodeURIComponent(window.location.pathname + window.location.search)}`, { cache: 'no-store' });
     const nextLoggedIn = Boolean(data.logged_in);
     auth.loggedIn = nextLoggedIn;
     auth.directoryPending = nextLoggedIn && data.directory_pending === true;
@@ -910,10 +918,11 @@ async function loadAuthStatus(options: { silent?: boolean } = {}): Promise<void>
     auth.directoryWarning = nextLoggedIn ? String(data.directory_warning || '') : '';
     if (auth.directoryWarning) syncText.value = auth.directoryWarning;
     else if (previousDirectoryWarning && syncText.value === previousDirectoryWarning) syncText.value = '请选择功能';
-    auth.user = data.user || {};
+    diagnosticsAvailable.value = data.backend_diagnostics_available !== false;
+    auth.user = nextLoggedIn ? data.user || {} : {};
     setModulePermissions(Array.isArray(auth.user?.modules) ? auth.user.modules : []);
     if (nextLoggedIn) rememberLoginMethod(auth.user.login_method === 'password' ? 'password' : 'feishu');
-    auth.scopeOptions = Array.isArray(data.scope_options) ? data.scope_options : [];
+    auth.scopeOptions = nextLoggedIn && Array.isArray(data.scope_options) ? data.scope_options : [];
     auth.loginUrl = data.login_url || "/api/auth/login";
     if (isGuest.value && routePath.value !== '/cabinet-power' && !signatureLinkMode.value) {
       window.history.replaceState({}, '', '/cabinet-power');
@@ -1227,8 +1236,9 @@ async function confirmPermissionRequest(): Promise<void> {
 function refreshHomeAfterWrite(): void {
   if (auth.loggedIn && routePath.value === '/' && !routeParams.value.get('mode')) void Promise.all([loadOverview(), loadHandoverLinks()]);
 }
-function refreshAuthAfterPermissionChange(): void {
-  if (auth.loggedIn && !isSignaturePage.value) void loadAuthStatus({ silent: true }).catch(() => null);
+function refreshAuthAfterPermissionChange(event: Event): void {
+  if (event.type === 'storage' && (event as StorageEvent).key !== ACCOUNT_GRANTS_CHANGED) return;
+  if (auth.loggedIn && !signatureLinkMode.value) void loadAuthStatus({ silent: true }).catch(() => null);
 }
 
 onMounted(async () => {
@@ -1236,6 +1246,8 @@ onMounted(async () => {
   window.addEventListener(AUTH_EXPIRED_EVENT, handleGlobalAuthExpired);
   window.addEventListener('clipflow-business-changed', refreshHomeAfterWrite);
   window.addEventListener('auth-account-changed', refreshAuthAfterPermissionChange);
+  window.addEventListener('storage', refreshAuthAfterPermissionChange);
+  window.addEventListener('workspace-permissions-stale', refreshAuthAfterPermissionChange);
   window.addEventListener("popstate", updateLocationRefs);
   window.addEventListener("focus", checkAuthAfterPageReturn);
   document.addEventListener("visibilitychange", handleAuthVisibilityChange);
@@ -1270,6 +1282,8 @@ onBeforeUnmount(() => {
   window.removeEventListener(AUTH_EXPIRED_EVENT, handleGlobalAuthExpired);
   window.removeEventListener('clipflow-business-changed', refreshHomeAfterWrite);
   window.removeEventListener('auth-account-changed', refreshAuthAfterPermissionChange);
+  window.removeEventListener('storage', refreshAuthAfterPermissionChange);
+  window.removeEventListener('workspace-permissions-stale', refreshAuthAfterPermissionChange);
   window.removeEventListener("popstate", updateLocationRefs);
   window.removeEventListener("focus", checkAuthAfterPageReturn);
   document.removeEventListener("visibilitychange", handleAuthVisibilityChange);

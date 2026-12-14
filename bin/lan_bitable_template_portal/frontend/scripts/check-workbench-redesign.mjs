@@ -444,8 +444,9 @@ try {
   async function verifyCaseSwitch(viewport){
     embeddedTest=true;
     await reveal('notices:维保');
-    await pop.getByRole('button',{name:'更新／结束 计划和进行中同一条',exact:true}).click();
-    const noticePanel=dialog('计划和进行中同一条');
+    const title=dailyDesk?'配电柜保护定值复核':'计划和进行中同一条';
+    await pop.getByRole('button',{name:'更新／结束 '+title,exact:true}).click();
+    const noticePanel=dialog(title);
     const switchTask=noticePanel.getByRole('button',{name:'切换待办',exact:true});
     const choices=noticePanel.getByRole('region',{name:'选择另一条待办'});
     const search=choices.getByRole('searchbox',{name:'搜索可切换待办'});
@@ -552,6 +553,17 @@ try {
       assert.equal(await picker.getByRole('button',{name:/维保单/}).count(),0);
       assert.equal(mopReads(),0);
     }
+    // Keep the ongoing notice across all periods. Each wider range adds a distinct due tool.
+    await set({...manager,tool_management_enabled:true,modules:[...manager.modules,'tool_management']},['D','E']);
+    await settleQueue();
+    for(const [period,expected] of [['今日',['今日送检']],['本周',['今日送检','本周送检']],['本月',['今日送检','本周送检','本月送检']]]){
+      await region.getByRole('button',{name:period,exact:true}).click();
+      const titles=await region.locator('.desk-record .record-title').allTextContents();
+      assert.deepEqual(titles.sort(),['D 维保通告 1',...expected].sort(),period+' · 截止期与进行中明细');
+      assert.equal(Number(await metric.locator('strong').innerText()),titles.length);
+      assert.equal(await region.locator('[data-metric=running] strong').innerText(),'1');
+      assert.equal(await region.locator('[data-category=tool_external] b').innerText(),String(expected.length));
+    }
     await set(manager,['D','E']);
     const scopePicker=page.getByLabel('工作台楼栋',{exact:true});
     await chip.getByText('1',{exact:true}).waitFor();
@@ -651,6 +663,17 @@ try {
     assert.equal(await calendar.getByRole('region',{name:'所选日期日程'}).getByText('隔离封网安排',{exact:true}).count(),0);
     for(const width of [1440,820,390,320]){
       await page.setViewportSize({width,height:900});
+      const fit=await overview.locator('.period-tools').evaluate(bar=>{
+        const heading=bar.querySelector('h2'),period=bar.querySelector('.period-switch');
+        return heading.scrollWidth<=heading.clientWidth+1
+          && heading.getBoundingClientRect().right<=period.getBoundingClientRect().left
+          && [...bar.querySelectorAll('button')].every(button=>button.scrollWidth<=button.clientWidth+1);
+      });
+      assert(fit,'work status title, totals and switches fit at '+width+'px');
+      assert(await note.evaluate(button=>{
+        const task=button.closest('.desk-record-row').querySelector('button.desk-record');
+        return task.getBoundingClientRect().right<=button.getBoundingClientRect().left;
+      }),'task and note buttons do not overlap at '+width+'px');
       assert(await note.locator('.note-preview').evaluate(el=>el.scrollWidth>el.clientWidth&&getComputedStyle(el).textOverflow==='ellipsis'));
       await note.scrollIntoViewIfNeeded();
       await page.screenshot({path:path.join(output,`notes-${width}.png`),animations:'disabled'});
@@ -1040,7 +1063,7 @@ try {
     await period.getByRole('button',{name:'表单显示',exact:true}).click();
   }
   const workList=period.locator('.desk-record-list');
-  const statusRow=title=>workList.getByRole('button',{name:new RegExp(title)});
+  const statusRow=title=>workList.locator('.desk-record-row').filter({has:page.locator('button.desk-record').filter({hasText:title})});
   await period.getByRole('button',{name:'表单显示',exact:true}).click();
   await statusRow('隔离明日截止维保').waitFor(); // Starts today and ends tomorrow.
   await metricFilter('running');
@@ -1079,10 +1102,10 @@ try {
   const statusNotice=statusRow('计划和进行中同一条');
   await statusNotice.waitFor({timeout:5000});
   await statusNotice.locator('.record-status[data-tone=running]').waitFor();
-  assert.match(await statusNotice.getAttribute('aria-label'),/办理/);
+  assert.match(await statusNotice.locator('button.desk-record').getAttribute('aria-label'),/办理/);
   const [noticeDetail]=await Promise.all([
     page.waitForRequest(req=>new URL(req.url()).pathname==='/api/workbench/lite-detail'&&new URL(req.url()).searchParams.get('active_item_id')==='active-1',{timeout:20000}),
-    statusNotice.click({timeout:6000}),
+    statusNotice.locator('button.desk-record').click({timeout:6000}),
   ]);
   assert.equal(new URL(noticeDetail.url()).searchParams.get('scope'),'A');
   assert.equal(new URL(page.url()).searchParams.get('__page')||'/','/');

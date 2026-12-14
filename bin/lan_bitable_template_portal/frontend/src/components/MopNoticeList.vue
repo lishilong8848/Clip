@@ -100,14 +100,14 @@ function noticeIsEnded(notice: Dict): boolean {
 </script>
 
 <style scoped>
-.notice-card-view{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(190px,100%),1fr));align-items:start}
+.notice-card-view{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(190px,100%),1fr));align-items:stretch}
 .panel {
-  height: min(720px, calc(100vh - 300px));
+  height: auto;
   min-height: min(500px, calc(100vh - 220px));
   overflow: hidden;
   padding: 12px;
   display: grid;
-  grid-template-rows: auto auto 1fr;
+  grid-template-rows: auto auto minmax(0,1fr);
   gap: 9px;
   border: 1px solid #d8e5f7;
   border-radius: 20px;
@@ -167,6 +167,10 @@ function noticeIsEnded(notice: Dict): boolean {
   gap: 6px;
   align-content: start;
   padding-right: 4px;
+}
+
+@media (min-width: 1181px) {
+  .list { max-height: clamp(340px, 72vh, 790px); }
 }
 
 .notice-list:not(.notice-card-view) {

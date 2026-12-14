@@ -32,6 +32,9 @@ export const auditPages=[
 
 // Query parameters distinguish real workspaces that share a pathname.
 export const workspaceAuditPages = [...auditPages,
+  ['park','园区工作台','/?scope=ALL'], ['notices','全部通告','/workbench-lite?scope=ALL&work_type=all'],
+  ['timeline','通告时间台账','/notice-timeline'], ['usage','使用统计','/?view=usage_statistics'],
+  ['ding','钉钉文档同步','/dingtalk-sync'], ['alarm','告警扫码中转','/admin/settings?tab=alarm-scan'],
   ['notice-event','事件通告办理','/workbench-lite?scope=A&work_type=event'],
   ['functions','全部应用','/?view=functions'], ['tasks','待办办理','/?view=tasks'],
   ['access','申请权限','/?view=permission'], ['guest','访客机柜查询','/cabinet-power?__audit=guest'],
@@ -39,6 +42,7 @@ export const workspaceAuditPages = [...auditPages,
   ['inspection','日常巡检','/daily-inspection?scope=D'], ['cold','冷源运行状态','/cold-source-monitor?scope=D'],
   ['eop','EOP 场景维护','/eop-scenarios?scope=D'], ['documents','南通文件','/document-library'],
   ['zhihang','智航数据拉取','/zhihang-data'],
+  ['sample','重点抽盘','/stocktake?building=A楼&scope=focus'], ['review','库存核盘','/stocktake?building=A楼&scope=review'],
   ['signature','签名请求','/signature?request_id=fixture-request#token=fixture-sign-token'],
   ['work-order','轮巡工单','/polling-work-order?token=fixture_token'],
   ['work-order-steps','轮巡步骤','/polling-work-order/steps?token=fixture_token&run_index=1'],

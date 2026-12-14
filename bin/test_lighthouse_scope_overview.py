@@ -19,6 +19,37 @@ OPTIONS = [{'value': code, 'label': code + '楼'} for code in ('A', 'B', 'C', 'D
 
 
 class ScopeOverviewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_campus_read_partitions_are_isolated_and_first_page_only(self):
+        tree = ast.parse((Path(__file__).parent / 'clipflow_backend/main.py').read_text(encoding='utf-8-sig'))
+        node = next(node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef)
+                    and node.name == '_desk_partitions')
+        node.decorator_list = []
+        auth = SimpleNamespace(scope_allowed=lambda session, code: code in session['allowed'])
+        ns = dict(PortalRuntime=SimpleNamespace(auth_manager=auth), Request=Request, PortalError=PortalError, asyncio=asyncio)
+        exec(compile(ast.Module([node], type_ignores=[]), 'test-campus', 'exec'), ns)
+        calls = []
+
+        def read(code):
+            calls.append(code)
+            if code == 'C':
+                raise TimeoutError()
+            return {'items': [code]}
+
+        async def fetch(query):
+            request = Request(dict(type='http', query_string=query.encode()))
+            return await ns['_desk_partitions'](request, {'allowed': ['A', 'C', 'D']}, read)
+
+        result = await fetch('scope=A&desk_scopes=A,B,C,D')
+        self.assertEqual(result['partitions'], {
+            'A': {'status': 200, 'scope': 'A', 'data': {'items': ['A']}},
+            'B': {'status': 403}, 'C': {'status': 503},
+            'D': {'status': 200, 'scope': 'D', 'data': {'items': ['D']}},
+        })
+        for query in ['A,A', 'A,ALL', 'B,C', 'A,B&page=2', 'A,B&page_size=5000']:
+            with self.assertRaises(PortalError):
+                await fetch('scope=A&desk_scopes='+query)
+        self.assertEqual(calls, ['A', 'C', 'D'])
+
     async def run_endpoint(self, query, allowed=('ALL',), profile=None):
         session = {'allowed_scopes': list(allowed), 'user': {'open_id': 'fixture'}}
         service = Mock()

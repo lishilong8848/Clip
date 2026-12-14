@@ -115,7 +115,9 @@ try {
   const pending=send('/api/repair-management/records/r2','PUT',{record_id:'r2',remote_written:true},{scope:'A'},200,new Promise(r=>{release=r}));
   await page.waitForRequest(r=>r.url().endsWith('/records/r2'));
   await page.evaluate(()=>{fixture.login('two');fixture.view.value='110';fixture.load();});
-  release();await pending;assert.equal(await count(),7);
+  release();
+  await assert.rejects(pending, /AbortError.*登录身份已变化/);
+  assert.equal(await count(),7);
   assert.equal(await page.evaluate(()=>sessionStorage.getItem('repair-submission:fixture')),'unsubmitted draft');
   // The mounted desk reads only accepted jobs that the visible editor has released.
   const beforePending=await count();

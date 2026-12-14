@@ -88,6 +88,11 @@ def text(value: Any) -> str:
     return str(value or "").strip()
 
 
+def event_source_match_key(value: Any) -> str:
+    source = re.sub(r"\s+", "", text(value)).upper()
+    return "盯屏" if source == "盯屏发现" else source
+
+
 def event_lifecycle_fields_match(
     incoming: dict[str, Any] | None,
     candidate: dict[str, Any] | None,
@@ -97,8 +102,9 @@ def event_lifecycle_fields_match(
     incoming = incoming if isinstance(incoming, dict) else {}
     candidate = candidate if isinstance(candidate, dict) else {}
     for key in ("time", "source"):
-        value = text(incoming.get(key))
-        if not value or value != text(candidate.get(key)):
+        normalize = event_source_match_key if key == "source" else text
+        value = normalize(incoming.get(key))
+        if not value or value != normalize(candidate.get(key)):
             return False
     matched_context = False
     for key in ("building", "level"):

@@ -50,6 +50,19 @@ class AccountBulkModuleTests(_TempDirTestCase):
             self.assertIn(message, str(raised.exception))
         self.assertEqual(self.persisted(), before)
 
+    def test_editor_default_modules_follow_server_level_and_actor(self):
+        from lan_bitable_template_portal.account_policy import default_modules
+        for actor in (self.actor, {"open_id": "ou_bulkAS"}):
+            data = self.manager.accounts(actor=actor)
+            self.assertEqual(set(data['module_defaults']), {opt['value'] for opt in data['level_options']})
+            for level, defaults in data['module_defaults'].items():
+                self.assertEqual(defaults, [m for m in default_modules(level) if m in data['policy']['modules']])
+                if level != 'L0':
+                    self.assertFalse(any(m.startswith('inventory_stocktake') for m in defaults))
+                if level not in ('L0','L1'):
+                    self.assertNotIn('notice_time_edit', defaults)
+                    self.assertNotIn('dingtalk_sync', defaults)
+
     def test_add_remove_preserves_other_modules_and_account_data_with_one_save(self):
         # Distinct existing grants must survive module-only edits.
         self.manager.update({"changes": [self.change("B", ["learning", "knowledge"])]}, self.actor)

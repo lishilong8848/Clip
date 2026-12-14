@@ -247,7 +247,7 @@ def run(browser, origin, output, mode, report, auth, engine):
         page.get_by_role("option",name=re.compile("盘点测试员工")).click()
         page.screenshot(path=output/(mode+"-bulk.png"))
         with page.expect_response(lambda r:r.url.endswith(API+"bulk-confirm")) as response:
-            dialog.get_by_role("button",name="确认本楼全部条目").click()
+            dialog.get_by_role("button",name=f"确认这 {len(before['lines'])} 项").click()
         assert response.value.status==202
         dialog.get_by_text(re.compile("库存核盘已确认")).wait_for()
         dialog.get_by_role("button",name="关闭").click()

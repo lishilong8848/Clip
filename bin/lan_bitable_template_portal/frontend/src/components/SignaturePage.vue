@@ -522,7 +522,7 @@ useUsagePage('signature_link', () => !selectedRecordId.value || !linkToken.value
 }
 
 .signature-page.link-mode .signature-grid {
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   min-height: calc(100dvh - 20px);
 }
 
@@ -533,6 +533,10 @@ useUsagePage('signature_link', () => !selectedRecordId.value || !linkToken.value
 }
 
 .signature-page.link-mode .canvas-wrap {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   min-height: 220px;
   height: min(62dvh, calc((100vw - 28px) * 0.46));
   max-height: calc(100dvh - 130px);

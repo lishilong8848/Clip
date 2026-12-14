@@ -476,8 +476,9 @@ class QueryIntentAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, [])  # no business API cracked open for a generic chat
 
     async def test_detail_followup_lists_latest_ongoing_changes_not_earlier_sent_count(self):
-        for channel in ("", "feishu:oc_fixture"):
-            with self.subTest(channel=channel):
+        from openclaw_service.assistant.lighthouse_context import execution_lane
+        for channel, legacy in (("", False), ("feishu:oc_fixture", False), ("feishu:oc_fixture", True)):
+            with self.subTest(channel=channel, legacy=legacy):
                 actor = {"id": "fixture-person", "scopes": ["D", "E"], "is_admin": True, "channel": channel}
                 fixture = _StreamFixture(actor)
                 fixture.seed_turn({"operation_id": "fixture_message_0001", "question": "今天有几个变更？",
@@ -486,6 +487,8 @@ class QueryIntentAsyncTests(unittest.IsolatedAsyncioTestCase):
                 state["turns"].append({"operation_id": "fixture_message_0002", "question": "今天进行中的变更有几个？",
                     "answer": "当前未结束变更4条。", "status": "completed", "scopes": ["E"],
                     "source_channel": 'feishu' if channel else 'web', "feishu_topic": ""})
+                if not legacy:
+                    state["turns"][-1]["execution_lane"] = execution_lane(actor)
                 state["query_scopes"] = ["E"]
                 fixture.store.put_document(NAMESPACE, fixture.assistant._key(actor), state)
                 run, _ = fixture.accept("分别是哪些？", "fixture_message_0003")
@@ -528,7 +531,11 @@ class QueryIntentAsyncTests(unittest.IsolatedAsyncioTestCase):
                     result = await harness.engine.answer({**actor, "scopes": run["scopes"], "allowed_scopes": actor["scopes"]},
                         run["_turn"], run["_history"], None, emit, authorize, {})
                 reader.assert_awaited_once()
-                self.assertEqual(step, 2)
+                # Legacy topic-less history lacks a trusted execution lane, so only
+                # that case should need the full model + tool round trip.
+                self.assertEqual(step, 2 if legacy else 0)
+                if not legacy:
+                    self.assertEqual(result['answer_review']['reason'], 'local_tool')
                 self.assertEqual(reader.call_args.kwargs["groups_only"], {"notices"})
                 self.assertEqual(reader.call_args.kwargs["notice_type"], "change")
                 self.assertEqual(reader.call_args.args[0]["scopes"], ["E"])

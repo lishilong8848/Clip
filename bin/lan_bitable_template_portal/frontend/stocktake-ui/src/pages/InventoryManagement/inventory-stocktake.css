@@ -177,11 +177,25 @@
   border: 1px solid transparent;
 }
 .stocktake-filter button[aria-pressed='true'] {
-  background: var(--card);
-  border-color: var(--stocktake-border);
-  color: var(--color-blue-700);
+  background: var(--v2-palette-selection, var(--color-blue-50));
+  border-color: var(--v2-palette-accent, var(--color-blue-500));
+  color: var(--v2-palette-accent-text, var(--color-blue-700));
   box-shadow: var(--shadow-xs);
 }
+.stocktake-filter-summary {
+  display:flex;
+  flex-wrap:wrap;
+  justify-content:space-between;
+  align-items:center;
+  gap:.25rem;
+  font-size:.8125rem;
+  font-variant-numeric:tabular-nums;
+  color:var(--muted-foreground);
+}
+.stocktake-filter-summary button {color:var(--v2-palette-accent-text, var(--color-blue-700))}
+.stocktake-command-actions label,.stocktake-command-actions select {min-width:0;max-width:100%}
+.stocktake-command-actions label {white-space:nowrap}
+.stocktake-building-nav button span {font-variant-numeric:tabular-nums}
 .stocktake-progress {
   font-size: 0.75rem;
   font-weight: 400;
@@ -513,16 +527,39 @@
   }
 }
 @media (max-width: 760px) {
+  .stocktake-page > header {
+    display:grid;
+    grid-template-columns:minmax(0,1fr) auto;
+    gap:.35rem;
+  }
+  .stocktake-page > header > div {gap:.45rem;min-width:0}
+  .stocktake-page > header > div > svg {width:1.25rem;flex:none}
+  .stocktake-page > header > button {padding-inline:.55rem}
   .inventory-stocktake {
-    padding: 0.75rem;
+    padding: .5rem 0;
   }
   .stocktake-command {
-    padding: 0.875rem 0.75rem;
+    padding: .65rem;
   }
+  .stocktake-scope-nav {margin-bottom:.5rem;padding-bottom:.5rem}
+  .stocktake-scope-nav button {flex:1;min-height:2.4rem}
+  .stocktake-command .stocktake-title {margin-bottom:.5rem}
+  .stocktake-title-left h2 {font-size:1rem}
   .stocktake-command-actions {
     width: 100%;
-    justify-content: space-between;
+    display:grid;
+    grid-template-columns: minmax(0,1fr) auto;
+    gap:.4rem;
   }
+  .stocktake-command-actions > label {grid-column:1;grid-row:2}
+  .stocktake-command-actions select {flex:1;min-height:2.25rem}
+  .stocktake-command-actions > [role='group'] {grid-column:1/-1;grid-row:1;min-width:0}
+  .stocktake-command-actions > [role='group'] input {width:0;min-width:0;flex:1 1 auto;text-align:center}
+  .stocktake-command-actions > [role='group'] button {width:2.5rem;min-height:2.25rem;flex:none}
+  .stocktake-command-actions > button {min-height:2.25rem;padding-inline:.5rem}
+  .stocktake-command-actions > button[aria-label='刷新盘点状态'] {grid-column:2;grid-row:2}
+  .stocktake-command-actions > button:only-of-type {justify-self:end}
+  .stocktake-command .stocktake-building-nav {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,6.1rem),1fr));gap:.35rem}
   .stocktake-command .stocktake-building-nav button {
     min-width: 4.5rem;
     padding-inline: 0.625rem;
@@ -582,9 +619,19 @@
   .stocktake-toolbar {
     gap: 0.5rem;
   }
-  .stocktake-list-header {
-    padding: 0.875rem 0.75rem;
+  .stocktake-filter {
+    display:grid;
+    grid-template-columns:repeat(4,minmax(0,1fr));
+    width:100%;
   }
+  .stocktake-filter button {min-height:2.25rem;padding-inline:.25rem}
+  .stocktake-filter button:first-child {grid-row:span 2;height:100%}
+  .stocktake-list-header {
+    padding: .65rem;
+    gap:.45rem;
+  }
+  .stocktake-list-title{gap:.25rem .65rem;font-size:.9375rem}
+  .stocktake-photo-hint {display:none}
   .stocktake-list-title .stocktake-progress {
     margin-left: 0;
   }
@@ -595,9 +642,14 @@
   }
   .stocktake-search {
     max-width: none;
-    flex: 1;
-    min-width: 10rem;
+    flex: 1 1 14rem;
+    min-width: min(100%,11rem);
   }
+  .stocktake-search input {font-size:.875rem}
+  .stocktake-filter-summary button{padding-inline:.25rem;font-size:.75rem}
+  .stocktake-row {scroll-margin-block:4.5rem 6rem}
+  .stocktake-page :is(button,input,select,textarea){scroll-margin-block:4.5rem 6rem}
+  .stocktake-footer {padding:.6rem;gap:.5rem}
   .stocktake-footer > div {
     gap: 0.25rem;
   }

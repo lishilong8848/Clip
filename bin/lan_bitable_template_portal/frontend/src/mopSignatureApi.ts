@@ -1,4 +1,4 @@
-import { requestJson, requestPeople, type Dict } from "./api/client";
+import { requestJson, requestPeople, pendingReadDelay, waitWithSignal, type Dict } from "./api/client";
 
 export function refreshSignatureDirectory(): Promise<Dict> {
   return requestJson("/api/signatures/management/refresh", { method: "POST", body: "{}" });
@@ -92,9 +92,10 @@ export async function readSignatureUsageDelivery(initial: Dict, signal?: AbortSi
   if (!initial.delivery_id) return initial;
   let current = initial;
   const deadline = Date.now() + 12_000;
+  let attempt = 0;
   while (signatureUsageDeliveryPending(current) && !signal?.aborted && Date.now() < deadline) {
-    await new Promise(resolve => window.setTimeout(resolve, 1200));
     try {
+      await waitWithSignal(pendingReadDelay(attempt++, 1200), signal);
       current = await requestJson(`/api/signatures/usage-confirmations/${encodeURIComponent(initial.delivery_id)}`, {
         cache: "no-store", timeoutMs: 4500, signal,
       });

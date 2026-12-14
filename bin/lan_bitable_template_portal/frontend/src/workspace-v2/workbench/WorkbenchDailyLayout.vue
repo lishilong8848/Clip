@@ -52,7 +52,7 @@ function outside(event:PointerEvent) {
 
 const zone = 'Asia/Shanghai';
 const dayKey = (stamp:number) => new Date(stamp+8*3600000).toISOString().slice(0,10);
-const dayTime = (stamp:number) => new Intl.DateTimeFormat('zh-CN',{timeZone:zone,hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(stamp);
+const dayTime = new Intl.DateTimeFormat('zh-CN',{timeZone:zone,hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format;
 const sealClock=ref(props.clock);
 const today = computed(()=>dayKey(sealClock.value));
 
@@ -255,10 +255,14 @@ watch([month,calendarScope,()=>props.calendarIdentity,calendarRevision],async([a
     const status=data.seal_status ?? (data.unavailable.includes('封网')?'failed':'ready');
     if(!other.length||!hasPrevious)calendarDays.value=data.days;
     else if(status!=='failed'){
-      calendarDays.value=Object.fromEntries(Object.entries(data.days).map(([day,entry])=>{
-        const previous=calendarDays.value[day]||entry;
+      // A partial response may omit whole days. Retain their verified agenda, replacing only seal windows.
+      const priorDays=calendarDays.value;
+      const days=new Set([...Object.keys(priorDays),...Object.keys(data.days)]);
+      calendarDays.value=Object.fromEntries([...days].map(day=>{
+        const entry=data.days[day];
+        const previous=priorDays[day]||entry;
         return [day,{...previous,items:[...previous.items.filter(item=>item.kind!=='封网'),
-          ...entry.items.filter(item=>item.kind==='封网')]}];
+          ...(entry?.items||[]).filter(item=>item.kind==='封网')]}];
       }));
     }
     sealStatus.value=status;
@@ -444,9 +448,17 @@ onMounted(()=>{
   const calendar=planner.querySelector<HTMLElement>('.planner-head')!;
   const guard=rail.querySelector<HTMLElement>('.weather-guard')!;
   const rosterContent=roster.firstElementChild!;
-  const measure=()=>{
+  // Read geometry after layout, and only schedule a write when the rail changes.
+  const apply=(weeks:number,compact:boolean,limit:number)=>{
+    if(weeks===autoWeeks.value&&compact===compactRail.value&&limit===agendaPreviewLimit.value)return;
+    layoutFrame=requestAnimationFrame(()=>{
+      autoWeeks.value=weeks;compactRail.value=compact;agendaPreviewLimit.value=limit;
+    });
+  };
+  layoutObserver=new ResizeObserver(()=>{
+    cancelAnimationFrame(layoutFrame);
     if(!getComputedStyle(grid).gridTemplateAreas.includes('supplement agenda')){
-      autoWeeks.value=1;compactRail.value=false;agendaPreviewLimit.value=2;return;
+      apply(1,false,2);return;
     }
     const cells=planner.querySelectorAll<HTMLElement>('.day-cell');
     if(!cells.length)return;
@@ -463,21 +475,16 @@ onMounted(()=>{
       +parseFloat(rosterStyle.paddingBottom)+parseFloat(rosterStyle.borderTopWidth)+parseFloat(rosterStyle.borderBottomWidth);
     const plannerHeight=planner.getBoundingClientRect().height,guardHeight=guard.getBoundingClientRect().height;
     // Reserve space for the whole roster using a one-week baseline unaffected by preview expansion.
-    compactRail.value=available-natural < calendar.getBoundingClientRect().height-extra+4*step+2*railGap;
+    const compact=available-natural < calendar.getBoundingClientRect().height-extra+4*step+2*railGap;
     const agendaRows=[...planner.querySelectorAll<HTMLElement>('.timeline[data-compact=true] > li')];
     const additionalAgendaHeight=agendaRows.slice(2).reduce((sum,row)=>sum+row.getBoundingClientRect().height,0);
     const base=plannerHeight-additionalAgendaHeight+guardHeight+2*railGap-extra+natural;
     const budget=available-base;
-    autoWeeks.value=compactRail.value?1:Math.max(1,Math.min(3,1+Math.floor((budget+0.5)/step)));
-    const calendarExtra=monthExpanded.value?extra:(autoWeeks.value-1)*step;
-    agendaPreviewLimit.value=compactRail.value?1:Math.max(2,Math.min(6,2+Math.floor((budget-calendarExtra+0.5)/36)));
-  };
-  layoutObserver=new ResizeObserver(()=>{
-    cancelAnimationFrame(layoutFrame);
-    layoutFrame=requestAnimationFrame(measure);
+    const weeks=compact?1:Math.max(1,Math.min(3,1+Math.floor((budget+0.5)/step)));
+    const calendarExtra=monthExpanded.value?extra:(weeks-1)*step;
+    apply(weeks,compact,compact?1:Math.max(2,Math.min(6,2+Math.floor((budget-calendarExtra+0.5)/36))));
   });
   for(const el of [document.documentElement,grid,overview,planner,guard,rosterContent])layoutObserver.observe(el);
-  measure();
 });
 onBeforeUnmount(()=>{layoutObserver?.disconnect();cancelAnimationFrame(layoutFrame);});
 function showAgenda(){

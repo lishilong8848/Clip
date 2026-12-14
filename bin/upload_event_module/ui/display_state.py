@@ -256,6 +256,15 @@ def persistent_active_item_data(data_dict: dict | None) -> dict:
                 if normalized.get(key):
                     inflight[key] = normalized[key]
         normalized = inflight
+    if (
+        normalized.get("notice_type") == "事件通告"
+        and normalized.get("_upload_pending_dialog")
+        and not normalized.get("_remote_written_pending_verification")
+        and not normalized.get("_event_wait_job_id")
+    ):
+        # A confirmation dialog reserves a local ID before any command is sent.
+        normalized.pop("_upload_operation_id", None)
+        normalized["_has_unuploaded_changes"] = True
     event_operation_id = str(normalized.get("_upload_operation_id") or "").strip()
     preserve_event_operation = bool(
         event_operation_id

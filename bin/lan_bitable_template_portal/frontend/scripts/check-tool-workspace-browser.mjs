@@ -458,6 +458,153 @@ async function checkBulkAcrossPages() {
     await modal.getByRole('button',{name:'关闭弹窗',exact:true}).click();
   });
 }
+async function checkMobileFlows() {
+  const pick = (name) => page.getByRole('checkbox', {name,exact:true});
+  const confirm = (title) => page.getByRole('dialog',{name:title,exact:true}).getByRole('button',{name:'确认',exact:true}).tap();
+  const profession = page.getByLabel('筛选工具专业',{exact:true});
+  const current = page.getByRole('combobox',{name:'当前工具',exact:true});
+  const post = async (action, run, code=200) => {
+    const [response] = await Promise.all([page.waitForResponse(r=>r.request().method()==='POST' &&
+      new URL(r.url()).pathname.endsWith('/'+action)),run()]);
+    assert.equal(response.status(),code,action);
+  };
+  const proof=[];
+  const png=await page.evaluate(()=>{
+    const canvas=document.createElement('canvas');
+    canvas.width=600;canvas.height=400;
+    const ctx=canvas.getContext('2d');
+    ctx.fillStyle='#215893';ctx.fillRect(0,0,600,400);
+    ctx.fillStyle='#fff';ctx.font='bold 88px sans-serif';ctx.fillText('A-01',180,225);
+    return canvas.toDataURL('image/png').split(',')[1];
+  });
+  const photo = {name:'mobile.png',mimeType:'image/png',buffer:Buffer.from(png,'base64')};
+  for (const self of [true,false]) await check('touch '+(self?'self-check':'external inspection')+' filtered scope, attachment and retry',async()=>{
+    reset();
+    const ids=self?['recMobileE1','recMobileE2']:['recMobileR1','recMobileR2'];
+    const other=self?'温湿度仪':'暖通压力表';
+    const start=self?'开始填写自检':'开始填写送检';
+    const submit=self?'提交自检审核':'提交送检报告';
+    state.assets[1].scope='A';
+    for (const entry of state.assets.slice(4)) entry.profession='电气';
+    state.assets.push({...state.assets[0],id:'e2',name:'备用电能质量分析仪'},
+      {...state.assets[4],id:'r3',profession:'暖通',name:'暖通压力表'});
+    const codes={e:'recMobileE1',e2:'recMobileE2',r1:'recMobileR1',r2:'recMobileR2'};
+    for(const asset of state.assets) asset.id=codes[asset.id]||asset.id;
+    await page.goto(v2+'&scope=A');
+    if (!self) await button('工具送检').tap();
+    await pick('选择'+other).tap();
+    await profession.selectOption({label:'电气'});
+    await pick('全选可办').tap();
+    await button(start).tap();
+    const guard=page.getByRole('dialog',{name:'包含筛选范围外的工具，继续办理？'});
+    await guard.getByText(new RegExp(other)).waitFor();
+    await page.screenshot({path:path.join(output,self?'self-guard.png':'external-guard.png')});
+    await guard.getByRole('button',{name:'返回',exact:true}).tap();
+    assert.equal(actions('open').length,0);
+    await button('移除'+other).tap();
+    state.failOpen=true;
+    await post('open',()=>button(start).tap(),503);
+    await page.getByText('模板关联中断，请继续打开。',{exact:true}).first().waitFor();
+    await page.getByText('正在核对工具清单…',{exact:true}).waitFor({state:'hidden'});
+    assert.equal(await page.locator('.td-error[data-v2-inline-feedback]').count(),1);
+    await post('open',()=>button(start).tap({timeout:7000}));
+    const opens=actions('open').map(call=>call.body);
+    assert.equal(opens.length,2);
+    assert.deepEqual(opens[0],opens[1]);
+    assert.deepEqual(opens[0].asset_ids,ids);
+    assert.equal(state.sessions.size,1);
+    const session=[...state.sessions.values()][0];
+    await current.waitFor();
+    assert.deepEqual(await current.locator('option').evaluateAll(options=>options.map(o=>o.value)),ids);
+    if (self) {
+      for (const id of ids) {
+        await current.selectOption(id);
+        await button('本表全部正常').tap();
+        await confirm('本表检查项全部正常？');
+      }
+      await current.selectOption(ids[0]);
+      const outcome=page.getByRole('combobox',{name:'检查结果',exact:true});
+      await outcome.selectOption('scrap');
+      await page.getByLabel('处理原因').fill('隔离照片草稿');
+      await page.getByLabel(/报废现场照片（最多/).setInputFiles(photo);
+      const thumbnail=button('报废现场照片');
+      await thumbnail.waitFor();
+      state.failSave=true;
+      await post('save',()=>button('保存草稿').tap(),409);
+      await page.getByText('模拟保存失败，填写内容保留。',{exact:true}).waitFor();
+      assert.equal(session.revision,0);
+      assert.equal(await thumbnail.count(),1);
+      await post('save',()=>button('保存草稿').tap());
+      assert.deepEqual(actions('save')[0].body,actions('save')[1].body);
+      assert.equal(session.items[0].scrap_photos.length,1);
+      assert.equal(session.items[1].scrap_photos?.length||0,0);
+      await page.reload();
+      await page.getByRole('navigation',{name:'工具管理分区'}).getByRole('button',{name:'办理记录',exact:true}).tap();
+      await page.locator('.td-record').filter({has:page.getByText('电能质量分析仪',{exact:true})})
+        .getByRole('button',{name:'打开办理',exact:true}).tap();
+      await thumbnail.waitFor();
+      assert.equal(await page.getByLabel('处理原因').inputValue(),'隔离照片草稿');
+      assert.equal(await thumbnail.locator('img').evaluate(async node=>{await node.decode();return node.naturalWidth;}),600);
+      await thumbnail.evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}));
+      await page.screenshot({path:path.join(output,'self-draft.png')});
+      // Close the draft as a normal self-check, without filing a scrap application.
+      await button('移除').tap();
+      await page.getByLabel('处理原因').fill('');
+      await outcome.selectOption('normal');
+    } else {
+      await page.getByLabel('实际检测日期').fill('2026-12-10');
+      await page.getByLabel('报告编号').fill('MOBILE-TEST');
+      await page.getByLabel('检测机构').fill('隔离检测机构');
+      await page.getByLabel('报告结论',{exact:true}).selectOption('qualified');
+      await page.getByLabel(/送检报告附件/).setInputFiles(photo);
+      state.failReport=true;
+      await post('report',()=>button('上传报告').tap(),503);
+      assert(await button(submit).isDisabled());
+      await post('report',()=>button('上传报告').tap());
+      await page.getByText('已上传 1 个文件',{exact:true}).waitFor();
+      assert.equal(await page.getByLabel('报告编号').inputValue(),'MOBILE-TEST');
+      assert.equal(await page.getByLabel('实际检测日期').inputValue(),'2026-12-10');
+      assert.deepEqual(actions('report').map(call=>call.bytes),[photo.buffer.length,photo.buffer.length]);
+      assert.equal(session.revision,1);
+      await page.getByRole('checkbox',{name:/已核对报告/}).tap();
+      await page.screenshot({path:path.join(output,'external-report.png'),fullPage:true});
+    }
+    await noOverflow('.td-page');
+    await button(submit).tap();
+    await post('submit',()=>confirm(submit+'？'));
+    assert.equal(actions('submit').length,1);
+    if(self) {
+      await button('批量审核（2）').tap();
+      await button('手绘共用签名').tap();
+      const pad=page.getByLabel('审核签名书写区域');
+      await pad.waitFor();
+      await delay(360);
+      const rect=await pad.boundingBox();
+      const cdp=await page.context().newCDPSession(page);
+      const stroke=(type,x,y)=>cdp.send('Input.dispatchTouchEvent',{type,
+        touchPoints:x?[{x:rect.x+x*rect.width,y:rect.y+y*rect.height}]:[]});
+      await stroke('touchStart',.1,.3);
+      await stroke('touchMove',.4,.7);
+      await stroke('touchMove',.8,.2);
+      await stroke('touchEnd');
+      await cdp.detach();
+      await button('采用签名').tap();
+      await post('review',()=>button('确认通过 2 台').tap());
+      assert.equal(actions('review').length,1);
+      assert.deepEqual(actions('review')[0].body.items.map(item=>item.asset_id),ids);
+    } else {
+      assert.deepEqual(actions('submit')[0].body.inspection.confirmed_asset_ids,ids);
+    }
+    await page.getByRole('link',{name:'下载批次归档'}).waitFor();
+    assert.deepEqual(session.items.map(entry=>entry.id),ids);
+    proof.push({kind:session.kind,ids,opens:opens.length,sessions:state.sessions.size,
+      initialRetrySameBatch:opens[0].operation_id===opens[1].operation_id,
+      attachmentAttempts:self?actions('save').filter(c=>c.body.items.some(i=>i.scrap_photos?.length)).length:actions('report').length,
+      submits:actions('submit').length,reviews:actions('review').length});
+  });
+  await writeFile(path.join(output,'touch.json'),JSON.stringify(proof,null,2));
+}
+
 async function checkExistingWorkspace() {
   reset();
   await page.setViewportSize({width:1440,height:1000});
@@ -825,6 +972,33 @@ async function checkExistingWorkspace() {
     assert.equal(items[0].values[firstKey], '首格草稿');
     assert.equal(items[0].values[cellKey], '手机草稿内容');
   });
+  await check('V2 distinguishes hidden selections, rejects unavailable tools and protects cross-building inspections', async () => {
+    reset();
+    state.assets[0].responsible_name='隔离责任人';
+    state.assets[1].selectable=false;
+    state.assets.push({...initialAssets[4],scope:'B',id:'ext-B',name:'异楼送检仪'});
+    await page.setViewportSize({width:393,height:852});
+    await page.goto(v2);
+    const search=page.getByRole('searchbox',{name:'搜索工具',exact:true});
+    await page.getByRole('checkbox',{name:'选择温湿度仪',exact:true}).waitFor();
+    assert(await page.getByRole('checkbox',{name:'选择温湿度仪',exact:true}).isDisabled());
+    await search.fill('隔离责任人 ｅ-１００');
+    const item=page.getByRole('checkbox',{name:'选择电能质量分析仪',exact:true});
+    await item.check();
+    await search.fill('温湿度仪');
+    await page.getByText('筛选范围外',{exact:true}).waitFor();
+    await button('重置筛选').click();
+    assert(await item.isChecked());
+    assert.equal(await page.getByText('筛选范围外',{exact:true}).count(),0);
+    await button('工具送检').click();
+    await page.getByRole('checkbox',{name:'全选可办',exact:true}).check();
+    await page.getByText('请按楼栋分别送检。',{exact:true}).waitFor();
+    assert(await button('开始填写送检').isDisabled());
+    await button('移除异楼送检仪').click();
+    assert(await button('开始填写送检').isEnabled());
+    assert.equal(actions('open').length,0);
+    await page.screenshot({path:path.join(output,'mobile-asset-filter.png')});
+  });
   await check('V2 keeps 200 tools reachable in one selector on mobile and desktop', async () => {
     reset();
     state.assets = Array.from({ length: 200 }, (_, index) => ({ ...clone(initialAssets[0]), id: 'bulk-' + index, name: '批量工具' + (index + 1) }));
@@ -954,7 +1128,8 @@ async function checkExistingWorkspace() {
 try {
   await mkdir(output, { recursive: true });
   browser = await chromium.launch();
-  page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, acceptDownloads: true });
+  const mobile=process.argv.includes('--mobile-flow');
+  page = await browser.newPage({ viewport: mobile?{width:393,height:852}:{width:1440,height:1000},isMobile:mobile,hasTouch:mobile,acceptDownloads:true });
   page.setDefaultTimeout(15000);
   page.on('pageerror', error => errors.push(error.message));
   await page.route('**/*', route => {
@@ -962,9 +1137,12 @@ try {
     if (url.origin === origin || ['data:', 'blob:'].includes(url.protocol)) return route.continue();
     blocked.push(url.origin); return route.abort();
   });
-  await checkConfigurations();
-  await checkBulkAcrossPages();
-  if (!process.argv.includes('--configuration-only')) await checkExistingWorkspace();
+  if (mobile) await checkMobileFlows();
+  else {
+    await checkConfigurations();
+    await checkBulkAcrossPages();
+    if (!process.argv.includes('--configuration-only')) await checkExistingWorkspace();
+  }
   assert.deepEqual(errors, []); assert.deepEqual(serverErrors, []); assert.deepEqual(blocked, []);
   verified = true;
   console.log('PASS all tool workspace browser checks');

@@ -1,9 +1,15 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><!-- workspace preload --><script>
+  // Keep the same refresh surface while the user's theme is being loaded.
+  const portalRoot = document.documentElement;
+  portalRoot.dataset.portalMode = 'light';
+  try {
+    if (sessionStorage.getItem('clipflow:entry-theme') === 'dark') portalRoot.dataset.portalMode = 'dark';
+  } catch { /* Use the default theme. */ }
   const retryUrl = new URL(window.location.href);
   const retryMarker = retryUrl.searchParams.get('__reload');
   const refreshingAfterRestart = /^2-\d+-restart$/.test(retryMarker || '');
-  const refreshingPage = refreshingAfterRestart || (retryMarker === null && performance.getEntriesByType?.('navigation')?.[0]?.type === 'reload');
+  const refreshingPage = /^2-\d+(?:-restart)?$/.test(retryMarker || '') || (retryMarker === null && performance.getEntriesByType?.('navigation')?.[0]?.type === 'reload');
   const resourceRetries = Number(retryMarker?.match(/^([12])-\d+(?:-restart)?$/)?.[1] || 0);
   if (retryMarker !== null || history.state?.workspaceResourceRetries) {
     retryUrl.searchParams.delete('__reload');
@@ -22,6 +28,53 @@
   /* workspace notice startup */
   const takeNotice = typeof WorkspaceNoticeStartup === 'undefined' ? undefined
     : WorkspaceNoticeStartup.startInitialNoticeRead(new URL(location.href), initialAuthResponse, initialAuthControl.signal);
+  const base = '/assets/workspace-v2/';
+  let manifest = null /* workspace asset manifest */;
+  const safe = name => typeof name === 'string' && /^[a-zA-Z0-9_-]+\.(js|css)$/.test(name);
+  // Start only the requested route in parallel with navigation CSS. A recovery
+  // always uses the fresh manifest, never hints from a previous release.
+  function preloadWorkspaceRoute(manifest) {
+    const imports = Array.isArray(manifest.imports) ? manifest.imports : [];
+    const params = new URLSearchParams(location.search);
+    const page = params.get('__page') || location.pathname;
+    const home = page === '/' && ['home', null].includes(params.get('view')) &&
+      !['mode', 'entry', 'account', 'login'].some(key => params.has(key));
+    const view = params.get('view');
+    const routeKey = page === '/' ? (params.get('mode') === 'events' ? 'events' : view)
+      : page === '/risk-inspections' && view === 'tool-self-check' ? view : page;
+    let routeAssets = !params.has('login') && routeKey ? manifest.routes?.[routeKey] : undefined;
+    if (home) routeAssets = manifest.home;
+    if (page === '/learning') routeAssets = manifest.learning;
+    if (page === '/workbench-lite')
+      routeAssets = {imports: manifest.noticeImports, css: manifest.noticeCss};
+    const pageImports = Array.isArray(routeAssets?.imports)
+      ? routeAssets.imports.filter(name => safe(name) && name.endsWith('.js')) : [];
+    for (const name of [manifest.entry, ...imports, ...pageImports]) {
+      if (!safe(name) || !name.endsWith('.js')) continue;
+      if (document.querySelector(`link[rel="modulepreload"][href="${base + name}"]`)) continue;
+      const script = document.createElement('link');
+      script.rel = 'modulepreload';
+      script.crossOrigin = 'anonymous';
+      if (pageImports.includes(name)) script.fetchPriority = 'low';
+      script.href = base + name;
+      document.head.append(script);
+    }
+    if (Array.isArray(routeAssets?.css)) {
+      for (const name of routeAssets.css) {
+        if (!safe(name) || !name.endsWith('.css')) continue;
+        const style = document.createElement('link');
+        style.rel = 'preload';
+        style.as = 'style';
+        style.crossOrigin = 'anonymous';
+        style.fetchPriority = 'low';
+        style.href = base + name;
+        document.head.append(style);
+      }
+    }
+  }
+  const preloaded = retryMarker === null && !!manifest;
+  if (preloaded) preloadWorkspaceRoute(manifest);
+
   function restartWorkspaceDocument(attempt) {
     const url = new URL(window.location.href);
     url.searchParams.set('__reload', `${attempt}-${Date.now()}${refreshingAfterRestart ? '-restart' : ''}`);
@@ -34,7 +87,7 @@
   for (const type of ['pageswap', 'pagereveal']) window.addEventListener(type, event => {
     for (const state of ['ready', 'finished', 'updateCallbackDone']) event.viewTransition?.[state]?.catch(() => {});
   });
-</script><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"><title>灯塔 · 个人工作台</title><link rel="icon" href="/assets/clipflow-favicon.svg"><link rel="stylesheet" href="/assets/page-navigation.css"><script src="/assets/connection-guard.js?v=9" defer></script>
+</script><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"><title>灯塔 · 个人工作台</title><link rel="icon" href="/assets/clipflow-favicon.svg"><link rel="stylesheet" href="/assets/page-navigation.css"><script src="/assets/connection-guard.js?v=10" defer></script>
 </head>
 <body><div id="app">
   <div class="portal-entry" role="status">
@@ -47,6 +100,7 @@
       </div>
     </div>
     <section class="portal-entry-error" hidden>
+      <h1>未能打开页面</h1>
       <strong id="entry-status"></strong>
       <button id="entry-retry" class="portal-refresh-button" type="button">刷新页面</button>
     </section>
@@ -57,14 +111,13 @@
   function showWorkspaceRefreshProgress(show) {
     const entry = document.querySelector('#app > .portal-entry');
     if (!entry) return;
+    document.documentElement.toggleAttribute('data-portal-refresh', show);
     entry.classList.toggle('is-refreshing', show);
     entry.querySelector('.portal-refresh-progress').hidden = !show;
   }
   showWorkspaceRefreshProgress(refreshingPage);
 </script>
 <script type="module">
-  const base = '/assets/workspace-v2/';
-  let manifest = null /* workspace asset manifest */;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), location.protocol === 'https:' ? 16000 : 8000);
   try {
@@ -73,34 +126,10 @@
       if (!response.ok) throw new Error('entry');
       manifest = await response.json();
     }
-    const safe = name => typeof name === 'string' && /^[a-zA-Z0-9_-]+\.(js|css)$/.test(name);
     if (!safe(manifest.entry) || !manifest.entry.endsWith('.js') || !Array.isArray(manifest.css) || !manifest.css.every(name => safe(name) && name.endsWith('.css'))) throw new Error('manifest');
     const imports = manifest.imports ?? [];
     if (!Array.isArray(imports) || !imports.every(name => safe(name) && name.endsWith('.js'))) throw new Error('manifest');
-    const params = new URLSearchParams(location.search);
-    const noticeList = (params.get('__page') || location.pathname) === '/workbench-lite' && params.get('work_type') !== 'event';
-    const noticeImports = noticeList && Array.isArray(manifest.noticeImports)
-      ? manifest.noticeImports.filter(name => safe(name) && name.endsWith('.js')) : [];
-    for (const name of [manifest.entry, ...imports, ...noticeImports]) {
-      if (document.querySelector(`link[rel="modulepreload"][href="${base + name}"]`)) continue;
-      const script = document.createElement('link');
-      script.rel = 'modulepreload';
-      script.crossOrigin = 'anonymous';
-      if (noticeImports.includes(name)) script.fetchPriority = 'low';
-      script.href = base + name;
-      document.head.append(script);
-    }
-    if (noticeList && Array.isArray(manifest.noticeCss)) {
-      for (const name of manifest.noticeCss) {
-        if (!safe(name) || !name.endsWith('.css')) continue;
-        const style = document.createElement('link');
-        style.rel = 'preload';
-        style.as = 'style';
-        style.fetchPriority = 'low';
-        style.href = base + name;
-        document.head.append(style);
-      }
-    }
+    // Mount waits for the shell CSS. Start it before optional route preloads.
     const styles = manifest.css.map(name => new Promise((resolve, reject) => {
       const link = document.createElement('link');
       link.rel = 'stylesheet';
@@ -109,6 +138,7 @@
       link.onerror = () => reject(new Error('stylesheet'));
       document.head.append(link);
     }));
+    if (!preloaded) preloadWorkspaceRoute(manifest);
     if (controller.signal.aborted) throw new Error('timeout');
     // Load the module alongside the CSS, including in WebViews without modulepreload.
     await Promise.race([Promise.all([import(base + manifest.entry), ...styles]).then(([workspace]) => {
@@ -132,7 +162,7 @@
     const restart = attempt => {
       if (!status?.isConnected || requested) return;
       requested = true;
-      if (refreshingPage) showWorkspaceRefreshProgress(true);
+      showWorkspaceRefreshProgress(true);
       restartWorkspaceDocument(attempt);
       pending = setTimeout(() => { requested = false; offerRetry(); }, 1800);
     };
@@ -142,6 +172,7 @@
       status.textContent = navigator.onLine ? '页面暂时无法打开，请刷新页面。' : '当前设备已断网，请连接网络后重试。';
       document.querySelector('.portal-entry-preview').hidden = true;
       status.parentElement.hidden = false;
+      if (retry && document.activeElement === document.body) retry.focus({preventScroll:true});
       if (retry) {
         retry.onclick = () => { clearTimeout(pending); pending = 0; restart(2); };
       }

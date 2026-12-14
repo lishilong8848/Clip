@@ -199,7 +199,7 @@ function chatLink(person:RosterPerson) {
 .roster-compact .roster-head svg{color:var(--desk-blue)}
 .roster-compact .roster-head h3{margin-inline-end:auto;font-size:16px}
 .roster-compact .roster-all{border:0;background:transparent;padding-inline:0}
-.roster-compact .roster-grid{padding:0;gap:0}
+.roster-compact .roster-grid{padding:0;gap:0;container:roster-grid / inline-size}
 .roster-compact .roster-row{grid-template-columns:52px repeat(2,minmax(0,1fr));min-height:32px;gap:0 16px;border-bottom:1px solid var(--desk-line)}
 .roster-compact .roster-columns{min-height:29px;border-radius:5px;background:var(--desk-well);color:var(--desk-muted);font-weight:600}
 .roster-compact .roster-shift{position:relative;align-self:stretch}
@@ -210,13 +210,17 @@ function chatLink(person:RosterPerson) {
 .roster-compact .building-cell{justify-self:start}
 .roster-compact .building-label{min-width:42px;min-height:22px;padding:1px 5px;background:var(--desk-well);color:var(--desk-muted)}
 .roster-compact .shift-line{display:block}
-.roster-compact .shift-line .roster-names{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,4.35rem),1fr));gap:2px;color:inherit}
+.roster-compact .shift-line .roster-names{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,3.65rem),1fr));gap:2px;color:inherit}
 .roster-compact .roster-names>small{grid-column:1/-1;text-align:center}
 .roster-compact .person-key{position:relative;min-width:0;font-size:.85rem;line-height:1.25;padding-inline:8px}
 .roster-compact .person-key.is-leader{color:var(--desk-ink)}
 .roster-compact .leader-mark{position:absolute;inset-inline-start:0;width:9px}
-@media(max-width:520px){
+@container roster-grid (max-width:340px){
   .roster-compact .roster-row{grid-template-columns:42px repeat(2,minmax(0,1fr));gap:0 12px}
   .roster-compact .roster-arrow{width:12px;inset-inline-end:-12px}
+  .roster-compact .roster-shift{padding-inline:0}
+  .roster-compact .shift-line .roster-names{grid-template-columns:repeat(auto-fit,minmax(min(100%,3.15rem),1fr))}
+  .roster-compact .person-key{padding-inline:3px;font-size:.78rem}
+  .roster-compact .person-key.is-leader{padding-inline-start:10px}
 }
 </style>

@@ -1,12 +1,13 @@
 import {preview} from 'vite';
 import {fileURLToPath} from 'node:url';
-import {appendFile,mkdir} from 'node:fs/promises';
+import {appendFile,mkdir,readFile} from 'node:fs/promises';
 import path from 'node:path';
 import {coreFixture} from './responsive-audit-core-fixtures.mjs';
 import {collabFixture} from './responsive-audit-collab-fixtures.mjs';
 import {accountFixture} from './responsive-audit-account-fixtures.mjs';
 import {workspaceExtensionFixture} from './workspace-extension-fixtures.mjs';
 import {toolFixture} from './responsive-audit-tool-fixture.mjs';
+import {fixture as createStocktakeFixture} from '../stocktake-ui/test/host-ui.mjs';
 
 // Development-only preview: every API is local fixture data, never a production proxy.
 const root=fileURLToPath(new URL('..',import.meta.url));
@@ -17,6 +18,11 @@ const scopes=[{value:'ALL',label:'全部授权楼栋'},...['A','B','C','D','E','
 modules.push('backend_status','handover_settings','mop_settings','feishu_settings','dingtalk_settings','release_journal','backend_diagnostics');
 const user={open_id:'ou_responsive_fixture',name:'演示管理员',tool_management_enabled:true,level:'L0',category:'manager',category_label:'经理',role:'admin',can_manage_accounts:true,can_delete_business:true,modules,home_scope:'A',scopes:scopes.map(s=>s.value),login_method:'password'};
 const layouts=new Map();
+modules.push('notice_timeline','dingtalk_sync','usage_statistics','alarm_scan_status');
+modules.push('inventory_stocktake','inventory_stocktake_manage');
+const stocktake = createStocktakeFixture();
+const panorama = process.env.RESPONSIVE_TODO_FIXTURE
+  ? JSON.parse(await readFile(process.env.RESPONSIVE_TODO_FIXTURE,'utf8')) : null;
 let server;
 const api={name:'isolated-responsive-fixtures',configurePreviewServer(host){host.middlewares.use(async(req,res,next)=>{
   const url=new URL(req.url,'http://127.0.0.1');
@@ -24,12 +30,46 @@ const api={name:'isolated-responsive-fixtures',configurePreviewServer(host){host
   const reply=payload=>{res.statusCode=payload.status||200;res.setHeader('Cache-Control','no-store');res.setHeader('Content-Type',payload.json?'application/json; charset=utf-8':payload.contentType||'text/plain; charset=utf-8');res.end(payload.json?JSON.stringify(payload.json):payload.body||'');};
   const ok=data=>reply({json:{ok:true,data}});
   if(url.pathname==='/__audit/stop'){ok({stopped:true});setTimeout(()=>server.httpServer.close(()=>process.exit()),20);return;}
+  if(url.pathname.startsWith('/polling-work-order') && req.headers.accept?.includes('text/html'))return next();
   if(!url.pathname.startsWith('/api/')&&url.pathname!=='/workbench-lite'&&!url.pathname.startsWith('/polling-work-order'))return next();
   try{
+    if (req.method==='GET' && url.pathname.startsWith('/api/inventory-management/stocktake/'))
+      return await stocktake.handle(req,res);
     const chunks=[];for await(const chunk of req){chunks.push(chunk);if(chunks.reduce((n,c)=>n+c.length,0)>1024*1024)throw new Error('Fixture request exceeds 1 MiB');}
     const text=Buffer.concat(chunks).toString();
     const body=text&&req.headers['content-type']?.includes('application/json')?JSON.parse(text):{};
     if(url.pathname==='/api/usage/events' && req.method==='POST' && Array.isArray(body.events))return ok({accepted:body.events.length});
+    if(url.pathname==='/api/workbench/item-note/previews' && req.method==='POST' && Array.isArray(body))return ok({notes:[]});
+    if(url.pathname==='/api/usage/summary')return ok({start:'2026-12-01',end:'2026-12-07',rows:[]});
+    if(url.pathname==='/api/notice-timeline')return ok({items:[],total:0,page:1,page_size:20,scope_options:scopes,profession_options:[],types:[],warnings:[]});
+    if(url.pathname==='/api/dingtalk-sync')return ok({can_automate:false,preview:null,source:'',target:''});
+    if(url.pathname==='/api/admin/alarm-scan/status' && req.method==='GET')return ok({
+      ready:true,reason:'隔离预览',signing_key_configured:true,feishu_configured:true,feishu_send_enabled:false,
+      records_status:'available',sent_total:0,pending_total:0,recent_sent:[],recent_pending:[]});
+    if(req.method==='GET'&&url.searchParams.has('desk_scopes')&&[
+      '/api/drills/workbench','/api/capacity/water/records','/api/cabinet-power/batches','/api/critical-guard/tasks'
+    ].includes(url.pathname)){
+      const partitions={};
+      for(const scope of url.searchParams.get('desk_scopes').split(',')){
+        const one=new URL(url);
+        one.searchParams.delete('desk_scopes');one.searchParams.set('scope',scope);
+        const data=await (await fetch('http://127.0.0.1:'+req.socket.localPort+one.pathname+one.search)).json();
+        partitions[scope]=data.ok?{scope,status:200,data:data.data}:{status:503};
+      }
+      return ok({partitions});
+    }
+    if(url.pathname==='/api/drills/workbench'){
+      const date=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date());
+      return ok({scope:url.searchParams.get('scope'),date,month:date.slice(0,7),shift:'白',valid_until:new Date(Date.now()+3600000).toISOString(),items:[]});
+    }
+    if(url.pathname==='/api/personal-calendar' && url.searchParams.get('view')==='roster'){
+      const scope=url.searchParams.get('scope'),date=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date());
+      const buildings=['H','A','B','C','D','E','110'].filter(code=>['ALL','CAMPUS',code].includes(scope));
+      const shift=(name,first,second)=>({verified:true,date,shift:name,end:new Date(Date.now()+3600000).toISOString(),
+        staff:buildings.map(scope=>({scope,people:[{name:first},{name:second}]}))});
+      return ok({month:url.searchParams.get('month'),days:{},unavailable:[],handover:{
+        current:shift('白','林晨','顾明远'),incoming:shift('夜','程晓月','周宇')}});
+    }
     if(url.pathname==='/api/health')return reply({json:{ok:true,service:'clipflow_backend',instance_id:'responsive-isolated-preview'}});
     if(url.pathname==='/api/signatures/management/request' && req.method==='GET' && req.headers['x-signature-token']==='fixture-sign-token')
       return ok({request_id:'fixture-request',name:'隔离签名人员',building:'A楼',status:'sent'});
@@ -37,6 +77,17 @@ const api={name:'isolated-responsive-fixtures',configurePreviewServer(host){host
       return ok({title:'隔离轮巡工单',role:'operator',role_label:'操作人',state:'active',version:1,current_run_index:1,
         assigned_person:{name:'值班人员'},work_orders:[{run_index:1,label:'核验仪表',state:'active',step_count:1,completed_steps:0,selectable:true}],
         steps:[{run_index:1,step_index:1,step_key:'demo',position:'current',operator_required:true,content:'核对现场仪表',photos:[]}]});
+    if(panorama&&url.pathname==='/api/personal-todos/panorama'){
+      return ok(panorama[url.searchParams.get('scope')]||{items:[],partial:false});
+    }
+    if(panorama&&url.pathname==='/api/signatures/management/account')
+      return ok({person:{is_self:true,building:'南通A楼',signature_status:'resign'}});
+    if(panorama&&url.pathname==='/api/auth/status'){
+      const selected=scopes.filter(s=>['ALL','A','B'].includes(s.value));
+      return ok({logged_in:true,user:{...user,open_id:'ou_Todo',name:'工作台验收',category:'manager',level:'L1',role:'building',
+        modules:['signatures'],home_scope:'A',can_manage_accounts:false,tool_management_enabled:false,panorama_todos_enabled:true},
+        scope_options:selected,allowed_scopes:selected.map(s=>s.value),default_scope:'ALL'});
+    }
     if(url.pathname==='/api/auth/status'){
       const login=ref.searchParams.get('__audit')==='login',guest=ref.searchParams.get('__audit')==='guest';
       const visibleScopes=login?[]:guest?scopes.filter(s=>s.value==='A'):scopes;

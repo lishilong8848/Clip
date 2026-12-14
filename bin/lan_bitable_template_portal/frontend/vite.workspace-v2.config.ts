@@ -176,21 +176,46 @@ export default defineConfig({
         pending.push(...asset.imports);
       }
       const imports = [...visited].filter(name => name !== entry.fileName);
-      const noticeEntry = Object.values(bundle).find(item =>
-        item.type === 'chunk' && item.moduleIds.some(id => id.replace(/\\/g, '/').endsWith('/workspace-v2/NoticeWorkspace.vue')));
-      const noticeImports = new Set<string>();
-      const noticeCss = new Set<string>();
-      const noticePending = noticeEntry ? [noticeEntry.fileName] : [];
-      for (const name of noticePending) {
-        if (visited.has(name) || noticeImports.has(name)) continue;
-        const asset = bundle[name];
-        if (asset?.type !== 'chunk') continue;
-        noticeImports.add(name);
-        for (const style of asset.viteMetadata?.importedCss ?? []) if (!css.has(style)) noticeCss.add(style);
-        noticePending.push(...asset.imports);
+      entryAssets=new Set([...visited,...css]);
+      function pageAssets(suffix:string, critical=true) {
+        const page = Object.values(bundle).find(item =>
+          item.type === 'chunk' && item.moduleIds.some(id => id.replace(/\\/g, '/').endsWith(suffix)));
+        const scripts = new Set<string>(), styles = new Set<string>();
+        const pending = page ? [page.fileName] : [];
+        for (const name of pending) {
+          if (visited.has(name) || scripts.has(name)) continue;
+          const asset = bundle[name];
+          if (asset?.type !== 'chunk') continue;
+          scripts.add(name);
+          for (const style of asset.viteMetadata?.importedCss ?? []) if (!css.has(style)) styles.add(style);
+          pending.push(...asset.imports);
+        }
+        if(critical)for (const name of [...scripts,...styles]) entryAssets.add(name);
+        return {imports:[...scripts],css:[...styles]};
       }
-      const manifest = JSON.stringify({ entry: entry.fileName, imports, css: [...css], noticeImports: [...noticeImports], noticeCss: [...noticeCss] });
-      entryAssets=new Set([...visited,...css,...noticeImports,...noticeCss]);
+      const notice=pageAssets('/workspace-v2/NoticeWorkspace.vue');
+      // Resolve the real hashed files. Only the active route gets low-priority hints.
+      const modules:Record<string,string>={
+        '/engineer/mop':'MopWorkspace', '/notice-timeline':'NoticeTimeline',
+        '/repair-management':'RepairWorkspace', '/repair-status':'RepairWorkspace',
+        '/daily-inspection':'DailyInspectionPage', '/daily-tasks':'DailyTaskChecklistPage',
+        '/drill-management':'DrillManagementPage', '/critical-guard':'CriticalGuardPage',
+        '/cabinet-power':'CabinetPowerPage', '/cabinet-power/batches':'CabinetPowerBatchPage',
+        '/water-management':'WaterWorkspace', '/cold-source-monitor':'ColdSourceDesk',
+        '/plan-convergence':'PlanConvergencePage', '/work-handover':'WorkHandoverPage',
+        '/eop-scenarios':'EopScenarioPage', '/risk-inspections':'RiskInspectionPage',
+        '/knowledge-base':'KnowledgeBasePage', '/document-library':'DocumentLibraryPage',
+        '/signature-management':'SignatureManagementPage','/admin/settings':'AdminTools',
+        '/zhihang-data':'ZhihangDataPage','/dingtalk-sync':'DingtalkSyncPage',
+        '/admin/history-memory':'HistoryMemoryPage', '/link-directory':'LinkDirectoryPage', '/life-guide':'LifeGuidePage',
+        'tool-self-check':'ToolSelfCheckPage', 'events':'EventManagementPage',
+        'usage_statistics':'UsageStatistics','my':'AccountHome','handover':'HandoverReviewPanel',
+      };
+      const routes=Object.fromEntries(Object.entries(modules).map(([path,file])=>[path,pageAssets('/'+file+'.vue',false)]));
+      routes['/stocktake']=pageAssets('/stocktake-ui/bundle/stocktake.mjs',false);
+      const manifest = JSON.stringify({entry:entry.fileName, imports, css:[...css],routes,
+        noticeImports:notice.imports, noticeCss:notice.css,
+        home:pageAssets('/workspace-v2/workbench/WorkbenchHome.vue'), learning:pageAssets('/components/LearningPage.vue')});
       const template = readFileSync(new URL('./src/workspace-v2/entry.html', import.meta.url), 'utf8');
       const noticeStartup=buildSync({
         entryPoints:[join(root,'src/workspace-v2/noticeListStartup.ts')],bundle:true,minify:true,write:false,

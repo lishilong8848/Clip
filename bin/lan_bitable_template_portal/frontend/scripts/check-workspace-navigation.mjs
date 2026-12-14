@@ -32,7 +32,42 @@ assert.equal(moduleBackTarget('/engineer/mop',logical('/repair-status?scope=B'))
 assert.equal(moduleBackTarget('/',logical('/polling-work-order/steps?token=fixture')),'/polling-work-order?token=fixture');
 navigate('/drill-management?scope=A&mode=admin');navigateBack('/');assert(window.location.search.includes('drill-management'));assert(window.location.search.includes('scope=A'));assert(!window.location.search.includes('admin'));
 const registry=await build({entryPoints:[fileURLToPath(new URL('../src/workspace-v2/modules.ts',import.meta.url))],bundle:true,write:false,format:'esm'});
-const {modules,navigationModules,moduleForRoute,modulePermission,moduleUrl}=await import('data:text/javascript;base64,'+Buffer.from(registry.outputFiles[0].text).toString('base64'));
+const {modules,navigationModules,userNavigationModules,moduleForRoute,modulePermission,moduleUrl,settingsPermissions}=await import('data:text/javascript;base64,'+Buffer.from(registry.outputFiles[0].text).toString('base64'));
+const permissions=await build({entryPoints:[fileURLToPath(new URL('../src/api/modulePermissions.ts',import.meta.url))],bundle:true,write:false,format:'esm'});
+const {allowedSettingsFor,missingReadGrants,setModulePermissions,canUseModule}=await import('data:text/javascript;base64,'+Buffer.from(permissions.outputFiles[0].text).toString('base64'));
+const entriesFor=(grants,extra={})=>userNavigationModules({role:'building',modules:grants,...extra}).map(m=>m.id);
+for(const item of modules){
+  const grant=item.permission||item.id;
+  const entries=userNavigationModules({role:'admin',modules:[grant],tool_management_enabled:true});
+  if(item.id==='assistant'){assert.equal(entries.length,0);continue}
+  assert.equal(entries.length,1,'one entry per grant: '+grant);
+  assert.equal(moduleForRoute(logical(entries[0].path)),item.id,'round-trip: '+grant);
+}
+for(const [tab,id] of Object.entries(settingsPermissions)){
+  assert.deepEqual(allowedSettingsFor({role:'admin',modules:[id]}),[tab]);
+  assert.deepEqual(allowedSettingsFor({role:'building',modules:[id],can_manage_accounts:false}),[]);
+  assert.deepEqual(allowedSettingsFor({role:'admin',modules:[id],impersonation:{}}),[]);
+}
+for(const suffix of ['','_read','_manage']){
+  const grants=['inventory_stocktake'+suffix];
+  setModulePermissions(grants);
+  assert.ok(canUseModule('inventory_stocktake'));
+  assert.deepEqual(entriesFor(grants),['inventory_stocktake']);
+  assert.deepEqual(missingReadGrants([...grants,'inventory_stocktake_confirm']),[]);
+}
+for(const action of ['confirm','update','export','delete','create']){
+  const grants=['inventory_stocktake_'+action];
+  setModulePermissions(grants);
+  assert.equal(canUseModule('inventory_stocktake'),false);
+  assert.deepEqual(entriesFor(grants),[]);
+  assert.equal(missingReadGrants(grants).length,1);
+}
+assert.equal(missingReadGrants(['notice_time_edit']).length,1);
+assert.deepEqual(missingReadGrants(['notice_time_edit','notice_timeline']),[]);
+assert.deepEqual(entriesFor(['tool_management']),[]);
+assert.deepEqual(entriesFor(['tool_management'],{tool_management_enabled:true}),['tool_management']);
+assert.deepEqual(entriesFor(['inventory_stocktake_read','knowledge','accounts','handover'],{impersonation:{}}),['inventory_stocktake']);
+assert.equal(moduleForRoute(logical('/workbench-lite')),'all');
 assert.equal(moduleForRoute(logical('/document-library')),'documents');
 assert.equal(modulePermission('documents'),'documents');
 assert.deepEqual(navigationModules(['knowledge']).map(item=>item.id),['knowledge']);

@@ -103,8 +103,8 @@ defineEmits<{
 .mop-layout {
   display: grid;
   grid-template-columns: minmax(320px, 0.82fr) minmax(520px, 1.18fr);
-  gap: 18px;
-  align-items: start;
+  gap: 12px;
+  align-items: stretch;
 }
 
 @media (max-width: 1180px) {

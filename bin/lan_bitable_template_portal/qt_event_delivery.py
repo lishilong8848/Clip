@@ -1,5 +1,6 @@
 """Qt event delivery receipts and ordered background Bitable synchronization."""
 import copy
+import hashlib
 import time
 import uuid
 from contextlib import contextmanager
@@ -11,6 +12,7 @@ from .notice_actions import trusted_notice_request
 from .operation_audit import finish_business_audit
 from .portal_service import PortalError
 from upload_event_module.config import EVENT_NOTICE_FIELDS
+from upload_event_module.core.parser import extract_event_info
 from upload_event_module.services.handlers import get_notice_handler
 from upload_event_module.services.handlers.base import NoticePayload
 
@@ -117,6 +119,39 @@ class QtEventDelivery:
                 return True
         return False
 
+    def ended_match(self, event_id, event, data):
+        """Only a settled Qt end with a full matching identity can be corrected."""
+        target = event.get("target_record_id")
+        if not target or event.get("state") != "ended" or event.get("deleted_target"):
+            return False
+        lifecycle = self.store.get_document(event_priority.NAMESPACE, target) or {}
+        if lifecycle.get("state") != "ended" or lifecycle.get("qt_event_id") != event_id:
+            return False
+        end = self.operation(event.get("last_archive_operation", "")) or {}
+        if (end.get("action") != "end" or end.get("archive_state") != "synced"
+                or (end.get("qt_result") or {}).get("real_record_id") != target):
+            return False
+        original = end["command"]["data_dict"]
+        key = self.runtime._event_notice_identity_key(data)
+        return bool(key and key == self.runtime._event_notice_identity_key(original))
+
+    def correction_draft_id(self, data):
+        target = canonical_target_record_id(data)
+        event_id = self.bound_event(target)
+        event = self.store.get_document(EVENTS, event_id) if event_id else None
+        if event and event.get("target_record_id") == target and self.ended_match(event_id, event, data):
+            return event.get("active_item_id", "")
+        return ""
+
+    @staticmethod
+    def verify_deleted(target):
+        from . import server
+        ok, result = server.query_record_by_id(target, NOTICE_TYPE)
+        if ok:
+            raise PortalError("原事件已结束且多维记录仍在，请先回退结束，再提交更新。请勿删表重发。")
+        if not (result == "RecordIdNotFound" or str(result).startswith("查询记录失败: 1254043 -")):
+            raise PortalError("暂未核实原事件是否已删除，已暂停补建，请稍后重试。")
+
     def status(self, operation_id):
         operation = self.operation(operation_id)
         if not operation:
@@ -147,7 +182,7 @@ class QtEventDelivery:
         if not record or not operation_id or len(operation_id) > 160 or not data.get("text"):
             raise PortalError("事件通告缺少原文或操作标识，请重新打开原通告后提交。")
         prior = self.operation(operation_id)
-        if action == "start" and target and (not prior or prior["action"] != "start"):
+        if action == "start" and target and (not prior or prior["intent"][0] != "start"):
             action = command["action_type"] = "update"
         identity = [action, active or record, str(data["text"]), self.runtime._event_notice_building_key(data),
                     str(command.get("response_time") or ""), bool(command.get("recover_selected")),
@@ -165,6 +200,8 @@ class QtEventDelivery:
             latest = self.operation(event.get("latest", "")) if event.get("latest") else None
             if latest and latest["delivery_state"] == "pending":
                 raise PortalError("上一条事件群消息仍在发送，请先核对原任务。")
+            if latest and latest.get("restore_from") and latest.get("archive_state") in {"pending", "retry"}:
+                raise PortalError("原事件正在恢复，请等待多维表同步完成，勿重复发送。")
             if action == "start" and not target and self.can_recreate(event, active, record):
                 event = {"recreated_from": event_id}
                 event_id = "qt-generation:" + uuid.uuid4().hex
@@ -177,12 +214,34 @@ class QtEventDelivery:
                         and lifecycle.get("state") == "active" and not lifecycle.get("qt_event_id"))
             if reopened:
                 event["state"] = "active"
-            if event.get("state") == "ended" or (latest and latest["action"] == "end"
+            restore_from = ""
+            restore_only = False
+            fields = {}
+            if (action in {"start", "update"} and event.get("state") == "ended"
+                    and self.ended_match(event_id, event, data)):
+                status = (extract_event_info(data["text"]) or {}).get("status")
+                if status not in {"新增", "开始", "更新"} or not active or self.bound_event(active) not in ("", event_id):
+                    raise PortalError("请核对原事件和本次通告状态。")
+                self.verify_deleted(target)
+                fields = self.runtime._event_local_fields(target, data)
+                restore_from = target
+                restore_only = status != "更新"
+                action = "start" if restore_only else "update"
+            if (event.get("state") == "ended" and not restore_from) or (latest and latest["action"] == "end"
                                                 and latest["delivery_state"] == "skipped"
                                                 and not latest.get("qt_result")):
-                raise PortalError("这条事件已有结束通告，请核对原任务。")
-            fields = {}
-            if action != "start":
+                raise PortalError("这条事件已有结束通告，请核对原任务及其归档回执。若已删行且归档未完成，"
+                                  "请先从飞书回收站恢复原行，待归档完成后回退结束。")
+            if restore_from:
+                original_time = self.runtime._remote_event_time_key_from_fields(fields)
+                explicit_time = self.runtime._event_notice_time_key({"time_str": data.get("time_str")})
+                if (not original_time or original_time != self.runtime._event_notice_time_key(data)
+                        or (explicit_time and explicit_time != original_time)):
+                    raise PortalError("通告发生时间与原事件不一致，请核对。")
+                screenshot = str(command.get("screenshot_upload_id") or "")
+                if not restore_only and (not screenshot or not self.store.get_notice_upload_attachment(screenshot)):
+                    raise PortalError("请重新截取当前通告后再发送。")
+            elif action != "start":
                 if not target and event.get("state") != "active":
                     raise PortalError("尚未定位到原事件，请绑定正确记录后再发送。")
                 explicit_time = self.runtime._event_notice_time_key({"time_str": data.get("time_str")})
@@ -234,6 +293,18 @@ class QtEventDelivery:
             elif handler.is_end_state(payload):
                 raise PortalError("通告正文是结束，请使用结束操作。")
 
+            if restore_from:
+                mark = hashlib.sha256(str(("restore-with-delivery", target, event["last_archive_operation"],
+                                           operation_id, identity, screenshot, payload.robot_group_choice)).encode()).hexdigest()
+                if command.get("active_event_confirmation") != mark:
+                    prompt = ("确认后将恢复进行中的事件记录。当前发送设置为跳过群消息。"
+                              if payload.robot_group_choice == "skip" else
+                              "确认后将向对应飞书群重新发送当前通告一次，并恢复进行中的事件记录。")
+                    return {"ok": False, "record_id": record, "event_send_confirmation": {
+                        "confirmation": mark, "restore_deleted": True, "restore_prompt": prompt,
+                        "events": ["这条事件已发过结束，原多维记录已删除。", event_priority.summary(data)["title"]],
+                    }}
+
             command.update(operation_id=operation_id, data_dict=data)
             previous = event.get("last_archive_operation", "")
             now = time.time()
@@ -248,6 +319,8 @@ class QtEventDelivery:
                          "previous_archive_operation": previous, "command": command, "audit_id": audit_id,
                          "robot_payload": robot_payload, "message_uuid": message_uuid,
                          "delivery_state": "pending", "updated_at": now}
+            if restore_from:
+                operation.update(restore_from=restore_from, restore_only=restore_only, target_record_id="")
             event.update(latest=operation_id, target_record_id=target,
                          active_item_id=active or event.get("active_item_id") or record)
             documents = {(OPERATIONS, operation_id): operation, (EVENTS, event_id): event}
@@ -258,8 +331,9 @@ class QtEventDelivery:
             return self.reply(operation)
 
     def replay(self, operation, intent, target):
-        previously_bound = operation["target_record_id"] or (operation.get("qt_result") or {}).get("target_record_id")
-        if operation["intent"] != intent or (target and previously_bound and target != previously_bound):
+        targets = {value for value in (operation["target_record_id"], operation.get("restore_from"),
+                                       (operation.get("qt_result") or {}).get("target_record_id")) if value}
+        if operation["intent"] != intent or (target and targets and target not in targets):
             raise PortalError("原发送任务内容或目标有变化，请核对原任务。")
         return self.reply(operation)
 
@@ -268,6 +342,9 @@ class QtEventDelivery:
         if operation.get("qt_result"):
             return copy.deepcopy(operation["qt_result"])
         message = "群消息按配置跳过，正在同步多维表。" if operation["delivery_state"] == "skipped" else "正在发送事件群消息。"
+        if operation.get("restore_from") and operation["delivery_state"] in ("sent", "skipped"):
+            message = ("正在核对恢复后的多维记录，不会重复发群。" if operation.get("archive_state") != "retry"
+                       else "恢复后的多维记录尚未核验，后台将继续重试，不会重复发群。")
         return {"ok": False, "queued": True, "event_delivery_pending": True,
                 "job_id": operation["operation_id"], "event_wait_attempt": 0,
                 "record_id": operation["record_id"], "message": message}
@@ -331,11 +408,14 @@ class QtEventDelivery:
                                          robot_sent=sent_to_group, updated_at=time.time(), error="")
                         event = self.store.get_document(EVENTS, event_id)
                         event["last_archive_operation"] = operation_id
+                        if operation.get("restore_from"):
+                            event.update(target_record_id="", state="active")
                         documents = {(EVENTS, event_id): event, (OPERATIONS, operation_id): operation}
                         if sent_to_group:
                             event.setdefault("first_delivered_at", time.time())
                             event["state"] = "ended" if operation["action"] == "end" else "active"
-                            operation["qt_result"] = self.result(operation, ok=True, message="事件群消息已发送，多维表后台同步中。")
+                            if not operation.get("restore_from"):
+                                operation["qt_result"] = self.result(operation, ok=True, message="事件群消息已发送，多维表后台同步中。")
                             documents.update(self.priority_documents(event_id, event, operation["command"]))
                         elif operation["action"] == "start":
                             event["state"] = "active"
@@ -395,11 +475,17 @@ class QtEventDelivery:
                     event = self.store.get_document(EVENTS, event_id)
                     command = copy.deepcopy(operation["command"])
                     target = operation["target_record_id"] or event.get("target_record_id")
-                    if target:
+                    restore_from = operation.get("restore_from")
+                    if restore_from:
+                        command["action_type"] = "upload"
+                        command["data_dict"].update(record_id="local_" + operation_id, target_record_id="",
+                                                    _is_placeholder_record=True)
+                    elif target:
                         command["data_dict"].update(record_id=target, target_record_id=target,
                                                     _is_placeholder_record=False)
                     token = ARCHIVING.set(operation_id)
-                    generation = RECREATED_START.set(event_id if event.get("recreated_from") and operation["action"] == "start" else "")
+                    generation = RECREATED_START.set(operation_id if restore_from else
+                        event_id if event.get("recreated_from") and operation["action"] == "start" else "")
                     try:
                         archived = self.runtime.execute_local_notice_upload(command)
                     finally:
@@ -407,6 +493,10 @@ class QtEventDelivery:
                         ARCHIVING.reset(token)
                     if not archived.get("ok") or not archived.get("real_record_id"):
                         raise PortalError(archived.get("message") or "归档回读待核验。")
+                    if restore_from:
+                        if archived["real_record_id"] == restore_from:
+                            raise PortalError("恢复未取得新的多维记录 ID，请核对。")
+                        self.store.mark_notice_identity_deleted(work_type="event", target_record_id=restore_from)
                     with self.lock(event_id):
                         event = self.store.get_document(EVENTS, event_id)
                         event["target_record_id"] = target = archived["real_record_id"]
@@ -424,7 +514,7 @@ class QtEventDelivery:
                     self.runtime.action_queue_event.set()
                     self.runtime.clear_payload_cache()
                     self.runtime.service.clear_target_record_cache()
-                if operation["delivery_state"] == "skipped":
+                if operation["delivery_state"] == "skipped" or operation.get("restore_from"):
                     self.notify_qt(operation)
                 if operation.get("audit_id"):
                     finish_business_audit(self.store, operation["audit_id"], success=True,

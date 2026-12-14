@@ -75,7 +75,9 @@ class GeneralModelTests(unittest.IsolatedAsyncioTestCase):
         engine = LighthouseModel(self.portal, model_factory=forbidden)
         for question, wording in (('E楼反馈这个维保今日完成', '今天完成的反馈'),
                                   ('这项维保今天已完成', '今天已完成的反馈'),
-                                  ('E楼维保今天预计完成', '计划今天完成的反馈')):
+                                  ('E楼维保今天预计完成', '计划今天完成的反馈'),
+                                  ('E楼维保已经做完了', '已完成的反馈'),
+                                  ('这项维保今天预计完成了', '计划今天完成的反馈')):
             emit = AsyncMock()
             authorize = AsyncMock(return_value=self.actor)
             result = await engine.answer(self.actor, {'question': question}, [], self.request, emit, authorize, {})
@@ -383,7 +385,7 @@ class GeneralModelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_source_code_explanation_does_not_require_web_research(self):
         async def stream(*_):
-            yield 'Source code is human-readable program text.'
+            yield '源代码是人能读懂的程序文本（human-readable）。'
         @asynccontextmanager
         async def factory(*_):
             yield FunctionModel(stream_function=stream)

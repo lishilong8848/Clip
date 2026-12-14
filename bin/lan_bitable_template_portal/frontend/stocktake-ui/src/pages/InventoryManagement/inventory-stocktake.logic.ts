@@ -259,12 +259,16 @@ export function parseStocktakeQuantity(value: string): number | null {
     throw new Error('实际数量须为非负数，最多三位小数');
   return Number(value);
 }
+export function hasStocktakeDifference(line: StocktakeLine): boolean {
+  return line.actualQuantity !== null && Math.abs(line.actualQuantity - line.inventory.quantity) > 0.000001;
+}
+
 export function filterStocktakeLines(
   lines: StocktakeLine[],
   filter: StocktakeFilter,
   search: string,
 ): StocktakeLine[] {
-  const query = search.trim().toLocaleLowerCase();
+  const terms = search.normalize('NFKC').toLowerCase().trim().split(/\s+/).filter(Boolean);
   return lines.filter((line) => {
     if (filter === 'pending' && line.status !== 'draft') return false;
     if (filter === 'confirmed' && line.status !== 'confirmed') return false;
@@ -276,25 +280,12 @@ export function filterStocktakeLines(
       if (filter === 'shortage' && delta >= -0.000001) return false;
       if (filter === 'matched' && Math.abs(delta) > 0.000001) return false;
     }
-    if (
-      filter === 'difference' &&
-      (line.actualQuantity === null ||
-        Math.abs(line.actualQuantity - line.inventory.quantity) < 0.000001)
-    )
-      return false;
-    return (
-      !query ||
-      [
-        line.inventory.name,
-        line.inventory.sku,
-        line.inventory.location,
-        line.inventory.specification,
-        line.confirmer?.name,
-      ]
-        .join(' ')
-        .toLocaleLowerCase()
-        .includes(query)
-    );
+    if (filter === 'difference' && !hasStocktakeDifference(line)) return false;
+    if (!terms.length) return true;
+    const item = line.inventory;
+    const text = [item.name, item.sku, item.location, item.specification, item.brand, item.specialty,
+      line.confirmer?.name, line.confirmer?.employeeNo].join(' ').normalize('NFKC').toLowerCase();
+    return terms.every(term => text.includes(term));
   });
 }
 export function stocktakeError(error: unknown): string {

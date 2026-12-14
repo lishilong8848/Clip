@@ -179,8 +179,17 @@ class NoticeCheckTests(unittest.TestCase):
             self.assertIn('通告已正常发送', send.call_args.args[0])
             self.assertEqual(check.call_count, 2)
             worker.enqueue({**notice, 'action': 'end'}, operation_id='end', target_record_id='recB')
-            worker.enqueue({**notice, 'notice_type': '维保通告'}, operation_id='maintenance', target_record_id='recM')
-            self.assertEqual(store.lease_outbox_events(CHANNEL, limit=1, lease_seconds=300), [])
+            worker.enqueue({**notice, 'notice_type': '事件通告'}, operation_id='event', target_record_id='recE')
+            self.assertEqual(store.lease_outbox_events(CHANNEL, limit=10, lease_seconds=300), [])
+            # Maintenance now participates in automatic checks. Replaying the same
+            # successful upload must enqueue just one check for its original target.
+            for _ in range(2):
+                worker.enqueue({**notice, 'notice_type': '维保通告', 'name': 'B楼季度维保'},
+                               operation_id='maintenance', target_record_id='recM')
+            rows = store.lease_outbox_events(CHANNEL, limit=10, lease_seconds=300)
+            self.assertEqual(len(rows), 1)
+            job = store.get_document(CHANNEL, rows[0]['payload']['job_id'])
+            self.assertEqual((job['work_type'], job['target_record_id']), ('maintenance', 'recM'))
 
     def test_common_site_identifier_is_not_a_device_match(self):
         from lan_bitable_template_portal.plan_convergence_maintenance import _device_keywords, _longest_common_substring

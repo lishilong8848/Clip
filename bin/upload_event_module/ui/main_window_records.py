@@ -14,6 +14,7 @@ from PyQt6 import sip
 from lan_bitable_template_portal.identity_utils import (
     canonical_target_record_id,
     event_lifecycle_fields_match,
+    event_source_match_key,
     is_local_record_id,
 )
 from ..config import get_field_config
@@ -414,7 +415,7 @@ class MainWindowRecordsMixin:
                 data.get("_queued_upload_requested")
                 or data.get("_upload_verification_pending")
             )
-            if is_event and (
+            if is_event and not data.get("_upload_pending_dialog") and (
                 data.get("_queued_upload_requested")
                 or data.get("_remote_written_pending_verification")
                 or data.get("_upload_verification_pending")
@@ -1532,10 +1533,13 @@ class MainWindowRecordsMixin:
                 (
                     f"时间:{event_time_key}",
                     f"楼栋:{event_building_key}",
-                    f"来源:{event_source}",
+                    f"来源:{event_source_match_key(event_source)}",
                     f"等级:{event_level}",
                 )
             )
+            summary = self._normalize_match_text(self._extract_section_text(text, ("概述", "告警描述")))
+            if summary and summary != resolved_title:
+                component_text += f"|概述:{summary}"
             return (
                 f"{resolved_title}|{component_text}",
                 f"{resolved_notice_type}|{resolved_title}|{component_text}",
@@ -3609,6 +3613,23 @@ class MainWindowRecordsMixin:
             if matched:
                 return list_widget, item, next(iter(matched))
         return None, None, ""
+
+    def _find_upload_card(self, data):
+        # A first event upload has an active card ID but no Bitable target yet.
+        record_id = data.get("record_id")
+        if data.get("notice_type") != "事件通告":
+            return self._find_active_item_by_record_id(record_id)
+        active_id = str(data.get("active_item_id") or "").strip()
+        if active_id:
+            owner, item = self._find_active_item_by_active_item_id(active_id)
+            if item and self._is_valid_list_item(item):
+                return owner, item
+        owner, item, _ = self._find_active_item_by_upload_completion_id(record_id)
+        if active_id and item:
+            current = self._active_item_data(item) or {}
+            if current.get("active_item_id") and current["active_item_id"] != active_id:
+                return None, None
+        return owner, item
 
     def _find_active_item_by_upload_operation(self, operation_id: str):
         operation_id = str(operation_id or "").strip()

@@ -1,19 +1,20 @@
-import { requestJson as originalRequest, invalidateReadCache, ApiError, JSON_REQUEST_TIMEOUT_MS, type ApiRequestOptions, type ApiClientHooks, type Dict } from '../api/client';
+import { requestJson as checkedRequest, copyResponse, ApiError, JSON_REQUEST_TIMEOUT_MS, type ApiRequestOptions, type ApiClientHooks, type Dict } from '../api/client';
 import { trackButtonRequest } from './actionMotion';
 import { cachedRead,saveRead,readCacheGeneration,readCacheKey,hasCachedRead,invalidateReadKey,readIdentityVersion } from '../api/readCache';
 export * from '../api/client';
+// Workbench partitions have their own six-slot queue. Importing api/client
+// directly from that module gets rewritten to this wrapper by Vite.
+export { checkedRequest as requestSourceJson };
 type Read = { start: () => void; background: boolean; interactive: boolean };
 type WorkspaceRequestOptions = ApiRequestOptions & { background?: boolean; queueTimeoutMs?: number; initialRead?: Promise<Dict|null> };
 const queue: Read[] = [];
 let running = 0;
-let lastDenied=0;
 let readOwner = readIdentityVersion();
 let sessionReads = new AbortController();
 window.addEventListener('clipflow-read-cache-reset', () => {
   const owner = readIdentityVersion();
   if (readOwner === owner) return;
   readOwner = owner;
-  lastDenied = 0;
   const previous = sessionReads;
   sessionReads = new AbortController();
   previous.abort();
@@ -36,12 +37,6 @@ const RECORD_READS = [
   /^\/api\/(?:critical-guard\/tasks|cabinet-power\/batches|tool-self-check\/orders)\/[^/]+$/,
 ];
 
-function checkedRequest(path:string,options:ApiRequestOptions,hooks:ApiClientHooks,revalidate?:()=>Promise<Dict>){
-  return originalRequest(path,options,hooks,revalidate).catch(error=>{
-    if(error.status===403){invalidateReadCache();if(Date.now()-lastDenied>5000){lastDenied=Date.now();window.dispatchEvent(new Event('workspace-permissions-stale'));}}
-    throw error;
-  });
-}
 function pump() {
   while (running < 3 && queue.length) {
     const interactive = queue.findIndex(item => item.interactive);
@@ -98,7 +93,10 @@ function consume(flight:Flight,signal?:AbortSignal|null):Promise<Dict>{
       flight.users--;
       if(!flight.users)flight.controller.abort();
       if(error)reject(error);
-      else resolve(flight.users ? structuredClone(data!) : data!);
+      else {
+        try { resolve(flight.users ? copyResponse(data!) : data!); }
+        catch (cause) { reject(cause); }
+      }
     }
     const cancel=()=>finish(new DOMException('请求已取消。','AbortError'));
     if(signal?.aborted){cancel();return;}
@@ -120,8 +118,15 @@ export function requestJson(path: string, {background = false, queueTimeoutMs, i
   const quick=listKey ? '' : readCacheKey(url,location.origin,'quick');
   if(quick&&refresh)invalidateReadKey(quick);
   const key=quick||listKey;
-  if(!key||refresh)return direct();
+  if(!key)return direct();
   const stamp=readCacheGeneration(key);
+  if(refresh) {
+    if(!quick || bypass) return direct();
+    return direct().then(data=>{
+      if(!options.signal?.aborted)saveRead(quick,data,stamp);
+      return data;
+    });
+  }
   // Return the snapshot immediately. Only its network refresh occupies a background slot.
   if(listKey && hasCachedRead(listKey)) {
     const revalidate = () => queued(path,{...options,signal:undefined,cache:'no-store'},{},true,queueTimeoutMs);

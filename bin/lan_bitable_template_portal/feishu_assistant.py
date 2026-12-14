@@ -181,10 +181,38 @@ _REFERENCE_OBJECT = r'(?:这(?:个|条|张)?|(?:上面|上边|刚才)(?:的|这�
 _REFERENCE_EXPLANATION = re.compile(
     r'(?:(?:请问|请|麻烦|帮我)\s*)*(?:'
     + _REFERENCE_OBJECT + r'\s*(?:是\s*(?:什么|啥)(?:意思)?|什么意思|啥意思|是?怎么回事|怎么理解|(?:要|该)?怎么处理|需要我做什么)'
-    + r'|(?:解释|解读|说明)(?:一下|下)?\s*' + _REFERENCE_OBJECT + r')(?:呀|啊|呢|吗|嘛|呗|吧|[？?。！!\s])*'
+    + r'|(?:解释|解读|说明)(?:一下|下)?\s*' + _REFERENCE_OBJECT + r'|这(?:个|条|张)?(?:啥|要怎么弄|要做什么))(?:呀|啊|呢|吗|嘛|呗|吧|[？?。！!\s])*'
 )
 _MAINTENANCE_REMINDER_TITLE = re.compile(r'维保通告到期未发\s*·\s*(\d+)\s*项(?:（预览）|\(预览\))?')
 _MAINTENANCE_REMINDER_ITEM = re.compile(r'(.+?)\s+(?:今日到期|已过截止)\s*·\s*\d{2}月\d{2}日(?:\s+\d{2}:\d{2})?')
+
+
+_CARD_ITEMS = re.compile(
+    r'(?=.{0,36}(?:维保|维护))(?:(?:请|帮我)?(?:看看|查一下|列一下|列出)?\s*)这(?:个|张|条)?(?:卡片?|提醒|汇总)(?:里|中|上)?[，,：:\s]*'
+    r'(?P<building>[A-EH]楼|110站)?(?:的)?(?:维保|维护)?(?:通告)?(?:到期未发|未发|没发)?'
+    r'(?:的)?(?:有|是)?(?:哪些|哪几项|哪几条|几项|多少项)(?:维保|维护)?(?:通告)?(?:没发|未发)?[？?。！!\s]*', re.I)
+_DIGEST_SECTIONS = ('智航数据同步', '昨日学练汇总', '每周学练汇总', '分享会练习 · 每周汇总')
+
+
+def _maintenance_rows(lines, building):
+    """A building mentioned in a description is not necessarily the item's scope."""
+    items, buildings, visible = [], set(), 0
+    for line in lines:
+        if line.startswith(_DIGEST_SECTIONS):
+            break
+        if re.fullmatch(r'(?:[A-EH]楼|110站)(?:、(?:[A-EH]楼|110站))*\s*·\s*\d+\s*项', line):
+            buildings = set(re.findall(r'[A-EH]楼|110站', line))
+        elif item := _MAINTENANCE_REMINDER_ITEM.fullmatch(line):
+            visible += 1
+            name = re.sub(r'\\([\\\x60*_[\]~])', r'\1', item[1].strip())
+            prefix = re.match(r'(?:EA118(?:_C01机房|(?:南通)?机房))?\s*([A-EH]楼|110站)', name)
+            if not building or (building in buildings if buildings else bool(prefix and prefix[1] == building)):
+                items.append((name, line[item.end(1):].strip()))
+    return items, visible
+
+
+def _message_operation(message):
+    return 'feishu_' + hashlib.sha256(message['message_id'].encode()).hexdigest()[:40]
 
 
 def parse_message(payload, app_id, bot_id, *, inbox=None):
@@ -246,7 +274,8 @@ def parse_message(payload, app_id, bot_id, *, inbox=None):
         unaddressed = unaddressed.replace(key, '')
     unaddressed = unaddressed.strip(' \t\r\n\u00a0,，、:：')
     question = unaddressed if (_REFERENCE_EXPLANATION.fullmatch(unaddressed)
-        or (parent or root) and MAINTENANCE_COMPLETION_FEEDBACK.fullmatch(unaddressed)) else question.strip()
+        or (parent or root) and (MAINTENANCE_COMPLETION_FEEDBACK.fullmatch(unaddressed)
+                                or _CARD_ITEMS.fullmatch(unaddressed))) else question.strip()
     from .feishu_assistant_files import parse_resources, parse_audio_resource
     try:
         resources = parse_resources(message, content)
@@ -1509,7 +1538,7 @@ class FeishuAssistant:
             if plan_id is None and (path != 'chat' or not submitted or answered):
                 authority.contexts.pop(context, None)
 
-    async def _explain_reference(self, request, actor, *, feedback=None):
+    async def _explain_reference(self, request, actor, *, feedback=None, lookup=None):
         from .assistant_shared_read import original_actor
         from .feishu_workpartner import Workpartner
 
@@ -1527,7 +1556,7 @@ class FeishuAssistant:
                 personal = original_actor(actor)
                 kind, text = await self._reference_reader.reference_text(personal, route)
                 root = route.get('root_id')
-                if feedback and kind == 'text' and root and root not in {reference, route.get('message_id')}:
+                if (feedback or lookup) and kind == 'text' and root and root not in {reference, route.get('message_id')}:
                     kind, text = await self._reference_reader.reference_text(personal, {**route, 'parent_id': ''})
         except AssistantError as exc:
             if feedback:
@@ -1542,37 +1571,44 @@ class FeishuAssistant:
         lines = [re.sub(r'</?font\b[^>]*>|(?<!\\)\*\*', '', line).strip() for line in text.splitlines() if line.strip()]
         title = lines[0] if lines else ''
         deadline = _MAINTENANCE_REMINDER_TITLE.fullmatch(title)
+        digest = ''
         if kind == 'interactive' and title == '灯塔运维与学练汇总':
             deadline = next((match for line in lines[1:] if (match := _MAINTENANCE_REMINDER_TITLE.fullmatch(line))), None)
+            if not feedback and not lookup:
+                sections = [line for line in lines[1:] if line in _DIGEST_SECTIONS]
+                if sections:
+                    if deadline:
+                        sections.insert(0, '维保通告到期未发')
+                    digest = '这是灯塔的运维与学练汇总，包含' + '、'.join(sections) + '。\n'
         if kind == 'interactive' and deadline:
             has_done = '已完成' in lines
-            if feedback:
-                building = feedback['building']
-                items = []
-                buildings = set()
-                visible = 0
-                for line in lines[lines.index(deadline[0]) + 1:]:
-                    if line.startswith(('智航数据同步', '昨日学练汇总', '每周学练汇总', '分享会练习')):
-                        break
-                    if re.fullmatch(r'(?:[A-EH]楼|110站)(?:、(?:[A-EH]楼|110站))*\s*·\s*\d+\s*项', line):
-                        buildings = set(re.findall(r'[A-EH]楼|110站', line))
-                    if item := _MAINTENANCE_REMINDER_ITEM.fullmatch(line):
-                        visible += 1
-                        name = re.sub(r'\\([\\`*_[\]~])', r'\1', item[1].strip())
-                        prefix = re.match(r'(?:EA118(?:_C01机房|(?:南通)?机房))?\s*([A-EH]楼|110站)', name)
-                        if not building or (building in buildings if buildings else bool(prefix and prefix[1] == building)):
-                            items.append(name)
-                if len(items) != 1 or visible != int(deadline[1]):
+            if feedback or lookup:
+                building = ((feedback or lookup)['building'] or '').upper()
+                items, visible = _maintenance_rows(lines[lines.index(deadline[0]) + 1:], building)
+                complete = visible == int(deadline[1])
+                if lookup:
+                    label = building or '各楼'
+                    summary = (f'出卡时，{label}有 {len(items)} 项维保提醒。' if items else
+                               f'卡片可见明细中没有找到{label}的维保提醒。')
+                    if not complete:
+                        summary = f'卡片共 {deadline[1]} 项，已读到 {visible} 项明细，其中{label}匹配 {len(items)} 项。名单可能不全。'
+                    rows = [f'• {name}（{due}）' for name, due in items]
+                    return '\n'.join([summary, *rows, '最新发送状态请以灯塔「通告办理」为准。'])
+                if len(items) != 1 or not complete:
                     return acknowledgement + '请补充对应的维保名称，或在原提醒中核对具体条目。'
                 handled = '现场完成后，请在原卡片点该项的「已完成」，本月将停止提醒这项。' if has_done else ''
-                return maintenance_feedback_ack(feedback, items[0]) + handled + '通告发送状态可在灯塔的通告办理中核对。'
+                return maintenance_feedback_ack(feedback, items[0][0]) + handled + '通告发送状态可在灯塔的通告办理中核对。'
             handled = '确认某项已完成后，可点该项的“已完成”，本月将停止提醒该项。' if has_done else ''
-            return (f'这是维保通告截止提醒。卡片列出了 {deadline[1]} 项截至出卡时仍未发送通告的计划，'
+            return (digest + f'这是维保通告截止提醒。卡片列出了 {deadline[1]} 项截至出卡时仍未发送通告的计划，'
                     '按楼栋汇总，每项名称旁标有截止日期。具体办理状态可在灯塔的通告办理中核对。' + handled)
         if kind == 'interactive' and (title == '本卡维保提醒已处理' or title == '灯塔运维与学练汇总' and '本卡维保提醒已处理。' in lines):
-            return acknowledgement + '这张卡片里的维保提醒已标记处理。要核对通告是否已发送，请查看灯塔的通告办理记录。'
+            return digest + acknowledgement + '这张卡片里的维保提醒已标记处理。要核对通告是否已发送，请查看灯塔的通告办理记录。'
         if feedback:
             return acknowledgement + '当前引用中未找到对应的维保提醒，请补充维保名称或回复原提醒。'
+        if lookup:
+            return '这条引用里没有可识别的维保提醒明细。请回复原维保提醒卡片，或到「通告办理」查看。'
+        if digest:
+            return digest + '可通过对应分区的链接查看明细。'
         if kind == 'interactive' and title == '工具自检待审核' and '签名并确认' in text.splitlines():
             return ('这是工具自检的审核请求。请先核对卡片里的工具、检查人和检查结论。'
                     '“签名并确认”表示用已登记签名确认这份记录。即使检查结论为“不合格·转检修”，也可以确认该结论。'
@@ -1589,7 +1625,22 @@ class FeishuAssistant:
             return {"text": "请发送不超过12000字的文字、图片或文件，每次最多10个附件。身份证号、住址不提供查询。"}
         request, actor = await self._request_context(message)
         topic = getattr(getattr(request, 'state', None), 'feishu_topic_route', None)
-        conversation = await self._call(request, actor, "conversation")
+        content = message.get('content') or {}
+        feedback = lookup = None
+        explain = False
+        if not message.get('kind') and not message.get('message_type') and not (
+                content.get('file_key') or any(content.get('content') or [])):
+            question = message['question']
+            quoted = message.get('parent_id') or message.get('root_id')
+            feedback = MAINTENANCE_COMPLETION_FEEDBACK.fullmatch(question)
+            lookup = _CARD_ITEMS.fullmatch(question) if quoted else None
+            explain = bool(feedback or lookup or (_REFERENCE_EXPLANATION.fullmatch(question)
+                                                 and (quoted or message.get('chat_type') == 'group')))
+        # A quote needs the conversation id for delivery checks, not past answers and plans.
+        if explain:
+            conversation = await self._call(request, actor, 'conversation', params={'operation_id': _message_operation(message)})
+        else:
+            conversation = await self._call(request, actor, 'conversation')
         clarification_id = None
         if message.get('kind') == 'question_action':
             from .feishu_assistant_questions import read_question_reply
@@ -1606,14 +1657,9 @@ class FeishuAssistant:
             from .feishu_notice_cards import handle_card, bind_shared_card
             card_conversation = await bind_shared_card(self, message, request, actor, conversation)
             return direct_reply(await handle_card(self, message, request, actor, card_conversation))
-        content = message.get('content') or {}
-        if not message.get('kind') and not message.get('message_type') and not (
-                content.get('file_key') or any(content.get('content') or [])):
-            feedback = MAINTENANCE_COMPLETION_FEEDBACK.fullmatch(message['question'])
-            if feedback or (_REFERENCE_EXPLANATION.fullmatch(message['question']) and (
-                    message.get('parent_id') or message.get('root_id') or message.get('chat_type') == 'group')):
-                # This response uses only the original chat's visible quote and user feedback.
-                return direct_reply({'text': await self._explain_reference(request, actor, feedback=feedback)}, capabilities=[])
+        if explain:
+            text = await self._explain_reference(request, actor, feedback=feedback, lookup=lookup)
+            return direct_reply({'text': text}, capabilities=[])
         if message.get('message_type') == 'audio':
             from .feishu_assistant_files import transcribe_message
             speech = await transcribe_message(self, message, request, actor)
@@ -1664,7 +1710,7 @@ class FeishuAssistant:
             if current and current.get('id'):
                 await self._attach_form_card(reply, message, request, actor, conversation, current)
             return reply
-        operation = "feishu_" + hashlib.sha256(message["message_id"].encode()).hexdigest()[:40]
+        operation = _message_operation(message)
         resume = None
         if question == '继续研究' and not file_ids:
             topic_id = (topic or {}).get('id', '')
@@ -1867,7 +1913,7 @@ class FeishuAssistant:
             raise AssistantError('原回复权限已变化，请在当前会话重新提问。', 403, category='delivery_revoked')
         operation = ('schedule_' + schedule['run_id'] if schedule is not None else
                      reply.get('awaiting_turn') or reply.get('operation_id') or
-                     'feishu_' + hashlib.sha256(message['message_id'].encode()).hexdigest()[:40])
+                     _message_operation(message))
         current = await self._call(request, actor, 'conversation', params={'operation_id': operation})
         if current.get('conversation_id') != reply.get('conversation_id'):
             raise AssistantError('原会话已清空，旧回复不再发送。', 410, category='delivery_revoked')
@@ -1939,7 +1985,7 @@ class FeishuAssistant:
         try:
             await self._call(request, actor, 'channel-replies', {
                 'conversation_id': reply['conversation_id'],
-                'operation_id': 'feishu_' + hashlib.sha256(message['message_id'].encode()).hexdigest()[:40],
+                'operation_id': _message_operation(message),
                 'question': message['question'], 'answer': reply['text'],
             })
         except AssistantError as exc:

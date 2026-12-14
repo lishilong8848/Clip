@@ -173,6 +173,6 @@ export function todoSources(kind:TodoKind,ctx:TodoContext,get:TodoRead):TodoSour
     if(!p)return {rows:[],more:false,note:text(data.reason)||'当前账号暂无个人签名身份'};
     if(p.is_self!==true)throw new Error('未取得本人签名信息。');
     if(!['signed','unsigned','resign'].includes(p.signature_status))throw new Error('本人签名状态暂未确认。');
-    return {rows:p.signature_status==='signed'?[]:[{key:'signature:self',kind,module:'signatures',title:p.signature_status==='resign'?'重新填写个人签名':'填写个人签名',scope:text(p.building),status:p.signature_status==='resign'?'需重新签名':'未签名',time:text(p.request?.created_at),url:'/signature-management?self=1'}],more:false};
+    return {rows:p.signature_status==='signed'?[]:[{key:'signature:self',kind,module:'signatures',title:p.signature_status==='resign'?'重新填写个人签名':'填写个人签名',scope:text(p.building).replace(/^南通/,''),status:p.signature_status==='resign'?'需重新签名':'未签名',time:text(p.request?.created_at),url:'/signature-management?self=1'}],more:false};
   })];
 }

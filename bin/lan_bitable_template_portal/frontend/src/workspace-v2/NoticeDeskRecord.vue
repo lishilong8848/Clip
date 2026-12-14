@@ -72,8 +72,8 @@ const source = computed(() => noticeSourceMode(props.row));
 </script>
 <style scoped>
 .desk-record {
-  box-sizing:border-box; min-width:0; height:100%; display:flex; flex-direction:column; gap:8px;
-  padding:14px 16px; background:var(--soft-face); border:1px solid var(--soft-edge);
+  box-sizing:border-box; min-width:0; height:100%; display:flex; flex-direction:column; gap:5px;
+  padding:10px 12px; background:var(--soft-face); border:1px solid var(--soft-edge);
   border-radius:13px; color:var(--v2-ink); cursor:pointer;
   transition:border-color .16s ease, box-shadow .16s ease;
 }

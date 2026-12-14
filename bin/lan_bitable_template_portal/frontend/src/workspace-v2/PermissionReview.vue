@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { warnBeforeUnload } from '../pageResources';
+import { notifyAccountGrantsChanged } from '../api/modulePermissions';
 import {computed,onBeforeUnmount,onMounted,ref,watch} from 'vue';
 import {NAlert,NButton,NCheckbox,NCheckboxGroup,NEmpty,NInput,NModal,NPagination,NSelect,NSpin,NTag,useMessage} from 'naive-ui';
 import {Check,RefreshCw,Search,X} from 'lucide-vue-next';
@@ -43,7 +44,7 @@ async function submit(){
   notice.value=single?(action.value==='approve'?'申请已通过，权限已生效':'申请已拒绝'):`已处理 ${result.items?.length||0} 条，未完成 ${failures.length} 条`;
   if(result.notification?.ok===false)notice.value+='；结果通知未送达，但审批已生效';
   if(failures.length)notice.value+='。'+failures.map((item:Dict)=>item.error||item.message||'请刷新核验').join('；');
-  review.value=[];selected.value=failures.map((item:Dict)=>item.request_id);emit('changed');window.dispatchEvent(new Event('auth-account-changed'));
+  review.value=[];selected.value=failures.map((item:Dict)=>item.request_id);emit('changed');notifyAccountGrantsChanged();
  }catch(e){error.value=(e as Error).message;if(!(e instanceof ApiError)||!e.status||e.status>=500){uncertain.value=true;error.value+=' 提交结果尚未确认，请先刷新申请结果，勿重复提交。';}}
  finally{busy.value=false;if(!review.value.length&&!disposed)await load();}
 }

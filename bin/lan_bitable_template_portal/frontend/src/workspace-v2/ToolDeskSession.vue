@@ -50,6 +50,7 @@ const workbookControls=computed(()=>{
           <label class="td-field">送检报告附件（最多 12 MB）<input type="file" accept=".pdf,.jpg,.jpeg,.png,.xlsx,.docx" @change="r.pickReport"/></label>
           <button :disabled="!r.report" :title="r.report?.name" @click="r.uploadReport()">上传报告</button>
         </div>
+        <p v-if="r.error && r.failedAction==='report'" data-v2-inline-feedback role="alert" class="td-notice td-error">{{ r.error }}</p>
         <div v-if="uploadedReport" class="td-uploaded-report">
           <span role="status">已上传 1 个文件</span>
           <span v-if="r.props.readOnly">{{ uploadedReport }}</span>
@@ -75,6 +76,7 @@ const workbookControls=computed(()=>{
         <label v-if="writable" class="td-field">报废现场照片（最多 3 张，每张 1 MB）<input type="file" accept="image/jpeg,image/png" multiple :disabled="!r.canAddScrapPhoto" @change="r.pickScrapPhotos(r.item,$event)"/></label>
         <div class="td-actions"><span v-for="(photo,i) in r.item.scrap_photos" :key="i"><button @click="r.photoPreview=photo"><img :src="photo" width="72" height="52" alt="报废现场照片"/></button><button v-if="writable" @click="r.removeScrapPhoto(r.item,i)">移除</button></span></div>
       </template>
+      <p v-if="r.error && ['save','submit'].includes(r.failedAction)" data-v2-inline-feedback role="alert" class="td-notice td-error">{{ r.error }}</p>
       <div v-if="writable" class="td-actions">
         <button @click="r.saveDraft()">保存草稿</button>
         <button class="td-primary" @click="r.ask(submitLabel+'？',r.resubmitAsset?r.item.asset.name:'请核对本批工具及填写结果。',r.submit)">{{ submitLabel }}</button>
@@ -82,6 +84,7 @@ const workbookControls=computed(()=>{
     </section>
   </div>
   <section v-if="r.editable && external" class="td-panel"><div class="td-row">
+    <p v-if="r.error && r.failedAction==='submit'" data-v2-inline-feedback role="alert" class="td-notice td-error">{{ r.error }}</p>
     <p>确认报告、结论与覆盖工具后提交。</p>
     <button class="td-primary" :disabled="!ready" @click="r.ask(submitLabel+'？','请核对本批工具及填写结果。',r.submit)">{{ submitLabel }}</button>
   </div></section>

@@ -1,4 +1,5 @@
 // 独立新版工作台的角色展示规则。实际权限仍由原业务接口执行。
+import { panoramaEnabled } from './panoramaTasks';
 import { isHomeMaintenanceOrder } from '../../scopeHomeUtils';
 import type { Dict } from '../client';
 import type { SourceId, WorkItem } from './sources';
@@ -22,11 +23,15 @@ const owned = (user:Dict,item:WorkItem) =>
   [user.open_id,user.union_id].some(id=>typeof id==='string'&&id&&item.actorIds?.includes(id));
 export function inDeskScope(item:WorkItem,scope:string) {
   return (item.referencedScopes?.length?item.referencedScopes:item.scope.split(/[,，、/\s]+/))
-    .some(value=>value.replace(/[楼栋站]/g,'')===scope);
+    .some(value=>value.trim().replace(/^南通/,'').replace(/(?:kV)?[楼栋站]$/i,'').toUpperCase()===scope);
 }
 export function deskTaskVisible(role:DeskRole|undefined,user:Dict,item:WorkItem,ownScope:string) {
   if (isHomeMaintenanceOrder(item)) return false;
   if ((role==='L3'||role==='L4'||role==='duty')&&(!ownScope||!inDeskScope(item,ownScope))) return false;
+  if (item.kind==='panorama') return panoramaEnabled(user);
+  // This endpoint returns the logged-in person's signature only. It has no assignee field.
+  if (item.kind==='signatures') return user.category!=='duty'&&!user.impersonation
+    && user.modules?.includes('signatures')===true && item.key==='signature:self';
   const engineer = role!=='L0'&&role!=='L1'&&role!=='duty'&&(user.category==='engineer'||!user.category&&role==='L2');
   if (engineer && !deskProfessionVisible(user, item.specialty)) return false;
   if (item.kind==='drills') return true; // The drill endpoint already verifies roster membership and scope.

@@ -59,7 +59,7 @@ class HotReloadManager(QObject):
         self.state_path = get_user_data_dir() / "hot_reload_state.json"
         self._started = False
 
-    def _show_hot_reload_overlay(self, text: str = "更新中...") -> None:
+    def _show_hot_reload_overlay(self, text: str = "正在应用更新") -> None:
         if not self.ui_host:
             return
         try:
@@ -213,7 +213,7 @@ class HotReloadManager(QObject):
         return True, ""
 
     def _handle_reload(self, batch: ChangeBatch) -> None:
-        self._show_hot_reload_overlay("热更新中...")
+        self._show_hot_reload_overlay("正在更新组件")
         try:
             ok, err = self._precompile(batch.paths)
             if not ok:
@@ -235,7 +235,7 @@ class HotReloadManager(QObject):
             self._cleanup_patch_only_dirs(batch.paths)
 
     def _handle_restart(self, batch: ChangeBatch) -> None:
-        self._show_hot_reload_overlay("更新中...")
+        self._show_hot_reload_overlay("正在应用更新")
         should_restart = False
         try:
             ok, err = self._precompile(batch.paths)

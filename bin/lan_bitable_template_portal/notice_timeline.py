@@ -308,10 +308,12 @@ class NoticeTimeline(NoticeHistory):
         items = [row for row, _ in selected]
         ids = {row['record_id'] for row in items if row['work_type'] == 'event'}
         receipts = self._event_receipts(ids) if ids else {}
+        notice_receipts = self._notice_receipts_by_target(
+            row['record_id'] for row in items if row['work_type'] != 'event' and row['work_type'] in WORK_TYPE_LABELS)
         for row, fields in selected:
             work = row['work_type']
             sent = (receipts.get(row['record_id'], []) if work == 'event' else
-                    self._notice_receipts(row['record_id']) if work in WORK_TYPE_LABELS else [])
+                    notice_receipts.get(row['record_id'], []) if work in WORK_TYPE_LABELS else [])
             row['sent_at'] = min((item['at'] for item in sent if item['label'].endswith('开始')), default='')
             row['receipts'] = sent
             row['time_fields'] = self._preview_times(fields, snapshots[work].get('fields') or [])
@@ -556,22 +558,28 @@ class NoticeTimeline(NoticeHistory):
 
     def _notice_receipts(self, record_id):
         record_id = str(record_id or '').strip()
-        if not record_id or not self.store.db_path.exists():
-            return []
+        return self._notice_receipts_by_target([record_id]).get(record_id, [])
+
+    def _notice_receipts_by_target(self, targets):
+        ids = sorted({str(value or '').strip() for value in targets} - {''})
+        if not ids or not self.store.db_path.exists():
+            return {}
+        marks = ','.join('?' for _ in ids)
         actions = {'start': '开始', 'update': '更新', 'end': '结束'}
-        times = {}
+        grouped = {}
         # The general operation listing is capped. A long-running notice still needs its last update/end.
         with self.store._lock, closing(self.store._connect()) as db:
             self.store._ensure_schema_locked(db)
-            rows = db.execute("""SELECT operation_type,
+            rows = db.execute(f"""SELECT target_record_id, operation_type,
                 CASE WHEN json_valid(request_json) THEN json_extract(request_json, '$.action') END AS action,
                 CASE WHEN json_valid(result_json) AND json_type(result_json, '$.dingtalk_first_sent_at') IN ('integer','real')
                      THEN json_extract(result_json, '$.dingtalk_first_sent_at') END AS ding,
                 CASE WHEN json_valid(result_json) AND json_type(result_json, '$.robot_sent_at') IN ('integer','real')
                      THEN json_extract(result_json, '$.robot_sent_at') END AS feishu
-                FROM notice_remote_operations WHERE target_record_id=? ORDER BY created_at, updated_at""",
-                (record_id,)).fetchall()
+                FROM notice_remote_operations WHERE target_record_id IN ({marks}) ORDER BY created_at, updated_at""",
+                ids).fetchall()
         for row in rows:
+            times = grouped.setdefault(row['target_record_id'], {})
             action = row['action'] or row['operation_type']
             if action not in actions:
                 continue
@@ -579,7 +587,8 @@ class NoticeTimeline(NoticeHistory):
                 if isinstance(stamp, (float, int)) and 0 < stamp <= 4133980800:
                     label = channel + actions[action]
                     times[label] = max(stamp, times.get(label, 0)) if action == 'update' else min(stamp, times.get(label, stamp))
-        return [{'label': label, 'at': datetime_text(int(stamp*1000), seconds=True)} for label, stamp in times.items()]
+        return {target: [{'label': label, 'at': datetime_text(int(stamp*1000), seconds=True)}
+                         for label, stamp in times.items()] for target, times in grouped.items()}
 
     def _public(self, session, work, groups, normalized, revision, warnings):
         visible_groups = [{**group, 'schema': [field for field in group['schema'] if time_field(field) or field['type'] == 17]}

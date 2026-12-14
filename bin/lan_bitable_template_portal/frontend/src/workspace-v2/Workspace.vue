@@ -1,7 +1,8 @@
 <template>
   <NConfigProvider :theme="nightMode && !printMode && !printing ? darkTheme : null" :theme-overrides="nightMode && !printMode && !printing ? nightTheme : theme" :locale="zhCN" :date-locale="dateZhCN">
     <NMessageProvider placement="bottom-right" :duration="0" closable><NDialogProvider>
-      <div :key="impersonationSession" class="v2-shell" :class="{ 'has-topnav':desktopNavigation&&loggedIn&&!publicLink&&user.role!=='guest', 'is-mobile-workspace':!desktopNavigation&&loggedIn&&!publicLink&&user.role!=='guest', 'is-inspection-immersive':immersiveInspection, 'has-impersonation':!!user.impersonation, 'is-print': printMode, 'is-public': publicLink, 'is-guest': user.role === 'guest', 'is-auth':!loggedIn&&!publicLink }" @dragstart.capture="preventSignatureDrag">
+      <AsyncPageState v-if="checking" startup />
+      <div v-else :key="impersonationSession" class="v2-shell" :class="{ 'has-topnav':desktopNavigation&&loggedIn&&!publicLink&&user.role!=='guest', 'is-mobile-workspace':!desktopNavigation&&loggedIn&&!publicLink&&user.role!=='guest', 'is-inspection-immersive':immersiveInspection, 'has-impersonation':!!user.impersonation, 'is-print': printMode, 'is-public': publicLink, 'is-guest': user.role === 'guest', 'is-auth':!loggedIn&&!publicLink }" @dragstart.capture="preventSignatureDrag">
         <div v-if="loggedIn && !printMode && activeModule !== 'life_guide' && route.pathname !== '/workbench-lite'" class="v2-watermark" aria-hidden="true"><span v-for="n in 24" :key="n">内部资料 · {{ user.name }} · {{ watermarkDay }}</span></div>
         <header v-if="!printMode && !impersonationBlocked && (!loggedIn || publicLink)" class="v2-header">
           <a :href="workspaceUrl(user.role === 'guest' ? '/cabinet-power' : '/')" class="v2-brand">
@@ -56,8 +57,7 @@
             style="min-height:44px" @click="navigate(workbenchReturn)"><ArrowLeft :size="16" />返回工作台</NButton>
           <NAlert v-if="authError" type="error" :bordered="false" class="v2-alert">{{ authError }} <NButton text type="primary" @click="loadAuth">重新读取</NButton></NAlert>
           <NAlert v-if="operationError" type="error" :bordered="false" closable role="alert" class="v2-alert" @close="operationError=''">{{ operationError }}</NAlert>
-          <AsyncPageState v-if="checking" />
-          <NResult v-else-if="denied" status="403" title="没有该功能权限" description="如果管理员刚完成授权，可重新核验当前账号的权限。"><template #footer><NSpace justify="center"><NButton type="primary" :loading="checkingAuth" @click="loadAuth">重新核验权限</NButton><NButton @click="navigate('/?view=permission')">申请权限</NButton></NSpace></template></NResult>
+          <NResult v-if="denied" status="403" title="没有该功能权限" description="如果管理员刚完成授权，可重新核验当前账号的权限。"><template #footer><NSpace justify="center"><NButton type="primary" :loading="checkingAuth" @click="loadAuth">重新核验权限</NButton><NButton @click="navigate('/?view=permission')">申请权限</NButton></NSpace></template></NResult>
           <NResult v-else-if="loggedIn && unsupportedScope" status="info" :title="scopeLabel + '尚未接入此业务'" description="原业务目前仅支持 A–E 楼，未使用其他楼栋的数据代替。"><template #footer><NButton v-if="user.role === 'admin' && ['drills','critical_guard'].includes(activeModule)" type="primary" @click="navigate(route.pathname+'?mode=admin')"><Settings :size="16" />管理员入口</NButton></template></NResult>
           <AccessRequest v-else-if="loggedIn && permissionPage" :key="String(user.open_id)" :user="user" @back="navigate('/?view=my')" @changed="loadAuth" />
           <AuthPanels v-else-if="!publicLink && (!loggedIn || passwordPage || !scopes.length && !['learning','knowledge','documents','eop_scenarios',zhihangDataModule.id,usageStatisticsModule.id].includes(activeModule) && !assignedRiskPage)"
@@ -78,7 +78,7 @@
                 data-v2-navigation :data-nav-entry="entry.id" @click="selectMenu(entry.id)">{{ entry.label }}</NButton>
             </nav>
             <KeepAlive :key="identityKey">
-              <WorkbenchHome v-if="workbenchActive" :user="user" :scopes="scopes" :scope="currentScope"
+              <WorkbenchHome v-if="workbenchActive" @vue:mounted="enableAssistant" :user="user" :scopes="scopes" :scope="currentScope"
                 :explicit-scope="route.searchParams.has('scope')" :toolbar="workbenchTools" @open="openWorkspaceModule($event,true)" />
             </KeepAlive>
             <template v-if="workbenchActive" />
@@ -100,7 +100,7 @@
             <NoticeSopManager v-else-if="activeModule==='sops'" :key="identityKey" :initial-scope="currentScope" :initial-type="route.searchParams.get('work_type')||''" :scopes="scopes.filter(s=>['110',...'ABCDEH'].includes(s.value))" :types="modules.filter(m=>SOP_IDS.includes(m.id)).map(m=>({value:m.id,label:m.label}))" :can-delete="user.can_delete_business===true" />
             <WorkOrderWorkspace v-else-if="route.pathname.startsWith('/polling-work-order')" :key="route.pathname+route.search" :url="route.pathname + route.search + route.hash" />
             <template v-else-if="route.pathname === '/workbench-lite'" />
-            <component v-else-if="activeComponent" :is="activeComponent" :key="componentKey" v-bind="{...componentProps,...(componentName==='daily_inspection'?{immersive:immersiveInspection}:{})}" :embedded="['tool_management','daily_inspection','eop_scenarios'].includes(componentName) || undefined" @switch-scope="changeScope" @status="onStatus" @close="activeModule==='accounts'?navigate('/?view=my'):['daily_inspection','eop_scenarios'].includes(activeModule)?navigate('/?view=functions'):navigateBack()" @select-tab="selectAdminTab" @changed="loadAuth" />
+            <component v-else-if="activeComponent" :is="activeComponent" :key="componentKey" @vue:mounted="enableAssistant" v-bind="{...componentProps,...(componentName==='daily_inspection'?{immersive:immersiveInspection}:{})}" :embedded="['tool_management','daily_inspection','eop_scenarios'].includes(componentName) || undefined" @switch-scope="changeScope" @status="onStatus" @close="activeModule==='accounts'?navigate('/?view=my'):['daily_inspection','eop_scenarios'].includes(activeModule)?navigate('/?view=functions'):navigateBack()" @select-tab="selectAdminTab" @changed="loadAuth" />
             <NResult v-else status="404" title="没有找到此页面" description="请从功能导航选择要使用的模块。" />
             <NoticeWorkspace v-if="noticeView" v-show="noticeActive" :key="noticeView.identity" :url="noticeView.url" :active="noticeActive" :scope="currentScope" :scopes="scopes" :user="user" @list-settled="enableAssistant" />
           </template>
@@ -120,14 +120,13 @@ import { setUsageAccess } from '../usageEvents';
 import { provideUsage } from '../usageNavigation';
 import { usageRoute } from '../usageRoutes';
 
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, h, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, watch } from 'vue';
 import { NAlert, NAvatar, NButton, NConfigProvider, NDialogProvider, NDropdown, NEmpty, NMenu, NMessageProvider, NModal, NPopover, NResult, NSelect, NSpace, NTag, darkTheme, dateZhCN, zhCN } from 'naive-ui';
 import { Activity, ArrowLeft, Building2, ChevronDown, ChevronRight, ClipboardList, Droplets, Grid2X2, House, KeyRound, LogOut, Menu, MessageCircle, Settings, ShieldCheck, UserRound, Ellipsis } from 'lucide-vue-next';
 import { AUTH_EXPIRED_EVENT, ApiError, requestJson, setReadCacheIdentity, setImpersonationContext, invalidateReadCache, waitWithSignal, type Dict } from './client';
 import { NOTICE_LIST_TIMEOUT_MS, noticeListFilters, noticeListInitialQuery, noticeListPath } from './noticeListQuery';
-import { ACCOUNT_GRANTS_CHANGED, canReadStocktake, setModulePermissions } from '../api/modulePermissions';
-import { modules, moduleIcons, modulePermission, navigationModules, moduleForRoute, moduleUrl, NOTICE_IDS, SOP_IDS, beijingDate, canManageZhihangData, canReviewHandover, zhihangDataModule, usageStatisticsModule, settingsPermissions } from './modules';
-import { canViewInspectionHistory } from '../inspectionAccess';
+import { ACCOUNT_GRANTS_CHANGED, allowedSettingsFor, canReadStocktake, setModulePermissions } from '../api/modulePermissions';
+import { modules, moduleIcons, modulePermission, navigationModules, userNavigationModules, availableForUser, moduleForRoute, moduleUrl, NOTICE_IDS, SOP_IDS, beijingDate, canManageZhihangData, canReviewHandover, zhihangDataModule, usageStatisticsModule } from './modules';
 import { mopBuildingOptions } from '../mopSelectionUtils';
 import { personaFor } from './persona';
 import { sidebarGroups, sidebarRole } from './sidebarSections';
@@ -169,7 +168,11 @@ const AccountHome=lazy(()=>import('./AccountHome.vue'));
 const AccountSignature=lazy(()=>import('../components/AccountSignature.vue'),false);
 const HomePage = lazy(() => import('./HomePage.vue'));
 const WorkbenchHome = lazy(() => import('./workbench/WorkbenchHome.vue'));
-const WorkbenchWeather = lazy(() => import('./workbench/WorkbenchWeather.vue'), false);
+// Keep the navigation bar at its normal height while the weather module loads.
+const WorkbenchWeather = asyncResourceComponent(
+  () => import('./workbench/WorkbenchWeather.vue'),
+  () => h('span', { class: 'weather-placeholder', role: 'status', 'aria-label': '天气加载中' }, '天气…'),
+);
 const HandoverReviewDialog = lazy(() => import('./workbench/HandoverReviewDialog.vue'), false);
 const WorkOrderWorkspace = lazy(() => import('./WorkOrderWorkspace.vue'));
 const NoticeWorkspace = lazy(() => import('./NoticeWorkspace.vue'));
@@ -242,11 +245,10 @@ function refreshAuth(){cancelAuth();void loadAuth();}
 function onAccountGrantsChanged(event:StorageEvent){if(event.key===ACCOUNT_GRANTS_CHANGED&&loggedIn.value)refreshAuth();}
 const watermarkDay=beijingDate();
 function preventSignatureDrag(event:DragEvent){const image=(event.target as Element)?.closest?.('img');if(image&&(image.src.includes('/api/signatures/')||image.alt.includes('签名')))event.preventDefault();}
-const identityKey = computed(() => JSON.stringify([user.value.open_id, user.value.level, user.value.category,
-  user.value.specialties, user.value.modules, scopes.value, impersonationIdentity(user.value)]));
-const toolManagementAvailable = computed(() => user.value.tool_management_enabled === true);
 const granted = computed<string[]>(() => Array.isArray(user.value.modules) ? user.value.modules : []);
-const inspectionHistory = computed(()=>canViewInspectionHistory(user.value));
+const identityKey = computed(() => JSON.stringify([user.value.open_id, user.value.role, user.value.level, user.value.category,
+  user.value.specialties, [...granted.value].sort(), scopes.value, impersonationIdentity(user.value),
+  user.value.tool_management_full_access, user.value.can_manage_accounts, user.value.can_delete_business]));
 const activeModule = computed(() => moduleForRoute(route.value));
 const view = computed(() => activeModule.value === 'pre_shift' ? 'pre_shift' : route.value.searchParams.get('view') || 'home');
 const workbenchActive = computed(() => route.value.pathname === '/' && view.value === 'home' && !route.value.searchParams.get('mode'));
@@ -257,17 +259,17 @@ const printMode = computed(() => route.value.pathname.endsWith('/print'));
 const assignedRiskPage = computed(() => activeModule.value === 'risk_inspection' && user.value.risk_inspection_assigned === true);
 const zhihangDataAllowed = computed(() => canManageZhihangData(user.value));
 const usageStatisticsAllowed = computed(() => user.value.role === 'admin' && !user.value.impersonation);
+const inspectionAvailable = computed(() => scopes.value.some(scope => ['ALL','D','E'].includes(scope.value)));
 const denied = computed(() => {
   if (!loggedIn.value || publicLink.value) return false;
   // Stocktake card links use scope=focus/review. The stocktake session authorizes building.
   if (activeModule.value==='inventory_stocktake') return !canReadStocktake(granted.value);
-  if (activeModule.value==='pre_shift' && ['guest','temporary'].includes(user.value.role)) return true;
-  if (activeModule.value==='handover' && !canReviewHandover(user.value)) return true;
+  if (activeModule.value && activeModule.value !== 'accounts' &&
+      !availableForUser(user.value,route.value.pathname==='/workbench-lite'?'notices':activeModule.value)) return true;
   if (activeModule.value === zhihangDataModule.id) return !zhihangDataAllowed.value;
   if (activeModule.value === usageStatisticsModule.id) return !usageStatisticsAllowed.value;
   if(activeModule.value==='accounts') return !visibleSettings.value.some(item=>item.key===(route.value.searchParams.get('tab')||'permissions'));
-  if(activeModule.value==='notice_history' && user.value.role!=='admin') return true;
-  if(activeModule.value==='tool_management' && !toolManagementAvailable.value) return true;
+  if(activeModule.value==='daily_inspection' && !inspectionAvailable.value) return true;
   if(activeModule.value==='engineer_mop'){
     const requested=route.value.searchParams.get('scope');
     const buildings=mopBuildingOptions(scopes.value);
@@ -302,9 +304,10 @@ watch([route,identityKey,loggedIn,checking],(_value,_previous,onCleanup)=>{
   const params=route.value.searchParams;
   const noticeList=noticeActive.value&&
     !['record_id','active_item_id','change_confirmation'].some(key=>params.has(key));
-  if(!noticeList){enableAssistant();return;}
-  // The assistant remains a separate download. Give primary business data the connection first.
-  const timer=window.setTimeout(enableAssistant,3000);
+  if(view.value==='assistant'||['/life-guide','/engineer/mop'].includes(route.value.pathname)||
+     (!noticeList&&!workbenchActive.value&&route.value.pathname==='/')){enableAssistant();return;}
+  // Load the floating assistant after the requested page has mounted, with a bounded fallback.
+  const timer=window.setTimeout(enableAssistant,noticeList?3000:1500);
   onCleanup(()=>window.clearTimeout(timer));
 },{immediate:true});
 const noticeView = ref<{identity:string;url:string}|null>(null);
@@ -344,21 +347,15 @@ const categoryLabel = computed(() => ({ manager:'经理',supervisor:'主管',eng
 const settingsTabs = [{key:'permissions',label:'账号与权限'},{key:'status',label:'后台状态'},{key:'handover',label:'交接班链接配置'},{key:'mop',label:'MOP 配置'},{key:'feishu',label:'飞书智能体'},{key:'dingtalk',label:'钉钉推送'},{key:'alarm-scan',label:'告警扫码中转'},{key:'development',label:'开发问题与更新记录'},{key:'pressure',label:'高级诊断'}];
 const diagnosticsAvailable = ref(true);
 const visibleSettings = computed(() => {
-  if (user.value.impersonation) return [];
-  return settingsTabs.filter(item => granted.value.includes(settingsPermissions[item.key]) && (user.value.role === 'admin' || item.key === 'permissions')
-    && (diagnosticsAvailable.value || !['status','pressure'].includes(item.key)));
+  const allowed = allowedSettingsFor(user.value, diagnosticsAvailable.value);
+  return settingsTabs.filter(item => allowed.includes(item.key));
 });
 provide('workspace-visible-settings', visibleSettings);
-// The temporary session can only enter business pages whose reads are allowed by account_impersonation.
-const impersonationPages = new Set(['daily','water','work_handover','notices','plan_convergence','repair_management',
-  'engineer_mop','sops','event','drills','risk_inspection','tool_management','inventory_stocktake','critical_guard','cabinet','learning','links','life_guide']);
 const permittedModules = computed(() => {
-  const entries = navigationModules(granted.value, toolManagementAvailable.value, inspectionHistory.value).filter(module =>
-    module.id !== 'accounts' && (module.id !== 'handover' || canReviewHandover(user.value)) && (module.id !== 'notice_history' || user.value.role==='admin') &&
-    (!user.value.impersonation || impersonationPages.has(module.id)) &&
-    (module.id !== 'signatures' || user.value.role !== 'guest') &&
+  const entries = userNavigationModules(user.value).filter(module =>
+    module.id !== 'accounts' &&
     (module.id !== 'engineer_mop' || mopBuildingOptions(scopes.value).length>0) &&
-    (module.id !== 'daily_inspection' || scopes.value.some(scope => ['ALL', 'D', 'E'].includes(scope.value))));
+    (module.id !== 'daily_inspection' || inspectionAvailable.value));
   if (granted.value.includes('event') && !entries.some(module => module.id === 'notices')) {
     entries.push({ id: 'notices', label: '通告办理', group: '运行管理', path: '/workbench-lite?work_type=event', icon: 'notice' });
   }
@@ -589,8 +586,10 @@ async function loadAuth() {
     }
     if (disposed || controller.signal.aborted || authRead!==controller) return;
     if(data.directory_pending)recheckDelay=3000;
-    loggedIn.value = !!data.logged_in;
-    const nextUser = data.user || {}, nextScopes = data.scope_options || [];
+    if (typeof data?.logged_in !== 'boolean') throw new Error('登录状态返回不完整，请重新核验。');
+    loggedIn.value = data.logged_in;
+    const nextUser = loggedIn.value ? data.user || {} : {};
+    const nextScopes = loggedIn.value && Array.isArray(data.scope_options) ? data.scope_options : [];
     if (JSON.stringify(user.value) !== JSON.stringify(nextUser)) user.value = nextUser;
     if (JSON.stringify(scopes.value) !== JSON.stringify(nextScopes)) scopes.value = nextScopes;
     authDefaultScope.value = String(data.default_scope||''); loginUrl.value = data.login_url || '/api/auth/login';
@@ -636,6 +635,7 @@ provideUsage('web_v2', () => {
 });
 </script>
 <style scoped>
+.weather-placeholder {display:inline-flex;align-items:center;justify-content:center;height:32px;padding-inline:8px;font-size:13px;color:var(--cf-muted,#64748b);white-space:nowrap}
 .topnav-all-apps {
   width:min(670px,calc(100vw - 24px));max-height:min(68dvh,530px);overflow:auto;overscroll-behavior:contain;
   padding:12px;border:1px solid var(--soft-edge);border-radius:12px;

@@ -37,7 +37,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { ChevronDown, FilterX, ListFilter, RefreshCw } from 'lucide-vue-next';
-import { requestJson } from '../api/client';
+import { pendingReadDelay, requestJson } from '../api/client';
 import type { LooseDict } from '../types';
 import RecordPickerDialog from './RecordPickerDialog.vue';
 import VnetSelect from './VnetSelect.vue';
@@ -65,7 +65,7 @@ function stop(): void {
   generation++; abort?.abort(); refreshAbort?.abort();
   clearTimeout(poll); poll = undefined; loading.value = false;
 }
-async function load(targetPage = page.value): Promise<void> {
+async function load(targetPage = page.value, attempt = 0): Promise<void> {
   if (!props.open) return;
   abort?.abort(); clearTimeout(poll); poll = undefined;
   const controller = new AbortController(); abort = controller;
@@ -80,7 +80,7 @@ async function load(targetPage = page.value): Promise<void> {
     for (const item of records.value) knownRecords.set(String(item.record_id), item);
     ready.value = Boolean(data.cache?.ready); refreshing.value = Boolean(data.cache?.refreshing);
     canRefresh.value = Boolean(data.can_force_refresh); error.value = String(data.cache?.error || '');
-    if (refreshing.value) poll = setTimeout(() => { void load(); }, 1500);
+    if (refreshing.value) poll = setTimeout(() => { void load(page.value, attempt+1); }, pendingReadDelay(attempt, 1500));
   } catch (e) {
     if (!controller.signal.aborted && version === generation) error.value = e instanceof Error ? e.message : '设备台账读取失败';
   } finally {

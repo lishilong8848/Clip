@@ -103,14 +103,16 @@
 
   /* An untouched business layout follows its data; saved sizes and the layout editor use GridStack. */
   html.workspace-v2 .v2-page-canvas > .v2-flow-grid {
-    display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:12px;align-items:start;
+    display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:var(--desk-card-gap,12px);
+    /* GridStack's negative gutter compensates its absolute inset, absent in flow mode. */
+    margin-inline:0;align-items:stretch;
     height:auto!important;min-height:0!important;
   }
   html.workspace-v2 .v2-flow-grid > .grid-stack-item {
     position:relative!important;inset:auto!important;width:auto!important;height:auto!important;
     min-height:0;min-width:0;grid-column:span var(--widget-span);order:var(--widget-order);transform:none;
   }
-  html.workspace-v2 .v2-flow-grid > .grid-stack-item > .v2-widget {position:relative;inset:auto;height:auto;min-height:0}
+  html.workspace-v2 .v2-flow-grid > .grid-stack-item > .v2-widget {position:relative;inset:auto;height:100%;min-height:0;box-sizing:border-box}
   html.workspace-v2 .v2-flow-grid .v2-responsive-body {height:auto;min-height:0;max-width:100%}
   @container (max-width:760px) {
     html.workspace-v2 .v2-page-canvas > .v2-flow-grid > .grid-stack-item {grid-column:1/-1}

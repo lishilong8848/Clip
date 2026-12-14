@@ -81,14 +81,8 @@
               <div v-show="!grantByModule || !bulkPreview" :class="{ 'account-grant-layout': grantByModule }">
                 <div class="account-grant-picker">
                   <fieldset v-if="!grantByModule" class="account-bulk-mode" :disabled="saving || loading"><legend>模块操作</legend><label class="check"><input v-model="bulkMode" type="radio" value="add" name="account-module-mode" />添加模块</label><label class="check"><input v-model="bulkMode" type="radio" value="remove" name="account-module-mode" />移除模块</label></fieldset>
-                  <div class="grant-actions"><strong>授权功能</strong><small role="status">已选 {{ bulkModules.length }} 项</small>
-                    <button type="button" :disabled="saving || loading || selectableModuleIds.every(id => bulkModules.includes(id))" @click="selectBulkGroup(selectableModuleIds, true)">全选功能</button>
-                    <button type="button" :disabled="saving || loading || !bulkModules.length" @click="bulkModules = []">清空功能</button></div>
-                  <div class="module-groups" role="group" aria-label="授权功能">
-                    <fieldset v-for="group in bulkModuleGroups" :key="group.label" class="module-group" :disabled="saving || loading"><legend><label class="check"><input type="checkbox" :aria-label="`选择${group.label}全部模块`" :checked="group.selectable.length > 0 && group.selectedCount === group.selectable.length" :indeterminate="group.selectedCount > 0 && group.selectedCount < group.selectable.length" :disabled="!group.selectable.length" @change="selectBulkGroup(group.selectable.map(option => option.value), ($event.target as HTMLInputElement).checked)" />{{ group.label }}</label></legend>
-                      <div class="module-options"><label v-for="mod in group.options" :key="mod.value" class="check" :class="{ granted: bulkModules.includes(mod.value) }"><input v-model="bulkModules" type="checkbox" :value="mod.value" :disabled="!selectableModuleIds.includes(mod.value)" /><span>{{ mod.label }}<small v-if="mod.includes">含 {{ mod.includes }}</small></span></label></div>
-                    </fieldset>
-                  </div>
+                  <div class="grant-actions grant-function-title"><strong>授权功能</strong><small role="status">已选 {{ bulkModules.length }} 项</small></div>
+                  <AccountGrantOptions v-model="bulkModules" :options="accessModuleOptions" :selectable="selectableModuleIds" :disabled="saving||loading||bulkNeedsRefresh"/>
                   <p v-if="!grantByModule && bulkMode === 'add' && selectedAccounts.some(item => item.level === 'L4')" class="muted">所选人员含 L4，不能添加账号与权限模块。</p>
                 </div>
                 <div v-if="grantByModule" class="account-grant-picker">
@@ -115,7 +109,8 @@
               <section v-show="!grantByModule || bulkPreview" ref="bulkSummary" class="account-bulk-preview" aria-label="模块操作预览" tabindex="-1">
                 <h3>{{ bulkMode === 'add' ? '添加' : '移除' }}：{{ moduleLabel(bulkModules) }}</h3>
                 <p class="muted">仅调整指定模块；其他模块、级别、角色、楼栋、启用状态、密码、签名及历史记录保留。</p>
-                <ul aria-label="所选人员"><li v-for="item in bulkPeople" :key="item.id"><span>{{ item.name }}<small>{{ item.employee_no || item.open_id }} · {{ levelLabel(item.level) }}</small><small v-if="grantByModule && bulkPreview">新增 {{ moduleLabel(grantAdditions.get(item.id)) }}</small></span><span v-if="bulkPreview" class="muted">{{ moduleDelta(item) }} 项变更</span></li></ul>
+                <p v-for="[message,count] in bulkAccessWarnings" :key="message" class="error" role="status">{{ count }} 人 · {{ message }}</p>
+                <ul aria-label="所选人员"><li v-for="item in bulkPeople" :key="item.id"><span>{{ item.name }}<small>{{ item.employee_no || item.open_id }} · {{ levelLabel(item.level) }}</small><small v-if="grantByModule && bulkPreview">新增 {{ grantPreviewLabel(grantAdditions.get(item.id)) }}</small></span><span v-if="bulkPreview" class="muted">{{ moduleDelta(item) }} 项变更</span></li></ul>
               </section>
             </div>
             <footer class="editor-footer"><button v-if="bulkNeedsRefresh" type="button" :disabled="loading || saving" @click="load(true)"><RefreshCw :size="16" />刷新账号</button><button v-if="grantByModule && bulkPreview" type="button" :disabled="saving" @click="bulkPreview=null">返回修改</button><button type="button" :disabled="saving" @click="closeBulkModules">取消</button><button v-if="bulkPreview" type="button" class="primary" :disabled="saving || loading || bulkNeedsRefresh" @click="saveBulkModules"><Save :size="16" />{{ saving ? '正在提交' : `确认提交 ${bulkPreview.length} 人` }}</button><button v-else type="button" class="primary" :disabled="saving || loading || bulkNeedsRefresh || !bulkPeople.length || !bulkModules.length" @click="previewBulkModules">预览变更<ChevronRight :size="16" /></button></footer>
@@ -155,13 +150,8 @@
                     <input type="checkbox" :value="scope.value" v-model="draft.scopes" />{{ scope.label }}
                   </label>
                 </fieldset>
-                <div class="module-groups">
-                  <fieldset v-for="group in catalogModuleGroups" :key="group.label" class="module-group" :disabled="!canSaveAccess(draft)"><legend>{{ group.label }}</legend>
-                    <div class="module-options"><label class="check" v-for="mod in group.options" :key="mod.value" :class="{ granted: draft.modules?.includes(mod.value) }">
-                      <input type="checkbox" :value="mod.value" v-model="draft.modules" :disabled="!actorModules.includes(mod.value) || !grantableModule(mod.value,draft.level)" /><span>{{ mod.label }}<small v-if="mod.includes">含 {{ mod.includes }}</small></span>
-                    </label></div>
-                  </fieldset>
-                </div>
+                <p v-for="message in missingReadGrants(draft.modules)" :key="message" class="error" role="status">{{ message }}</p>
+                <AccountGrantOptions v-model="draft.modules" :options="moduleOptions" :selectable="draftModuleIds" :disabled="saving||loading||!canSaveAccess(draft)" />
               </fieldset>
               <form v-if="draft.can_set_password" class="account-password" @submit.prevent="savePassword">
                 <fieldset :disabled="saving"><legend>修改灯塔登录密码</legend><p class="muted">{{ draft.password_set ? '密码已设置' : '尚未设置正式密码' }} · 保存后该人员需重新登录</p>
@@ -185,11 +175,12 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ChevronLeft, ChevronRight, KeyRound, RefreshCw, Save, Search, Settings2, Trash2, UserRoundCog, X } from 'lucide-vue-next';
 import { invalidateReadCache, requestJson, type Dict } from '../api/client';
-import { notifyAccountGrantsChanged } from '../api/modulePermissions';
+import { missingReadGrants, notifyAccountGrantsChanged } from '../api/modulePermissions';
 import { cachedRead, readCacheGeneration, readCacheKey, saveRead } from '../api/readCache';
 import { acquireModal } from '../modalState';
 import { usePageConfirmation } from '../usePageConfirmation';
 import AccountSignature from './AccountSignature.vue';
+import AccountGrantOptions from './AccountGrantOptions.vue';
 import ConfirmDialog from './ConfirmDialog.vue';
 import { finishImpersonation } from './ImpersonationBanner.vue';
 type Account = { id: string; record_id: string; open_id: string; name: string; employee_no: string; kind: string; account_nature: string; position: string; position_category?: string; category: string; own_scopes: string[]; scopes: string[]; role: string; enabled: boolean; authorized: boolean; locked: boolean; blocked_reason: string; can_set_password: boolean; password_set: boolean; revision: string; last_login?: number; level?: string; can_edit?: boolean; can_delete?: boolean; modules?: string[]; can_edit_access?: boolean; can_grant_l0?: boolean; home_scope?: string; can_impersonate?: boolean; can_access_signature?: boolean; is_self?: boolean };
@@ -212,6 +203,7 @@ const tabs = computed(() => {
   return list;
 });
 const tab = ref('accounts'), items = ref<Account[]>([]), scopeOptions = ref<{value: string; label: string}[]>([]), categoryOptions = ref<{value: string; label: string}[]>([]), moduleOptions = ref<ModuleOption[]>([]), levelOptions = ref<{value: string; label: string}[]>([]);
+const moduleDefaults = ref<Record<string, string[]>>({});
 const search = ref(''), kind = ref(''), building = ref(''), state = ref(''), category = ref(''), page = ref(1);
 const loading = ref(false), saving = ref(false), error = ref(''), notice = ref(''), warning = ref(''), loadedAt = ref(0);
 const draft = ref<Account | null>(null), editor = ref<HTMLElement | null>(null);
@@ -266,6 +258,19 @@ const bulkSummary = ref<HTMLElement | null>(null);
 const bulkModules = ref<string[]>([]), bulkPreview = ref<ModuleChange[] | null>(null), bulkError = ref(''), bulkNeedsRefresh = ref(false);
 const grantByModule = ref(false), grantSearch = ref(''), grantScope = ref(''), grantPosition = ref(''), grantIds = ref(new Set<string>());
 const bulkPeople = computed(() => grantByModule.value ? items.value.filter(item => grantIds.value.has(item.id)) : selectedAccounts.value);
+const bulkAccessWarnings = computed(() => {
+  const warnings = new Map<string, number>();
+  if (!bulkPreview.value) return warnings;
+  const current = new Map(bulkPeople.value.map(person => [person.id, person.modules || []]));
+  for (const change of bulkPreview.value) {
+    const before = current.get(change.id) || [];
+    const after = 'add_modules' in change ? [...before, ...change.add_modules] : change.modules;
+    for (const message of missingReadGrants(after)) {
+      if (!missingReadGrants(before).includes(message)) warnings.set(message, (warnings.get(message) || 0) + 1);
+    }
+  }
+  return warnings;
+});
 const grantablePeople = computed(() => items.value.filter(item => item.authorized && canSelectModules(item)));
 const grantPositions = computed(() => [...new Set(grantablePeople.value.map(item => item.position?.trim()).filter(Boolean))]
   .sort((a,b) => a.localeCompare(b, 'zh-CN')));
@@ -353,10 +358,6 @@ function resetBulk() {
   notice.value = ''; bulkOpen.value = true;
 }
 function closeBulkModules() { if (!saving.value) bulkOpen.value = false; }
-function selectBulkGroup(modules: string[], checked: boolean) {
-  if (saving.value || loading.value) return;
-  bulkModules.value = checked ? [...new Set([...bulkModules.value, ...modules])] : bulkModules.value.filter(module => !modules.includes(module));
-}
 function moduleDelta(item: Account) {
   const change = bulkPreview.value?.find(change => change.id === item.id);
   if (!change) return 0;
@@ -433,15 +434,11 @@ const accessLevelOptions = computed(() => {
 const accessCategoryOptions = computed(() => categoryOptions.value.filter(option =>
   !draft.value || canEditAccess(draft.value) || option.value === 'engineer'));
 const accessModuleOptions = computed(() => moduleOptions.value.filter(option => actorModules.value.includes(option.value)));
-const catalogModuleGroups = computed(() => ['业务管理', '通告办理', '协作与资料', '系统管理', '功能模块'].map(label => ({ label, options: moduleOptions.value.filter(option => (option.group || '功能模块') === label) })).filter(group => group.options.length));
-const moduleGroups = computed(() => catalogModuleGroups.value.map(group => ({
-  ...group, options: group.options.filter(option => actorModules.value.includes(option.value)),
-})).filter(group => group.options.length));
-const bulkModuleGroups = computed(() => moduleGroups.value.map(group => {
-  const selectable = group.options.filter(option => grantByModule.value || bulkMode.value !== 'add' || selectedAccounts.value.every(item=>grantableModule(option.value,item.level)));
-  return { ...group, selectable, selectedCount: selectable.filter(option => bulkModules.value.includes(option.value)).length };
-}));
-const selectableModuleIds = computed(() => bulkModuleGroups.value.flatMap(group => group.selectable.map(option => option.value)));
+const draftModuleIds = computed(() => accessModuleOptions.value
+  .filter(option => grantableModule(option.value,draft.value?.level)).map(option=>option.value));
+const selectableModuleIds = computed(() => accessModuleOptions.value
+  .filter(option => grantByModule.value || bulkMode.value !== 'add' ||
+    selectedAccounts.value.every(item=>grantableModule(option.value,item.level))).map(option=>option.value));
 const accessScopeOptions = computed(() => {
   const options = scopeOptions.value;
   if (!draft.value) return options;
@@ -454,9 +451,16 @@ const accessScopeOptions = computed(() => {
   return options.filter(option => allowed.has(option.value));
 });
 
-function modulesForLevel(level?: string): string[] {
-  return accessModuleOptions.value.filter(option => grantableModule(option.value, level)
-    && (option.value !== 'dingtalk_sync' || level === 'L0' || level === 'L1')).map(option => option.value);
+function modulesForLevel(level: string): string[] {
+  const defaults = moduleDefaults.value[level];
+  return accessModuleOptions.value.filter(({value}) => {
+    if (!grantableModule(value, level)) return false;
+    if (Array.isArray(defaults)) return defaults.includes(value);
+    // Older account APIs do not return the tier defaults.
+    if (value.startsWith('inventory_stocktake')) return level === 'L0';
+    if (['dingtalk_sync','notice_time_edit'].includes(value)) return ['L0','L1'].includes(level);
+    return true;
+  }).map(option => option.value);
 }
 function scopesForLevel(level?: string): string[] {
   const d = draft.value;
@@ -477,6 +481,13 @@ function moduleLabel(modules?: string[]) {
   const list = Array.isArray(modules) ? modules : [];
   if (!list.length) return '未配置';
   return list.map(value => moduleOptions.value.find(option => option.value === value)?.label || value).join('、');
+}
+function grantPreviewLabel(ids: string[] = []) {
+  const inventory = ids.filter(id=>id==='inventory_stocktake'||id.startsWith('inventory_stocktake_'));
+  if (inventory.length<2) return moduleLabel(ids);
+  const actions = inventory.map(id=>moduleLabel([id]).replace(/^库存盘点\s*·\s*/,''));
+  const rest = ids.filter(id=>!inventory.includes(id));
+  return ['库存盘点（'+actions.join('、')+'）', ...(rest.length?[moduleLabel(rest)]:[])].join('、');
 }
 function auditModuleChanges(change: Dict): string[] {
   const before = change.before?.modules, after = change.after?.modules;
@@ -510,6 +521,7 @@ async function load(refresh = false, reuse = false) {
     const previousGrant = grantByModule.value && bulkOpen.value ? bulkPeople.value : [];
     items.value = data.items || []; scopeOptions.value = data.scope_options || []; categoryOptions.value = data.category_options || [];
     moduleOptions.value = data.module_options || []; levelOptions.value = data.level_options || [];
+    moduleDefaults.value = data.module_defaults || {};
     policy.value = data.policy || {};
     if (bulkOpen.value) bulkModules.value = bulkModules.value.filter(module => selectableModuleIds.value.includes(module));
     loadedAt.value = data.loaded_at || 0; warning.value = data.warning || '';
@@ -652,6 +664,12 @@ function changeLevel(): void {
   const d = draft.value;
   if (!d || !d.level) return;
   const level = d.level;
+  if (draftOriginal && level === draftOriginal.level) {
+    d.role = draftOriginal.role;
+    d.scopes = [...(draftOriginal.scopes || [])];
+    d.modules = [...(draftOriginal.modules || [])];
+    return;
+  }
   d.role = roleForLevel(level);
   d.scopes = scopesForLevel(level);
   d.modules = modulesForLevel(level);
@@ -685,8 +703,7 @@ onBeforeUnmount(() => { clearTimeout(directoryCheck); abort.abort(); newPassword
 .audit-module-change { display: block; white-space: normal; overflow-wrap: anywhere; }
 .account-grant-layout { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); gap: 18px; }
 .account-grant-picker { display: grid; align-content: start; gap: 10px; min-width: 0; }
-.account-grant-layout .module-groups { min-height: 0; max-height: min(53dvh, 440px); overflow: auto; gap: 10px; padding: 4px; }
-.account-grant-layout .module-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.account-grant-layout :deep(.catalog-list) { min-height: 0; max-height: min(53dvh, 440px); overflow: auto; gap: 10px; padding: 4px; }
 .account-grant-picker select { width: 100%; }
 .grant-filters { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px }
 .grant-filters>* { min-width:0 }
@@ -695,7 +712,6 @@ onBeforeUnmount(() => { clearTimeout(directoryCheck); abort.abort(); newPassword
 .grant-actions small { margin-inline-end:auto }
 .account-grant-people { max-height: min(34dvh, 270px); overflow: auto; }
 .account-grant-people label { display: flex; align-items: center; gap: 8px; min-height: 36px; overflow-wrap: anywhere; }
-.module-options small { display: block; white-space: normal; overflow-wrap: anywhere; }
 .account-dialog fieldset label small { display: block; overflow-wrap: anywhere; white-space: normal; line-height: 1.4; }
 @media(max-width:760px) {
   .account-bulk-bar>.check { flex-basis: 100%; min-height: 44px; }
@@ -705,7 +721,7 @@ onBeforeUnmount(() => { clearTimeout(directoryCheck); abort.abort(); newPassword
   .account-bulk-editor .editor-footer>button { min-width: 0; white-space: normal; }
   .account-bulk-editor .editor-footer>.primary { justify-self: stretch; }
   .account-grant-layout { grid-template-columns: minmax(0, 1fr); }
-  .account-grant-layout .module-groups { max-height: min(36dvh, 270px); }
+  .account-grant-layout :deep(.catalog-list) { max-height: min(36dvh, 270px); }
 }
 @media(max-width:600px){
   .account-editor .editor-footer:has(.impersonate-action){display:grid;grid-template-columns:repeat(2,minmax(0,1fr));padding:10px 14px;gap:8px}
@@ -726,7 +742,7 @@ input:not([type=checkbox]),select { min-height: 36px; padding: 7px 9px; border: 
 .pagination { justify-content: flex-end; font-size: 13px; }.pagination > span:first-child { margin-right: auto; }
 .error,.warning,.success { margin: 0; padding: 10px 12px; border-radius: 6px; font-size: 13px; line-height: 1.6; }.error { background: #fff0f0; color: #a92b2b; }.warning { background: #fff7e7; color: #805600; }.success { background: #eaf7ef; color: #206a44; }
 .account-overlay { position: fixed; inset: 0; z-index: 4000; background: #142b4959; display: flex; align-items: center; justify-content: center; padding: 24px; }.account-editor { width: min(1180px, 100%); max-height: 92vh; overflow: hidden; display: flex; flex-direction: column; background: #fff; border: 1px solid #dce6f0; border-radius: 8px; color: #203650; box-shadow: 0 20px 64px #19355538; outline: none; }.account-editor header { flex: none; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; border-bottom: 1px solid #dce6f0; padding: 18px 24px; background: #f4f8fe; }.account-editor h2 { margin: 0 0 6px; font-size: 19px; }.icon { width: 38px; padding: 0; }.editor-body { min-height: 0; overflow: auto; display: grid; grid-template-columns: 270px minmax(0, 1fr); gap: 22px 28px; padding: 22px 24px; align-items: start; }.account-editor dl { grid-column: 1; display: grid; grid-template-columns: 80px minmax(0, 1fr); margin: 0; gap: 10px; font-size: 13px; }.account-editor dt { color: #63778e; }.account-editor dd { margin: 0; overflow-wrap: anywhere; }.identity { overflow-wrap: anywhere; }
-.account-state, .account-password, .editor-body > p { grid-column: 1; }.editor-body .account-access { grid-column: 2; grid-row: 1 / span 5; border-top: 0; padding: 0 0 0 26px; border-left: 1px solid #dce6f0; }.account-access > label { display: grid; grid-template-columns: 100px 1fr; align-items: center; gap: 10px; }.module-groups { display: grid; gap: 18px; }.editor-body .module-group { padding-top: 10px; }.module-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }.module-options .check { min-height: 38px; padding: 6px 8px; line-height: 1.5; border-radius: 4px; cursor: pointer; }.module-options .check:hover { background: #f1f5fb; }.module-options .granted { background: #edf4ff; color: #1555b6; }.module-options input { flex: none; }.editor-footer { flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding: 14px 24px; border-top: 1px solid #dce6f0; background: #f8fafc; }.editor-footer > span { margin-right: auto; }.account-editor > .error, .account-editor > .success { margin: 10px 24px 0; }.editor-body.access-readonly { grid-template-columns: 1fr; }.account-editor:has(.access-readonly) { width: min(640px, 100%); }.account-signature-editor { grid-column: 1 / -1; }
+.account-state, .account-password, .editor-body > p { grid-column: 1; }.editor-body .account-access { grid-column: 2; grid-row: 1 / span 5; border-top: 0; padding: 0 0 0 26px; border-left: 1px solid #dce6f0; }.account-access > label { display: grid; grid-template-columns: 100px 1fr; align-items: center; gap: 10px; }.editor-footer { flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding: 14px 24px; border-top: 1px solid #dce6f0; background: #f8fafc; }.editor-footer > span { margin-right: auto; }.account-editor > .error, .account-editor > .success { margin: 10px 24px 0; }.editor-body.access-readonly { grid-template-columns: 1fr; }.account-editor:has(.access-readonly) { width: min(640px, 100%); }.account-signature-editor { grid-column: 1 / -1; }
 fieldset { border: 0; border-top: 1px solid #dce6f0; padding: 15px 0 0; margin: 0; display: grid; gap: 12px; min-width: 0; }legend { font-weight: 700; padding-right: 10px; font-size: 14px; }.check { display: flex; align-items: center; gap: 10px; font-size: 13px; }.primary { background: #1f62de; border-color: #1f62de; color: white; justify-self: start; }.primary:hover:not(:disabled) { background: #154cad; color: white; }form label { font-size: 13px; }.spin { animation: account-spin 1s linear infinite; }@keyframes account-spin { to { transform: rotate(360deg); } }
 .editor-body .check-group { border: 1px solid #dce6f0; border-radius: 7px; padding: 10px 12px 6px; background: #f8fafc; }.check-group legend { font-size: 12px; color: #506884; }.editor-body label { font-size: 13px; }.editor-body label > span { display: block; margin-bottom: 5px; color: #506884; }
 .editor-body .check-group { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; padding-bottom: 12px; }
@@ -739,7 +755,6 @@ fieldset { border: 0; border-top: 1px solid #dce6f0; padding: 15px 0 0; margin: 
   .account-editor .editor-body { grid-template-columns: minmax(0,1fr); gap: 16px; padding: 14px 16px; }
   .editor-body .account-access { grid-column: 1; grid-row: auto; border-left: 0; border-top: 1px solid #dce6f0; padding: 14px 0 0; }
   .account-access .check-group { grid-template-columns: repeat(auto-fit,minmax(90px,1fr)); }
-  .module-options { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .account-editor .editor-footer { flex-wrap: wrap; padding: 10px 16px; }
   .account-editor .editor-footer>button { min-height: 44px; }
 }

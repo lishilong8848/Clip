@@ -233,8 +233,19 @@ def require_module(auth, session, module):
 def visible_url(modules, url):
     parsed = urlsplit(url)
     query = parse_qs(parsed.query)
-    needed = required_modules(parsed.path, query.get("work_type", [""])[0],
-                              view=query.get("view", [""])[0], tab=query.get("tab", [""])[0])
+    path = parsed.path
+    if path == "/assets/workspace-v2/index.html":
+        path = query.get("__page", ["/"])[0]
+    view = query.get("view", [""])[0]
+    if path == "/":
+        if query.get("mode") == ["events"]:
+            return "event" in modules
+        if view in {"handover", "assistant", "sops"}:
+            return view in modules
+        if query.get("entry") == ["pre_shift"] or query.get("pre_shift") == ["1"]:
+            return "pre_shift" in modules
+    needed = required_modules(path, query.get("work_type", [""])[0],
+                              view=view, tab=query.get("tab", [""])[0])
     return not needed or bool(needed & set(modules))
 
 

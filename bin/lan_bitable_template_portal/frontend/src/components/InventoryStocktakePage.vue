@@ -1,7 +1,7 @@
 <template>
   <section class="stocktake-host" :aria-busy="phase === 'loading'">
     <div ref="host"></div>
-    <p v-if="phase === 'loading'" role="status">正在打开库存盘点…</p>
+    <AsyncPageState v-if="phase === 'loading'" />
     <AsyncPageState v-if="failure" :error="failure" inline />
   </section>
 </template>
@@ -45,5 +45,4 @@ onBeforeUnmount(() => { disposed = true; unmount?.(); });
 <style scoped>
 .stocktake-host { min-width: 0; width: 100%; }
 .stocktake-host :deep(header h1) { color: inherit; }
-.stocktake-host > p { padding: 1rem; }
 </style>

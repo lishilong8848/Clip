@@ -226,6 +226,182 @@ class QtEventDeliveryTests(unittest.TestCase):
         self.assertEqual(self.send.call_count,1)
         self.assertEqual(self.create.call_count,1)
 
+    def _ended_three_messages(self):
+        self.stack.enter_context(patch("requests.sessions.Session.request", side_effect=AssertionError("unexpected network")))
+        def body(status):
+            return (f"【事件通告】状态：{status}\n【标题】EA118机房A楼I3级事件通报\n"
+                    f"【来源】盯屏发现\n【时间】2026-08-31 10:00\n【概述】A楼空调告警\n【进展】{status}")
+        for i, action in enumerate(("upload", "update", "end")):
+            request = self.request(action, target="localid-first" if not i else self.target)
+            request["data_dict"].update(text=body(("新增","更新","结束")[i]), event_source="盯屏发现")
+            request["response_time"] = f"2026-08-31 10:{5+i:02d}"
+            if not i:
+                request["screenshot_upload_id"] = self.store.put_notice_upload_attachment(
+                    file_name="first.png", content=b"first")["upload_id"]
+            self.upload.return_value = (True, f"shot-{i}")
+            self.delivery.submit(request)
+            self.delivery.process_messages()
+            self.delivery.process_archives()
+            self.assertEqual(self.delivery.operation(request["operation_id"])["archive_state"], "synced")
+        self.assertTrue(self.remote["fields"][EVENT_NOTICE_FIELDS["end_time"]])
+        self.upload.return_value = (True, "corrected")
+        request = self.request("update")
+        request["data_dict"].update(text=body("更新")+"，仍需继续观察", event_source="盯屏发现")
+        request.update(operation_id="qt_notice:corrected", response_time="2026-08-31 10:10")
+        return request
+
+    def test_corrected_update_after_external_delete_restores_once_and_can_end_again(self):
+        from clipflow_backend.main import FastAPIPortalController as Controller
+        request = self._ended_three_messages()
+        original = deepcopy(self.remote["fields"])
+        self.remote.clear()
+        query = fixture.EventRemoteAtomicityTests._query(self.remote)
+        self.query.side_effect = lambda rid, nt: ((False, "查询记录失败: 1254043 - RecordIdNotFound")
+                                                  if rid == self.target else query(rid, nt))
+        replacement = "rec-restored"
+        create = self.create.side_effect
+        self.create.side_effect = lambda nt, p: (create(nt, p)[0], replacement)
+        self.restart()
+        entry = Controller._clipboard_entry_from_content(request["data_dict"]["text"])
+        projection = Controller._project_clipboard_entry_to_active(entry)
+        self.assertFalse(projection.get("ignored"), projection)
+        row, = self.store.find_qt_active_items(active_item_id=projection["active_item_id"])
+        request["data_dict"].update(row["payload"])
+        request["data_dict"].update(event_source="盯屏发现", level="I3", buildings=["A楼"])
+        warning = self.delivery.submit(request)["event_send_confirmation"]
+        self.assertEqual(self.send.call_count, 3)
+        request["active_event_confirmation"] = warning["confirmation"]
+        self.assertTrue(self.delivery.submit(request)["queued"])
+        self.delivery.process_messages()
+        self.restart()
+        self.delivery.submit(request)
+        self.delivery.process_messages()
+        self.query.side_effect = lambda rid, nt: ((False, "RecordIdNotFound") if rid == self.target else (False, "timeout"))
+        self.delivery.process_archives()
+        self.assertEqual(self.delivery.operation(request["operation_id"])["archive_state"], "retry")
+        self.assertTrue(self.delivery.submit(request)["queued"])
+        with self.assertRaisesRegex(PortalError, "原事件正在恢复"):
+            self.delivery.submit({**request, "operation_id": "qt_notice:another-restore"})
+        self.assertEqual((self.send.call_count, self.create.call_count), (4, 2))
+        self.query.side_effect = lambda rid, nt: ((False, "RecordIdNotFound") if rid == self.target else query(rid, nt))
+        self.make_due(request["operation_id"], "next_archive_at")
+        self.delivery.process_archives()
+        result = self.delivery.submit(request)
+        self.assertEqual(result.get("real_record_id"), replacement, self.delivery.operation(request["operation_id"]).get("error"))
+        self.assertEqual((self.send.call_count, self.create.call_count, self.update.call_count), (4, 2, 2))
+        self.assertIn("仍需继续观察", self.send.call_args.args[1].text)
+        fields = self.remote["fields"]
+        for key in ("response_time", "response_snapshot", "occurrence_time"):
+            self.assertEqual(fields[EVENT_NOTICE_FIELDS[key]], original[EVENT_NOTICE_FIELDS[key]])
+        self.assertNotIn(EVENT_NOTICE_FIELDS["end_time"], fields)
+        self.assertNotIn(EVENT_NOTICE_FIELDS["end_snapshot"], fields)
+        self.assertEqual([s["file_token"] for s in fields[EVENT_NOTICE_FIELDS["progress_snapshot"]]], ["shot-1", "corrected"])
+        self.assertEqual(self.runtime._event_target_from_identity_map(request["data_dict"]), replacement)
+        with self.assertRaises(PortalError):
+            self.delivery.submit({**request, "operation_id": "qt_notice:stale"})
+        end = self.request("end", target=replacement)
+        end["operation_id"] = "qt_notice:final"
+        end["data_dict"]["active_item_id"] = projection["active_item_id"]
+        self.delivery.submit(end)
+        self.delivery.process_messages()
+        self.delivery.process_archives()
+        self.assertEqual(self.delivery.submit(end)["archive_state"], "synced")
+        self.assertEqual(self.update.call_args.args[0], replacement)
+        self.assertEqual(event_priority.blockers(self.store), [])
+
+    def _recopy_first_after_external_delete(self):
+        from clipflow_backend.main import FastAPIPortalController as Controller
+        self._ended_three_messages()
+        start = deepcopy(self.delivery.operation("qt_notice:upload")["command"])
+        projection = Controller._project_clipboard_entry_to_active(Controller._clipboard_entry_from_content(
+            start["data_dict"]["text"]))
+        self.assertFalse(projection.get("ignored"), projection)
+        row, = self.store.find_qt_active_items(active_item_id=projection["active_item_id"])
+        start["data_dict"] = row["payload"]
+        start["operation_id"] = "qt_notice:restore-first"
+        self.query.side_effect = lambda rid, nt: ((False, "RecordIdNotFound") if rid == self.target
+                                                  else (True, {"record_id": rid, "fields": self.remote["fields"]}))
+        create = self.create.side_effect
+        self.create.side_effect = lambda nt, p: (create(nt, p)[0], "rec-restored")
+        return start
+
+    def test_recopy_first_after_external_delete_resends_once_across_lost_receipt_and_restart(self):
+        start = self._recopy_first_after_external_delete()
+        warning = self.delivery.submit(start)["event_send_confirmation"]
+        self.assertIn("重新发送", warning["restore_prompt"])
+        self.assertIsNone(self.delivery.operation(start["operation_id"]))
+        original_message_ids = {call.kwargs["message_uuid"] for call in self.send.call_args_list}
+        attempts = []
+        def group(_kind, payload, *, message_uuid):
+            self.assertEqual(payload.text, start["data_dict"]["text"])
+            self.assertEqual(payload.robot_group_choice, "auto")
+            attempts.append(message_uuid)
+            if len(attempts) == 1:
+                raise TimeoutError("隔离群已收，回执超时")
+            return {"robot_sent": True}
+        self.send.side_effect = group
+        start["active_event_confirmation"] = warning["confirmation"]
+        self.delivery.submit(start)
+        self.delivery.submit(start)
+        self.delivery.process_messages()
+        self.assertEqual(self.create.call_count, 1)
+        self.restart()
+        self.make_due(start["operation_id"], "next_message_at")
+        self.delivery.process_messages()
+        self.delivery.process_archives()
+        receipt = self.delivery.submit(start)
+        self.assertTrue(receipt["ok"] and receipt["robot_sent"] and not receipt["robot_skipped"], receipt)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], attempts[1])
+        self.assertNotIn(attempts[0], original_message_ids)
+        self.assertEqual(self.create.call_count, 2)
+        self.assertNotIn(EVENT_NOTICE_FIELDS["end_time"], self.remote["fields"])
+
+    def test_restore_with_explicit_skip_uses_current_delivery_choice(self):
+        from upload_event_module.services import feishu_service, robot_webhook
+
+        start = self._recopy_first_after_external_delete()
+        first_warning = self.delivery.submit(start)["event_send_confirmation"]
+        start.update(robot_group_choice="skip", active_event_confirmation=first_warning["confirmation"])
+        warning = self.delivery.submit(start)["event_send_confirmation"]
+        self.assertIn("跳过群消息", warning["restore_prompt"])
+        self.assertNotEqual(warning["confirmation"], first_warning["confirmation"])
+        self.assertIsNone(self.delivery.operation(start["operation_id"]))
+        start["active_event_confirmation"] = warning["confirmation"]
+        self.delivery.submit(start)
+        self.restart()
+        self.send.side_effect = feishu_service.send_robot_message_by_payload
+        with patch.object(robot_webhook, "send_text_to_chat_id") as post:
+            self.delivery.process_messages()
+            self.delivery.process_archives()
+            post.assert_not_called()
+        receipt = self.delivery.submit(start)
+        self.assertTrue(receipt["ok"] and receipt["robot_skipped"], receipt)
+        self.assertEqual(receipt["real_record_id"], "rec-restored")
+
+    def test_ended_correction_requires_matching_identity_and_verified_absence(self):
+        request = self._ended_three_messages()
+        with self.assertRaisesRegex(PortalError, "回退"):
+            self.delivery.submit(request)
+        for error in ("timeout", "查询记录失败: 1254302 - 目标记录无访问权限", "查询未返回目标记录"):
+            self.remote["error"] = error
+            with self.assertRaisesRegex(PortalError, "核实"):
+                self.delivery.submit(request)
+        self.remote["error"] = "RecordIdNotFound"
+        warning = self.delivery.submit(request)["event_send_confirmation"]
+        request["active_event_confirmation"] = warning["confirmation"]
+        self.remote.pop("error")
+        with self.assertRaisesRegex(PortalError, "回退"):
+            self.delivery.submit(request)
+        self.remote["error"] = "RecordIdNotFound"
+        for changes in ({"buildings": ["B楼"]}, {"time_str": "2026-08-31 11:00"}, {"level": "I2"}):
+            bad = deepcopy(request)
+            bad["data_dict"].update(changes)
+            with self.assertRaises(PortalError):
+                self.delivery.submit(bad)
+        self.assertIsNone(self.delivery.operation(request["operation_id"]))
+        self.assertEqual((self.send.call_count, self.create.call_count), (3, 1))
+
     def test_start_uses_explicit_i3_from_text_and_waits_for_confirmed_group_delivery(self):
         from upload_event_module.services import feishu_service, robot_webhook
 

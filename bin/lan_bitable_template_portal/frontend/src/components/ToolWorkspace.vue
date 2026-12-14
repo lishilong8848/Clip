@@ -15,8 +15,10 @@
         <div class="asset-filters">
           <NSelect v-model:value="scope" :options="scopeOptions" aria-label="筛选楼栋" size="small" />
           <NSelect v-model:value="profession" :options="professionOptions" aria-label="筛选工具专业" size="small" />
-          <NInput v-model:value="search" size="small" clearable placeholder="搜索工具、专业、型号" :input-props="{ 'aria-label': '搜索工具、型号或品牌' }" />
+          <NInput v-model:value="search" size="small" clearable placeholder="搜索工具、型号或责任人" :input-props="{ 'aria-label': '搜索工具、型号或品牌' }" />
         </div>
+        <NButton size="small" text @click="clearToolFilters">重置筛选</NButton>
+        <p v-if="hiddenSelection" role="status">本批含 {{ hiddenSelection }} 台筛选范围外的工具，仍会一起办理。</p>
         <NSpin :show="loading && !board">
           <div v-if="visibleAssets.length" class="asset-list">
             <table class="assets">
@@ -382,7 +384,7 @@ type Kind = 'self' | 'external';
 type OrderPlan = { mode: string; workspace_id: string; order_id?: string; revision?: number };
 type Asset = { id: string; name: string; scope: string; model?: string; brand?: string; location?: string; plan?: OrderPlan;
   self_cycle?: string | number; external_cycle?: string | number; profession?: string; template_name?: string; eligible_kinds?: Kind[];
-  disabled_reason?: string; monthly_locked?: boolean; filled_this_month?: boolean; responsible_name?: string };
+  disabled_reason?: string; selectable?: boolean; monthly_locked?: boolean; filled_this_month?: boolean; responsible_name?: string };
 type Template = { id: string; name?: string; label?: string };
 type Cell = { address: string; value: string | number | boolean | null; rowspan: number; colspan: number;
   style?: Record<string, string | number>; editable?: boolean; text_editable?: boolean; check?: boolean; input_kind?:ToolDateKind; picker_default?:string };
@@ -446,6 +448,8 @@ const editingText = ref('');
 const vFocusCell = { mounted: (element: HTMLTextAreaElement) => element.focus() };
 const zoom = ref(100);
 const error = ref('');
+const failedAction = ref('');
+watch(error, () => { failedAction.value = ''; }, { flush: 'sync' });
 const sourceWarnings = computed(() => [...new Set(
   [board.value?.inventory_error, board.value?.warning, props.inventoryWarning]
     .filter((warning): warning is string => !!warning && warning !== error.value),
@@ -520,13 +524,25 @@ const professionOptions = computed(() => isProfessionEngineer(professionUser?.va
   ? professionChoices(professionUser?.value,[...new Set(['电气','暖通','弱电','消防',...toolProfessionOptions(assets.value).slice(1).map(o=>o.value)])])
   : toolProfessionOptions(assets.value));
 const visibleAssets = computed(() => {
-  const terms = search.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const terms = search.value.normalize('NFKC').trim().toLowerCase().split(/\s+/).filter(Boolean);
   return assets.value.filter(asset => (!scope.value || asset.scope === scope.value)
     && professionMatches(profession.value,asset.profession,professionUser?.value)
     && (!onlyCycle(asset) || onlyCycle(asset) === kind.value)
-    && terms.every(term => [asset.name, asset.model, asset.brand, asset.location, asset.profession, scopeLabel(asset.scope)].join(' ').toLowerCase().includes(term)));
+    && (!terms.length || matchesTool(asset,terms)));
 });
+function matchesTool(asset:Asset,terms:string[]) {
+  const text=[asset.name,asset.model,asset.brand,asset.location,asset.profession,asset.responsible_name,scopeLabel(asset.scope)]
+    .join(' ').normalize('NFKC').toLowerCase();
+  return terms.every(term=>text.includes(term));
+}
 const visibleEligible = computed(() => visibleAssets.value.filter(selectable));
+const visibleIds = computed(() => new Set(visibleAssets.value.map(asset=>asset.id)));
+const hiddenSelection = computed(() => selectedIds.value.filter(id=>!visibleIds.value.has(id)).length);
+function clearToolFilters() {
+  search.value='';
+  scope.value=props.scope && props.scope!=='ALL' ? props.scope : '';
+  profession.value=defaultProfessionView(professionUser?.value);
+}
 const allVisibleSelected = computed(() => !!visibleEligible.value.length && visibleEligible.value.every(asset => selected.value.has(asset.id)));
 const someVisibleSelected = computed(() => visibleEligible.value.some(asset => selected.value.has(asset.id)));
 const templatesById = computed(() => new Map(templates.value.map(template => [template.id, template])));
@@ -536,7 +552,8 @@ const pendingAssets = computed(() => {
 });
 const mixedReportBuildings = computed(() => kind.value === 'external' &&
   new Set(pendingAssets.value.map(asset => asset.scope)).size > 1);
-const canOpen = computed(() => selectedIds.value.length > 0 && !mixedReportBuildings.value);
+const canOpen = computed(() => !loading.value && selectedIds.value.length > 0 && !mixedReportBuildings.value
+  && pendingAssets.value.length===selectedIds.value.length && pendingAssets.value.every(selectable));
 const sessionOptions = computed(() => (board.value?.sessions || []).filter(entry => entry.kind === kind.value)
   .map(entry => ({ value: entry.id, label: `${sessionStatus(entry)} · ${entry.item_count ?? entry.items?.length ?? 0} 台 · ${entry.created_at?.slice(0, 16).replace('T', ' ') || entry.id.slice(0, 8)}` })));
 const sessionUrl = computed(() => api + '/' + encodeURIComponent(session.value?.id || ''));
@@ -578,7 +595,7 @@ function onlyCycle(asset: Asset): Kind | undefined {
   return self ? 'self' : 'external';
 }
 function eligible(asset: Asset) {
-  return (kind.value !== 'self' || !!asset.template_name)
+  return asset.selectable !== false && !asset.monthly_locked && (kind.value !== 'self' || !!asset.template_name)
     && (asset.eligible_kinds?.includes(kind.value) ?? (onlyCycle(asset) === kind.value));
 }
 function selectable(asset: Asset) {
@@ -908,7 +925,12 @@ async function perform(action: string, operation: () => Promise<void>) {
   busy.value = action;
   error.value = '';
   try { await operation(); }
-  catch (cause) { if (!lifetime.signal.aborted) error.value = message(cause); }
+  catch (cause) {
+    if (!lifetime.signal.aborted) {
+      error.value = message(cause);
+      failedAction.value = action;
+    }
+  }
   finally { busy.value = ''; schedulePoll(); }
 }
 function loadMoreHistory() {
@@ -1014,7 +1036,25 @@ function manageRecord(batch: Summary, tool: HistoryItem, action: 'release' | 'de
     }));
 }
 function requestOpen() {
-  if (!canOpen.value) return;
+  if (!canOpen.value || busy.value) return;
+  if (hiddenSelection.value) {
+    const selection = () => JSON.stringify([kind.value, pendingAssets.value.map(asset =>
+      [asset.id, asset.scope, asset.profession, visibleIds.value.has(asset.id)])]);
+    const snapshot = selection();
+    const hidden = pendingAssets.value.filter(asset => !visibleIds.value.has(asset.id));
+    const examples = hidden.slice(0, 3).map(asset =>
+      [scopeLabel(asset.scope), asset.profession || '专业未填写', asset.name].join(' ')).join('、');
+    ask('包含筛选范围外的工具，继续办理？',
+      `已选 ${selectedIds.value.length} 台，其中 ${hidden.length} 台不在当前筛选内（${examples}${hidden.length > 3 ? '等' : ''}）。确认后将一起办理。如只办理当前范围，请先移除这些工具。`,
+      () => {
+        if (!canOpen.value || snapshot !== selection()) {
+          error.value = '工具清单或选择范围已变化，请重新核对。';
+          return;
+        }
+        void openSelection();
+      });
+    return;
+  }
   void openSelection();
 }
 async function openSelection() {

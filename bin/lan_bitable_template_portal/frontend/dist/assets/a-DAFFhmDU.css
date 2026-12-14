@@ -1,0 +1,1 @@
+.loading-indicator[data-v-2ff89707]{display:inline-flex;align-items:center;gap:7px;color:inherit;vertical-align:middle}.loading-spinner[data-v-2ff89707]{flex:0 0 auto;animation:loading-turn-2ff89707 1s linear infinite}@keyframes loading-turn-2ff89707{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.loading-spinner[data-v-2ff89707]{animation:none}}

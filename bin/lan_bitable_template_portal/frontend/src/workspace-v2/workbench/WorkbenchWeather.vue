@@ -12,7 +12,7 @@ const now=ref(Date.now());
 const clock=computed(()=>props.clock??now.value);
 const zone='Asia/Shanghai';
 const dayKey=(stamp:number)=>new Date(stamp+8*3600000).toISOString().slice(0,10);
-const dayTime=(stamp:number)=>new Intl.DateTimeFormat('zh-CN',{timeZone:zone,hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(stamp);
+const dayTime=new Intl.DateTimeFormat('zh-CN',{timeZone:zone,hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format;
 const today=computed(()=>dayKey(clock.value));
 const weather = ref<{temp:number|null;humidity:number|null;description:string;minimum:number|null;maximum:number|null;
   observedAt?:number;hourly:{stamp:number;temp:number}[]}>();

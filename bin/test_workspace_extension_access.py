@@ -66,7 +66,10 @@ class WorkspaceExtensionPolicyTests(unittest.TestCase):
         self.assertTrue({"knowledge", "accounts", "documents", "release_journal"} <= MODULE_IDS)
         self.assertTrue({"document_library",
                          "document-library", "release-journal"}.isdisjoint(MODULE_IDS))
-        self.assertEqual(set(default_modules("L4")), MODULE_IDS - SYSTEM_MODULES - {"accounts"})
+        explicit_only = {key for key in MODULE_IDS if key.startswith("inventory_stocktake")}
+        explicit_only.update({"accounts", "dingtalk_sync", "notice_time_edit"})
+        self.assertEqual(set(default_modules("L4")), MODULE_IDS - SYSTEM_MODULES - explicit_only)
+        self.assertTrue(explicit_only.isdisjoint(default_modules("L4")))
 
 
 class WorkspaceExtensionAccessTests(unittest.IsolatedAsyncioTestCase):

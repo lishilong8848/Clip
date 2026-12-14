@@ -2,17 +2,49 @@ import { cachedRead, invalidateReadKey, invalidateReadCache as clearCachedReads,
 import { observeBusinessReceipt, repairSyncRevision } from './businessChanges';
 export { READ_CACHE_UPDATED };
 export function invalidateReadCache(): void { clearCachedReads(); window.dispatchEvent(new Event('clipflow-read-cache-reset')); }
+let lastDenied = -Infinity;
 export function setReadCacheIdentity(identity: string): void {
   const before = readCacheGeneration(); identifyCachedReads(identity);
-  if (before !== readCacheGeneration()) window.dispatchEvent(new Event('clipflow-read-cache-reset'));
+  if (before !== readCacheGeneration()) {
+    lastDenied = -Infinity;
+    window.dispatchEvent(new Event('clipflow-read-cache-reset'));
+  }
+}
+
+// Several visible panels can report the same revoked grant in one render.
+function permissionDenied(path: string, owner: number): void {
+  if (owner !== readIdentityVersion() || !path.startsWith('/api/') || path.split('?')[0] === '/api/auth/status') return;
+  invalidateReadCache();
+  const now = Date.now();
+  if (now - lastDenied < 5000) return;
+  lastDenied = now;
+  window.dispatchEvent(new Event('workspace-permissions-stale'));
 }
 export type Dict = Record<string, any>;
+// API responses are JSON. Older embedded browsers may lack structuredClone.
+export function copyResponse<T>(data: T): T {
+  if (typeof structuredClone === 'function') return structuredClone(data);
+  return data == null ? data : JSON.parse(JSON.stringify(data));
+}
+
+export function checkReadSignal(signal?: AbortSignal | null): void {
+  if (signal?.aborted) throw signal.reason ?? new DOMException('请求已取消。', 'AbortError');
+}
 // Per-document context: a tab must never inherit another tab's cookie identity.
 let impersonationContext = '';
 export function setImpersonationContext(id: string): void { impersonationContext = id || ''; }
 
 let assistantClient = '';
 let assistantClientReady: Promise<string> | undefined;
+// The response may outlive an account switch, including entering/leaving delegated access.
+function requestOwner() {
+  const identity = readIdentityVersion(), acting = impersonationContext;
+  return () => identity === readIdentityVersion() && acting === impersonationContext;
+}
+function accountChanged(): DOMException {
+  return new DOMException('登录身份已变化，请求已取消。若已提交，请在原账号核对结果。', 'AbortError');
+}
+
 function isAssistantPath(path: string): boolean { return path === '/api/assistant' || path.startsWith('/api/assistant/'); }
 export function assistantClientId(): Promise<string> {
   if (assistantClientReady) return assistantClientReady;
@@ -198,7 +230,11 @@ export async function requestJson(
   hooks: ApiClientHooks = {},
   revalidate?: () => Promise<Dict>,
 ): Promise<Dict> {
-  if (isAssistantPath(path)) await assistantClientId();
+  const current = requestOwner();
+  if (isAssistantPath(path)) {
+    await assistantClientId();
+    if (!current()) throw accountChanged();
+  }
   const { fresh, ...request } = options;
   const method = String(request.method || 'GET').toUpperCase();
   if (impersonationContext && !['GET', 'HEAD'].includes(method) && path.startsWith('/api/workspace-layouts/')) {
@@ -206,6 +242,7 @@ export async function requestJson(
   }
   const businessWrite = method !== 'GET' && method !== 'HEAD'
     && !path.startsWith('/api/workspace-layouts/') && path !== '/api/usage/events'
+    && !(method === 'POST' && path.split('?')[0] === '/api/workbench/item-note/previews')
     && !['/api/workbench/draft','/api/workbench/notice-convergence-preview','/api/repair-management/prefill'].includes(path.split('?')[0])
     && (!path.startsWith('/api/assistant/') || /\/plans\/[^/]+\/confirm/.test(path));
   if (businessWrite) invalidateReadCache();
@@ -223,7 +260,7 @@ export async function requestJson(
     } finally {
       // A concurrent list read may have seen the pre-write state, even when
       // the server committed the change and the client lost the receipt.
-      if (businessWrite) invalidateReadCache();
+      if (businessWrite && current()) invalidateReadCache();
     }
   }
   const hit = cachedRead(key);
@@ -249,7 +286,7 @@ export async function requestJson(
       if (onRevalidated) task.retain = true;
       void task.promise.then(data => {
         if (stamp !== readCacheGeneration(key) || request.signal?.aborted) return;
-        onRevalidated?.call(hooks, structuredClone(data));
+        onRevalidated?.call(hooks, copyResponse(data));
       }).catch(() => undefined);
     }
     if (request.signal?.aborted) throw new ApiError('请求已取消。');
@@ -275,7 +312,7 @@ function trackRead(key: string, read: Promise<Dict>): SharedRead {
 }
 function finishRead(task: SharedRead, data: Dict): Dict {
   // The cache is serialized and the flight is closed to new readers before delivery.
-  return --task.readers === 0 && !task.retain ? data : structuredClone(data);
+  return --task.readers === 0 && !task.retain ? data : copyResponse(data);
 }
 
 export async function requestPeople(path: string, options: ApiRequestOptions = {}): Promise<Dict> {
@@ -288,7 +325,7 @@ export async function requestPeople(path: string, options: ApiRequestOptions = {
   if (!key || (request.method || 'GET').toUpperCase() !== 'GET' || request.credentials === 'omit' || request.headers) {
     return requestJson(path, { ...request, signal, cache: 'no-store' });
   }
-  signal?.throwIfAborted();
+  checkReadSignal(signal);
   if (force) invalidateReadKey(key);
   const hit = cachedRead(key, 30_000);
   if (hit) return hit.data;
@@ -331,8 +368,7 @@ async function requestResponseJson(
   const identity = readIdentityVersion();
   const acting = impersonationContext;
   const syncAtStart = repairSyncRevision();
-  const sessionRead = path.startsWith('/api/') && !path.startsWith('/api/auth/') &&
-    ['GET', 'HEAD'].includes((fetchOptions.method || 'GET').toUpperCase());
+  const current = requestOwner();
   try {
     const preloaded = path.startsWith('/api/auth/status?') ? await hooks.initialAuthResponse : null;
     if (requestSignal.signal.aborted) throw new ApiError('请求已取消。');
@@ -354,7 +390,8 @@ async function requestResponseJson(
         invalidPayload = true;
       }
     }
-    if (requestSignal.signal.aborted || (sessionRead && identity !== readIdentityVersion())) {
+    if (!current()) throw accountChanged();
+    if (requestSignal.signal.aborted) {
       throw new ApiError('请求已取消。');
     }
     const checkingPassword = fetchOptions.method?.toUpperCase() === 'POST' && /\/api\/auth\/password\/(?:login|reset|change)$/.test(path.split('?')[0]);
@@ -365,6 +402,9 @@ async function requestResponseJson(
       window.dispatchEvent(new CustomEvent(AUTH_EXPIRED_EVENT, { detail }));
       scheduleAuthRedirect(String(detail.login_url || ""));
       throw new ApiError(message, { status: response.status, payload, authRequired: true });
+    }
+    if (response.status === 403 && acting === impersonationContext && options.credentials !== 'omit') {
+      permissionDenied(path, identity);
     }
     if (response.status >= 500) {
       hooks.onServerError?.(readableError(String(payload.error || "当前请求暂未完成，请稍后重试。")), response, payload);
@@ -390,6 +430,7 @@ async function requestResponseJson(
       throw new ApiError(requestSignal.timedOut() ? "请求超时，请稍后重试。" : "请求已取消。");
     }
     if (error instanceof ApiError) throw error;
+    if (!current()) throw accountChanged();
     hooks.onOffline?.(NETWORK_ERROR_MESSAGE, error);
     window.dispatchEvent(new Event("clipflow-api-offline"));
     throw new ApiError(NETWORK_ERROR_MESSAGE, { offline: true });
@@ -401,7 +442,11 @@ async function requestResponseJson(
 export type RemoteSourceRefreshKind = "maintenance" | "repair" | "change" | "event";
 
 export async function requestFile(path: string, options: ApiRequestOptions = {}): Promise<File> {
-  if (isAssistantPath(path)) await assistantClientId();
+  const current = requestOwner();
+  if (isAssistantPath(path)) {
+    await assistantClientId();
+    if (!current()) throw accountChanged();
+  }
   const { timeoutMs = 180_000, ...fetchOptions } = options;
   const requestSignal = requestSignalWithTimeout(fetchOptions.signal, timeoutMs);
   try {
@@ -409,9 +454,12 @@ export async function requestFile(path: string, options: ApiRequestOptions = {})
       ...fetchOptions, credentials: fetchOptions.credentials || "same-origin",
       headers: buildHeaders(fetchOptions, true, path), signal: requestSignal.signal,
     });
+    if (!current()) throw accountChanged();
     if (!response.ok || response.headers.get("Content-Type")?.includes("json")) {
       const payload = await response.json().catch(() => ({} as Dict));
+      if (!current()) throw accountChanged();
       const authRequired = response.status === 401 || Boolean(payload.auth_required);
+      if (!authRequired && response.status === 403 && options.credentials !== 'omit') permissionDenied(path, readIdentityVersion());
       const message = String(payload.error || (authRequired ? "登录已过期，请重新登录。" : `下载失败（HTTP ${response.status}）`));
       if (authRequired) {
         const detail = authExpiredDetail(message, payload);
@@ -421,6 +469,7 @@ export async function requestFile(path: string, options: ApiRequestOptions = {})
       throw new ApiError(message, { status: response.status, payload, authRequired });
     }
     const blob = await response.blob();
+    if (!current()) throw accountChanged();
     if (!blob.size) throw new ApiError("下载文件为空，请重试。");
     const encodedName = /filename\*=UTF-8''([^;]+)/i.exec(response.headers.get("Content-Disposition") || "")?.[1];
     const fileName = encodedName ? decodeURIComponent(encodedName) : "下载文件";
@@ -430,6 +479,7 @@ export async function requestFile(path: string, options: ApiRequestOptions = {})
     if (requestSignal.signal.aborted) {
       throw new ApiError(requestSignal.timedOut() ? "文件生成或下载超时，请稍后重试。" : "下载已取消。");
     }
+    if (!(error instanceof ApiError) && !current()) throw accountChanged();
     if (!(error instanceof ApiError) && error instanceof Error &&
         (error instanceof TypeError || readableError(error.message) === NETWORK_ERROR_MESSAGE)) {
       window.dispatchEvent(new Event("clipflow-api-offline"));
@@ -460,6 +510,11 @@ type RemoteSourceRefreshOptions = {
   maxWaitMs?: number;
   onProgress?: (status: Dict) => void;
 };
+
+// Only the first two reads of an accepted operation are accelerated. Never replay a write.
+export function pendingReadDelay(attempt: number, normal: number): number {
+  return attempt === 0 ? Math.min(normal, 150) : attempt === 1 ? Math.min(normal, 380) : normal;
+}
 
 export function waitWithSignal(delayMs: number, signal?: AbortSignal | null): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -512,9 +567,11 @@ export async function refreshRemoteSourceAndWait(
   }
 
   const deadline = Date.now() + Math.max(15_000, options.maxWaitMs ?? 180_000);
+  // Check short refreshes early, then back off for slower external sources.
+  let attempt = 0;
   let delayMs = 650;
   while (Date.now() < deadline) {
-    await waitWithSignal(delayMs, options.signal);
+    await waitWithSignal(pendingReadDelay(attempt++, delayMs), options.signal);
     const params = new URLSearchParams({
       kind,
       scope: options.scope || "ALL",
@@ -536,7 +593,7 @@ export async function refreshRemoteSourceAndWait(
     if (status.status === "failed") {
       throw new ApiError(String(status.error || "远端数据刷新失败。"));
     }
-    delayMs = Math.min(2_500, Math.round(delayMs * 1.25));
+    if (attempt >= 3) delayMs = Math.min(2_500, Math.round(delayMs * 1.25));
   }
   throw new ApiError("后台刷新等待超时，当前仍显示上次成功数据；可稍后再试。");
 }
@@ -547,7 +604,11 @@ export async function requestBinaryJson(
   options: RequestInit = {},
   hooks: ApiClientHooks = {},
 ): Promise<Dict> {
-  if (isAssistantPath(path)) await assistantClientId();
+  const current = requestOwner();
+  if (isAssistantPath(path)) {
+    await assistantClientId();
+    if (!current()) throw accountChanged();
+  }
   return requestResponseJson(path, {
     ...options, method: options.method || "POST", body, timeoutMs: 120_000,
   }, hooks, buildHeaders({ ...options, body }, false, path));
@@ -569,7 +630,11 @@ export type UploadJsonOptions = {
 // buffering the whole body into memory.  Reuses the centralized auth/error/offline handling
 // of requestJson.  Never retries (uploads must not be re-sent automatically).
 export async function uploadJson(path: string, body: FormData, options: UploadJsonOptions = {}): Promise<Dict> {
-  if (isAssistantPath(path)) await assistantClientId();
+  const current = requestOwner();
+  if (isAssistantPath(path)) {
+    await assistantClientId();
+    if (!current()) throw accountChanged();
+  }
   const { timeoutMs = 600_000, signal: externalSignal, onProgress, hooks = {} } = options;
   const controller = new AbortController();
   let timedOut = false;
@@ -599,10 +664,11 @@ export async function uploadJson(path: string, body: FormData, options: UploadJs
       controller.signal.addEventListener("abort", () => xhr.abort(), { once: true });
       if (onProgress && xhr.upload) {
         xhr.upload.onprogress = (event) => {
-          if (event.lengthComputable) onProgress({ loaded: event.loaded, total: event.total });
+          if (current() && event.lengthComputable) onProgress({ loaded: event.loaded, total: event.total });
         };
       }
       xhr.onload = () => {
+        if (!current()) return reject(accountChanged());
         let payload: Dict = {};
         let invalidPayload = false;
         try {
@@ -621,6 +687,7 @@ export async function uploadJson(path: string, body: FormData, options: UploadJs
           reject(new ApiError(message, { status: xhr.status, payload, authRequired: true }));
           return;
         }
+        if (xhr.status === 403) permissionDenied(path, readIdentityVersion());
         if (xhr.status >= 500) {
           hooks.onServerError?.(readableError(String(payload.error || "服务异常，请稍后重试。")), null as unknown as Response, payload);
         }
@@ -638,6 +705,7 @@ export async function uploadJson(path: string, body: FormData, options: UploadJs
         resolve(Object.prototype.hasOwnProperty.call(payload, "data") ? payload.data : payload);
       };
       xhr.onerror = () => {
+        if (!current()) return reject(accountChanged());
         // Match requestJson semantics: a cancellation (external abort or timeout) is NOT an
         // offline state.  Only a genuine transport failure should raise the global offline banner.
         if (controller.signal.aborted) {

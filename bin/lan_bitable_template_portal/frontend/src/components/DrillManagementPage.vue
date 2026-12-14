@@ -451,7 +451,7 @@
                 <button
                   type="button"
                   class="secondary-button compact"
-                  :disabled="peopleRefreshing"
+                  :disabled="busy || peopleRefreshing"
                   @click="refreshSignaturePeople"
                 >
                   <RefreshCw :size="15" :class="{ spinning: peopleRefreshing }" />
@@ -588,7 +588,6 @@ import {
 import { ApiError, invalidateReadCache, requestJson, type Dict } from "../api/client";
 import { usePageReadRefresh } from '../api/usePageReadRefresh';
 import { navigate, navigateBack } from "../navigation";
-import { refreshSignatureDirectory } from "../mopSignatureApi";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import MessageBanner from "./MessageBanner.vue";
 import VnetBackButton from "./VnetBackButton.vue";
@@ -1021,7 +1020,7 @@ async function loadPeople(options: { force?: boolean; refresh?: boolean } = {}):
   try {
     const query = new URLSearchParams({ scope, month: selectedMonth.value });
     if (options.refresh) query.set("refresh_people", "1");
-    const data = await requestJson(`/api/drills/bootstrap?${query.toString()}`, { cache: "no-store", signal: readLifetime.signal });
+    const data = await requestJson(`/api/drills/bootstrap?${query.toString()}`, { cache: options.refresh ? "reload" : "no-store", signal: readLifetime.signal });
     if (disposed || scope !== activeScope.value) return false;
     if (!Array.isArray(data.people)) throw new Error("人员目录响应不完整");
     people.value = uniquePeople(data.people);
@@ -1034,19 +1033,12 @@ async function loadPeople(options: { force?: boolean; refresh?: boolean } = {}):
 }
 
 async function refreshSignaturePeople(): Promise<void> {
-  if (peopleRefreshing.value || !activeScope.value) return;
+  if (busy.value || peopleRefreshing.value || !activeScope.value) return;
   peopleRefreshing.value = true;
   try {
-    const scopeAtStart = activeScope.value;
-    const data = await refreshSignatureDirectory();
-    if (disposed || activeScope.value !== scopeAtStart) return;
-    people.value = uniquePeople((data.people || []).map((p: Dict) => ({
-      ...p, source_record_id: p.record_id, record_id: p.source === "external" ? "external:" + p.record_id : p.record_id,
-    })));
-    if (Object.values(data.sources || {}).some((item: any) => !item.ok)) {
-      setNotice("部分人员表刷新失败，已保留上次数据，请稍后重试。", "warning");
-      return;
-    }
+    // The signature-management list is paginated. Keep the same resolved IDs
+    // and full directory used by the drill editor and the save validator.
+    if (!await loadPeople({ force: true, refresh: true })) return;
     const pending = missingSignaturePeople.value.length;
     setNotice(
       pending ? "签名状态已刷新，仍有人员未完成签名。" : "签名状态已刷新，可生成演练文件。",
@@ -1202,6 +1194,11 @@ function selectCommanderByLabel(label: string): void {
   if (!person) return;
   const oldId = commanderId.value;
   const nextId = personId(person);
+  if (nextId === oldId) return;
+  if (!oldId && participantIds.value.length >= 10 && !participantIds.value.includes(nextId)) {
+    setNotice("参演人员已满 10 人，请从已选人员中选择指挥人，或先移除一人。", "warning");
+    return;
+  }
   execution.value.commander = compactPerson(person);
   execution.value.participants = [
     compactPerson(person),

@@ -1,20 +1,25 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs/promises';
-import ts from 'typescript';
+import {build} from 'esbuild';
+import {fileURLToPath} from 'node:url';
 
 const target = new EventTarget();
 globalThis.window = Object.assign(target, {
   location: { origin: 'http://fixture', pathname: '/', search: '', assign() {} },
   setTimeout, clearTimeout,
 });
-const dataModule = source => 'data:text/javascript;base64,' + Buffer.from(ts.transpileModule(source, {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
-}).outputText).toString('base64');
-const cacheURL = dataModule(await fs.readFile(new URL('../src/api/readCache.ts', import.meta.url), 'utf8'));
-const cache = await import(cacheURL);
-const clientURL = dataModule((await fs.readFile(new URL('../src/api/client.ts', import.meta.url), 'utf8'))
-  .replace("from './readCache'", `from '${cacheURL}'`));
-const client = await import(clientURL);
+globalThis.location=window.location;
+const compiled=await build({
+  stdin:{resolveDir:fileURLToPath(new URL('../src/',import.meta.url)),contents:`
+    export * as cache from './api/readCache';
+    export * as client from './api/client';
+    export * as workspace from './workspace-v2/client';`},
+  bundle:true, format:'esm', write:false,
+  plugins:[{name:'headless-motion',setup(api){
+    api.onResolve({filter:/\/actionMotion$/},()=>({path:'motion',namespace:'fixture'}));
+    api.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const trackButtonRequest = x => x'}));
+  }}],
+});
+const {cache,client,workspace}=await import('data:text/javascript;base64,'+Buffer.from(compiled.outputFiles[0].contents).toString('base64'));
 const response = data => new Response(JSON.stringify({ ok: true, data }), { headers: { 'Content-Type': 'application/json' } });
 let calls = 0;
 globalThis.fetch = async () => { calls++; return response({ value: calls, rows: [{ title: 'Original' }] }); };
@@ -108,12 +113,6 @@ assert.equal(cache.cachedRead(key), null, 'not-ready data must not be cached as 
 Date.now = oldNow;
 console.log('[PageReadCache] OK');
 
-globalThis.location = window.location;
-const workspaceSource = await fs.readFile(new URL('../src/workspace-v2/client.ts',import.meta.url),'utf8');
-const workspace = await import(dataModule(workspaceSource
-  .replaceAll("from '../api/client'", "from '"+clientURL+"'")
-  .replace("from '../api/readCache'", "from '"+cacheURL+"'")
-  .replace("from './actionMotion'", "from 'data:text/javascript,export const trackButtonRequest=x=>x'")));
 client.setReadCacheIdentity('read-queue-account');
 const list='/api/events/overview?scope=D';
 let fetches=0,releaseNetwork;
@@ -146,6 +145,24 @@ assert.equal(fetches,afterRefresh,'refreshing one building preserves the other l
 await workspace.requestJson('/api/workspace-layouts/desktop/workspace',{method:'PUT',body:'{}'});
 await workspace.requestJson(list);
 assert.equal(fetches,afterRefresh+1,'saving display preferences preserves business lists');
+const beforeNotes = fetches;
+await workspace.requestJson('/api/workbench/item-note/previews',{method:'POST',body:'[]'});
+await workspace.requestJson(list);
+assert.equal(fetches,beforeNotes+1,'reading workbench notes must not discard other pages');
+await workspace.requestJson('/api/workbench/item-note',{method:'PUT',body:'{}'});
+await workspace.requestJson(list);
+assert.equal(fetches,beforeNotes+3,'saving notes still invalidates old data');
+const nativeClone=globalThis.structuredClone;
+try {
+  globalThis.structuredClone=undefined;
+  const endpoint='/api/repair-management/status?scope=B';
+  const shared=await Promise.race([
+    Promise.all([workspace.requestJson(endpoint),workspace.requestJson(endpoint)]),
+    new Promise((_,reject)=>setTimeout(()=>reject(new Error('WebView shared read stalled')),500))
+  ]);
+  shared[0].value='edited';
+  assert.equal(shared[1].value,'D');
+} finally { globalThis.structuredClone=nativeClone; }
 gate = new Promise(r=>{releaseNetwork=r;});
 const occupied=Array.from({length:3},(_,i)=>workspace.requestJson('/api/test-fixture/pending'+i));
 const oldRead=workspace.requestJson('/api/drills?scope=E');
@@ -246,3 +263,44 @@ globalThis.fetch=async(path,options)=>{
 await assert.rejects(workspace.requestJson(writePath,{method:'POST',body:'{}'}),/隔离网关暂不可用/);
 assert.equal(writes,1,'a failing business submission is not replayed');
 assert.equal(offlineEvents,0,'an HTTP response is not a network disconnect');
+
+// A response may finish after the user has left a temporary login.
+let expired = 0, progress = 0, sent = 0, xhr;
+window.addEventListener(client.AUTH_EXPIRED_EVENT,()=>expired++);
+globalThis.XMLHttpRequest = class {
+  upload = {};
+  open() {}
+  setRequestHeader() {}
+  send() { sent++; xhr=this; }
+};
+client.setReadCacheIdentity('previous');
+globalThis.fetch=async()=>response({file:'old'});
+const lateDownload=client.requestFile('/api/assistant-result/export');
+const lateUpload=client.uploadJson('/api/fixture-upload',new FormData(),{onProgress:()=>progress++});
+const reply = Promise.allSettled([lateDownload,lateUpload]);
+client.setReadCacheIdentity('current');
+xhr.upload.onprogress({lengthComputable:true,loaded:1,total:1});
+xhr.status=401;
+xhr.response={auth_required:true};
+xhr.onload();
+const settled=await reply;
+assert.equal(expired,0,'an expired response for a previous login must not expire the new session');
+assert.equal(progress,0);
+assert.equal(sent,1);
+assert.ok(settled.every(item=>item.status==='rejected' && item.reason.name==='AbortError'));
+globalThis.fetch=async()=>new Response('example',{headers:{'Content-Type':'image/png'}});
+const oldFile=client.requestFile('/api/fixture/file');
+client.setImpersonationContext('temporary-viewer');
+await assert.rejects(oldFile,error=>error.name==='AbortError');
+client.setImpersonationContext('');
+const failedUpload=client.uploadJson('/api/fixture-upload',new FormData());
+xhr.status=403; xhr.response={error:'权限已变化'}; xhr.onload();
+await assert.rejects(failedUpload,error=>error.status===403);
+assert.equal(permissionsStale,2,'active upload permission denial refreshes the menu');
+assert.equal(sent,2);
+let refreshed=0;
+globalThis.fetch=async()=>response({revision:++refreshed});
+await workspace.requestJson(quickPath,{fresh:true});
+assert.equal((await workspace.requestJson(quickPath)).revision,1,'a manual refresh should seed the next normal read');
+assert.equal(refreshed,1);
+console.log('PASS read cache, ownership changes, attachment delivery, refresh reuse');

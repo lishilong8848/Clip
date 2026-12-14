@@ -1034,7 +1034,7 @@ def _today_learning(service, current, data, scope='', identity=''):
     return tasks, dict(people)
 
 
-def profile(service, actor, query):
+def profile(service, actor, query, *, summary_only=False):
     access = service._access(actor, scope=query.get('scope'), person_id=str(query.get('person_id') or ''))
     scope, identity = access['scope'], access['person_id']
     ordinary = not actor.get('is_admin') and not actor.get('shared_account')
@@ -1054,38 +1054,6 @@ def profile(service, actor, query):
     current = core.now()
     today = current.date().isoformat()
     from . import learning_completion as completion
-    with closing(service._connect()) as conn:
-        conn.execute('BEGIN')
-        results = [dict(row) for row in conn.execute('SELECT * FROM learning_results WHERE ' + ' AND '.join(clauses), args)]
-        practices = [dict(row) for row in conn.execute('SELECT * FROM learning_practice WHERE ' + ' AND '.join(c for c in clauses if c != 'invalid=0'), args)]
-        today_clauses, today_args = ["person_id<>''", 'invalid=0', 'day=?'], [today]
-        for column, value in (('scope', scope), ('person_id', identity)):
-            if value:
-                today_clauses.append(column + '=?'); today_args.append(value)
-        today_rows = [dict(row) for row in conn.execute('SELECT * FROM learning_results WHERE ' + ' AND '.join(today_clauses), today_args)]
-        today_practices = [dict(row) for row in conn.execute('SELECT * FROM learning_practice WHERE ' + ' AND '.join(c for c in today_clauses if c != 'invalid=0'), today_args)]
-        data = completion._data(service, conn)
-        today_tasks, today_people = _today_learning(service, current, data, scope, identity)
-    all_papers = [p for p in data['paper'] if p.get('person_id') and not p.get('deleted_at')
-                  and (not scope or p.get('scope') == scope) and (not identity or p['person_id'] == identity)]
-    papers = sorted((p for p in all_papers if start <= p.get('date', '') <= end), key=lambda p: (p['date'], p['id']))
-    records = {item['id']: item for item in data['record']}
-    for paper in all_papers:
-        records.setdefault(paper['id'], {})
-    # Older papers can have practice submissions inside the requested period.
-    for paper_id in {r['paper_id'] for r in practices}:
-        if paper_id not in records:
-            records[paper_id] = service._get('record', paper_id) or {}
-    practice_times = {}
-    practices_by_person, practices_by_day = defaultdict(list), defaultdict(list)
-    for row in practices:
-        key = (row['paper_id'], row['question_id'])
-        if key not in practice_times:
-            entry = records[row['paper_id']].get('entries', {}).get(row['question_id'], {})
-            practice_times[key] = {a.get('operation_id') or str(n): a['submitted_at'] for n, a in enumerate(entry.get('practice', []))}
-        row['submitted_at'] = practice_times[key].get(row['operation_id'], row['day'])
-        practices_by_person[row['person_id']].append(row)
-        practices_by_day[row['day']].append(row)
     ratio = lambda a, b: round(a * 100 / b, 1) if b else None
     def summarize(rows, assigned, *, pid='', building='', practice_rows=None):
         valid_rows = [r for r in rows if not r['needs_review']]
@@ -1114,19 +1082,66 @@ def profile(service, actor, query):
             'answered_people': len({r['person_id'] for r in activity}),
             'completed_people': len({p['person_id'] for p in assigned if service._completed(p, records[p['id']])}),
             'not_started_people': len({p['person_id'] for p in assigned if not records[p['id']].get('entries') or not any(e.get('attempt') for e in records[p['id']]['entries'].values())})}
+
+    with closing(service._connect()) as conn:
+        conn.execute('BEGIN')
+        results = [dict(row) for row in conn.execute('SELECT * FROM learning_results WHERE ' + ' AND '.join(clauses), args)]
+        practices = [dict(row) for row in conn.execute('SELECT * FROM learning_practice WHERE ' + ' AND '.join(c for c in clauses if c != 'invalid=0'), args)]
+        if summary_only:
+            # Bootstrap consumes only summary. Do not project historical rosters,
+            # sharing, notifications and per-question reports for a single number.
+            papers = service._documents('paper', scope=scope, person_id=identity, start=start, end=end, conn=conn)
+            papers = [p for p in papers if p.get('person_id') and not p.get('deleted_at')]
+            records = {}
+            ids = [p['id'] for p in papers]
+            for offset in range(0, len(ids), 500):
+                keys = ids[offset:offset+500]
+                marks = ','.join('?' for _ in keys)
+                for row in conn.execute(f"SELECT key,payload FROM documents WHERE kind='record' AND key IN ({marks})", keys):
+                    records[row['key']] = json.loads(row['payload'])
+            for key in ids:
+                records.setdefault(key, {})
+            return {"summary": summarize(results, papers, practice_rows=practices)}
+        today_clauses, today_args = ["person_id<>''", 'invalid=0', 'day=?'], [today]
+        for column, value in (('scope', scope), ('person_id', identity)):
+            if value:
+                today_clauses.append(column + '=?'); today_args.append(value)
+        today_rows = [dict(row) for row in conn.execute('SELECT * FROM learning_results WHERE ' + ' AND '.join(today_clauses), today_args)]
+        today_practices = [dict(row) for row in conn.execute('SELECT * FROM learning_practice WHERE ' + ' AND '.join(c for c in today_clauses if c != 'invalid=0'), today_args)]
+        data = completion._data(service, conn)
+        today_tasks, today_people = _today_learning(service, current, data, scope, identity)
+    all_papers = [p for p in data['paper'] if p.get('person_id') and not p.get('deleted_at')
+                  and (not scope or p.get('scope') == scope) and (not identity or p['person_id'] == identity)]
+    papers = sorted((p for p in all_papers if start <= p.get('date', '') <= end), key=lambda p: (p['date'], p['id']))
+    records = {item['id']: item for item in data['record']}
+    for paper in all_papers:
+        records.setdefault(paper['id'], {})
+    # Older papers can have practice submissions inside the requested period.
+    for paper_id in {r['paper_id'] for r in practices}:
+        if paper_id not in records:
+            records[paper_id] = service._get('record', paper_id) or {}
+    practice_times = {}
+    practices_by_person, practices_by_day = defaultdict(list), defaultdict(list)
+    for row in practices:
+        key = (row['paper_id'], row['question_id'])
+        if key not in practice_times:
+            entry = records[row['paper_id']].get('entries', {}).get(row['question_id'], {})
+            practice_times[key] = {a.get('operation_id') or str(n): a['submitted_at'] for n, a in enumerate(entry.get('practice', []))}
+        row['submitted_at'] = practice_times[key].get(row['operation_id'], row['day'])
+        practices_by_person[row['person_id']].append(row)
+        practices_by_day[row['day']].append(row)
     summary = summarize(results, papers)
     people_rows, buildings = [], []
     ids = {r['person_id'] for r in results + practices} | {p['person_id'] for p in papers}
-    directory = {}
+    directory = {p['id']: p for p in data['person']}
     if actor.get('is_admin') and not scope and not identity and query.get('all_people') == '1':
-        directory = {p['id']: p for p in service._all('person')}
         ids.update(p['id'] for p in directory.values() if p.get('active') and set(p.get('scopes') or []) & set(SCOPES))
     if start <= today <= end:
         ids.update(today_people)
     for pid in sorted(ids):
         own = [p for p in papers if p['person_id'] == pid]
         latest = own[-1] if own else {}
-        p = directory.get(pid) or service._get('person', pid) or latest.get('person') or {'id': pid, 'name': '历史人员', 'employee_no': ''}
+        p = directory.get(pid) or latest.get('person') or {'id': pid, 'name': '历史人员', 'employee_no': ''}
         rows = [r for r in results if r['person_id'] == pid]
         activity = rows + practices_by_person.get(pid, [])
         latest_activity = max(activity, key=lambda r: r['submitted_at'], default={})
@@ -1160,8 +1175,11 @@ def profile(service, actor, query):
                     for label, low, high in [('0-59%', 0, 59.9), ('60-79%', 60, 79.9), ('80-99%', 80, 99.9), ('100%', 100, 100)]]
     questions = []
     if actor.get('is_admin'):
-        for qid in sorted({r['question_id'] for r in results}):
-            own = [r for r in results if r['question_id'] == qid and r['type'] != 'interview' and not r['needs_review']]
+        by_question = defaultdict(list)
+        for row in results:
+            if row['type'] != 'interview' and not row['needs_review']:
+                by_question[row['question_id']].append(row)
+        for qid, own in sorted(by_question.items()):
             if own:
                 questions.append({'id': qid, 'stem': own[0]['stem'], 'answered': len(own), 'wrong': sum(r['correct'] == 0 for r in own)})
     available = candidates(service, None) if actor.get('is_admin') else []

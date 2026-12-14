@@ -51,6 +51,9 @@ await context.route('**/*',async route=>{
     return ok([{record_id:'fixture-'+planRevision,name:'待核对事项第'+planRevision+'版',building:'A楼',check_status:'pending'}]);
   }
   if(url.pathname==='/api/plan-convergence/change/records')return ok([]);
+  if(url.pathname==='/api/plan-convergence/maintenance-notices/records'){
+    return ok([{record_id:'maintenance-fixture',name:'维保待人工核对',building:'A楼',check_status:'needs_review'}]);
+  }
   return ok({items:[],records:[],options:[]});
 });
 const home=origin+'/assets/workspace-v2/index.html';
@@ -65,6 +68,7 @@ try{
   assert.equal(planReads,0);
   await page.evaluate(()=>{window.fixtureHidden=false;document.dispatchEvent(new Event('visibilitychange'));});
   await page.getByText('待核对事项第1版',{exact:true}).waitFor();
+  await widget.getByText('维保待人工核对',{exact:true}).waitFor();
   await page.evaluate(()=>{window.fixtureHidden=true;document.dispatchEvent(new Event('visibilitychange'));});
   planRevision=2;
   const hiddenReads=planReads;

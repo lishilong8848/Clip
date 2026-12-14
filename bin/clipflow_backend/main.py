@@ -800,6 +800,8 @@ class FastAPIPortalController:
         install_daily_inspection(app, self, PortalRuntime)
         from lan_bitable_template_portal.workbench_calendar import install_workbench_calendar
         install_workbench_calendar(app, self, PortalRuntime)
+        from lan_bitable_template_portal.panorama_todos import install_panorama_todos
+        install_panorama_todos(app, self, PortalRuntime)
         from lan_bitable_template_portal.handover_review_read import install_handover_review
         install_handover_review(app, self, PortalRuntime)
         from lan_bitable_template_portal.cold_source_monitor import install_cold_source_monitor
@@ -2126,6 +2128,11 @@ class FastAPIPortalController:
                 data['backend_diagnostics_available'] = not public_ingress and auth.is_admin(session)
                 if session and data.get('user'):
                     add_status_access(PortalRuntime, session, data['user'])
+                    from lan_bitable_template_portal.panorama_todos import automatic, eligible, signing_key
+                    user = data['user']
+                    if ((signing_key() or automatic(self)) and user.get('role') != 'guest'
+                            and eligible(session, auth.directory_person(user['open_id']) or {}, user)):
+                        user['panorama_todos_enabled'] = True
                 return session, data
 
             session, data = await self._read_frontend_entry(read_status)
@@ -2456,7 +2463,9 @@ class FastAPIPortalController:
                     for option in allowed_options
                     if str(option.get("value") or "").strip()
                 ]
-                ongoing = await asyncio.to_thread(self._get_ongoing, scope)
+                # Overview uses identifiers, counts and titles only. Keep attachment
+                # loading in the detail and submission paths.
+                ongoing = await asyncio.to_thread(self._get_ongoing, scope, include_images=False)
                 await asyncio.to_thread(self._reconcile_orphan_started_items, scope, ongoing)
                 open_id = str((session.get("user") or {}).get("open_id") or "")
                 professional_scope = profession_query(PortalRuntime.auth_manager, session)
@@ -3762,30 +3771,33 @@ class FastAPIPortalController:
             if session is None:
                 return self._auth_required_response()
             try:
-                scope = self._authorized_scope_or_error(
-                    session, request.query_params.get("scope") or ""
-                )
-                data = await asyncio.to_thread(
-                    PortalRuntime.service.list_water_consumption_records,
-                    scope=scope,
-                    month=str(request.query_params.get("month") or "").strip(),
-                    start_date=str(
-                        request.query_params.get("start_date") or ""
-                    ).strip(),
-                    end_date=str(
-                        request.query_params.get("end_date") or ""
-                    ).strip(),
-                    meter=str(request.query_params.get("meter") or "").strip(),
-                    frequency=str(
-                        request.query_params.get("frequency") or ""
-                    ).strip(),
-                    shift=str(request.query_params.get("shift") or "").strip(),
-                    query=str(request.query_params.get("q") or "").strip(),
-                    page=int(request.query_params.get("page") or 1),
-                    page_size=int(request.query_params.get("page_size") or 50),
-                    incomplete=request.query_params.get("incomplete") == "1",
-                    latest_only=request.query_params.get("latest_only") == "1",
-                )
+                def read(code):
+                    scope = self._authorized_scope_or_error(session, code)
+                    return PortalRuntime.service.list_water_consumption_records(
+                        scope=scope,
+                        month=str(request.query_params.get("month") or "").strip(),
+                        start_date=str(
+                            request.query_params.get("start_date") or ""
+                        ).strip(),
+                        end_date=str(
+                            request.query_params.get("end_date") or ""
+                        ).strip(),
+                        meter=str(request.query_params.get("meter") or "").strip(),
+                        frequency=str(
+                            request.query_params.get("frequency") or ""
+                        ).strip(),
+                        shift=str(request.query_params.get("shift") or "").strip(),
+                        query=str(request.query_params.get("q") or "").strip(),
+                        page=int(request.query_params.get("page") or 1),
+                        page_size=int(request.query_params.get("page_size") or 50),
+                        incomplete=request.query_params.get("incomplete") == "1",
+                        latest_only=request.query_params.get("latest_only") == "1",
+                    )
+
+                if request.query_params.get("desk_scopes"):
+                    data = await self._desk_partitions(request, session, read)
+                else:
+                    data = await asyncio.to_thread(read, request.query_params.get("scope") or "")
                 return self._json_ok(request, session, data)
             except Exception as exc:
                 return self._portal_error_response(exc, default_status=400)
@@ -4193,8 +4205,8 @@ class FastAPIPortalController:
                 return self._auth_required_response()
             auth = PortalRuntime.auth_manager
 
-            def read():
-                scope, professions, member = drill_audience(auth, session, request.query_params.get("scope", ""))
+            def read(code):
+                scope, professions, member = drill_audience(auth, session, code)
                 service = PortalRuntime.service
                 return pending_drills(
                     service._state_store, lambda day: daily_roster(service, day), scope, dt.datetime.now(TZ),
@@ -4203,7 +4215,10 @@ class FastAPIPortalController:
                 )
 
             try:
-                data = await asyncio.to_thread(read)
+                if request.query_params.get("desk_scopes"):
+                    data = await self._desk_partitions(request, session, read)
+                else:
+                    data = await asyncio.to_thread(read, request.query_params.get("scope", ""))
                 return self._drill_json_ok(request, session, data)
             except DrillSourceUnavailable as exc:
                 return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
@@ -4740,6 +4755,12 @@ class FastAPIPortalController:
                 return self._auth_required_response()
             try:
                 scope = str(request.query_params.get("scope") or "").strip()
+                if request.query_params.get("desk_scopes"):
+                    def read(code):
+                        return PortalRuntime.service.list_critical_guard_tasks(
+                            scope=self._authorized_scope_or_error(session, code), include_all=False)
+                    data = await self._desk_partitions(request, session, read)
+                    return self._json_ok(request, session, data)
                 include_all = str(request.query_params.get("admin") or "").strip() == "1"
                 if include_all:
                     if not PortalRuntime.auth_manager.is_admin(session):
@@ -12025,6 +12046,32 @@ class FastAPIPortalController:
         )
 
     @staticmethod
+    async def _desk_partitions(request: Request, session: dict, read) -> dict:
+        """One bounded first-page read per building, under the original route's module checks."""
+        query = request.query_params
+        codes = query["desk_scopes"].split(",")
+        if (not 2 <= len(codes) <= 6 or len(set(codes)) != len(codes)
+                or query.get("scope") not in codes or query.get("page", "1") != "1"
+                or query.get("page_size", "50") not in {"30", "50"}
+                or any(code not in {"A", "B", "C", "D", "E", "H"} for code in codes)):
+            raise PortalError("工作台楼栋分区参数无效。")
+
+        def collect():
+            parts = {}
+            for code in codes:
+                if not PortalRuntime.auth_manager.scope_allowed(session, code):
+                    parts[code] = {"status": 403}
+                    continue
+                try:
+                    parts[code] = {"status": 200, "scope": code, "data": read(code)}
+                except Exception:
+                    # Retry just this building through its original single-scope endpoint.
+                    parts[code] = {"status": 503}
+            return {"partitions": parts}
+
+        return await asyncio.to_thread(collect)
+
+    @staticmethod
     def _authorized_scope_or_error(session: dict, scope: str) -> str:
         normalized = PortalRuntime.auth_manager.normalize_scope(scope)
         if not PortalRuntime.auth_manager.scope_allowed(session, normalized):
@@ -12826,6 +12873,10 @@ class FastAPIPortalController:
             f"{entry.get('reason', '')}"
         )
         source_id = canonical_source_record_id(entry)
+        if entry.get("notice_type") == "事件通告":
+            summary = PortalRuntime._event_notice_title_key({"text": entry.get("content")})
+            if summary:
+                key += f"|alarm:{summary}"
         if source_id:
             key += f"|source:{source_id}"
         return hashlib.md5(key.encode("utf-8", errors="ignore")).hexdigest()
@@ -12996,6 +13047,12 @@ class FastAPIPortalController:
                 return None
             partial_matches = _unique_event_matches(event_partial_matches)
             if len(partial_matches) == 1:
+                if not include_deleted_event:
+                    candidate_id = canonical_target_record_id(partial_matches[0].get("payload"))
+                    historical = PortalRuntime._event_partial_identity_targets(incoming_event_data)
+                    if any(target != candidate_id for target in historical):
+                        # Removing an ended card from the active list cannot disambiguate a correction.
+                        return None
                 return partial_matches[0]
             if len(partial_matches) > 1:
                 if include_deleted_event:
@@ -13495,6 +13552,12 @@ class FastAPIPortalController:
                 data["binding_status"] = "bound"
                 record_id = recovered_target_record_id
                 projected_target_record_id = recovered_target_record_id
+        correction_draft = ""
+        if notice_type == "事件通告" and projected_action == "update" and not existing and projected_target_record_id:
+            from lan_bitable_template_portal.qt_event_delivery import QtEventDelivery
+            correction_draft = QtEventDelivery(PortalRuntime).correction_draft_id(data)
+            if correction_draft:
+                data["active_item_id"] = active_item_id = correction_draft
         cls._reset_projected_upload_state(data)
         section = "event" if notice_type == "事件通告" else "other"
         projected_item = {
@@ -13511,7 +13574,7 @@ class FastAPIPortalController:
             section=section,
             sort_order=0,
             origin=projection_origin,
-            allow_revive=recreate_deleted_notice,
+            allow_revive=recreate_deleted_notice or bool(correction_draft),
         )
         if not persisted and not any(
             str(item.get("active_item_id") or "").strip() == active_item_id

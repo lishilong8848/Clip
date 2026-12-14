@@ -52,6 +52,7 @@ import {
 } from './inventory-stocktake.api';
 import {
   filterStocktakeLines,
+  hasStocktakeDifference,
   matchesStocktakeProfession,
   stocktakeError,
   stocktakeCurrentMonth,
@@ -70,6 +71,7 @@ import {
 
 import { StocktakeMonthPicker } from './StocktakeMonthPicker';
 import { StocktakeBulkDialog } from './StocktakeBulkDialog';
+import { StocktakeDraftJournal } from './stocktake-draft-journal';
 import { StocktakeUndoDialog } from './StocktakeUndoDialog';
 import { useAccess } from '@/access/AccessProvider';
 import { PROFESSIONAL_SPECIALTIES } from '@shared/professional-access';
@@ -164,7 +166,7 @@ export default function InventoryStocktakePage({
     new Map<string, Promise<PurchaseApplicationApplicant[]>>(),
   );
   const requestIds = useRef(new Map<string, string>());
-  const [bulkOpen, setBulkOpen] = useState(false);
+  const [bulkSelection, setBulkSelection] = useState<StocktakeLine[] | null>(null);
   const [undoOpen, setUndoOpen] = useState(false);
   const [scopedSync, setScopedSync] = useState<{ key: string; version: number; status: StocktakeSyncSummary } | null>(
     null,
@@ -369,7 +371,7 @@ export default function InventoryStocktakePage({
         ? initialFilter
         : 'all',
     );
-    setBulkOpen(false);
+    setBulkSelection(null);
     setUndoOpen(false);
   }, [scope, month, building, initialFilter]);
   useEffect(() => {
@@ -521,7 +523,8 @@ export default function InventoryStocktakePage({
   const filtering = appliedFilter !== requestedFilter;
   const professionLines = useMemo(() => [...(displayedSheet?.lines || []), ...(displayedSheet?.browseLines || [])]
     .filter(line => matchesProfession(line.inventory.specialty)), [displayedSheet, matchesProfession]);
-  const professionConfirmed = professionLines.filter(line => line.status === 'confirmed').length;
+  const professionConfirmed = useMemo(() => professionLines.filter(line => line.status === 'confirmed').length, [professionLines]);
+  const differences = useMemo(() => professionLines.filter(hasStocktakeDifference).length, [professionLines]);
   const visible = useMemo(
     () =>
       filterStocktakeLines(
@@ -531,6 +534,23 @@ export default function InventoryStocktakePage({
       ),
     [professionLines, appliedFilter],
   );
+  // Intersect the full filtered result with writable rows before grouping or paging.
+  // browseLines are read-only, even when the user chooses "全部专业".
+  const bulkLines = useMemo(() => {
+    if (scope !== 'review' || !displayedSheet) return [];
+    const hits = new Set(visible);
+    return displayedSheet.lines.filter(line => line.status === 'draft' && hits.has(line));
+  }, [scope, displayedSheet, visible]);
+  const recoveringBulk = scope === 'review' && (
+    sheet?.bulkTask?.status === 'queued' || sheet?.bulkTask?.status === 'running' ||
+    (drafts instanceof StocktakeDraftJournal && !!drafts.readTask(`bulk:${cacheKey}`))
+  );
+  const includesLastBatch = useMemo(() => {
+    const ids = sheet?.latestBulk?.recordIds;
+    if (includesActionScope || !ids?.length) return includesActionScope;
+    const shown = new Set(professionLines.map(line => line.inventory.recordId));
+    return ids.every(id => shown.has(id));
+  }, [includesActionScope, sheet?.latestBulk, professionLines]);
   const totalPages = Math.max(1, Math.ceil(visible.length / PAGE_SIZE)),
     activePage = Math.min(page, totalPages);
   const groups = useMemo(() => groupStocktakeLines(visible), [visible]);
@@ -578,6 +598,7 @@ export default function InventoryStocktakePage({
     if (!canConfirm || !sheet || actionLock.current || busy.size) return;
     if (confirmed !== sheet.lines.length) {
       setFilter('pending');
+      setSearch('');
       setPage(1);
       setError('仍有未确认条目');
       return;
@@ -643,20 +664,15 @@ export default function InventoryStocktakePage({
     generation?.month === month
       ? generation.buildings.filter((b) => b.status === 'error') || []
       : [];
-  const differences =
-    professionLines.filter(
-      (l) =>
-        l.actualQuantity !== null && l.actualQuantity !== l.inventory.quantity,
-    ).length || 0;
-  const updatedAt = sheet
-    ? [
-        sheet.createdAt,
-        sheet.completedAt || '',
-        ...sheet.lines.map((line) => line.updatedAt),
-      ]
-        .sort()
-        .at(-1)
-    : null;
+  const updatedAt = useMemo(() => {
+    if (!sheet) return null;
+    let latest = sheet.createdAt;
+    if (sheet.completedAt && sheet.completedAt > latest) latest = sheet.completedAt;
+    for (const lines of [sheet.lines, sheet.browseLines ?? []]) {
+      for (const line of lines) if (line.updatedAt > latest) latest = line.updatedAt;
+    }
+    return latest;
+  }, [sheet]);
   return (
     <div className="stocktake-page min-h-screen bg-gradient-to-b from-[#eef4ff] via-[#f8fbff] to-[#eef5ff] text-slate-900">
       <StocktakeHeader
@@ -1008,25 +1024,20 @@ export default function InventoryStocktakePage({
                       ))}
                     </div>
                     {scope === 'review' &&
-                      canConfirm && includesActionScope &&
-                      editable &&
-                      sheet.status === 'open' && (
+                      canConfirm && editable &&
+                      (recoveringBulk || (sheet.status === 'open' && (includesActionScope || bulkLines.length > 0))) && (
                         <Button
                           size="sm"
-                          disabled={
-                            navigationDisabled ||
-                            confirmed === sheet.lines.length
-                          }
-                          onClick={() => setBulkOpen(true)}
+                          disabled={navigationDisabled || phase === 'loading' || filtering ||
+                            (!recoveringBulk && !bulkLines.length)}
+                          onClick={() => setBulkSelection(bulkLines)}
                         >
-                          {sheet.bulkTask &&
-                          ['queued', 'running'].includes(sheet.bulkTask.status)
-                            ? '查看处理结果'
+                          {recoveringBulk ? '查看处理结果'
                             : ownProfessions.length ? '一键确认本专业' : '一键确认'}
                         </Button>
                       )}
                     {scope === 'review' &&
-                      canDelete && includesActionScope &&
+                      canDelete && includesLastBatch &&
                       editable &&
                       sheet.latestBulk?.status === 'confirmed' && (
                         <Button
@@ -1042,7 +1053,8 @@ export default function InventoryStocktakePage({
                       <Search aria-hidden="true" />
                       <Input
                         aria-label="查找盘点条目"
-                        placeholder="名称、类别号、库位"
+                        placeholder="名称、类别号、库位等"
+                        title="可按名称、类别号、规格、品牌、库位、专业、确认人或工号组合搜索，关键词用空格分隔"
                         value={search}
                         onChange={(e) => {
                           setSearch(e.target.value);
@@ -1051,6 +1063,14 @@ export default function InventoryStocktakePage({
                       />
                     </div>
                   </div>
+                  {(filter !== 'all' || search.trim()) && (
+                    <div className="stocktake-filter-summary">
+                      <span role="status">{filtering ? '筛选中…' : `筛选结果 ${visible.length} / ${professionLines.length} 项`}</span>
+                      <Button size="sm" variant="ghost" onClick={() => { setSearch(''); setFilter('all'); setPage(1); }}>
+                        清除搜索和状态筛选
+                      </Button>
+                    </div>
+                  )}
                 </div>
                 {sheet.shortfall > 0 && (
                   <p className="stocktake-shortfall" role="status">
@@ -1171,9 +1191,13 @@ export default function InventoryStocktakePage({
         sheet.month === month && sheet.building === building && (
           <StocktakeBulkDialog
             key={cacheKey}
-            open={bulkOpen}
-            onOpenChange={setBulkOpen}
+            open={bulkSelection !== null}
+            onOpenChange={value => { if (!value) setBulkSelection(null); }}
             sheet={displayedSheet || sheet}
+            pending={bulkSelection ?? []}
+            currentMatches={bulkLines}
+            profession={profession}
+            search={appliedFilter.search.trim()}
             drafts={drafts}
             searchPeople={searchPeople}
             onSubmitting={(value) => { if (syncSelection.current === cacheKey) setPhase(value ? 'submitting' : 'ready'); }}

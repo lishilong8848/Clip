@@ -368,6 +368,11 @@ class TimelineTests(unittest.TestCase):
             self.seed('maintenance', 'recLong', [field('楼栋', 1), field('实际开始时间', 5)],
                       {'楼栋': 'A楼', '实际开始时间': stamp(8)})
             detail = self.page.detail(self.session, work_type='maintenance', record_id='recLong')
+            with patch.object(self.store, '_connect', wraps=self.store._connect) as opened:
+                batch = self.page._notice_receipts_by_target(['recLong','recOther','recLong',''])
+                opened.assert_called_once()
+            self.assertEqual(batch['recLong'], detail['deliveries'])
+            self.assertEqual(batch['recOther'], [{'label': '飞书更新', 'at': '2026-12-01 15:00:00'}])
         self.assertEqual(detail['deliveries'], [
             {'label': '钉钉开始', 'at': '2026-12-01 09:00:00'},
             {'label': '飞书更新', 'at': '2026-12-01 09:16:41'},

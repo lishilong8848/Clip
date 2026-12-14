@@ -15,18 +15,16 @@ from frontend_assets import FRONTEND_INDEX, patch_deletions
 from PyQt6.QtWidgets import (
     QFrame,
     QVBoxLayout,
-    QLabel,
-    QGraphicsDropShadowEffect,
     QGraphicsOpacityEffect,
     QGraphicsBlurEffect,
     QMessageBox,
 )
 from PyQt6.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve
-from PyQt6.QtGui import QColor
 
 from ..logger import log_error, log_info, log_warning
 from ..utils import BASE_DIR
 from .styles import get_stylesheet
+from .update_progress import UpdateProgressCard
 from .page_usage import enter_page
 from ..hot_reload.state_store import (
     build_state_payload,
@@ -361,23 +359,8 @@ class PatchUpdateMixin:
         overlay_layout.setContentsMargins(0, 0, 0, 0)
         overlay_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        self.update_overlay_card = QFrame(self.update_overlay)
-        self.update_overlay_card.setObjectName("UpdateOverlayCard")
-        card_layout = QVBoxLayout(self.update_overlay_card)
-        card_layout.setContentsMargins(24, 20, 24, 20)
-        card_layout.setSpacing(6)
-
-        self.update_overlay_label = QLabel("更新中...")
-        self.update_overlay_label.setObjectName("UpdateOverlayLabel")
-        self.update_overlay_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        card_layout.addWidget(self.update_overlay_label)
-
-        shadow = QGraphicsDropShadowEffect(self.update_overlay_card)
-        shadow.setBlurRadius(25)
-        shadow.setOffset(0, 6)
-        shadow.setColor(QColor(0, 0, 0, 120))
-        self.update_overlay_card.setGraphicsEffect(shadow)
-
+        self.update_overlay_card = UpdateProgressCard(self.update_overlay, "正在应用更新")
+        self.update_overlay_label = self.update_overlay_card.label
         overlay_layout.addWidget(self.update_overlay_card)
         self.update_overlay.setGeometry(self.rect())
         self.update_overlay_effect = QGraphicsOpacityEffect(self.update_overlay)
@@ -386,57 +369,32 @@ class PatchUpdateMixin:
         self.update_overlay_anim = QPropertyAnimation(
             self.update_overlay_effect, b"opacity", self
         )
-        self.update_overlay_anim.setDuration(800)
         self.update_overlay_anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
         self.update_overlay_anim.finished.connect(self._on_update_overlay_anim_finished)
         self._update_overlay_hiding = False
         self._update_overlay_show_ts = 0.0
-        self._update_overlay_min_visible_ms = 1000
-        self._update_overlay_fade_in_ms = 800
-        self._update_overlay_fade_out_ms = 800
+        self._update_overlay_min_visible_ms = 320
+        self._update_overlay_fade_in_ms = 150
+        self._update_overlay_fade_out_ms = 160
         self.update_blur_effect = QGraphicsBlurEffect(self.container)
-        self.update_blur_effect.setBlurRadius(20)
-
-        self.update_overlay_label.setGraphicsEffect(None)
+        self.update_blur_effect.setBlurRadius(14)
+        self._update_overlay_style()
 
     def _update_overlay_style(self):
         if not hasattr(self, "update_overlay"):
             return
-        if self.current_theme == "dark":
-            overlay_bg = "rgba(15, 23, 42, 0.70)"
-            card_bg = "rgba(255, 255, 255, 0.18)"
-            border = "rgba(255, 255, 255, 0.30)"
-            text_color = "#F9FAFB"
-        else:
-            overlay_bg = "rgba(255, 255, 255, 0.75)"
-            card_bg = "rgba(255, 255, 255, 0.95)"
-            border = "rgba(15, 23, 42, 0.08)"
-            text_color = "#111827"
-
+        dark = getattr(self, "current_theme", "light") == "dark"
+        overlay_bg = "rgba(15,23,42,206)" if dark else "rgba(241,246,253,214)"
         self.update_overlay.setStyleSheet(
             f"QFrame#UpdateOverlay {{ background-color: {overlay_bg}; border-radius: 16px; }}"
         )
-        self.update_overlay_card.setStyleSheet(
-            "QFrame#UpdateOverlayCard {"
-            f"background-color: {card_bg};"
-            f"border: 1px solid {border};"
-            "border-radius: 14px;"
-            "}"
-        )
-        self.update_overlay_label.setStyleSheet(
-            "QLabel#UpdateOverlayLabel {"
-            f"color: {text_color};"
-            "font-size: 20px;"
-            "font-weight: 600;"
-            "letter-spacing: 1px;"
-            "}"
-        )
+        self.update_overlay_card.set_dark(dark)
 
     def _show_update_overlay(self):
         if not hasattr(self, "update_overlay"):
             return
         self._update_overlay_hiding = False
-        self._update_overlay_show_ts = time.time()
+        self._update_overlay_show_ts = time.monotonic()
         self.update_overlay.setGeometry(self.rect())
         self.update_overlay.raise_()
         self.update_overlay.show()
@@ -462,11 +420,14 @@ class PatchUpdateMixin:
 
     def _hide_update_overlay(self):
         if hasattr(self, "update_overlay"):
-            elapsed_ms = int((time.time() - self._update_overlay_show_ts) * 1000)
+            shown_at = self._update_overlay_show_ts
+            elapsed_ms = int((time.monotonic() - shown_at) * 1000)
             min_keep_ms = self._update_overlay_fade_in_ms + self._update_overlay_min_visible_ms
             delay_ms = max(0, min_keep_ms - elapsed_ms)
 
             def do_hide():
+                if self._update_overlay_show_ts != shown_at or self._update_overlay_hiding:
+                    return
                 self._update_overlay_hiding = True
                 if hasattr(self, "update_overlay_anim"):
                     self.update_overlay_anim.stop()
@@ -531,8 +492,9 @@ class PatchUpdateMixin:
         if not isinstance(data, dict) or data.get("reason") != "patch_update":
             return
         self._pending_update_overlay_cleanup = True
+        self.update_overlay_label.setText("正在恢复工作区")
         self._show_update_overlay()
-        QTimer.singleShot(1200, self._hide_update_overlay)
+        self._hide_update_overlay()
 
     def _close_restart_overlay_window(self):
         state_path = getattr(self, "restart_overlay_state_path", None)
@@ -912,6 +874,7 @@ class PatchUpdateMixin:
         self._set_remote_update_check_button(False)
         self.patch_btn.setEnabled(False)
         self.patch_btn.setText("更新中")
+        self.update_overlay_label.setText("正在应用更新")
         self._show_update_overlay()
         threading.Thread(
             target=self._apply_patch_worker, args=(patch_dir,), daemon=True

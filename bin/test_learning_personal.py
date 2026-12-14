@@ -40,6 +40,16 @@ class PersonalLearningTests(unittest.TestCase):
         self.service._restored = True
         self.service.publish(DAY)
 
+    def test_bootstrap_uses_same_summary_for_all_roles_without_loading_all_attempts(self):
+        self.prepare()
+        self.answer(self.claim())
+        for actor, scope in [(ADMIN, ''), (ADMIN, 'B'), (self.duty('A'), 'A'), (self.self_actor(), '')]:
+            with self.subTest(scope=scope, actor=actor['id']):
+                expected = self.service.profile(actor, {'scope': scope})['summary']
+                with patch.object(self.service, '_all', side_effect=AssertionError('full table read')):
+                    result = personal.profile(self.service, actor, {'scope': scope}, summary_only=True)
+                self.assertEqual(result, {'summary': expected})
+
     def self_actor(self, who='p1'):
         return {'id': 'oid-' + who, 'scope': '', 'is_admin': False, 'person_id': who,
                 'shared_account': False, 'can_answer': True, 'identity_issue': ''}

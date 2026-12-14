@@ -1,18 +1,12 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
-import ts from "typescript";
+import { build } from "esbuild";
 
 async function loadSource(name) {
-  let source = await readFile(new URL(`../src/${name}`, import.meta.url), "utf8");
-  const dependency = { 'api/client.ts': ['api/readCache.ts', 'readCache'], 'navigation.ts': ['pageResources.ts', 'pageResources'] }[name];
-  if (dependency) {
-    const content = await readFile(new URL(`../src/${dependency[0]}`, import.meta.url), 'utf8');
-    const compiled = ts.transpileModule(content, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.ESNext } }).outputText;
-    source = source.replace(`from './${dependency[1]}'`, `from 'data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}'`);
-  }
-  const { outputText } = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.ESNext } });
-  return import(`data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`);
+  const entry = fileURLToPath(new URL(`../src/${name}`, import.meta.url));
+  const result = await build({entryPoints: [entry], bundle: true, write: false, format: "esm"});
+  return import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].contents).toString("base64")}`);
 }
 const events = [];
 globalThis.window = {
@@ -21,7 +15,8 @@ globalThis.window = {
   addEventListener: () => {},
   location: { pathname: "/test", search: "", href: "http://localhost/test", origin: "http://localhost", assign: () => {}, reload: () => events.push("reload") },
 };
-globalThis.document = { body: { style: { overflow: "scroll" } } };
+globalThis.location = window.location;
+globalThis.document = { documentElement: { dataset: {} }, body: { style: { overflow: "scroll" } } };
 const { requestJson, requestBinaryJson, downloadFile, uploadJson, ApiError, NETWORK_ERROR_MESSAGE } = await loadSource("api/client.ts");
 const { resilientStorage } = await loadSource("browserStorage.ts");
 const { acquireModal } = await loadSource("modalState.ts");
@@ -175,7 +170,48 @@ try {
   await assert.rejects(requestJson(url + "/unauthorized"), error => error.authRequired && error.status === 401);
   await assert.rejects(requestJson(url + "/unauthorized-broken"), error => error.authRequired && error.status === 401);
   assert(events.includes("clipflow-auth-expired"));
-  console.log("request reliability, storage fallback and modal ownership passed");
+  const { refreshRemoteSourceAndWait, pendingReadDelay } = await loadSource("api/client.ts");
+  const { readSignatureUsageDelivery } = await loadSource("mopSignatureApi.ts");
+  assert.deepEqual([0, 1, 2, 3].map(i => pendingReadDelay(i, 1200)), [150, 380, 1200, 1200]);
+  const fetchBefore = globalThis.fetch, calls = [];
+  try {
+    const reply = data => Response.json({ok:true, data});
+    globalThis.fetch = async (path, options) => {
+      calls.push([path.split('?')[0], options.method || 'GET']);
+      if (path === '/api/events/refresh') return reply({event_refresh_inflight:true});
+      if (path.startsWith('/api/source-refresh-status?')) return reply({status:'success', result:{refreshed:4}});
+      return reply({status:'sent',sent_count:1});
+    };
+    const refreshed = await refreshRemoteSourceAndWait('event','/api/events/refresh',{scope:'A'});
+    assert.equal(refreshed.refreshed,4);
+    const accepted = {status:'queued',delivery_id:'fixture'};
+    assert.equal((await readSignatureUsageDelivery(accepted)).sent_count,1);
+    const cancel = new AbortController();
+    const wait = readSignatureUsageDelivery(accepted,cancel.signal);
+    cancel.abort();
+    assert.equal(await wait,accepted);
+    assert.deepEqual(calls, [['/api/events/refresh','POST'],['/api/source-refresh-status','GET'],
+      ['/api/signatures/usage-confirmations/fixture','GET']]);
+    const { readIconWeather, weatherScene } = await loadSource('botWeather.ts');
+    let weatherReads = 0;
+    globalThis.fetch = async () => {
+      weatherReads++;
+      return reply({available:true, city:'南通',description:'晴',fetched_at:Date.now()/1000});
+    };
+    const channel = globalThis.BroadcastChannel;
+    try {
+      window.crypto = globalThis.crypto;
+      globalThis.BroadcastChannel = undefined;
+      const stale = await readIconWeather('南通');
+      assert.equal(weatherScene(stale).weather,'unknown');
+      await readIconWeather('南通');
+      assert.equal(weatherReads,1,'missing forecast date cannot turn every animation tick into a request');
+    } finally {
+      globalThis.BroadcastChannel = channel;
+      delete window.crypto;
+    }
+  } finally { globalThis.fetch = fetchBefore; }
+  console.log("request reliability, storage fallback, receipt reads and modal ownership passed");
 } finally {
   server.closeAllConnections();
   await new Promise(resolve => server.close(resolve));

@@ -34,6 +34,9 @@ class NoticeConvergenceGuard:
         source = dict(payload)
         if kind == 'maintenance':
             source = maintenance_notice_draft(source)
+            # A new Qt draft has no remote ID yet. Only the preflight copy belongs
+            # in this check; keep the original out of the ongoing-notice list.
+            source.pop('_is_placeholder_record', None)
         elif source.get('text'):
             from .workbench_lite import parse_pasted_notice_to_draft
             _, _, draft = parse_pasted_notice_to_draft(source['text'], fallback_work_type=kind)

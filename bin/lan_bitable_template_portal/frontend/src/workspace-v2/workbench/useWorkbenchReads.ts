@@ -1,6 +1,6 @@
 import { nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, shallowRef, watch, type Ref } from 'vue';
 import { ApiError, invalidateReadCache, JSON_REQUEST_TIMEOUT_MS, requestJson, waitWithSignal, type Dict } from '../client';
-import { requestJson as requestSourceJson } from '../../api/client';
+import { checkReadSignal, requestSourceJson } from '../client';
 import { layoutKey } from '../dashboard/layout';
 import { cachedRead, invalidateReadKey, readCacheGeneration, readIdentityVersion, saveRead } from '../../api/readCache';
 import { affectsScope, BUSINESS_COMMITTED, NOTICE_ACCEPTED, nextNoticeCheck, type BusinessChange } from '../../api/businessChanges';
@@ -81,8 +81,8 @@ export async function readWorkbenchRequest(path: string, signal: AbortSignal, fo
         if(bulk&&!signal.aborted&&statusOf(error)===403)revokeDeskReads();
         throw error;
       });
-    signal.throwIfAborted();
-    if(path.startsWith('/api/workbench/desk?')
+    checkReadSignal(signal);
+    if((path.startsWith('/api/workbench/desk?')||path.includes('&desk_scopes='))
       && Object.values<Dict>(data.partitions||{}).some(part=>part?.status===403))revokeDeskReads();
     return data;
   };
@@ -104,7 +104,7 @@ export function useLearningBootstrap(context: Ref<string>) {
   watch(context,reset,{flush:'sync'});
   onBeforeUnmount(reset);
   return (signal:AbortSignal):Promise<Dict>=>{
-    signal.throwIfAborted();
+    checkReadSignal(signal);
     if(!active){
       const controller=new AbortController();
       const result=readWorkbenchRequest('/api/learning/bootstrap',controller.signal).finally(()=>{
@@ -132,6 +132,17 @@ export function useWorkbenchReads(context: Ref<string>, sources: Ref<Source[]>, 
   const checkedAt = new Map<SourceId,number>();
   const dirty = new Set<SourceId>();
   let refreshTimer: number | undefined;
+  // Build one snapshot per burst of campus responses. Flush the last response
+  // immediately and never defer invalidation, permission loss or a user refresh.
+  const completed = new Map<SourceId,State>();
+  let publishTimer: number | undefined;
+  function flushCompleted(){
+    window.clearTimeout(publishTimer);
+    publishTimer=undefined;
+    if (!completed.size) return;
+    states.value={...states.value,...Object.fromEntries(completed)};
+    completed.clear();
+  }
   let visible=true;
   let receiptTimer:number|undefined;
   let receiptRead:AbortController|undefined;
@@ -166,12 +177,17 @@ export function useWorkbenchReads(context: Ref<string>, sources: Ref<Source[]>, 
     window.clearTimeout(refreshTimer); refreshTimer=undefined;
     for (const controller of active.values()) controller.abort();
     active.clear();
+    window.clearTimeout(publishTimer);publishTimer=undefined;
+    completed.clear();
     wanted.clear();
     checkedAt.clear();
     dirty.clear();
     states.value = {};
   }
-  function update(id: SourceId,state: State) { states.value = {...states.value,[id]:state}; }
+  function update(id: SourceId,state: State) {
+    completed.delete(id);
+    states.value = {...states.value,[id]:state};
+  }
   async function load(id: SourceId, retry=false, more=false, firstScreen=false) {
     const source=sources.value.find(item=>item.id===id);
     if (!source) return;
@@ -184,13 +200,14 @@ export function useWorkbenchReads(context: Ref<string>, sources: Ref<Source[]>, 
     const cacheKey=reusableSources.has(id)?JSON.stringify(['desk-rows',key,beijingDate(Date.now()),id,source.url]):'';
     const stamp=readCacheGeneration(cacheKey);
     const cached=cacheKey&&!old&&!retry&&!more?cachedRead(cacheKey)?.data:undefined;
-    let previous:SourceResult|undefined=id==='drills'?undefined:old?.result??cached?.result;
+    let previous:SourceResult|undefined=id==='drills'||id==='panorama'?undefined:old?.result??cached?.result;
     if(firstScreen && !previous)firstTaskReads.add(controller.signal);
     const previousPages=old?.pages??cached?.pages;
     const pages=(previousPages??1)+(more?1:0);
     active.set(id,controller);
     update(id,{status:'loading',result:previous,pages:previousPages});
     const current=()=>!controller.signal.aborted&&active.get(id)===controller&&key===context.value&&identity===readIdentityVersion();
+    const batch=!old&&!retry&&!more&&!previous&&['ALL','CAMPUS'].includes(scope.value);
     const progressive=firstScreen||id==='notices'||id==='notice_plans';
     try {
       const result=await source.load(controller.signal,pages,partial=>{
@@ -205,7 +222,11 @@ export function useWorkbenchReads(context: Ref<string>, sources: Ref<Source[]>, 
       if (current()) {
         if(result.restricted)invalidateReadKey(cacheKey);
         const keepPrevious = result.delayed && !result.restricted && !result.rows.length && !!previous?.rows.length;
-        update(id,{status:result.delayed?'stale':'ok',result:keepPrevious?previous:result,pages:keepPrevious?previousPages:pages});
+        const next:State={status:result.delayed?'stale':'ok',result:keepPrevious?previous:result,pages:keepPrevious?previousPages:pages};
+        if(batch&&!result.restricted&&!result.delayed&&id!=='pre_shift'&&active.size>1){
+          completed.set(id,next);
+          publishTimer??=window.setTimeout(flushCompleted,210);
+        }else update(id,next);
         if(cacheKey&&!result.restricted&&!result.delayed)saveRead(cacheKey,{result,pages},stamp);
       }
     } catch (error) {
@@ -215,6 +236,7 @@ export function useWorkbenchReads(context: Ref<string>, sources: Ref<Source[]>, 
     } finally {
       if (active.get(id)===controller) {
         active.delete(id);
+        if(!active.size)flushCompleted();
         checkedAt.set(id,Date.now());
         if (dirty.has(id)&&visible&&!document.hidden) void load(id,true);
       }
@@ -234,6 +256,7 @@ export function useWorkbenchReads(context: Ref<string>, sources: Ref<Source[]>, 
     if(!change || change.identity!==readIdentityVersion() || !affectsScope(change.scopes,scope.value,authorized()))return;
     for(const id of change.sources){
       if(!wanted.has(id))continue;
+      completed.delete(id);
       dirty.add(id);
       // A pre-commit result must not paint, even if its transport ignores abort.
       active.get(id)?.abort();
@@ -258,6 +281,7 @@ export function useWorkbenchReads(context: Ref<string>, sources: Ref<Source[]>, 
   onActivated(()=>{visible=true;refreshExpired();scheduleReceipts(true);});
   onDeactivated(()=>{
     visible=false;
+    flushCompleted();
     stopReceiptRead();
     for(const [id,controller] of active){dirty.add(id);controller.abort();}
     active.clear();
@@ -267,14 +291,19 @@ export function useWorkbenchReads(context: Ref<string>, sources: Ref<Source[]>, 
   window.addEventListener(NOTICE_ACCEPTED,wakeReceipts);
   document.addEventListener('visibilitychange',wakeReceipts);
   scheduleReceipts(true);
-  document.addEventListener('visibilitychange',refreshExpired);
+  function resumeDesk() {
+    if (!visible||document.hidden)return;
+    if (wanted.has('panorama')&&!active.has('panorama')) dirty.add('panorama');
+    refreshExpired();
+  }
+  document.addEventListener('visibilitychange',resumeDesk);
   onBeforeUnmount(()=>{
     reset();
     window.removeEventListener('clipflow-business-changed',refreshAll);
     window.removeEventListener(BUSINESS_COMMITTED,committed);
     window.removeEventListener(NOTICE_ACCEPTED,wakeReceipts);
     document.removeEventListener('visibilitychange',wakeReceipts);
-    document.removeEventListener('visibilitychange',refreshExpired);
+    document.removeEventListener('visibilitychange',resumeDesk);
   });
   return {states,load,refresh,refreshExpired};
 }

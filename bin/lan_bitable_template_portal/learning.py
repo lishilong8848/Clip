@@ -1108,7 +1108,8 @@ class LearningService:
         if not self_pid and not admin and not duty:
             summary = {}  # Unmatched ordinary account: surface identity_issue, no stats yet.
         else:
-            summary = self.profile(actor, {"scope": scope})["summary"]
+            from .learning_personal import profile
+            summary = profile(self, actor, {"scope": scope}, summary_only=True)["summary"]
         delivery = {}
         if self_person:
             from .learning_onboarding import daily_eligibility, directory_for_learning

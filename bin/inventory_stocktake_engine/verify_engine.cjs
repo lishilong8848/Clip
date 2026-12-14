@@ -233,6 +233,31 @@ async function main() {
   assert.ok(undone.lines.every(line => line.status === 'draft' && line.actualQuantity === null));
   checks.push('zero quantity, completion, bulk confirmation, original owner, and latest batch undo');
 
+  const subset = { ...bulkInput, clientMutationId: 'fixture-filtered', expectedVersion: undone.version,
+    lines: [{ ...bulkInput.lines[0], expectedVersion: undone.lines[0].version }] };
+  const sendBatch = (body, status = 202) => request('bulk-confirm', status, {p:aOnly,method:'POST',body});
+  await sendBatch({...subset,lines:[]},400);
+  await sendBatch({...subset,lines:[...subset.lines,...subset.lines]},400);
+  await sendBatch({...subset,lines:[...subset.lines,{...subset.lines[0],recordId:'recNotOnSheet'}]},409);
+  await sendBatch({...subset,lines:[{...subset.lines[0],expectedVersion:0}]},409);
+  const filtered = await sendBatch(subset);
+  const finished = await waitFor(() => request('bulk-status?' + params({id:filtered.id}),200,{p:aOnly}), job=>job.status==='success');
+  assert.equal(finished.confirmedCount,1);
+  assert.equal((await sendBatch(subset)).id,filtered.id);
+  await sendBatch({...subset,lines:[bulkInput.lines[1]]},409);
+  const getReview = () => request('sheet?' + params({scope:'review'}),200,{p:aOnly});
+  const after = await getReview();
+  assert.equal(after.version,undone.version+1);
+  assert.equal(after.lines[0].status,'confirmed');
+  assert.deepEqual(after.lines[1],undone.lines[1]);
+  await sendBatch({...subset,clientMutationId:'fixture-already-confirmed',expectedVersion:after.version,
+    lines:[{...subset.lines[0],expectedVersion:after.lines[0].version}]},409);
+  const rolledBack = await request('bulk-undo',201,{p:aOnly,method:'POST',body:{
+    ...undo,clientMutationId:'fixture-subset-undo',batchId:after.latestBulk.id,expectedVersion:after.version}});
+  assert.equal(rolledBack.lines[0].status,'draft');
+  assert.deepEqual(rolledBack.lines[1],undone.lines[1]);
+  checks.push('filtered subset, invalid members, replay and exact batch rollback');
+
   const beforeRestart = readFileSync(ledger);
   const { buildStocktakeReminderCard } = require(join(
     runtime,

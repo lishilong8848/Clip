@@ -24,6 +24,30 @@ class NoticeUploadReliabilityTests(unittest.TestCase):
     setUp = fixtures.EventRemoteAtomicityTests.setUp
     tearDown = fixtures.EventRemoteAtomicityTests.tearDown
 
+    def test_upload_monitor_consumes_wakeup_without_spinning_or_losing_new_job(self):
+        signal = threading.Event()
+        signal.set()
+        seen = []
+
+        def wait(timeout):
+            seen.append((signal.is_set(), timeout))
+            if len(seen) == 4:
+                PortalRuntime.upload_wait_stop = True
+
+        def scan():
+            self.assertFalse(signal.is_set())
+            if len(seen) == 2:
+                signal.set()  # another upload registered during the scan
+            return int(len(seen) < 3)
+
+        with (patch.object(PortalRuntime, 'upload_wait_event', signal),
+              patch.object(signal, 'wait', side_effect=wait),
+              patch.object(PortalRuntime, 'upload_wait_stop', False),
+              patch.object(PortalRuntime, 'action_worker_stop', False),
+              patch.object(PortalRuntime, '_scan_upload_wait_queue_once', side_effect=scan)):
+            PortalRuntime._upload_wait_worker_loop()
+        self.assertEqual(seen, [(True, 5.0), (False, 1.0), (True, 1.0), (False, 5.0)])
+
     def test_end_recovery_requires_actual_end_marker(self):
         from upload_event_module.config import get_field_config
         for notice_type in ('设备调整', '维保通告', '变更通告', '设备检修', '设备轮巡', '上下电通告', '上电通告', '下电通告', '事件通告'):
@@ -196,16 +220,33 @@ class NoticeUploadReliabilityTests(unittest.TestCase):
             self.assertEqual(uuid.UUID(captured["token"]).version, 4)
 
     def test_http_failure_preserves_written_target_and_retry_identity(self):
+        from lan_bitable_template_portal.plan_convergence_send import NoticeConvergenceGuard, ongoing_records
+
         request = self.request()
+        matcher = Mock(return_value={"records": [{"hits": []}]})
+        guard = NoticeConvergenceGuard(PortalRuntime.service, PortalRuntime.state_store,
+                                       lambda: SimpleNamespace(_check_records=matcher))
         controller = FastAPIPortalController(host="127.0.0.1", port=18766)
+        client = TestClient(controller._build_app())
+        self.addCleanup(client.close)
         with (
             patch.object(controller, "_local_only_response", return_value=None),
+            patch.object(PortalRuntime.service, "_notice_plan_guard", guard.check),
             patch.object(PortalRuntime, "_existing_target_for_local_upload", return_value=""),
             patch.object(server, "create_bitable_record_by_payload", return_value=(True, "rec-written")) as create,
             patch.object(server, "query_record_by_id", return_value=(True, {"fields": {"通告状态": "开始"}})),
             patch.object(PortalRuntime, "_remember_local_upload_target", side_effect=[OSError("local commit failure"), "v1"]),
         ):
-            client = TestClient(controller._build_app())
+            data = request["data_dict"]
+            self.assertEqual(ongoing_records([data], "maintenance"), [])
+            response = client.post("/api/qt/commands", json={"command": "notice_upload", "payload": request})
+            self.assertEqual(response.status_code, 200, response.text)
+            challenge = response.json()["data"]
+            self.assertTrue(challenge["confirmation_required"])
+            self.assertEqual(challenge["details"]["kind"], "plan_convergence_unmatched")
+            matcher.assert_called_once()
+            create.assert_not_called()
+            data["plan_convergence_confirmation"] = challenge["details"]["confirmation"]
             result = client.post("/api/qt/commands", json={"command": "notice_upload", "payload": request}).json()["data"]
             self.assertFalse(result["ok"])
             self.assertTrue(result["remote_written"])

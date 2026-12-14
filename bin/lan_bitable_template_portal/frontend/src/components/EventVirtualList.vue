@@ -95,8 +95,7 @@ function levelTone(level: unknown): string {
 <style scoped>
 .event-virtual-list {
   position: relative;
-  min-height: 300px;
-  height: min(64vh, 680px);
+  max-height: min(64vh, 680px);
   overflow: auto;
   border-radius: 18px;
   background: rgba(248, 251, 255, 0.68);

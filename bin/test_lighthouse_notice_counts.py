@@ -129,6 +129,16 @@ class NoticeSendCountsTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("3 条通告，共 5 次", result["answer"])
             self.assertEqual(result["sources"][0]["title"], "通告实际发送统计")
         self.assertNotIn("正在查询查询", str(labels))
+        self.calls.clear()
+        for channel in ('', 'feishu:oc_fixture'):
+            actor = {**self.actor, 'channel': channel}
+            with patch('lan_bitable_template_portal.lighthouse_model.date_window',
+                       return_value=(dt.date(2026,10,3), dt.date(2026,10,3))):
+                result = await engine.answer(actor, {"question": "今天E楼发了哪些维保通告？", "_profile": {}},
+                                             [], None, emit, auth, {})
+            self.assertIn("1 条通告，共 3 次", result['answer'])
+            self.assertIn("隔离测试", result['answer'])
+        self.assertEqual(len(self.calls), 2)
 
 
 if __name__ == '__main__':

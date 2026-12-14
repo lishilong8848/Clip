@@ -62,7 +62,16 @@ async function syncSearch(search: string): Promise<void> {
     frame.value.contentWindow.location.replace('/workbench-lite?' + params.toString());
   } else nativeSearch.value = search;
 }
-function reload(): void { loading.value = true; error.value = ''; nativeSearch.value = props.search; retry.value++; }
+function reload(): void {
+  const retryFrame = () => {
+    if (!props.active || loading.value || !error.value) return;
+    loading.value = true;
+    error.value = '';
+    nativeSearch.value = props.search;
+    retry.value++;
+  };
+  if (guardNativeNavigation(retryFrame)) retryFrame();
+}
 function onLoaded(): void {
   loading.value = false;
   error.value = '';
@@ -153,6 +162,6 @@ useUsagePage('lite_frame', () => !props.active ? '' : historyOpen.value ? 'notic
 .workbench-frame-page { position: fixed; inset: 0; background: #eef3f8; }
 .workbench-frame-page.event-mode{overflow:auto;padding:16px;box-sizing:border-box;background:var(--cf-surface,#eef3f8);color:var(--cf-text,#173450)}.event-nav{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:16px}.event-nav button{min-height:40px;padding:6px 14px;border:1px solid var(--cf-border,#cbd5e1);border-radius:8px;background:var(--cf-surface,#fff);color:inherit;cursor:pointer}
 iframe { display: block; width: 100%; height: 100%; border: 0; }
-.frame-state { position: absolute; inset: 0; padding-top: 112px; background: #eef3f8; }
+.frame-state { position:absolute; inset:0; padding:clamp(16px,5vh,52px) 16px; overflow:auto; background:#f4f7fc }
 .navigation-error { position: absolute; bottom: 16px; left: 20px; max-width: 460px; background: #fff4e8; border: 1px solid #ebc99c; color: #805218; padding: 10px 14px; font-size: 13px; pointer-events: none; }
 </style>

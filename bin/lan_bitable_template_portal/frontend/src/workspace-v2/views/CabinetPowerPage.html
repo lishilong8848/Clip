@@ -76,22 +76,10 @@
       <div class="cab-tabs" role="group" aria-label="查询方式">
         <button v-for="item in tabs" :key="item.key" :aria-pressed="tab===item.key" :disabled="!overview.rooms && item.key==='layout'" @click="changeTab(item.key)">{{ item.label }}</button>
       </div>
+      <p v-if="tab==='overview'&&typeWarningRooms.length" class="cab-alert">{{ typeWarningRooms.join('、') }} 包间的机柜类型待核对，分类仅统计已识别的机柜。</p>
+      <CabinetRoomTable v-show="tab==='overview'" :key="props.scope" :rooms="overview.rooms || []"
+        @racks="showStateRacks" @records="showRoomRecords" @locate="id=>{tab='layout';selectRoom(id)}"/>
       <template v-if="tab==='overview'">
-        <p v-if="typeWarningRooms.length" class="cab-alert">以下包间存在类型差异：{{ typeWarningRooms.join('、') }}</p>
-        <div class="cab-room-grid">
-          <article v-for="room in overview.rooms" :key="room.id" class="cab-room">
-            <header class="cab-section-head cab-inline-heading"><h3>{{ room.name || room.id+' 包间' }}</h3><small>{{ v2RoomRate(room) }} 上电</small>
-              <button @click="tab='layout';selectRoom(room.id)">平面定位</button><button @click="showRoomRecords(room.id)">包间台账</button></header>
-            <div class="cab-actions"><button :aria-label="room.id+'包间全部机柜'" @click="showStateRacks('total',room.id)">总数 {{ room.total ?? '—' }}</button>
-              <button :aria-label="room.id+'包间已上电'" @click="showStateRacks('powered',room.id)">已上电 {{ v2CabinetKnownSum([room.counts?.formal,room.counts?.test]) }}</button>
-              <button v-for="state in ['formal','test','off','unknown']" :key="state" @click="showStateRacks(state,room.id)">{{ stateLabels[state] }} {{ room.counts?.[state] ?? '—' }}</button></div>
-            <details><summary>机柜类型明细</summary><div class="cab-scroll"><table class="cab-table"><thead><tr><th>类型</th><th>总数</th><th>上电</th><th>正式电</th><th>测试电</th><th>下电 / 未上电</th><th>待核实</th></tr></thead>
-              <tbody><tr v-for="type in ['网络机柜','服务器机柜']" :key="type"><th>{{ type }}</th><td>{{ room.types?.[type] ?? '—' }}</td><td>{{ room.type_summary?.[type]?.powered ?? '—' }}</td><td v-for="state in ['formal','test','off','unknown']" :key="state">{{ room.type_counts?.[type]?.[state] ?? '—' }}</td></tr></tbody></table></div></details>
-          </article>
-        </div>
-        <details v-if="overview.rooms?.length"><summary>全楼分类合计</summary>
-          <div class="cab-scroll"><table class="cab-table"><thead><tr><th>类型</th><th>总数</th><th>已上电</th><th>正式电</th><th>测试电</th><th>下电 / 未上电</th><th>待核实</th></tr></thead><tbody><tr v-for="type in ['网络机柜','服务器机柜']" :key="type"><th>{{ type }}</th><td>{{ roomTotals.types[type] }}</td><td>{{ roomTotals.type_summary[type].powered }}</td><td v-for="state in ['formal','test','off','unknown']" :key="state">{{ roomTotals.type_counts[type][state] }}</td></tr></tbody></table></div>
-        </details>
         <details v-if="overview.daily && Object.keys(overview.daily).length"><summary>按日查看操作数量</summary>
           <div class="cab-scroll"><table class="cab-table"><thead><tr><th>日期</th><th v-for="act in actionOptions" :key="act">{{ act }}</th></tr></thead>
             <tbody><tr v-for="day in Object.keys(overview.daily).sort().reverse()" :key="day"><th><button @click="query.from=day;query.to=day;changeTab('records')">{{ day }}</button></th><td v-for="act in actionOptions" :key="act">{{ overview.daily[day][act] ?? 0 }}</td></tr></tbody></table></div>
@@ -138,6 +126,7 @@
       <template v-else>
         <div class="cab-fields"><label>机柜号<input type="search" v-model.trim="rackSearch" placeholder="扫描或输入机柜号"></label>
           <label>包间<select v-model="rackRoom"><option value="">全部包间</option><option v-for="room in rackRooms" :key="room.id" :value="room.id">{{ room.name || room.id }}</option></select></label>
+          <label>机柜类型<select v-model="rackType"><option value="">全部机柜</option><option>网络机柜</option><option>服务器机柜</option></select></label>
           <label>供电状态<select v-model="rackState"><option value="">全部状态</option><option value="powered">已上电</option><option v-for="(label,key) in stateLabels" :key="key" :value="key">{{ label }}</option></select></label></div>
         <div v-if="tab==='carrier'" class="cab-actions"><button v-for="room in rackRooms" :key="room.id" @click="rackRoom=room.id">{{ room.name || room.id }}</button>
           <button v-if="!props.readOnly && rackRoom" :disabled="saving" @click="registerCarrier(rackRoom)">登记运营商机柜</button></div>

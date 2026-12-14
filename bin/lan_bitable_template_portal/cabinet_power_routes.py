@@ -83,6 +83,13 @@ def install_cabinet_power_routes(app,controller,runtime):
                             data=await asyncio.to_thread(service.batches.create_manual,rows,owner)
                         data=service.batches.visible(data,owner,allowed,admin)
                     else:
+                        if query.get("desk_scopes") and query.get("status")=="todo":
+                            def read(code):
+                                if code not in allowed:
+                                    raise CabinetError("无权读取该楼栋",403)
+                                return service.batches.list(owner,allowed,admin,code,"todo","","",1,30)
+                            data=await controller._desk_partitions(request,session,read)
+                            return controller._json_ok(request,session,data)
                         data=await asyncio.to_thread(service.batches.list,owner,allowed,admin,str(query.get("scope") or ""),str(query.get("status") or ""),str(query.get("from") or ""),str(query.get("to") or ""),query.get("page",1),query.get("page_size",20))
                         if admin:
                             primary=runtime.state_store.list_outbox_events(

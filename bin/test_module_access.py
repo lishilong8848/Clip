@@ -10,11 +10,26 @@ import httpx
 from fastapi import FastAPI, Request
 from lan_bitable_template_portal.module_access import (
     MODULE_IDS, MODULE_OPTIONS, NOTICE_MODULES, filter_overview, filter_workbench, module_denial, required_modules,
-    engineer_professions, profession_query, professional_record_visible,
+    engineer_professions, profession_query, professional_record_visible, visible_url,
 )
 
 
 class ModuleAccessTests(unittest.IsolatedAsyncioTestCase):
+    def test_assistant_links_follow_the_logical_page_grant(self):
+        for url, grant in [
+            ("/?mode=events&detail=1", "event"),
+            ("/?view=handover", "handover"),
+            ("/?entry=pre_shift", "pre_shift"),
+            ("/assets/workspace-v2/index.html?__page=%2F&view=sops", "sops"),
+            ("/assets/workspace-v2/index.html?__page=%2Fstocktake&scope=focus", "inventory_stocktake_read"),
+            ("/assets/workspace-v2/index.html?__page=%2Frisk-inspections&view=tool-self-check", "tool_management"),
+            ("/assets/workspace-v2/index.html?__page=%2Fworkbench-lite&work_type=event", "event"),
+        ]:
+            with self.subTest(url=url):
+                self.assertFalse(visible_url(["maintenance"], url))
+                self.assertTrue(visible_url([grant], url))
+        self.assertTrue(visible_url([], "/?view=my"))
+
     def test_engineer_professions_include_shared_and_mixed_records(self):
         records = [
             {'profession': '强电'}, {'specialty': '暖通'}, {'fields': {'专业': [{'text': '电气'}, {'text': '消防'}]}},

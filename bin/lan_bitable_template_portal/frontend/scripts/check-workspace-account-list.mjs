@@ -27,6 +27,7 @@ await context.route('**/*',async route=>{
   if(url.pathname==='/assets/vnet-logo.png')return route.fulfill({path:path.join(root,'public/assets/vnet-logo.png')});
   if(!url.pathname.startsWith('/api/'))return route.continue();
   if(await layouts.handle(route,'account-list-test'))return;
+  if(url.pathname==='/api/usage/events'&&request.method()==='POST')return route.fulfill({json:{ok:true,data:{accepted:request.postDataJSON().events.length}}});
   if(request.method()!=='GET'){writes.push(url.pathname);return route.abort();}
   const ok=data=>route.fulfill({json:{ok:true,data}});
   const allowedScopes=actor.level==='L3'?scopes.filter(scope=>scope.value==='A'):scopes;

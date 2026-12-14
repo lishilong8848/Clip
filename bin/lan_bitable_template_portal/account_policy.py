@@ -54,8 +54,8 @@ def module_order():
 def default_modules(level):
     """Deterministic default module set for every assignable level.
 
-    L0/L1/L2/L3 retain every previously available function; only L4 is the
-    base tier that excludes the ``accounts`` management module.
+    The account editor and saves without explicit modules share this policy.
+    An administrator can separately grant eligible non-default actions.
     """
     ordered = module_order()
     level = str(level or "").strip()

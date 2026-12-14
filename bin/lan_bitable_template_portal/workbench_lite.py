@@ -2883,7 +2883,7 @@ def render_workbench_lite(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="stylesheet" href="/assets/page-navigation.css">
-  <script src="/assets/connection-guard.js?v=9" defer></script>
+  <script src="/assets/connection-guard.js?v=10" defer></script>
   <title>南通基地-运维灯塔工作台</title>
   <style>
     .notice-alert-tags {{ border-top:1px solid #dce5ef; margin-top:14px; padding-top:12px; font-size:13px; line-height:1.6; overflow-wrap:anywhere; }}
@@ -3000,7 +3000,7 @@ def render_workbench_lite(
     .workspace.is-switching::before {{ content:""; position:absolute; inset:0; z-index:3; border:1px solid #d8e5f7; border-radius:20px; background:linear-gradient(135deg,rgba(255,255,255,.96),rgba(238,246,255,.94)); box-shadow:0 14px 32px rgba(15,73,153,.08); }}
     .workspace-loading-state {{ display:none; }}
     .workspace.is-switching > .workspace-loading-state {{ display:grid; place-items:center; position:absolute; inset:0; z-index:4; opacity:1; min-width:0; padding:16px; box-sizing:border-box; }}
-    .workspace-loading-status {{ display:inline-flex; align-items:center; gap:10px; max-width:100%; min-width:0; padding:12px 18px; box-sizing:border-box; border-radius:12px; color:#0a57d8; background:#fff; border:1px solid #cfe0ff; box-shadow:0 8px 22px rgba(31,99,255,.1); font-size:14px; font-weight:900; }}
+    .workspace-loading-status {{ display:inline-flex; align-items:center; gap:12px; max-width:100%; min-width:0; padding:16px 20px; box-sizing:border-box; border-radius:14px; color:#20334e; background:#fff; border:1px solid #dce5f1; box-shadow:0 6px 24px #1e447511; font-size:14px; font-weight:600; }}
     .workspace-loading-status > span:last-child {{ min-width:0; overflow-wrap:anywhere; }}
     .workspace-loading-spinner {{ flex:0 0 18px; width:18px; height:18px; box-sizing:border-box; border:2px solid #cfe0ff; border-top-color:#0a57d8; border-radius:50%; animation:liteSpin 1s linear infinite; }}
     .lite-loading-state::before {{ content:""; display:inline-block; width:14px; height:14px; margin-right:8px; vertical-align:middle; border:2px solid #cfe0ff; border-top-color:#0a57d8; border-radius:50%; animation:liteSpin 1s linear infinite; }}
@@ -3041,7 +3041,7 @@ def render_workbench_lite(
     .panel {{ position:relative; border:1px solid #d8e5f7; border-radius:18px; padding:10px; background:rgba(255,255,255,.95); box-shadow:0 10px 24px rgba(15,73,153,.08); }}
     .panel::before {{ content:""; position:absolute; left:14px; right:14px; top:0; height:3px; border-radius:0 0 999px 999px; background:linear-gradient(90deg,#1f63ff,#00aeda); opacity:.72; }}
     .panel.loading {{ position:relative; opacity:.7; pointer-events:none; }}
-    .panel.loading::after {{ content:"正在加载"; position:absolute; right:14px; top:14px; border-radius:999px; padding:5px 10px; color:#075bd8; background:#eaf3ff; font-size:12px; font-weight:900; }}
+    .panel.loading::after {{ content:"正在加载"; position:absolute; right:14px; top:14px; border-radius:8px; padding:5px 10px; color:#1859d6; background:#eaf3ff; font-size:12px; font-weight:550; }}
     .panel h2 {{ margin:0 0 9px; font-size:16px; }}
     .panel-title {{ display:flex; align-items:center; justify-content:space-between; gap:10px; }}
     .panel-title .panel-count {{ min-width:30px; height:24px; border-radius:999px; display:inline-flex; align-items:center; justify-content:center; color:#0a57d8; background:#eaf3ff; font-size:12px; font-weight:900; }}
@@ -10204,7 +10204,7 @@ _WORK_ORDER_DOM_HELPERS = r"""function appendChildrenSafe(target,nodes){for(cons
 
 def render_polling_work_order_page() -> str:
     return r"""<!doctype html>
-<html lang="zh-CN"><head><script src="/assets/connection-guard.js?v=9" defer></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>轮巡工单总览</title><link rel="stylesheet" href="/assets/page-navigation.css"><style>""" + _POLLING_WORK_ORDER_STYLE + r"""</style></head>
+<html lang="zh-CN"><head><script src="/assets/connection-guard.js?v=10" defer></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>轮巡工单总览</title><link rel="stylesheet" href="/assets/page-navigation.css"><style>""" + _POLLING_WORK_ORDER_STYLE + r"""</style></head>
 <body data-usage-module="work_order"><script type="module" referrerpolicy="no-referrer" src="/assets/usage-pages.js"></script><main class="shell"><section class="head"><span id="role">轮巡工单总览</span><h1 id="title">正在加载...</h1><p id="summary"></p></section><div id="status" class="status loading" role="status" aria-live="polite">正在读取工单状态...</div><button id="retry" class="action" type="button" hidden>重试上传工单附件</button><div class="toolbar"><button id="cancel-selection" class="secondary danger" type="button" hidden>取消当前选择</button></div><section id="overview" class="work-orders" aria-label="轮巡工单列表"></section><p class="links">选择一个未完成工单后，将进入独立步骤页面。</p></main>
 <script>
 const token=new URLSearchParams(location.search).get('token')||'';let current=null,timer=0,busy=false,loading=false;const q=id=>document.getElementById(id);const status=(text,type='')=>{q('status').textContent=text;q('status').className='status '+type+(!type&&/正在(?:读取|加载|进入|退出|取消|上传|处理)/.test(text)?' loading':'')};const stepsUrl=run=>`/polling-work-order/steps?token=${encodeURIComponent(token)}&run_index=${Number(run)}`;""" + _WORK_ORDER_DOM_HELPERS + r"""
@@ -10220,7 +10220,7 @@ q('retry').onclick=retryUpload;q('cancel-selection').onclick=cancelSelection;if(
 
 def render_polling_work_order_steps_page() -> str:
     return r"""<!doctype html>
-<html lang="zh-CN"><head><script src="/assets/connection-guard.js?v=9" defer></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>轮巡工单步骤</title><link rel="stylesheet" href="/assets/page-navigation.css"><style>""" + _POLLING_WORK_ORDER_STYLE + r"""</style></head>
+<html lang="zh-CN"><head><script src="/assets/connection-guard.js?v=10" defer></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>轮巡工单步骤</title><link rel="stylesheet" href="/assets/page-navigation.css"><style>""" + _POLLING_WORK_ORDER_STYLE + r"""</style></head>
 <body data-usage-module="work_order"><script type="module" referrerpolicy="no-referrer" src="/assets/usage-pages.js"></script><main class="shell"><section id="page-navigation" class="head"><div id="page-back-slot"><button id="back" class="vnet-back-button" type="button" aria-label="返回" title="返回工单总览"><span aria-hidden="true">&#8592;</span>返回</button></div><span id="role">轮巡工单步骤</span><h1 id="title">正在加载...</h1><p id="summary"></p></section><div id="status" class="status loading" role="status" aria-live="polite">正在读取工单状态...</div><section id="steps" class="steps" aria-label="当前工单步骤"></section><p class="links">页面会自动刷新；浏览器返回不会取消当前选择。</p></main>
 <dialog id="rollback-confirmation" class="work-confirm" aria-labelledby="rollback-title" aria-describedby="rollback-description">
   <form method="dialog">

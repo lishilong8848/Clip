@@ -76,7 +76,8 @@ class AuthFixture(unittest.TestCase):
 class ServiceCachedAuthTests(AuthFixture):
     def test_notice_paths_fail_closed_when_qt_config_cannot_be_read(self):
         self.cfg.refresh_credentials.side_effect = OSError("synthetic settings unavailable")
-        payload = service.NoticePayload(text="synthetic")
+        # Pass title validation so each path actually reaches the isolated credential failure.
+        payload = service.NoticePayload(text="【名称】EA118_C01机房D楼隔离维保", buildings=["D"])
         operations = [
             lambda: service.upload_media_to_feishu(b"image"),
             lambda: service.create_bitable_record_by_payload("维保通告", payload),

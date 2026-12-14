@@ -63,7 +63,7 @@
                 <small v-if="filtersDirty" role="status">点击“筛选”应用修改</small>
               </form>
               <div v-if="loading&&!lane.rows.length" class="desk-loading" role="status" aria-label="正在读取通告"><NSkeleton v-for="n in 3" :key="n" height="76px" /></div>
-              <ul v-else-if="lane.rows.length" class="desk-records" :aria-busy="loading">
+              <ul v-else-if="lane.rows.length" class="desk-records" :aria-busy="loading" :aria-label="lane.label+'列表'" tabindex="0">
                 <li v-for="row in lane.rows" :key="row.work_type+':'+rowKey(row)">
                   <NoticeDeskRecord :row="row" :lane="lane.id" :title="rowTitle(row)" :type="typeLabel(row.work_type)"
                     :building="rowBuildingLabel(row)" :attention="rowAttention(row,lane.id)"
@@ -1271,7 +1271,7 @@ useUsagePage('notices', () => !props.active ? '' : historyOpen.value ? 'notices/
 .desk-switch {display:none}
 .notice-desk [data-page-layout=notices]:not(.is-customizing)>.grid-stack>.grid-stack-item[data-widget-id^="block_"]>.v2-widget>.v2-widget-head {display:none}
 .desk-lane {min-width:0;container:desk-lane / inline-size}
-.lane-head {display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px 12px;border-radius:12px;background:var(--desk-sky);margin-block-end:10px}
+.lane-head {display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 2px 8px;border-radius:12px;background:var(--desk-sky);margin-block-end:8px}
 [data-list=ongoing] .lane-head {background:var(--desk-mint)}
 [data-list=ongoing] .lane-icon {color:var(--desk-green)}
 .lane-caption h2,.editor-section-title h2 {margin:0;font-size:17px;font-weight:650;line-height:1.35;font-family:var(--soft-title,serif)}
@@ -1294,6 +1294,10 @@ useUsagePage('notices', () => !props.active ? '' : historyOpen.value ? 'notices/
 }
 .desk-records,.desk-loading {list-style:none;padding:0;margin:0;display:grid;gap:8px;grid-template-columns:minmax(0,1fr)}
 .desk-records>li {min-width:0}
+/* Keep every result in document order. Let the browser skip offscreen card layout. */
+@media screen {
+  .desk-records>li:nth-child(n+19) {content-visibility:auto;contain-intrinsic-block-size:auto 115px}
+}
 [data-list=planned]>.desk-records {row-gap:0;column-gap:14px}
 .desk-empty {display:flex;align-items:center;gap:8px;padding:12px;text-align:start;color:var(--v2-muted);background:var(--soft-field);border-radius:10px}
 .desk-empty svg {flex:none;width:18px}

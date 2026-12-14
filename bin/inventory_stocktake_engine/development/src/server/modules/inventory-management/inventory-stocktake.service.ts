@@ -489,16 +489,16 @@ export class InventoryStocktakeService {
           };
         }),
       };
+      const byId = new Map(sheet.lines.map(line => [line.inventory.recordId, line]));
       for (const { line: previous, value, bookQuantity } of values) {
-        const line = sheet.lines.find(
-          (l) => l.inventory.recordId === previous.inventory.recordId,
-        )!;
+        const line = byId.get(previous.inventory.recordId);
         if (
           !line ||
           line.status !== 'draft' ||
           line.version !== previous.version
         )
           throw new ConflictException('核盘清单已变化，请刷新后重试');
+        assertProfessionalRecordScope(principal, line.inventory.specialty, line.inventory.building);
         Object.assign(line, value, {
           note: value.note.trim(),
           status: 'confirmed',
@@ -545,7 +545,6 @@ export class InventoryStocktakeService {
     if (!request.confirmer?.recordId || !request.confirmer.openId)
       throw new BadRequestException('请从在职员工中选择批量确认人');
     const sheet = this.findSheet(state, request);
-    const pending = this.ownedLines(sheet.lines, principal).filter(l => l.status === 'draft');
     if (
       sheet.status === 'completed' ||
       sheet.version !== request.expectedVersion
@@ -553,17 +552,22 @@ export class InventoryStocktakeService {
       throw new ConflictException('核盘记录已更新，请刷新后重试');
     if (
       !Array.isArray(request.lines) ||
-      !pending.length ||
-      request.lines.length !== pending.length ||
-      request.lines.some((l) => !l || typeof l.recordId !== 'string') ||
-      new Set(request.lines.map((l) => l.recordId)).size !== pending.length
+      !request.lines.length ||
+      request.lines.length > sheet.lines.length ||
+      request.lines.some((l) => !l || typeof l.recordId !== 'string' || !l.recordId.trim()) ||
+      new Set(request.lines.map((l) => l.recordId)).size !== request.lines.length
     )
       throw new BadRequestException('核盘清单已变化，请刷新后重试');
-    const overrides = new Map(request.lines.map((l) => [l.recordId, l]));
-    for (const line of pending) {
-      const value = overrides.get(line.inventory.recordId);
-      if (!value || value.expectedVersion !== line.version)
+    // The request enumerates the selected records across all filtered pages.
+    // Never substitute all drafts or silently drop an invalid member.
+    const owned = new Map(this.ownedLines(sheet.lines, principal).map(line => [line.inventory.recordId, line]));
+    const pending: StocktakeLine[] = [];
+    for (const value of request.lines) {
+      const line = owned.get(value.recordId);
+      if (!line || line.status !== 'draft' || value.expectedVersion !== line.version)
         throw new ConflictException('核盘清单已变化，请刷新后重试');
+      assertProfessionalRecordScope(principal, line.inventory.specialty, line.inventory.building);
+      pending.push(line);
       try {
         const bookQuantity = this.bookQuantity(line, value.expectedBookQuantity);
         validateStocktakeDraft({

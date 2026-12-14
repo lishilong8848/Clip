@@ -70,6 +70,7 @@ from .identity_utils import (
     canonical_source_record_id,
     canonical_target_record_id,
     event_lifecycle_fields_match,
+    event_source_match_key,
     is_local_record_id,
     normalize_notice_identity_payload,
 )
@@ -7995,8 +7996,6 @@ class PortalRuntime:
             return
         cls.ensure_upload_wait_worker()
         deadline_at = time.time() + cls.action_upload_timeout_s
-        with cls.upload_wait_lock:
-            cls.upload_wait_event.set()
         try:
             cls.state_store.upsert_runtime_queue_item(
                 "upload_wait",
@@ -8005,18 +8004,22 @@ class PortalRuntime:
                 available_at=deadline_at,
             )
         except Exception:
-            pass
+            logging.exception("上传超时监控登记失败")
+            return
+        # Publish the wake-up only after the queue item is visible.
+        cls.upload_wait_event.set()
 
     @classmethod
     def _upload_wait_worker_loop(cls) -> None:
+        interval = 5.0
         while True:
-            cls.upload_wait_event.wait(timeout=5.0)
+            cls.upload_wait_event.wait(timeout=interval)
+            # Consume the notification, not the pending state. An upload may take
+            # minutes. A notification arriving during the scan wakes the next pass.
+            cls.upload_wait_event.clear()
             if cls.upload_wait_stop or cls.action_worker_stop:
                 return
-            pending_count = cls._scan_upload_wait_queue_once()
-            if pending_count == 0:
-                with cls.upload_wait_lock:
-                    cls.upload_wait_event.clear()
+            interval = 1.0 if cls._scan_upload_wait_queue_once() else 5.0
 
     @classmethod
     def _scan_upload_wait_queue_once(cls) -> int:
@@ -8906,7 +8909,7 @@ class PortalRuntime:
             match = re.search(r"【(?:来源|事件发现来源)】(.*?)(?:【|$)", text, re.DOTALL)
             source = str(match.group(1) if match else "").strip()
         source = re.sub(r"[;；]+$", "", source).strip()
-        return re.sub(r"\s+", "", source).upper()
+        return event_source_match_key(source)
 
     @classmethod
     def _event_notice_level_key(cls, data: dict) -> str:
@@ -8983,10 +8986,12 @@ class PortalRuntime:
     def _event_partial_identity_matches(cls, incoming: dict, candidate: dict) -> bool:
         """Match a sparse event update without falling back to title-only routing."""
 
-        return event_lifecycle_fields_match(
-            cls._resolved_event_match_fields(incoming),
-            cls._resolved_event_match_fields(candidate),
-        )
+        incoming_fields = cls._resolved_event_match_fields(incoming)
+        candidate_fields = cls._resolved_event_match_fields(candidate)
+        status = (extract_event_info(str(incoming.get("text") or "")) or {}).get("status")
+        if status in {"新增", "开始"} and incoming_fields["title"] != candidate_fields["title"]:
+            return False
+        return event_lifecycle_fields_match(incoming_fields, candidate_fields)
 
     @classmethod
     def _event_operation_lock_key(
@@ -10065,7 +10070,7 @@ class PortalRuntime:
             or getattr(payload, "_clipflow_written_fields", {})
             or {}
         )
-        if action in {"start", "end"} and expected_fields:
+        if action in {"start", "end"} and expected_fields and not getattr(payload, "_qt_verify_restoration", False):
             verified = True
             query_result = {
                 "record_id": target_record_id,
@@ -10079,6 +10084,11 @@ class PortalRuntime:
                 action=action,
                 expected_fields=expected_fields,
             )
+            if verified and getattr(payload, "_qt_verify_restoration", False) and (
+                query_result.get("record_id") != target_record_id or
+                (query_result.get("fields") or {}).get(EVENT_NOTICE_FIELDS["end_time"])
+            ):
+                verified, verify_error = False, "恢复的记录 ID 或结束状态与预期不一致，请核对。"
         if not verified:
             cls._mark_notice_remote_operation(
                 operation_id,
@@ -10404,6 +10414,10 @@ class PortalRuntime:
                 f"event_identity_key={identity_key} targets={matched_targets[:5]}"
             )
             return ""
+        identity_target = cls._event_target_from_identity_map(data)
+        if identity_target:
+            return identity_target
+        partial_targets = list(dict.fromkeys([*partial_targets, *cls._event_partial_identity_targets(data)]))
         if len(partial_targets) == 1:
             return partial_targets[0]
         if len(partial_targets) > 1:
@@ -10413,10 +10427,7 @@ class PortalRuntime:
                 f"targets={partial_targets[:5]}"
             )
             return ""
-        identity_target = cls._event_target_from_identity_map(data)
-        if identity_target:
-            return identity_target
-        return cls._event_target_from_partial_identity_map(data)
+        return ""
 
     @classmethod
     def _event_target_from_identity_map(cls, data: dict) -> str:
@@ -10477,14 +10488,12 @@ class PortalRuntime:
         return ""
 
     @classmethod
-    def _event_target_from_partial_identity_map(cls, data: dict) -> str:
-        """Resolve a sparse clipboard update only when one target is unambiguous."""
-
+    def _event_partial_identity_targets(cls, data: dict) -> list[str]:
         if str((data or {}).get("notice_type") or "").strip() != "事件通告":
-            return ""
+            return []
         incoming_fields = cls._resolved_event_match_fields(data)
         if not all(incoming_fields.get(key) for key in ("title", "time", "source")):
-            return ""
+            return []
         try:
             identities = cls.state_store.list_notice_identities(
                 include_deleted=False,
@@ -10492,7 +10501,7 @@ class PortalRuntime:
             )
         except Exception as exc:
             log_warning(f"事件通告身份映射读取失败: {exc}")
-            return ""
+            return []
         matched_targets: list[str] = []
         for identity in identities:
             if not isinstance(identity, dict):
@@ -10523,12 +10532,18 @@ class PortalRuntime:
                 and target_record_id not in matched_targets
             ):
                 matched_targets.append(target_record_id)
+        return matched_targets
+
+    @classmethod
+    def _event_target_from_partial_identity_map(cls, data: dict) -> str:
+        """Resolve a sparse clipboard update only when one target is unambiguous."""
+        matched_targets = cls._event_partial_identity_targets(data)
         if len(matched_targets) == 1:
             return matched_targets[0]
         if len(matched_targets) > 1:
             log_warning(
                 "事件通告稀疏身份匹配到多条目标记录，已阻止自动复用: "
-                f"fields={incoming_fields} targets={matched_targets[:5]}"
+                f"targets={matched_targets[:5]}"
             )
         return ""
 
@@ -14553,8 +14568,13 @@ class PortalRuntime:
             setattr(notice_payload, "_clipflow_defer_robot_message", True)
 
         if action_type == "upload":
-            from .qt_event_delivery import RECREATED_START
+            from .qt_event_delivery import ARCHIVING, OPERATIONS, RECREATED_START, QtEventDelivery
             qt_generation = RECREATED_START.get()
+            restore = (cls.state_store.get_document(OPERATIONS, qt_generation) or {}
+                       if qt_generation and ARCHIVING.get() == qt_generation else {})
+            restore_from = restore.get("restore_from")
+            if restore_from:
+                notice_payload._qt_verify_restoration = True
             # Only a server-confirmed replacement starts a separate archive lineage.
             dedupe_key = qt_generation or cls._local_upload_dedupe_key(data, notice_type)
             lock = cls._local_upload_lock_for_key(dedupe_key) if dedupe_key else None
@@ -14770,7 +14790,7 @@ class PortalRuntime:
                 reconciled_record_id = ""
                 reconcile_message = ""
                 reconcile_blocked = False
-                if not operation.get("created"):
+                if not operation.get("created") and not restore_from:
                     (
                         reconciled,
                         reconciled_record_id,
@@ -14817,7 +14837,19 @@ class PortalRuntime:
                             cached_target,
                             deduped=True,
                         )
-                existing_target = cls._existing_target_for_local_upload(data, notice_type)
+                if restore_from:
+                    QtEventDelivery.verify_deleted(restore_from)
+                    mapped = cls._existing_event_target_for_local_notice(data, notice_type)
+                    if mapped and mapped != restore_from:
+                        raise PortalError("事件已关联另一条多维记录，请核对，未补建。")
+                    baseline = cls._event_local_fields(restore_from, data)
+                    notice_payload._qt_restored_fields = baseline
+                    notice_payload._qt_restore_only = restore.get("restore_only")
+                    (notice_payload.existing_file_tokens, notice_payload.existing_extra_file_tokens,
+                     notice_payload.existing_response_time) = cls._existing_tokens_for_notice_type(notice_type, baseline)
+                    existing_target = ""
+                else:
+                    existing_target = cls._existing_target_for_local_upload(data, notice_type)
                 if existing_target:
                     return _finish_start_target(
                         existing_target,

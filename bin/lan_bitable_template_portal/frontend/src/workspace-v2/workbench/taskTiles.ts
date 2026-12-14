@@ -31,12 +31,27 @@ export function taskIsRunning(item:WorkItem):boolean {
   return item.kind==='notices'?item.ongoing===true:
     item.kind==='events'||item.ongoing===true||/进行中|处理中|维修中|答题中|巡检中/.test(item.status);
 }
-export function visibleInWorkStatus(item:WorkItem,today:string):boolean {
+// These are actionable now, even when the source has no deadline. They
+// must not acquire an invented due time or be counted as work in progress.
+export function currentAction(item:WorkItem):boolean {
+  if(taskDeadline(item)!==undefined)return false;
+  switch(item.kind) {
+    case 'signatures': return item.status==='未签名'||item.status==='需重新签名';
+    case 'accounts': return item.status==='待审核';
+    case 'cabinet':
+    case 'ali_confirmation': return item.status==='待确认';
+    case 'panorama': return true;
+    default: return false;
+  }
+}
+export function visibleInWorkStatus(item:WorkItem,range:Pick<ReturnType<typeof taskPeriodRange>,'start'|'end'>):boolean {
   if(item.planEvidenceOnly || item.planOutcome==='已完成' || statusTone(item.status)==='done')return false;
   if(item.kind==='notices')return item.ongoing===true;
+  if(item.kind==='panorama'&&item.dueAt!==undefined)return item.dueAt<range.end;
   if(/未开始|待开始|待发起|待实施/.test(item.sourceStatus||item.status))return false;
-  const end=taskDeadline(item);
-  return taskIsRunning(item)||(end!==undefined&&beijingDate(end)===today);
+  // Ongoing work carries over. Pending work belongs to its Beijing-time due period.
+  const due=taskDeadline(item);
+  return taskIsRunning(item)||currentAction(item)||(due!==undefined&&due>=range.start&&due<range.end);
 }
 export function statusTone(status:string){
   if(/逾期|失败|驳回/.test(status))return 'late';

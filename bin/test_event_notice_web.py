@@ -13,6 +13,7 @@ class WebEventTests(unittest.TestCase):
         self.tmp=self.enterContext(tempfile.TemporaryDirectory())
         self.service=object.__new__(MaintenancePortalService)
         self.service._state_store=LanPortalStateStore(Path(self.tmp)/'state.sqlite3')
+        self.addCleanup(self.service._state_store.shutdown_write_worker)
         self.service._recipients_for_building_codes=lambda *a,**kw:('D',['test-recipient'],'')
         self.request={'scope':'D','work_type':'event','notice_type':'事件通告','action':'start','manual':True,
             'manual_id':'manual_event_test','record_id':'manual_event_test','operation_id':'web_event_test',

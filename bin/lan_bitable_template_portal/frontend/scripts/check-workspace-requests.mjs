@@ -40,7 +40,15 @@ for(let i=0;i<2;i++){const incomplete=client.requestJson(path+'&search=incomplet
 assert.equal(started.filter(url=>url.endsWith('search=incomplete')).length,2,'incomplete data is never reused as a complete snapshot');
 const independent=client.requestJson(path,{cache:'no-store'});await next();pending.at(-1).resolve({records:[]});await independent;
 const fresh=client.requestJson(path,{fresh:true});await next();pending.at(-1).resolve({records:[{id:'fresh'}]});await fresh;
-const before=started.length,afterFresh=client.requestJson(path);await next();assert.equal(started.length,before+1,'explicit refresh invalidates the earlier quick snapshot');pending.at(-1).resolve({records:[{id:'fresh'}]});await afterFresh;
+const before=started.length,afterFresh=client.requestJson(path);await next();
+assert.equal(started.length,before,'verified refresh replaces the old snapshot without a second network read');
+assert.deepEqual((await afterFresh).records,[{id:'fresh'}]);
+const partial=client.requestJson(path,{fresh:true});await next();
+pending.at(-1).resolve({source_snapshot_ready:false,records:[]});await partial;
+const afterPartial=client.requestJson(path);await next();
+assert.equal(started.length,before+2,'an incomplete refresh invalidates both the old and the incomplete snapshot');
+pending.at(-1).resolve({records:[{id:'complete'}]});
+assert.deepEqual((await afterPartial).records,[{id:'complete'}]);
 await next();
 const start=started.length;
 const background=[1,2,3].map(i=>client.requestJson('/api/background/'+i,{background:true}));

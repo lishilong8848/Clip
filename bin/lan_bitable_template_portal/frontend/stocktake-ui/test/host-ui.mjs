@@ -114,6 +114,8 @@ for(const mode of ['legacy','workspace']){
   const {state,base,server}=await start(mode);
   const ctx=await browser.newContext({viewport:{width:1440,height:950},timezoneId:'Asia/Shanghai',acceptDownloads:true});
   const errors=[];const page=await ctx.newPage();page.setDefaultTimeout(9000);
+  // Vite may pre-bundle dependencies during the first dev-server navigation.
+  page.setDefaultNavigationTimeout(60000);
   page.on('pageerror',e=>errors.push(e.message));
   try{
     const target=(scope,building)=>base+(mode==='legacy'?'/stocktake?':'/assets/workspace-v2/index.html?__page=/stocktake&')+new URLSearchParams({scope,month,building,filter:'pending'});
@@ -125,6 +127,15 @@ for(const mode of ['legacy','workspace']){
     await page.getByRole('button',{name:'生成本月清单'}).click();
     const generated=page.getByText('B楼测试工具',{exact:true});
     await generated.waitFor();
+    const search=page.getByRole('textbox',{name:'查找盘点条目'});
+    await search.fill('１０１库房 test-01 电气');
+    await page.locator('.stocktake-filter-summary').getByText('筛选结果 1 / 1 项').waitFor();
+    await generated.waitFor();
+    await search.fill('不存在的型号');
+    await page.getByText('当前筛选下没有匹配条目').waitFor();
+    await page.getByRole('button',{name:'清除搜索和状态筛选'}).click();
+    assert.equal(await search.inputValue(),'');
+    await generated.waitFor();
     await page.getByRole('button',{name:'重点抽盘',exact:true}).click();
     await generated.waitFor();
     await page.getByRole('button',{name:'库存核盘',exact:true}).click();
@@ -134,13 +145,21 @@ for(const mode of ['legacy','workspace']){
     await Promise.all([page.waitForResponse(r=>r.url().includes('/stocktake/sheet?')),page.getByRole('button',{name:'刷新盘点状态'}).click()]);
     scopedReview.lines=[];scopedReview.version--;
     await page.getByRole('button',{name:'刷新盘点状态'}).click();
-    await page.getByText('本楼本月无待盘条目').waitFor();
+    await page.getByText('本楼本月无盘点条目',{exact:true}).waitFor();
     assert.equal(await generated.count(),0);
     scopedReview.lines=savedRows;
     await page.reload();
     const counted=page.getByRole('textbox',{name:'B楼测试工具实际数量'});
     const localNote=page.getByRole('textbox',{name:'B楼测试工具差异说明'});
     await counted.fill('9');await localNote.fill('现场备注');
+    await search.fill('筛选范围外');
+    await page.getByText('当前筛选下没有匹配条目').waitFor();
+    await page.getByRole('button',{name:'完成本楼盘点',exact:true}).click();
+    await page.getByText('仍有未确认条目',{exact:true}).waitFor();
+    assert.equal(await search.inputValue(),'');
+    assert.equal(await counted.inputValue(),'9');
+    assert.equal(await localNote.inputValue(),'现场备注');
+    assert.equal(state.writes.filter(w=>w.action==='complete').length,0);
     scopedReview.lines[0].inventory.unit='箱';scopedReview.lines[0].quantityReviewRequired=true;
     scopedReview.lines[0].version++;scopedReview.version++;
     await page.getByRole('button',{name:'刷新盘点状态'}).click();
@@ -214,7 +233,7 @@ for(const mode of ['legacy','workspace']){
     const batchEmployee=batchDialog.getByRole('combobox');
     await batchEmployee.fill('核盘');await page.getByRole('option',{name:/核盘测试员/}).click();
     await interruptLocalReceipt();
-    await batchDialog.getByRole('button',{name:'确认本楼全部条目'}).click();
+    await batchDialog.getByRole('button',{name:'确认这 1 项',exact:true}).click();
     await batchDialog.getByRole('alert').waitFor();
     assert(await batchEmployee.isEnabled(),'本地预检失败后仍应能更换未发出批次的确认人');
     assert.equal(state.writes.filter(w=>w.action==='bulk-confirm').length,0);

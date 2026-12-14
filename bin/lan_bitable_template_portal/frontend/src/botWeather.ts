@@ -12,19 +12,23 @@ export function weatherClock(value: IconWeather): number {
     ? value.server_time! + performance.now() / 1000 - value.client_clock! : Date.now() / 1000;
 }
 
-const cache = new Map<string, { value: IconWeather; expires: number }>();
+const weatherDay = (seconds: number) => new Date((seconds + 8 * 3600) * 1000).toISOString().slice(0, 10);
+const cache = new Map<string, { value: IconWeather; expires: number; checkedDay: string }>();
 const pending = new Map<string, Promise<IconWeather>>();
 export async function readIconWeather(city: string): Promise<IconWeather> {
   const saved = cache.get(city);
   const clock = saved ? weatherClock(saved.value) : Date.now() / 1000;
-  const today = new Date((clock + 8 * 3600) * 1000).toISOString().slice(0, 10);
-  if (saved && saved.expires > performance.now() && (!saved.value.available || saved.value.date === today)) return saved.value;
+  if (saved && saved.expires > performance.now() && saved.checkedDay === weatherDay(clock)) return saved.value;
   if (pending.has(city)) return pending.get(city)!;
   const request = requestJson('/api/assistant/icon-weather?city=' + encodeURIComponent(city), { timeoutMs: 14000, fresh: true })
-    .then(value => value as IconWeather).catch(() => ({ available: false, city }))
+    .then(value => value as IconWeather).catch((): IconWeather => ({ available: false, city }))
     .then(value => {
       value = { ...value, client_clock: performance.now() / 1000 };
-      cache.set(city, { value, expires: performance.now() + (value.available ? 600000 : 60000) });
+      // The animation clock ticks every second. A stale or undated response
+      // stays unknown in weatherScene and gets a short retry interval.
+      const checkedDay = weatherDay(weatherClock(value));
+      const validDay = value.available && value.date === checkedDay;
+      cache.set(city, { value, checkedDay, expires: performance.now() + (validDay ? 600000 : 60000) });
       if (cache.size > 16) cache.delete(cache.keys().next().value!);
       pending.delete(city); return value;
     });
@@ -32,7 +36,7 @@ export async function readIconWeather(city: string): Promise<IconWeather> {
 }
 
 export function weatherScene(value: IconWeather, now = Date.now() / 1000): WeatherScene {
-  const today = new Date((now + 8 * 3600) * 1000).toISOString().slice(0, 10);
+  const today = weatherDay(now);
   const fresh = value.available && value.date === today && Number.isFinite(value.fetched_at) && now - value.fetched_at! >= -300 && now - value.fetched_at! <= 1800;
   const dayStart = Math.floor((now + 8 * 3600) / 86400) * 86400 - 8 * 3600;
   const hasSolar = Number.isFinite(value.sunrise) && Number.isFinite(value.sunset) && value.sunrise! < value.sunset!

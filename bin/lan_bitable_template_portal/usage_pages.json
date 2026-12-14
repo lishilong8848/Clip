@@ -156,6 +156,7 @@
   },
   "engineer_mop": {
     "requests": {
+      "mop_boot": {"label": "维保单初始化", "paths": ["/api/engineer/mop/bootstrap"]},
       "forms": {"label": "维保单业务接口", "paths": ["/api/engineer"]}
     },
     "label": "维保单办理",
@@ -306,6 +307,13 @@
   },
   "learning": {
     "requests": {
+      "learn_boot": {"label": "学练首页汇总", "paths": ["/api/learning/bootstrap"]},
+      "learn_profile": {"label": "学练画像统计", "paths": ["/api/learning/profile"]},
+      "learn_history": {"label": "学练答题历史", "paths": ["/api/learning/history"]},
+      "learn_papers": {"label": "题单与答题", "paths": ["/api/learning/papers"]},
+      "learn_home": {"label": "工作台学练统计", "paths": ["/api/learning/workbench-summary"]},
+      "learn_issues": {"label": "学练问题处理", "paths": ["/api/learning/issues"]},
+      "learn_questions": {"label": "学练题库", "paths": ["/api/learning/questions"]},
       "learning": {"label": "学练业务接口", "paths": ["/api/learning"]}
     },
     "label": "画像学练",
@@ -328,6 +336,7 @@
   },
   "knowledge": {
     "requests": {
+      "kb_groups": {"label": "知识库分组", "paths": ["/api/assistant/knowledge/groups"]},
       "knowledge": {"label": "知识资料业务接口", "paths": ["/api/assistant/knowledge"]}
     },
     "label": "共享知识库",
@@ -365,6 +374,9 @@
   },
   "signatures": {
     "requests": {
+      "sig_people": {"label": "签名人员与确认状态", "paths": ["/api/signatures/people"]},
+      "sig_admin": {"label": "签名管理目录", "paths": ["/api/signatures/management/people"]},
+      "sig_delivery": {"label": "签名确认投递", "paths": ["/api/signatures/usage-confirmations"]},
       "signature": {"label": "签名业务接口", "paths": ["/api/signatures"]}
     },
     "label": "签名管理",
@@ -442,6 +454,7 @@
   },
   "notice_timeline": {
     "requests": {
+      "time_detail": {"label": "通告时间台账详情", "paths": ["/api/notice-timeline/detail"]},
       "timeline": {"label": "通告时间台账接口", "paths": ["/api/notice-timeline"]}
     },
     "label": "通告时间台账",
@@ -492,6 +505,11 @@
     "pages": {"focus": "重点抽盘", "review": "库存核盘"},
     "requests": {
       "export": {"label": "导出盘点清单", "paths": ["/api/inventory-management/stocktake/export"]},
+      "stk_sheet": {"label": "盘点清单", "paths": ["/api/inventory-management/stocktake/sheet"]},
+      "stk_overview": {"label": "盘点概览", "paths": ["/api/inventory-management/stocktake/overview"]},
+      "stk_pending_quantities": {"label": "待盘库存读取", "paths": ["/api/inventory-management/stocktake/pending-quantities"]},
+      "stk_sync_status": {"label": "盘点同步状态", "paths": ["/api/inventory-management/stocktake/sync-status"]},
+      "stk_confirm": {"label": "盘点确认", "paths": ["/api/inventory-management/stocktake/confirm"]},
       "stocktake": {"label": "盘点业务接口", "paths": ["/api/inventory-management/stocktake"]}
     }
   },

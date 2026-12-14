@@ -79,6 +79,20 @@ class GuardTests(unittest.TestCase):
                 other_ticket=self.challenge({**payload,'action':other_action,'plan_convergence_confirmation':ticket})
                 self.assertNotEqual(ticket,other_ticket,'update approval cannot authorize an end notice')
 
+    def test_matched_maintenance_draft_is_checked_without_publishing_the_placeholder(self):
+        draft = {'action': 'upload', 'notice_type': '维保通告', '_is_placeholder_record': True,
+                 'record_id': 'local-only', 'text': '【维保通告】状态：开始\n【名称】EA118_C01机房B楼BAS-101季度维保\n'
+                 '【时间】2026-12-08 09:00~10:00\n【内容】BAS-101自检'}
+        original = copy.deepcopy(draft)
+        self.matcher._check_records.return_value = {'records': [{'hits': [{'blockId': 'fixture'}]}]}
+        self.assertEqual(self.guard.check(draft, preview=True)['state'], 'matched')
+        self.guard.check(draft)
+        self.matcher._check_records.assert_called_once()
+        records, kind = self.matcher._check_records.call_args.args
+        self.assertEqual((kind, records[0]['building'], records[0]['device']), ('maintenance_notices', 'B楼', 'BAS-101'))
+        self.assertEqual(draft, original)
+        self.assertEqual(ongoing_records([draft], 'maintenance'), [])
+
     def test_matched_end_does_not_prompt(self):
         self.matcher._check_records.return_value={'records':[{'hits':[{'blockId':'fixture'}]}]}
         self.guard.check({**self.payload,'action':'end','status':'结束'})

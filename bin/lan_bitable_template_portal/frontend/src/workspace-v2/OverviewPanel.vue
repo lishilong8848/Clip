@@ -1,6 +1,6 @@
 <template>
   <section ref="element" class="v2-overview-panel" :class="{'tasks-only':tasksOnly}" :aria-label="title">
-    <header v-if="!tasksOnly" class="v2-section-title"><h2><template v-if="expanded">{{ title }}</template><NButton v-else text class="v2-section-link" @click="$emit('open',target)">{{ title }}<ArrowRight :size="15" /></NButton></h2><NButton text :loading="loading" :aria-label="'刷新' + title" @click="load"><RefreshCw :size="15" /></NButton></header>
+    <header v-if="!tasksOnly" class="v2-section-title"><h2><template v-if="expanded">{{ title }}</template><NButton v-else text class="v2-section-link" @click="$emit('open',target)">{{ title }}<ArrowRight :size="15" /></NButton></h2><NButton text :loading="loading" :aria-label="'刷新' + title" @click="load(true)"><RefreshCw :size="15" /></NButton></header>
     <NSkeleton v-if="loading && !ready" :repeat="3" text />
     <NAlert v-if="error" type="warning" :bordered="false">{{ error }}</NAlert>
     <div v-if="presentation==='progress' && ready && !tasksOnly" class="v2-learning-progress">
@@ -42,29 +42,31 @@ const buildingScopes=computed(()=>selectedScopeOptions.value.filter(s=>'ABCDE'.s
 const footerTarget=computed(()=>props.brief?'/?'+new URLSearchParams({view:'tasks',kind:props.kind,scope:props.scope}):target.value);
 let abort:AbortController|undefined,observer:IntersectionObserver|undefined,visible=false,disposed=false,stale=true;
 function array(value:unknown):Dict[]{if(!Array.isArray(value))throw new Error('资料未完整返回，请进入详情核对。');return value;}
-async function load(){
+async function load(fresh=false){
   if(disposed||document.hidden)return;
   abort?.abort();const controller=new AbortController();abort=controller;loading.value=true;error.value='';stale=true;
-  const get=(path:string,params:Dict={})=>requestJson(path+'?'+new URLSearchParams(params),{signal:controller.signal});
+  const get=(path:string,params:Dict={})=>requestJson(path+'?'+new URLSearchParams(params),{signal:controller.signal,fresh});
   let nextRows:Dict[]=[],nextStats:{label:string;value:string|number|null}[]=[],nextNote='',nextEmpty='当前没有待处理事项',nextProgress:number|null=null;
   let nextChart:ChartItem[]=[],incomplete=false;
   try{
     if(props.kind==='plan_convergence'){
       let unchecked=0,unmatched=0,excluded=0;
-      for(const kind of ['maintenance','change']){
-        const data=await get('/api/plan-convergence/'+kind+'/records');
+      const selected=new Set(selectedScopeOptions.value.map(option=>option.value));
+      const reports=await Promise.all(['maintenance','change','maintenance-notices'].map(async kind=>({
+        kind, data:await get('/api/plan-convergence/'+kind+'/records')
+      })));
+      for(const {kind,data} of reports){
         for(const row of array(data)){
           const codes:string[]=(String(row.building||'').match(/110|[ABCDEH]+/g)||[]).flatMap(code=>code==='110'?[code]:code.split(''));
-          const selected=selectedScopeOptions.value.map(option=>option.value);
           if(props.selectedScopes||!['ALL','CAMPUS'].includes(props.scope)){
             if(!codes.length)throw new Error('部分核对记录缺少明确楼栋，暂不能确认所选楼栋数量。');
-            if(!codes.some(code=>selected.includes(code)))continue;
+            if(!codes.some(code=>selected.has(code)))continue;
           }
           if(row.check_status==='skipped'){excluded++;continue;}
           const checked=row.check_status==='ready'&&Array.isArray(row.hits);
           if(checked&&row.hits.length)continue;
           if(checked)unmatched++;else unchecked++;
-          nextRows.push({id:kind+row.record_id,title:row.name||row.title,status:checked?'未匹配':'待核对',warning:checked,url:'/plan-convergence?tab='+kind});
+          nextRows.push({id:kind+row.record_id,title:row.name||row.title,status:row.check_status==='needs_review'?'待人工核对':checked?'未匹配':'待核对',warning:checked||row.check_status==='needs_review',url:'/plan-convergence?tab='+kind});
         }
       }
       nextStats=[{label:'已核对未匹配',value:unmatched},{label:'待核对 / 待重核',value:unchecked}];
@@ -106,14 +108,21 @@ async function load(){
     }else if(['drills','critical_guard','cabinet'].includes(props.kind)){
       if(!buildingScopes.value.length)throw new Error('当前范围不在该模块支持的 A–E 楼内。');
       let total=0,complete=true;
-      for(const scope of buildingScopes.value){
+      // The shared queue limits concurrency. Merge in scope order, not response order.
+      const month=beijingDate().slice(0,7);
+      const groups=await Promise.all(buildingScopes.value.map(async scope=>{
+        const data=props.kind==='drills' ? await get('/api/drills',{scope,month})
+          : props.kind==='critical_guard' ? await get('/api/critical-guard/tasks',{scope})
+          : await get('/api/cabinet-power/batches',{scope,status:'todo',page:'1',page_size:'5'});
+        return {scope,data};
+      }));
+      if(controller.signal.aborted)return;
+      for(const {scope,data} of groups){
         if(props.kind==='drills'){
-          const data=await get('/api/drills',{scope,month:beijingDate().slice(0,7)});
           const items=array(data.items).filter(item=>item.status==='published'&&!['synced','completed'].includes(item.execution?.status));
           total+=items.length;
           nextRows.push(...items.map(item=>({id:scope+item.drill_id,title:item.name,status:scope+'楼 · '+(item.execution?.status==='error'?'生成异常':'待完成'),warning:!!item.execution?.last_error,url:'/drill-management?scope='+scope+'&drill_id='+item.drill_id})));
         }else if(props.kind==='critical_guard'){
-          const data=await get('/api/critical-guard/tasks',{scope});
           for(const item of array(data.tasks)){
             if(item.complete===true)continue;
             if(typeof item.complete!=='boolean'){complete=false;continue;}
@@ -121,7 +130,6 @@ async function load(){
             nextRows.push({id:scope+item.task_id,title:item.name,status:scope+'楼 · 待填写',warning:true,url:'/critical-guard?scope='+scope+'&task_id='+item.task_id});
           }
         }else{
-          const data=await get('/api/cabinet-power/batches',{scope,status:'todo',page:'1',page_size:'5'});
           const items=array(data.items).filter(item=>item.is_todo&&!item.source_notice_deleted);
           const amount=count(data.total);if(amount===null)complete=false;else total+=amount;
           nextRows.push(...items.map(item=>({id:item.batch_id,title:item.name||item.title||item.notice_title||'机柜上下电批次',status:scope+'楼 · 待确认',warning:true,url:'/cabinet-power/batches?scope='+scope+'&batch_id='+item.batch_id+'&status=todo'})));
@@ -132,7 +140,7 @@ async function load(){
     }
     if(controller.signal.aborted)return;
     rows.value=nextRows;stats.value=nextStats;note.value=nextNote;empty.value=nextEmpty;progress.value=nextProgress;chartItems.value=nextChart;chartIncomplete.value=incomplete;ready.value=true;stale=false;
-  }catch(e:any){if(!controller.signal.aborted){error.value=e.message||'读取失败，不能判断为零';note.value=ready.value?'保留上次读取的数据':'';}}
+  }catch(e:any){if(!controller.signal.aborted){controller.abort();error.value=e.message||'读取失败，不能判断为零';note.value=ready.value?'保留上次读取的数据':'';}}
   finally{if(abort===controller)loading.value=false;}
 }
 watch(()=>JSON.stringify([props.user.open_id,props.user.modules,props.scope,props.scopes.map(option=>option.value),props.selectedScopes,props.kind,props.personal]),()=>{abort?.abort();ready.value=false;rows.value=[];stats.value=[];progress.value=null;chartItems.value=[];chartIncomplete.value=false;note.value='';error.value='';if(visible)void load();});

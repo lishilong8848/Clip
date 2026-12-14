@@ -9,7 +9,7 @@ import {
 import type { Component } from 'vue';
 import ZhihangDialog from './ZhihangDialog.vue';
 import ZhihangDigestList, { type ZhihangDigest as Digest } from './ZhihangDigestList.vue';
-import { requestJson } from './client';
+import { pendingReadDelay, requestJson } from './client';
 
 type Stamp = number | string | null | undefined;
 type Target = { label: string; url?: string };
@@ -331,7 +331,7 @@ function openRun(id: string) {
   selectedRunId.value = id;
   void readRun(id, 1);
 }
-async function readRun(id: string, page: number, quiet = false) {
+async function readRun(id: string, page: number, quiet = false, attempt = 0) {
   if (!id || selectedRunId.value !== id) return;
   requestedRunPage.value = page;
   clearTimeout(runTimer);
@@ -346,12 +346,12 @@ async function readRun(id: string, page: number, quiet = false) {
     run.value = result;
     runError.value = '';
     if (running(result.status)) {
-      runTimer = setTimeout(() => void readRun(id, result.page, true), 2500);
+      runTimer = setTimeout(() => void readRun(id, result.page, true, attempt+1), pendingReadDelay(attempt, 2500));
     } else void refresh(true);
   } catch (cause) {
     if (controller.signal.aborted) return;
     runError.value = message(cause);
-    if (run.value && running(run.value.status)) runTimer = setTimeout(() => void readRun(id, page, true), 5000);
+    if (run.value && running(run.value.status)) runTimer = setTimeout(() => void readRun(id, page, true, 2), 5000);
   } finally {
     if (runRead === controller) runLoading.value = false;
   }
@@ -804,7 +804,7 @@ onBeforeUnmount(() => {
 .zh-links a { display: inline-flex; align-items: center; gap: 4px; color: #236688; text-decoration: none; }
 .zh-task-actions { margin-top: 12px; }
 .zh-task-work > .zh-alert { margin-top: 8px; }
-.zh-receipt { align-self: start; background: var(--soft-field,#eaf0f1); padding: 10px 13px; border-radius: 13px; border: 1px solid #d5e1e1; }
+.zh-receipt { background: var(--soft-field,#eaf0f1); padding: 10px 13px; border-radius: 13px; border: 1px solid #d5e1e1; }
 .zh-receipt .zh-section-head { margin-bottom: 5px; }
 .zh-latest, .zh-receipt-row { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .zh-latest { padding: 5px 0; text-align: left; border: 0; background: transparent; }

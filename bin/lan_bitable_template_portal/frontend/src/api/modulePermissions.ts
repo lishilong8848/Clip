@@ -1,4 +1,5 @@
 import { readonly, reactive } from "vue";
+import { settingsPermissions } from "../adminToolsUtils";
 
 /**
  * Reusable, reactive module-permission helper used across the portal.
@@ -10,6 +11,35 @@ import { readonly, reactive } from "vue";
  */
 
 export type ModuleId = string;
+
+// A business action alone must never confer read access to a ledger.
+export function missingReadGrants(grants: readonly string[] = []): string[] {
+  const missing: string[] = [];
+  if (!canReadStocktake(grants) && grants.some(g => /^inventory_stocktake_(export|create|update|confirm|delete)$/.test(g))) {
+    missing.push('库存盘点需另授「仅查看」「查看及导出」或「全部办理」之一，单项操作权限不会开放盘点入口。');
+  }
+  if (grants.includes('notice_time_edit') && !grants.includes('notice_timeline')) {
+    missing.push('通告时间更正需同时授予「通告时间台账」，否则无法打开台账。');
+  }
+  return missing;
+}
+
+export function hasModuleGrant(grants: readonly string[], id: string): boolean {
+  if (!id) return true;
+  return id === 'inventory_stocktake' ? canReadStocktake(grants) : grants.includes(id);
+}
+
+type SettingsUser = {role?: string; level?: string; modules?: string[]; impersonation?: unknown; can_manage_accounts?: boolean};
+
+export function allowedSettingsFor(user: SettingsUser, diagnostics = true): string[] {
+  const modules = user.modules;
+  if (user.impersonation || !Array.isArray(modules)) return [];
+  return Object.keys(settingsPermissions).filter(key => {
+    if (!modules.includes(settingsPermissions[key])) return false;
+    if (key === 'permissions') return user.can_manage_accounts !== false && user.level !== 'L4';
+    return user.role === 'admin' && (diagnostics || !['status','pressure'].includes(key));
+  });
+}
 
 export const ACCOUNT_GRANTS_CHANGED = 'lighthouse:account-grants-changed';
 
@@ -38,8 +68,7 @@ export function setModulePermissions(modules: ModuleId[] = []): void {
  * Returns `true` for an empty module id (nothing to check).
  */
 export function canUseModule(moduleId: ModuleId): boolean {
-  if (!moduleId) return true;
-  return state.modules.includes(moduleId);
+  return hasModuleGrant(state.modules, moduleId);
 }
 
 /** Read-only snapshot of the current module permission state. */

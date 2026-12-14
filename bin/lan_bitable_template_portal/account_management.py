@@ -17,6 +17,7 @@ from .portal_auth import BUILDING_OPEN_ID_MAP, REQUIRED_ADMIN_USERS, STATION_DUT
 from .account_policy import (
     CATEGORY_OPTIONS,
     MODULE_OPTIONS,
+    MODULE_IDS,
     LEVEL_OPTIONS,
     PolicyViolation,
     account_allowed,
@@ -24,6 +25,7 @@ from .account_policy import (
     account_details_allowed,
     categorize_position,
     category_options_for,
+    default_modules,
     level_options_for,
     resolve_access_change,
 )
@@ -157,10 +159,14 @@ class AccountManagement:
             options = [option for option in options if option["value"] in profile['scope_rules']]
         level_options = level_options_for(profile["level"]) if profile else copy.deepcopy(LEVEL_OPTIONS)
         category_options = category_options_for(profile["level"]) if profile else copy.deepcopy(CATEGORY_OPTIONS)
+        # The editor must never infer defaults from all manually grantable actions.
+        grantable = set(profile["modules"]) if profile else MODULE_IDS
+        module_defaults = {level["value"]: [m for m in default_modules(level["value"]) if m in grantable]
+                           for level in level_options}
         return {"items": sorted(items, key=lambda x: (x["kind"] != "duty", x["name"], x["id"])),
                 "scope_options": options, "category_options": category_options,
                 "module_options": copy.deepcopy(MODULE_OPTIONS), "level_options": level_options,
-                "policy": profile or {},
+                "module_defaults": module_defaults, "policy": profile or {},
                 "loaded_at": snapshot.get("loaded_at"), "warning": warning}
 
     @staticmethod

@@ -13,13 +13,14 @@ from PyQt6.QtWidgets import (
     QGraphicsOpacityEffect,
     QGraphicsBlurEffect,
 )
-from PyQt6.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve
-from PyQt6.QtGui import QColor, QPixmap, QPainterPath, QRegion
+from PyQt6.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve, QRectF
+from PyQt6.QtGui import QPixmap, QPainterPath, QRegion
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from upload_event_module.ui.update_progress import UpdateProgressCard  # noqa: E402
 from upload_event_module.hot_reload.state_store import (  # noqa: E402
     get_user_data_dir,
     read_state_safe,
@@ -67,16 +68,14 @@ class RestartOverlayWindow(QWidget):
         container_layout.setContentsMargins(0, 0, 0, 0)
         container_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        self.label = QLabel("正在更新，请稍候…")
-        self.label.setObjectName("RestartOverlayLabel")
-        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        container_layout.addWidget(self.label)
+        self.progress_card = UpdateProgressCard(self.container, "正在重启灯塔")
+        container_layout.addWidget(self.progress_card)
 
         self.opacity_effect = QGraphicsOpacityEffect(self)
         self.setGraphicsEffect(self.opacity_effect)
         self.opacity_effect.setOpacity(0.0)
         self.anim = QPropertyAnimation(self.opacity_effect, b"opacity", self)
-        self.anim.setDuration(400)
+        self.anim.setDuration(160)
         self.anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.anim.finished.connect(self._on_anim_finished)
 
@@ -91,7 +90,6 @@ class RestartOverlayWindow(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self.raise_()
-        self.activateWindow()
         self._mark_ready()
         self._persist_geometry()
 
@@ -117,36 +115,21 @@ class RestartOverlayWindow(QWidget):
             h = geometry.get("h", 600)
             self.setGeometry(int(x), int(y), int(w), int(h))
         else:
+            # Missing window coordinates should never cover the whole desktop.
+            self.resize(520, 600)
             screen = QApplication.primaryScreen()
             if screen:
-                geo = screen.availableGeometry()
-                self.setGeometry(geo)
-            else:
-                self.resize(520, 600)
+                area = screen.availableGeometry()
+                self.resize(self.size().boundedTo(area.size()))
+                self.move(area.center() - self.rect().center())
 
         self._update_background()
 
     def _apply_style(self):
-        if self._theme == "light":
-            overlay_bg = "rgba(255, 255, 255, 0.85)"
-            text_color = "#111827"
-            text_shadow = "0 1px 3px rgba(0, 0, 0, 0.1)"
-        else:
-            overlay_bg = "rgba(15, 23, 42, 0.80)"
-            text_color = "#F9FAFB"
-            text_shadow = "0 2px 4px rgba(0, 0, 0, 0.3)"
-        self.container.setStyleSheet(
-            f"QFrame#RestartOverlayContainer {{ background-color: {overlay_bg}; }}"
-        )
-        self.label.setStyleSheet(
-            "QLabel#RestartOverlayLabel {"
-            f"color: {text_color};"
-            "font-size: 20px;"
-            "font-weight: 600;"
-            "letter-spacing: 1px;"
-            f"text-shadow: {text_shadow};"
-            "}"
-        )
+        dark = self._theme == "dark"
+        color = "rgba(15,23,42,206)" if dark else "rgba(241,246,253,214)"
+        self.container.setStyleSheet(f"QFrame#RestartOverlayContainer {{ background:{color}; }}")
+        self.progress_card.set_dark(dark)
 
     def _update_state(self, **updates):
         state = read_state_safe(self.state_path)
@@ -198,7 +181,7 @@ class RestartOverlayWindow(QWidget):
 
     def _apply_round_mask(self):
         radius = 16.0
-        rect = self.rect()
+        rect = QRectF(self.rect())
         path = QPainterPath()
         path.addRoundedRect(rect, radius, radius)
         region = QRegion(path.toFillPolygon().toPolygon())
@@ -236,7 +219,7 @@ class RestartOverlayWindow(QWidget):
             return
         self._hiding = True
         self.anim.stop()
-        self.anim.setDuration(800)
+        self.anim.setDuration(160)
         self.anim.setEasingCurve(QEasingCurve.Type.InCubic)
         self.anim.setStartValue(self.opacity_effect.opacity())
         self.anim.setEndValue(0.0)

@@ -541,6 +541,7 @@ const mopUploadMessageType = ref<"info" | "success" | "failed">("info");
 let signatureSearchTimer: ReturnType<typeof setTimeout> | null = null;
 let externalSignatureSearchTimer: ReturnType<typeof setTimeout> | null = null;
 let signatureSearchRequestSeq = 0;
+let pendingSignatureQuery = '';
 let externalSignatureSearchRequestSeq = 0;
 let temporarySignatureRequestSeq = 0;
 let formalSignatureRefreshSeq = 0;
@@ -2048,6 +2049,9 @@ async function refreshAllSignatures(): Promise<void> {
 }
 
 async function loadSignaturePeople(options: { silent?: boolean } = {}): Promise<void> {
+  const key = JSON.stringify([scope.value, signatureSearch.value, signatureUsageNoticeKey.value]);
+  if (options.silent && signatureLoading.value && pendingSignatureQuery===key) return;
+  pendingSignatureQuery=key;
   const requestSeq = ++signatureSearchRequestSeq;
   signatureLoading.value = true;
   if (!options.silent) {
@@ -2077,6 +2081,7 @@ async function loadSignaturePeople(options: { silent?: boolean } = {}): Promise<
     signatureMessageType.value = "failed";
   } finally {
     if (requestSeq === signatureSearchRequestSeq) {
+      pendingSignatureQuery='';
       signatureLoading.value = false;
     }
   }
@@ -2750,8 +2755,8 @@ async function startMopPreview(): Promise<void> {
     if (Array.isArray(data.warnings)) {
       warnings.value = [...new Set([...warnings.value, ...data.warnings.map((item: unknown) => String(item))])];
     }
-    if (!signaturePeople.value.length) {
-      void loadSignaturePeople();
+    if (!signaturePeople.value.length && !signatureLoading.value) {
+      void loadSignaturePeople({silent:true});
     }
     if (!externalSignaturePeople.value.length) {
       void loadExternalSignaturePeople({ silent: true });

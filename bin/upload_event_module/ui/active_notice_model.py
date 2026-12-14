@@ -99,6 +99,8 @@ class ActiveNoticeModel(QAbstractListModel):
     def action_for_record(cls, record: dict[str, Any] | None) -> str:
         if not isinstance(record, dict):
             return ""
+        if record.get("_upload_pending_dialog") and record.get("notice_type") == "事件通告":
+            return "resume_dialog"
         if record.get("_event_wait_job_id") and not (record.get("_event_delivery_pending") and record.get("_queued_after_upload")):
             return ""
         if bool(record.get("_upload_verification_pending")):
@@ -131,6 +133,8 @@ class ActiveNoticeModel(QAbstractListModel):
 
     @classmethod
     def action_label_for_record(cls, record: dict[str, Any] | None) -> str:
+        if isinstance(record, dict) and record.get("_upload_pending_dialog") and record.get("notice_type") == "事件通告":
+            return "返回确认"
         if isinstance(record, dict) and record.get("_event_delivery_pending"):
             next_action = cls.action_for_record(record)
             return {"update": "更新", "end": "结束"}.get(next_action, record["_event_delivery_pending"])

@@ -84,6 +84,7 @@ const server=createServer(async(req,res)=>{
       const chunks=[];for await(const part of req)chunks.push(part);
       const body=JSON.parse(Buffer.concat(chunks).toString()||'{}');
       if(ep==='/api/usage/events')return ok({accepted:true});
+      if(ep==='/api/workbench/notice-convergence-preview')return ok({state:'matched'});
       if(pickerOnly&&ep==='/api/notice-target-candidates'){
         assert.equal(body.view,'picker');assert.equal(body.scope,'A');assert.equal(body.lookup_context,'target_table');
         const candidates=Array.from({length:509},(_,index)=>({target_record_id:'fixture-target-'+index,
@@ -143,6 +144,7 @@ const server=createServer(async(req,res)=>{
     if(ep==='/api/health')return json({ok:true,service:'clipflow_backend',instance_id:'work-status-fixture'});
     if(ep.startsWith('/api/workspace-layouts/'))return ok({value:null,revision:0});
     if(ep==='/api/personal-calendar'){
+      if(q.get('view')==='seals')return ok({day:'2026-11-18',seal_status:'ready',seal_windows:[]});
       const days=agendaOnly&&q.get('view')!=='roster'?{'2026-11-18':{staff:[],items:[
         {kind:'巡检',title:'隔离巡检已完成',start:'2026-11-18T02:30:00+08:00',source:'智航',notes:['正常完成'],finished:true},
         {kind:'巡检',title:'隔离巡检待完成',start:'2026-11-18T23:30:00+08:00',source:'智航',notes:['未完成'],finished:false},
@@ -440,7 +442,7 @@ try{
   if(agendaOnly){
     const day=page.getByRole('button',{name:/^2026-11-18，已载入/});
     const itinerary=page.getByRole('region',{name:'所选日期日程'});
-    const hover=page.getByRole('region',{name:'2026-11-18 通告预览'});
+    const hover=page.getByRole('region',{name:'2026-11-18 日程预览'});
     const [finished,remaining]=notices;
     await itinerary.getByText(finished.title,{exact:true}).waitFor();
     await itinerary.getByRole('button',{name:/查看全部/}).click();

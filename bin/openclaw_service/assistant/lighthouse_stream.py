@@ -359,8 +359,22 @@ class LighthouseStream:
             turn = old or {"operation_id": operation, "at": time.time()}
             if old:
                 turn.setdefault("attempts", []).append({key: copy.deepcopy(old.get(key)) for key in ("run_id", "answer", "status", "error", "at")})
-            structured = task_context(clean_question, previous if refining and not files and not clarification_reply and not public_context else None,
-                                      actor, topic_id=topic_id, scopes=scopes)
+            parent = previous if refining and not files and not clarification_reply and not public_context else None
+            # A scope refinement of an in-progress lookup may keep its built-in
+            # guide. No attached file, private skill or executable action carries over.
+            keep_guide = False
+            if filter_only and not selections and parent and parent is prior and not parent.get('plan'):
+                from .lighthouse_skills import MODULE_GUIDES
+                guides = parent.get('_command_context') or []
+                keep_guide = bool(guides) and all(
+                    g.get('kind') == 'guide' and g.get('source') == 'builtin'
+                    and g.get('name') in MODULE_GUIDES.values() for g in guides)
+                if keep_guide:
+                    parent = {**parent, 'commands': []}
+            structured = task_context(clean_question, parent, actor, topic_id=topic_id, scopes=scopes)
+            if keep_guide and structured['continued']:
+                selected_commands = copy.deepcopy(previous['commands'])
+                command_context = copy.deepcopy(previous['_command_context'])
             if filter_only and structured['continued'] and not public_context and not selections:
                 prompt = structured['query']
             if not topic_id:
@@ -397,6 +411,11 @@ class LighthouseStream:
             state.update(streaming=True, revision=state.get("revision", 0) + 1)
             self.store.put_document(NAMESPACE, self.assistant._key(actor), state)
             self.assistant._active.add(actor["id"])
+            # The native reader only needs the authorized query, already resolved
+            # above. Avoid copying past files/sources and reopening their knowledge stores.
+            from .lighthouse_model import LighthouseModel, native_work_question
+            skip_history = bool(topic_id or (isinstance(self.engine, LighthouseModel) and native_work_question(
+                {**actor, 'allowed_scopes': actor['scopes'], 'scopes': scopes}, turn)))
             run = {**observed, "owner": actor["id"], "conversation_id": state["id"], "operation_id": operation,
                    "execution_lane": execution_lane(actor),
                    "source_channel": turn['source_channel'], "feishu_topic": topic_id,
@@ -404,11 +423,11 @@ class LighthouseStream:
                    "status": "queued", "label": "等待处理", "events": [], "revision": 1,
                    "answer": "", "process": [], "created_at": time.time(), "_turn": {**copy.deepcopy(turn),
                        "_profile": {**profile, '_automatic_selection': not bool(state.get('model_id'))}},
-                   "_history": [] if topic_id else copy.deepcopy([t for t in state["turns"] if t is not turn and not t.get('display_only')
+                   "_history": [] if skip_history else copy.deepcopy([t for t in state["turns"] if t is not turn and not t.get('display_only')
                        and (t.get("answer") and t.get("status") == "completed"
                             or t.get("output_files") and t.get("status") in {"completed", "failed", "stopped", "superseded"})
                        and self.assistant._allowed(t, actor)]),
-                   "_context": {} if topic_id else copy.deepcopy(lane.get("context") or {})}
+                   "_context": {} if skip_history else copy.deepcopy(lane.get("context") or {})}
             self._save_run(run)
             self.live[run_id] = run
             return run, {"conversation_id": state["id"], "run_id": run_id, "turn": public_turn(turn)}
@@ -445,7 +464,7 @@ class LighthouseStream:
         public_actor = {**actor, "scopes": run["scopes"], "allowed_scopes": actor["scopes"]}
         text_id = "text_" + run["id"]
         owner_task = asyncio.current_task()
-        last_flush = 0.0
+        last_flush = time.monotonic()
         def chunk(value):
             run["events"].append(value.model_dump(mode="json", by_alias=True, exclude_none=True))
             run["revision"] += 1
@@ -518,15 +537,18 @@ class LighthouseStream:
             async with (self.slots if self.slots is not None else nullcontext()):
                 run["status"] = "running"
                 runtime_milestone(run, 'context')
+                last_flush = time.monotonic()  # The explicit running checkpoint below owns this transition.
                 await emit('status', {'label': '正在准备回答', 'phase': 'context'})
                 await asyncio.to_thread(self._save_run, run)
                 context = run["_context"]
                 if set(context.get("scopes", [])) - set(run["scopes"]) or not self.assistant._allowed(context, actor):
                     context = {}
                 eligible = [t for t in run["_history"] if set(t.get("scopes", [])) <= set(run["scopes"])]
-                eligible = await asyncio.to_thread(self._knowledge_turns, public_actor, eligible)
+                if eligible:
+                    eligible = await asyncio.to_thread(self._knowledge_turns, public_actor, eligible)
                 if (any(t.get('knowledge_access_changed') for t in eligible)
-                        or (await asyncio.to_thread(self._knowledge_turn, public_actor, {'sources': context.get('knowledge_sources', [])})).get('knowledge_access_changed')):
+                        or context.get('knowledge_sources') and (await asyncio.to_thread(
+                            self._knowledge_turn, public_actor, {'sources': context['knowledge_sources']})).get('knowledge_access_changed')):
                     context = {}
                 # Keep the archive; only compress what is sent to a model.
                 cutoff = next((n + 1 for n, t in enumerate(eligible) if t["operation_id"] == context.get("through")), 0)

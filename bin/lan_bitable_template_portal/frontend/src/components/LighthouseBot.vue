@@ -38,14 +38,14 @@ async function refreshWeather(generation: number): Promise<void> {
   weather = value; drawWeather();
   weatherTimer = window.setTimeout(() => { void refreshWeather(generation); }, 1000);
 }
-function scheduleWeather(): void {
+function scheduleWeather(delay = 40): void {
   window.clearTimeout(weatherTimer); const generation = ++weatherGeneration;
   const city = props.appearance.weather_city || '南通';
   if (weather.city !== city) weather = { available: false, city };
   if (!active.value || !isWeatherShape(props.appearance.shape)) return;
   drawWeather();
   if (/^[\u4e00-\u9fff]{2,16}$/.test(weather.city)) {
-    weatherTimer = window.setTimeout(() => { void refreshWeather(generation); }, 450);
+    weatherTimer = window.setTimeout(() => { void refreshWeather(generation); }, delay);
   }
 }
 function activate(): void {
@@ -82,7 +82,7 @@ async function reposition(animate = true): Promise<void> {
 }
 watch(() => props.appearance, update, { deep: true });
 watch(() => props.viewportTop, value => { bot?.setTopBoundary(value); void reposition(); });
-watch(() => [props.appearance.shape, props.appearance.weather_city], () => { setMood(); scheduleWeather(); });
+watch([() => props.appearance.shape, () => props.appearance.weather_city], () => { setMood(); scheduleWeather(180); });
 watch(() => props.mood, setMood);
 watch(reducedMotion, setMood);
 watch(active, value => { activate(); scheduleWeather(); if (value) void reposition(false); });

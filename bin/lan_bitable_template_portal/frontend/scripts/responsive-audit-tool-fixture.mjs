@@ -24,7 +24,7 @@ export function toolFixture({url,method,body}){
   if(path!==base && !path.startsWith(ws))return;
   const ok=data=>({json:{ok:true,data}}),issue=error=>({status:409,json:{ok:false,error}});
   if(path===base && method==='GET')return ok({month:new Date().toISOString().slice(0,7),followups:[],templates,can_manage_templates:true});
-  if(path===ws+'/history' && method==='GET')return ok({sessions:[...sessions.values()].map(s=>({...s,history_items:s.items.map(i=>({id:i.asset_id,scope:i.asset.scope,asset_name:i.asset.name,order_status:'pending'}))})),history_cursor:null});
+  if(path===ws+'/history' && method==='GET')return ok({sessions:[...sessions.values()].map(s=>({...s,history_items:s.items.map(i=>({id:i.asset_id,scope:i.asset.scope,asset_name:i.asset.name,order_status:'pending'}))})),history_cursor:null,due_inspections:[]});
   if((method==='GET'&&path===ws)||(method==='POST'&&path===ws+'/refresh'))return ok({assets,templates,sessions:[...sessions.values()]});
   if(method==='POST'&&path===ws+'/open'&&body.kind==='self'){
     const ids=body.asset_ids || [], selected=ids.map(id=>assets.find(a=>a.id===id));

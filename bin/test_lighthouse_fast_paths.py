@@ -62,7 +62,8 @@ class FastPathTests(unittest.IsolatedAsyncioTestCase):
         self.portal._invoke = AsyncMock(side_effect=read)
         with patch('openclaw_service.assistant.lighthouse_query_intent.resolve_query_intent',
                    AsyncMock(side_effect=AssertionError('Model classification entered'))):
-            for question, scope in (('D楼还有哪些维修没完成？', 'D'), ('那E楼呢？', 'E')):
+            for question, scope in (('D楼还有哪些维修没完成？', 'D'), ('那E楼呢？', 'E'),
+                                    ('那D楼呢？', 'D'), ('具体哪几条？', 'D'), ('换成E楼呢？', 'E')):
                 payload = stream_tests.StreamTests.payload(self, question)
                 ack = await self.runtime.submit(self.actor, payload, self.request, self.authorize)
                 await stream_tests.StreamTests.finish(self)
@@ -70,7 +71,7 @@ class FastPathTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(turn['status'], 'completed', turn.get('error'))
                 self.assertIn(scope + '楼隔离维修', turn['answer'])
                 self.assertEqual(turn['answer_review']['reason'], 'local_tool')
-        self.assertEqual(self.reads, [('GET /api/repair-management/records', 'D'), ('GET /api/repair-management/records', 'E')])
+        self.assertEqual(self.reads, [('GET /api/repair-management/records', code) for code in 'DEDDE'])
         self.model.complete.assert_not_called()
 
     async def test_direct_general_uses_no_old_turns_unless_asked_and_keeps_reasoning_when_needed(self):
@@ -96,12 +97,37 @@ class FastPathTests(unittest.IsolatedAsyncioTestCase):
     def test_native_work_routing_does_not_drop_conditions(self):
         from openclaw_service.assistant.lighthouse_queries import native_work_read
 
-        for question in ('E楼现在还有多少项未完成维修？', '今天D楼已发送多少条维保通告？', 'D楼本月发生了多少条事件？'):
+        for question in ('E楼现在还有多少项未完成维修？', '今天D楼已发送多少条维保通告？', 'D楼本月发生了多少条事件？',
+                         '今天E楼发了哪些维保通告？', '昨天已发送的检修通告有哪些？'):
             self.assertTrue(native_work_read(question), question)
         for question in ('D楼还有哪些冷却泵维修没完成？', 'E楼还有几项暖通维修没完成？',
                          'D楼本月及上月发生的事件分别有多少？', 'D楼发生了多少未结束事件？', 'D楼今天已发送多少条事件通告？',
-                         '帮我结束E楼维保通告', '昨天E楼还有多少维修没完成？'):
+                         '帮我结束E楼维保通告', '昨天E楼还有多少维修没完成？',
+                         '帮我发送E楼维保通告', '今天E楼发了哪些空调维保通告？'):
             self.assertFalse(native_work_read(question), question)
+
+    def test_followup_reuses_only_trusted_read_filters(self):
+        from openclaw_service.assistant.lighthouse_context import task_context
+        from openclaw_service.assistant.lighthouse_model import native_work_question
+
+        actor = {**self.actor, 'scopes': ['D', 'E'], 'allowed_scopes': ['D', 'E']}
+        def refine(base, question):
+            return {'question': question, '_task_context': task_context(question, {'question': base}, actor)}
+
+        turn = refine('D楼本月发生了多少条事件？', '那上月呢？')
+        updated = native_work_question(actor, turn)
+        self.assertIn('上月', updated)
+        self.assertNotIn('本月', updated)
+        self.assertIn('D楼', updated)
+        self.assertFalse(native_work_question({**actor, 'id':'other'}, turn))
+        self.assertFalse(native_work_question({**actor, 'scopes':['E']}, turn))
+        self.assertFalse(native_work_question(actor, {**turn, 'file_ids':['attachment']}))
+        for base, question in [('D楼还有哪些暖通维修没完成？','E楼呢？'),
+                               ('D楼还有哪些维修没完成？','第二条呢？'),
+                               ('D楼还有哪些维修没完成？','也看E楼'),
+                               ('D楼还有哪些维修没完成？','帮我改成已完成'),
+                               ('D楼还有哪些维修没完成？','昨天呢？')]:
+            self.assertFalse(native_work_question(actor, refine(base, question)), (base, question))
 
     async def test_ups_question_bypasses_unavailable_gateway_and_knowledge(self):
         manager = Mock(acquire=AsyncMock(side_effect=AssertionError('Startup gate entered')), close=AsyncMock())

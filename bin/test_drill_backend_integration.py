@@ -388,6 +388,13 @@ class DrillBackendIntegrationTests(unittest.TestCase):
             load.assert_called_with(force=True)
         self.assertIn("raw_fields", people[0])
 
+    def test_failed_drill_refresh_does_not_publish_a_partial_directory(self):
+        service = object.__new__(MaintenancePortalService)
+        with patch.object(service, "_load_signature_people", return_value=[{"record_id": "s1", "name": "测试甲"}]), \
+                patch.object(service, "_load_external_signature_people", side_effect=TimeoutError("offline")):
+            with self.assertRaisesRegex(PortalError, "刷新不完整"):
+                service.drill_signature_people(refresh=True)
+
     def test_cross_building_people_can_save_and_generate_but_still_require_valid_signatures(self):
         controller = object.__new__(FastAPIPortalController)
         people = [

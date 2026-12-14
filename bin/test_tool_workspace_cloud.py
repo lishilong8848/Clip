@@ -5,7 +5,7 @@ import json
 from copy import deepcopy
 from threading import RLock
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from bin.lan_bitable_template_portal.risk_inspection import RiskError
@@ -354,6 +354,34 @@ class ToolWorkspaceCloudTests(unittest.TestCase):
                 self.assertEqual(fields['送检报告'], [{'file_token': 'fixture-report'}])
         self.assertEqual(len(self.transport.creates), 2)
         self.assertEqual(len(self.transport.uploads), 2)
+
+    def test_filtered_pair_recovers_each_lost_create_receipt_without_another_upload(self):
+        for kind, table in [('self', TABLES['maintenance']), ('external', TABLES['inspection'])]:
+            with self.subTest(kind=kind):
+                remote = FakeFeishu()
+                chosen = ['recMobileE1', 'recMobileE2'] if kind == 'self' else ['recMobileR1', 'recMobileR2']
+                for asset in chosen + ['recOtherProfession']:
+                    remote.records[(INVENTORY, asset)] = dict(remote.records[(INVENTORY, 'recAsset')])
+                remote.created_hook = Mock(side_effect=TimeoutError('lost receipt after create'))
+                recovered = []
+                for asset in chosen:
+                    receipt = {}
+                    item = dict(ASSET, asset_id=asset, kind=kind)
+                    if kind == 'external':
+                        item.pop('qualified')
+                    args = ('mobile', item, '报告.xlsx', WORKBOOK, DAY)
+                    with self.assertRaises(TimeoutError):
+                        ToolCloud(remote).write_workspace_item(
+                            *args, save_file=lambda token: receipt.update(file_token=token),
+                            save_attempt=lambda at: receipt.update(attempted_at=at))
+                    result = ToolCloud(remote).write_workspace_item(*args, **receipt)
+                    recovered.append(result['remote_id'])
+                self.assertEqual(len(set(recovered)), 2)
+                self.assertEqual([f[KEY] for t, f, _ in remote.creates if t == table],
+                                 ['workspace:mobile:' + asset for asset in chosen])
+                self.assertEqual(len(remote.creates), 2)
+                self.assertEqual(len(remote.uploads), 2)
+                self.assertEqual(remote.updates, [])
 
     def test_timeout_persists_first_attempt_and_reconciles_even_after_window(self):
         receipt = {}

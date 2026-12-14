@@ -791,13 +791,22 @@ class MainWindowWorkflowMixin:
                         "事件确认未完成，本次未发送。", record_id, operation_id)
                     return
                 dialog = QMessageBox(self)
-                dialog.setWindowTitle("有已上传的事件正在处理中")
+                restoring = bool(warning.get("restore_deleted"))
+                dialog.setWindowTitle("恢复已删除的事件记录" if restoring else "有已上传的事件正在处理中")
                 dialog.setIcon(QMessageBox.Icon.Warning)
                 dialog.setTextFormat(Qt.TextFormat.PlainText)
                 dialog.setText("\n".join(warning.get("events") or []))
-                dialog.setInformativeText("可能是演练，具体请到钉钉群查看。是否继续发送当前通告？")
+                if restoring:
+                    # Older local backends can still offer an archive-only restoration.
+                    prompt = warning.get("restore_prompt")
+                    if not prompt:
+                        prompt = ("本次仅恢复进行中的事件记录。" if warning.get("restore_only")
+                                  else "确认后将发送当前更新并恢复事件记录。")
+                    dialog.setInformativeText(prompt)
+                else:
+                    dialog.setInformativeText("可能是演练，具体请到钉钉群查看。是否继续发送当前通告？")
                 later = dialog.addButton("暂等", QMessageBox.ButtonRole.RejectRole)
-                proceed = dialog.addButton("继续发送", QMessageBox.ButtonRole.AcceptRole)
+                proceed = dialog.addButton("确认恢复" if restoring else "继续发送", QMessageBox.ButtonRole.AcceptRole)
                 dialog.setDefaultButton(later)
                 dialog.exec()
                 if dialog.clickedButton() != proceed:
@@ -2845,10 +2854,73 @@ class MainWindowWorkflowMixin:
             daemon=True,
         ).start()
 
+    def _resume_event_confirmation(self, data):
+        record_ids = self._upload_completion_record_id_candidates(data.get("record_id"))
+        if getattr(self, "current_screenshot_record_id", None) not in record_ids:
+            return False
+        dialog = getattr(self, "screenshot_dialog", None)
+        if dialog is None:
+            return False
+        if getattr(dialog, "_suppress_ocr_cancel_on_hide", False):
+            # The dialog is intentionally hidden while the user selects a region.
+            return True
+        if not dialog.isVisible():
+            if not data.get("_upload_pending_dialog"):
+                return False
+            dialog.show()
+        if dialog.isMinimized():
+            dialog.showNormal()
+        dialog.raise_()
+        dialog.activateWindow()
+        return True
+
+    def _release_failed_event_marker(self, data):
+        record_id = data["record_id"]
+        if not data.get("_last_upload_error") or record_id not in self.pending_action_record_ids:
+            return
+        _, card = self._find_upload_card(data)
+        current = self._active_item_data(card) or {}
+        if not current.get("_last_upload_error") or current.get("text") != data.get("text"):
+            return
+        if any(current.get(key) for key in (
+            "_upload_in_progress", "_event_delivery_pending", "_event_wait_job_id",
+            "_upload_verification_pending", "_event_inflight_retry_snapshot", "_queued_after_upload",
+        )):
+            return
+        operation = self._upload_operation_for_record(current)
+        if operation and not current.get("_remote_written_pending_verification"):
+            self._probe_event_upload(current)
+            return
+        # Never release another card's reservation, including during an ID rebind.
+        aliases = set(self._upload_completion_record_id_candidates(record_id))
+        for _, item, _ in self._active_notice_store().entries():
+            other = self._active_item_data(item) or {}
+            if other.get("record_id") in aliases and other.get("active_item_id") != current.get("active_item_id"):
+                if other.get("_upload_in_progress") or self._upload_operation_for_record(other):
+                    return
+        self.pending_action_record_ids.discard(record_id)
+        self.pending_action_types.pop(record_id, None)
+
+    def _open_upload_confirmation(self, data, action):
+        try:
+            self._show_screenshot_dialog(data, action)
+        except Exception as exc:
+            log_error(f"截图确认窗口打开失败: {type(exc).__name__}")
+            record_id = data.get("record_id")
+            if getattr(self, "current_screenshot_record_id", None) == record_id:
+                self.on_screenshot_cancelled()
+            elif not self._restore_queued_upload_ui(record_id, requested=False):
+                self.restore_button_state(record_id=record_id, mark_failed=False)
+            self.show_message("截图确认窗口打开失败，已保留通告，请重新点击。")
+
     def handle_action(self, data_dict, action_type):
         block_reason = self._dialog_block_reason("screenshot")
         if block_reason:
             self.show_message(block_reason)
+            return
+        if data_dict.get("notice_type") == "事件通告" and self._resume_event_confirmation(data_dict):
+            return
+        if action_type == "resume_dialog":
             return
         if self._is_record_binding_conflicted(data_dict):
             self.show_message(self._record_binding_error_text(data_dict))
@@ -2871,6 +2943,8 @@ class MainWindowWorkflowMixin:
             self._schedule_pending_update_after_upload()
             self.show_message("该操作已确认，将在上一条结果核对完成后自动继续。")
             return
+        if data_dict.get("notice_type") == "事件通告":
+            self._release_failed_event_marker(data_dict)
         upload_busy = (
             record_id in self.pending_action_record_ids
             or bool(data_dict.get("_upload_in_progress"))
@@ -2881,7 +2955,7 @@ class MainWindowWorkflowMixin:
             if bool(data_dict.get("_queued_upload_requested")):
                 self.show_message("下一条通告已排队，将在当前上传成功后自动发送。")
                 return
-            self._show_screenshot_dialog(data_dict, action_type)
+            self._open_upload_confirmation(data_dict, action_type)
             return
         if upload_busy:
             self.show_message("该项目正在处理中，请稍候...")
@@ -2900,7 +2974,7 @@ class MainWindowWorkflowMixin:
         data_dict["_upload_in_progress"] = True
         data_dict["_upload_started_monotonic"] = time.monotonic()
         data_dict.pop("_last_upload_error", None)
-        list_widget, item = self._find_active_item_by_record_id(record_id)
+        list_widget, item = self._find_upload_card(data_dict)
         if item and not self._is_valid_list_item(item):
             item = None
             list_widget = None
@@ -2916,7 +2990,7 @@ class MainWindowWorkflowMixin:
                 pending_upload_hash=pending_hash,
                 has_unuploaded_changes=False,
             )
-        self._show_screenshot_dialog(data_dict, action_type)
+        self._open_upload_confirmation(data_dict, action_type)
 
     def _clear_upload_queue(self, record_id):
         return None
@@ -3174,9 +3248,7 @@ class MainWindowWorkflowMixin:
             data_dict.pop("_upload_pending_dialog", None)
             data_dict["_upload_started_monotonic"] = time.monotonic()
             data_dict.pop("_last_upload_error", None)
-            list_widget, item = self._find_active_item_by_record_id(record_id)
-            if not item and data_dict.get("notice_type") == "事件通告" and data_dict.get("active_item_id"):
-                list_widget, item = self._find_active_item_by_active_item_id(data_dict["active_item_id"])
+            list_widget, item = self._find_upload_card(data_dict)
             if item and not self._is_valid_list_item(item):
                 item = None
                 list_widget = None
