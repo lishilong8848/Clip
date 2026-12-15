@@ -174,14 +174,17 @@
 
         <div class="admin-layout">
           <aside class="task-list">
+            <input v-if="tasks.length>5 || taskQuery" v-model="taskQuery" type="search" aria-label="搜索检查任务" placeholder="搜索任务或检查表" />
+            <div v-if="tasks.length && !taskMatches.length" class="empty-inline">没有匹配的任务</div>
             <div
-              v-for="task in tasks"
+              v-for="task in taskMatches"
               :key="task.task_id"
               class="admin-task-item"
             >
               <button
                 type="button"
                 class="task-select"
+                :aria-pressed="selectedTask?.task_id === task.task_id"
                 :class="{ active: selectedTask?.task_id === task.task_id }"
                 :disabled="loading || saving || Boolean(deletingTaskId)"
                 @click="selectTask(task.task_id, true)"
@@ -280,11 +283,14 @@
         </div>
         <div class="fill-layout">
           <aside class="task-list building-tasks">
+            <input v-if="tasks.length>5 || taskQuery" v-model="taskQuery" type="search" aria-label="搜索检查任务" placeholder="搜索任务或检查表" />
+            <div v-if="tasks.length && !taskMatches.length" class="empty-inline">没有匹配的任务</div>
             <button
-              v-for="task in tasks"
+              v-for="task in taskMatches"
               :key="task.task_id"
               type="button"
               class="task-select"
+              :aria-pressed="selectedTask?.task_id === task.task_id"
               :class="{ active: selectedTask?.task_id === task.task_id }"
               :disabled="loading || saving"
               @click="requestTaskSwitch(task.task_id)"
@@ -444,6 +450,7 @@
                 <div class="table-actions">
                   <div>
                     <span>异常 {{ abnormalCount }} 项</span>
+                    <button v-if="abnormalCount" type="button" :aria-pressed="onlyAbnormal" @click="onlyAbnormal=!onlyAbnormal">{{ onlyAbnormal ? "显示全部" : "只看异常" }}</button>
                     <small :class="{ customized: activeTemplateCustomized }">
                       {{ activeTemplateCustomized ? `${activeScope}楼模板` : "默认模板" }} · {{ activeCheckItems.length }} 项
                     </small>
@@ -456,18 +463,18 @@
                 <table class="check-table">
                   <thead><tr><th>检查项</th><th>检查内容</th><th>检查结果</th><th>备注</th></tr></thead>
                   <tbody>
-                    <tr v-for="item in activeCheckItems" :key="item.key" :class="{ abnormal: cells.checks[item.key]?.status === 'abnormal' }">
+                    <tr v-for="item in activeCheckItems" :key="item.key" v-show="!onlyAbnormal || cells.checks[item.key]?.status === 'abnormal'" :class="{ abnormal: cells.checks[item.key]?.status === 'abnormal' }">
                       <td>{{ item.category }}</td>
                       <td>{{ item.content }}</td>
                       <td>
-                        <div class="result-toggle">
-                          <button type="button" :class="{ active: cells.checks[item.key]?.status === 'normal' }" @click="setCheckStatus(item.key, 'normal')">正常</button>
-                          <button type="button" class="abnormal-option" :class="{ active: cells.checks[item.key]?.status === 'abnormal' }" @click="setCheckStatus(item.key, 'abnormal')">异常</button>
+                        <div class="result-toggle" role="group" :aria-label="item.content">
+                          <button type="button" :aria-pressed="cells.checks[item.key]?.status === 'normal'" :class="{ active: cells.checks[item.key]?.status === 'normal' }" @click="setCheckStatus(item.key, 'normal')">正常</button>
+                          <button type="button" class="abnormal-option" :aria-pressed="cells.checks[item.key]?.status === 'abnormal'" :class="{ active: cells.checks[item.key]?.status === 'abnormal' }" @click="setCheckStatus(item.key, 'abnormal')">异常</button>
                         </div>
                       </td>
                       <td>
                         <input
-                          v-model="cells.checks[item.key].note"
+                          v-model="cells.checks[item.key].note" :aria-label="item.content + '备注'"
                           :class="{ required: cells.checks[item.key]?.status === 'abnormal' && !cells.checks[item.key]?.note }"
                           :placeholder="cells.checks[item.key]?.status === 'abnormal' ? '异常备注必填' : ''"
                           @input="markDirty"
@@ -833,6 +840,19 @@ const templateEditorDirty = computed(() => (
   || JSON.stringify(templateRows.value) !== JSON.stringify(templateInitialRows.value)
 ));
 const abnormalCount = computed(() => Object.values(cells.value.checks || {}).filter((item: any) => item?.status === "abnormal").length);
+const taskQuery = ref("");
+const taskPickerOpen = ref(false);
+watch(() => selectedTask.value?.task_id, () => { taskPickerOpen.value = false; });
+const taskMatches = computed(() => {
+  const query = taskQuery.value.trim().toLowerCase();
+  return query ? tasks.value.filter(task =>
+    [task.name, ...(task.sheet_types || [])].join(" ").toLowerCase().includes(query)
+  ) : tasks.value;
+});
+const onlyAbnormal = ref(false);
+watch([() => activeResponse.value?.response_id, abnormalCount], ([id, count], [previous]) => {
+  if (!count || previous !== id) onlyAbnormal.value = false;
+});
 const buildingPendingCount = computed(() => tasks.value.filter((item) => !item.complete).length);
 const buildingCompletedCount = computed(() => tasks.value.filter((item) => item.complete).length);
 const adminResponseTotal = computed(() => selectedTask.value?.responses?.length || tasks.value.reduce((total, item) => total + Number(item.response_count || 0), 0));
@@ -1387,10 +1407,16 @@ function handleSignatureStatus(text: string, tone: string): void {
 }
 
 function requestTaskSwitch(taskId: string): void {
+  if (selectedTask.value?.task_id === taskId) { taskPickerOpen.value = false; return; }
+  if (viewMode.value === "admin") {
+    void selectTask(taskId, true);
+    return;
+  }
   requestSwitch(() => void selectTask(taskId, false));
 }
 
 function requestResponseSwitch(responseId: string): void {
+  if (activeResponse.value?.response_id === responseId) return;
   const response = orderedResponses.value.find((item) => item.response_id === responseId) || null;
   requestSwitch(() => applyResponse(response));
 }
@@ -2341,7 +2367,10 @@ input[readonly] { background: #f3f7fc; color: #536987; }
 .task-list { display: grid; gap: 7px; max-height: calc(100vh - 250px); overflow: auto; padding-right: 4px; }
 .task-list .task-select { width: 100%; display: grid; gap: 6px; border: 1px solid #d6e3f2; border-radius: 10px; padding: 11px 12px; background: #fff; color: #183252; text-align: left; cursor: pointer; }
 .task-list .task-select.active { border-color: #62a0f4; background: #eaf3ff; box-shadow: inset 4px 0 0 #2f73e7; }
-.task-list .task-select strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.task-list .task-select strong { overflow-wrap:anywhere; line-height:1.55; font-size:14px; font-weight:600; }
+.task-list .task-select:enabled:hover { border-color:#62a0f4 }
+.task-list .task-select.active strong { color:#1956bf }
+.task-list input[type=search] { min-width:0; width:100%; border-radius:7px; border:1px solid #d6e3f2; padding:9px; font:inherit; }
 .task-list .task-select span { color: #77879c; font-size: 11px; }
 .task-list .task-select small { color: #b45309; font-weight: 850; }
 .task-list .task-select small.done { color: #087f5b; }
@@ -2490,8 +2519,8 @@ input[readonly] { background: #f3f7fc; color: #536987; }
 
 .sheet-table-shell,
 .structured-sections { padding: 0 16px 16px; }
-.table-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 2px 0 8px; }
-.table-actions > div { display: flex; align-items: center; gap: 8px; }
+.table-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin: 2px 0 8px; }
+.table-actions > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .table-actions span { color: #b45309; font-size: 12px; font-weight: 900; }
 .table-actions small { border: 1px solid #d6e1ed; border-radius: 999px; padding: 3px 8px; background: #f8fafc; color: #64748b; font-size: 11px; font-weight: 800; }
 .table-actions small.customized { border-color: #b7d4fa; background: #eef6ff; color: #1f65c2; }
@@ -2514,7 +2543,7 @@ input[readonly] { background: #f3f7fc; color: #536987; }
 .entry-table input { height: 31px; border-radius: 6px; }
 .check-table input.required { border-color: #ef4444; background: #fff1f2; }
 .result-toggle { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
-.result-toggle button { min-height: 30px; border: 1px solid #cfe0ed; border-radius: 7px; background: #fff; color: #63758b; font: inherit; font-size: 11px; font-weight: 850; cursor: pointer; }
+.result-toggle button { min-height: 36px; border: 1px solid #cfe0ed; border-radius: 7px; background: #fff; color: #63758b; font: inherit; font-size: 11px; font-weight: 850; cursor: pointer; }
 .result-toggle button.active { border-color: #34a77d; background: #eaf9f3; color: #087f5b; }
 .result-toggle .abnormal-option.active { border-color: #f87171; background: #fff0f0; color: #b42318; }
 .suggestions-field { display: block; margin-top: 10px; }
@@ -2627,7 +2656,17 @@ input[readonly] { background: #f3f7fc; color: #536987; }
   .weather-pause-button { width: 100%; }
   .task-list { max-height: 240px; }
   .choice-grid.sheets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .check-table { min-width: 980px; }
+  .table-actions { gap:8px; }
+  .table-actions > div { width:100%; gap:6px; }
+  .table-actions > div:last-child button { flex:1 1 auto; }
+  .table-actions button { min-height:42px; padding-inline:8px; white-space:nowrap; }
+  .check-table, .check-table tbody { display:block; width:100%; min-width:0; }
+  .check-table thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+  .check-table tr { display:grid; gap:8px; border:1px solid #d6e3f2; border-radius:8px; margin-bottom:8px; padding:10px; }
+  .check-table tr.abnormal { background:#fff7f7; border-color:#f2b4b0; }
+  .check-table tr td { border:0; padding:0; text-align:left; font-size:14px; overflow-wrap:anywhere; }
+  .check-table tr td:first-child { background:transparent; font-size:12px; color:#59708f; }
+  .check-table .result-toggle button { min-height:42px; font-size:14px; font-weight:600; }
   .sheet-table-shell,
   .structured-sections { overflow-x: auto; padding: 0 10px 12px; }
   .workspace-actions { align-items: flex-start; flex-direction: column; }

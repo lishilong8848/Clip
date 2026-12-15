@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {mkdir,readFile,rm,writeFile} from 'node:fs/promises';
+import {mkdir,rm,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {chromium} from 'playwright';
 import {auditUrl} from './responsive-audit-pages.mjs';
@@ -31,9 +31,8 @@ try{
       });
       page.setDefaultTimeout(9000);
       page.on('pageerror',e=>errors.push(e.message));
-      // Replay the entry page's transition cancellation handler, omitted by the development entry.
-      const entry=await readFile(new URL('../src/workspace-v2/entry.html',import.meta.url),'utf8');
-      await page.addInitScript(entry.match(/<script>([\s\S]*?)<\/script>/)[1]);
+      // Exercise the served entry once. Its first script needs the document root
+      // and already starts login, so injecting it before the HTML would run it twice.
       await context.route('**/*',route=>{
         const url=new URL(route.request().url());
         if(url.origin===origin)return route.continue();

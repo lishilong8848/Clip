@@ -655,6 +655,8 @@ onBeforeUnmount(() => {
 .guard-signature-drawer {
   width: min(1120px, calc(100vw - 56px));
   height: 100vh;
+  height: 100dvh;
+  box-sizing: border-box;
   display: grid;
   grid-template-rows: auto auto auto auto minmax(0, 1fr) auto;
   overflow: hidden;
@@ -805,7 +807,7 @@ onBeforeUnmount(() => {
 .signature-canvas-shell > span { position: absolute; inset: 0; display: grid; place-items: center; color: #94a3b8; font-size: 15px; font-weight: 850; pointer-events: none; }
 
 @media (max-width: 900px) {
-  .guard-signature-drawer { width: 100vw; }
+  .guard-signature-drawer { width: 100%; }
   .company-layout { grid-template-columns: 1fr; }
 }
 

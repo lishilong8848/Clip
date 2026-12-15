@@ -379,7 +379,11 @@ def progress_summary(task: dict[str, Any], scopes: tuple[str, ...]) -> dict[str,
         if complete:
             completed_scopes += 1
         scope_abnormal_items: list[str] = []
+        details = []
         for item in items:
+            # Drafts can contain notes copied from the previous inspection.
+            if item.get("status") != "submitted":
+                continue
             cells = item.get("cells") if isinstance(item.get("cells"), dict) else {}
             checks = cells.get("checks") if isinstance(cells.get("checks"), dict) else {}
             template_items = {
@@ -396,7 +400,10 @@ def progress_summary(task: dict[str, Any], scopes: tuple[str, ...]) -> dict[str,
                 check_content = _inline_text(
                     template_item.get("content") or template_item.get("category") or check_key
                 )
-                note = _inline_text(check.get("note")) or "存在异常项"
+                note = _inline_text(check.get("note"), limit=181) or "未填写异常现象"
+                if len(note) > 180:
+                    note = note[:179] + "…"
+                details.append({"sheet": sheet_type, "check": check_content, "note": note})
                 scope_abnormal_items.append(
                     f"{sheet_type} · {check_content}：{note}"
                 )
@@ -409,6 +416,7 @@ def progress_summary(task: dict[str, Any], scopes: tuple[str, ...]) -> dict[str,
                 "registered": completed > 0,
                 "abnormal_count": len(scope_abnormal_items),
                 "abnormal_items": list(dict.fromkeys(scope_abnormal_items)),
+                "abnormal_details": details,
             }
         )
     return {
@@ -421,6 +429,30 @@ def progress_summary(task: dict[str, Any], scopes: tuple[str, ...]) -> dict[str,
         "scopes": scope_rows,
         "complete": bool(required_total) and submitted_total == required_total,
     }
+
+
+def _guard_md(value: Any) -> str:
+    # Keep free-text findings from introducing mentions, links or closing a colour tag.
+    return _text(value).translate(str.maketrans("<>[]*`~\\", "＜＞［］＊｀～＼"))
+
+
+def _guard_findings(row: dict[str, Any]) -> list[dict[str, str]]:
+    if "abnormal_details" in row:
+        return row["abnormal_details"]
+    # Older progress summaries stored only the combined display line.
+    findings = []
+    for item in row.get("abnormal_items") or []:
+        check, sep, note = _text(item).partition("：")
+        findings.append({"sheet": "", "check": check if sep else "检查项", "note": note if sep else check})
+    return findings
+
+
+def _abnormal_label(count: int) -> str:
+    return f'<font color="red">**异常 {count} 项**</font>' if count else ""
+
+
+def _guard_section(lines: list[str]) -> dict[str, Any]:
+    return {"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(lines)}}
 
 
 def build_weather_guard_card(
@@ -436,8 +468,11 @@ def build_weather_guard_card(
     source = weather_task.get("source_payload") if isinstance(weather_task.get("source_payload"), dict) else {}
     snapshot = source.get("snapshot") if isinstance(source.get("snapshot"), dict) else source
     weather = snapshot.get("weather") if isinstance(snapshot.get("weather"), dict) else {}
-    warning_title = _text(weather_task.get("warning_title"))
-    guard_level = _text(weather_task.get("guard_level"))
+    warning_title = _guard_md(weather_task.get("warning_title"))
+    guard_level = _guard_md(weather_task.get("guard_level"))
+    recipient_scope = _text(recipient_scope).upper()
+    scope_rows = progress.get("scopes") or []
+    local = next((row for row in scope_rows if _text(row.get("scope")).upper() == recipient_scope), None)
     scope_completed = message_kind == "completed"
     all_completed = (
         scope_completed and bool(progress.get("complete")) and not recipient_scope
@@ -449,21 +484,12 @@ def build_weather_guard_card(
     elif scope_completed and recipient_scope:
         title = f"{recipient_scope}楼重保检查 · 本楼已完成"
     progress_line = (
-        f"已登记 {progress.get('registered_scopes', 0)}/{progress.get('scope_count', 0)} · "
-        f"完成 {progress.get('submitted', 0)}/{progress.get('total', 0)} · "
-        f"异常 {progress.get('abnormal', 0)}"
+        f"已登记 {progress.get('registered_scopes', 0)}/{progress.get('scope_count', 0)} 栋 · "
+        f"已提交 {progress.get('submitted', 0)}/{progress.get('total', 0)} 张"
     )
-    scope_lines = []
-    for item in progress.get("scopes") or []:
-        state = "已完成" if item.get("complete") else "进行中" if item.get("registered") else "未登记"
-        scope_lines.append(
-            f"{item.get('scope')}楼 {item.get('submitted', 0)}/{item.get('total', 0)} · {state}"
-        )
-        scope_lines.extend(
-            f"　异常：{_inline_text(detail)}"
-            for detail in item.get("abnormal_items") or []
-            if _inline_text(detail)
-        )
+    total = progress.get("abnormal", 0)
+    if total:
+        progress_line += " · " + _abnormal_label(total)
     weather_lines = []
     if weather.get("temperature") not in (None, ""):
         weather_lines.append(f"温度 {weather.get('temperature')}℃")
@@ -476,59 +502,65 @@ def build_weather_guard_card(
     )
     if wind:
         weather_lines.append(f"风力 {wind}")
-    actions = [_text(item) for item in source.get("actions") or [] if _text(item)]
+    actions = [_guard_md(item) for item in source.get("actions") or [] if _text(item)]
     if not actions:
         actions = list(DEFAULT_WEATHER_GUARD_ACTIONS)
-    if scope_completed:
-        scope_row = next(
-            (
-                item
-                for item in progress.get("scopes") or []
-                if _text(item.get("scope")).upper() == _text(recipient_scope).upper()
-            ),
-            {},
-        )
-        if all_completed:
-            completion_summary = (
-                f"全部 {progress.get('scope_count', 0)} 个楼栋已完成本次重保检查，"
-                "汇总结果已成功上传。"
-            )
-            completion_heading = "**整体完成情况**"
-        else:
-            completion_summary = (
-                f"{recipient_scope}楼已完成本次 "
-                f"{scope_row.get('submitted', 0)}/{scope_row.get('total', 0)} 项检查并提交结果。"
-            )
-            completion_heading = "**其他楼栋进度**"
-        body_lines = [
-            f"**{warning_title}**",
-            completion_summary,
-            "",
-            f"**完成汇总**　{progress_line}",
-            completion_heading,
-            *scope_lines,
-        ]
+    # Reserve space for headings, requirements and actions even with many long notes.
+    remaining_bytes = 18000
+
+    def finding_lines(findings: list[dict[str, str]]) -> list[str]:
+        nonlocal remaining_bytes
+        lines = []
+        for index, finding in enumerate(findings, 1):
+            label = " · ".join(_guard_md(finding[key]) for key in ("sheet", "check") if finding.get(key))
+            line = (f"{index}. **{label}**\n"
+                    f'<font color="red">**现象**　{_guard_md(finding["note"])}</font>')
+            size = len(line.encode("utf-8"))
+            if size > remaining_bytes:
+                lines.append(f"另有{_abnormal_label(len(findings) - index + 1)}，请在重保管理查看完整记录。")
+                break
+            remaining_bytes -= size
+            lines.append(line)
+        return lines
+
+    heading = f"**{warning_title or '天气重保'}**"
+    if scope_completed and guard_level and guard_level not in warning_title:
+        heading += f"　{guard_level}"
+    summary = [heading]
+    theme = "blue"
+    if all_completed:
+        theme = "orange" if total else "turquoise"
+        summary.append(f"全部 {progress.get('scope_count', 0)} 个楼栋已完成本次重保检查，汇总结果已成功上传。")
+    elif scope_completed:
+        if not local or not local.get("complete"):
+            raise ValueError("本楼尚未完成重保检查，未生成完成通知。")
+        findings = _guard_findings(local)
+        theme = "orange" if findings else "green"
+        result = _abnormal_label(len(findings)) or '<font color="green">**检查正常**</font>'
+        summary.append(f"**{recipient_scope}楼**　已提交 {local['submitted']}/{local['total']} 张检查表　{result}")
+        summary.extend(finding_lines(findings))
     else:
-        body_lines = [
-            f"**{warning_title}**",
-            f"{kind_prefix} {_format_clock(source.get('snapshot_at')) or '刚刚'} · 数据已刷新",
-            "",
-            "　".join(weather_lines),
-            "",
-            f"**楼栋进度**　{progress_line}",
-            *scope_lines,
-        ]
-    if actions:
-        body_lines.extend(["", f"**戒备要求 · {len(actions)}项**"])
-        body_lines.extend(f"{index}. {item}" for index, item in enumerate(actions, 1))
-    elements: list[dict[str, Any]] = [
-        {
-            "tag": "div",
-            "text": {
-                "tag": "lark_md",
-                "content": "\n".join(line for line in body_lines if line is not None),
-            },
-        }
+        summary.append(f"{kind_prefix} {_format_clock(source.get('snapshot_at')) or '刚刚'} · 数据已刷新")
+        if weather_lines:
+            summary.append("　".join(weather_lines))
+
+    scope_lines = [f"**园区进度**　{progress_line}"]
+    for item in scope_rows:
+        if scope_completed and item is local:
+            continue
+        state = "已完成" if item.get("complete") else "进行中" if item.get("registered") else "未登记"
+        line = f"**{item.get('scope')}楼**　{item.get('submitted', 0)}/{item.get('total', 0)} · {state}"
+        findings = _guard_findings(item)
+        if findings:
+            line += " · " + _abnormal_label(len(findings))
+        scope_lines.append(line)
+        scope_lines.extend(finding_lines(findings))
+
+    requirements = [f"**戒备要求 · {len(actions)}项**"]
+    requirements.extend(f"{index}. {item}" for index, item in enumerate(actions, 1))
+    elements = [
+        _guard_section(summary), {"tag": "hr"}, _guard_section(scope_lines),
+        {"tag": "hr"}, _guard_section(requirements),
     ]
     if include_actions and not scope_completed:
         elements.append(
@@ -553,7 +585,7 @@ def build_weather_guard_card(
     return {
         "config": {"wide_screen_mode": True, "enable_forward": True},
         "header": {
-            "template": "turquoise" if all_completed else "green" if scope_completed else "blue",
+            "template": theme,
             "title": {"tag": "plain_text", "content": title},
         },
         "elements": elements,

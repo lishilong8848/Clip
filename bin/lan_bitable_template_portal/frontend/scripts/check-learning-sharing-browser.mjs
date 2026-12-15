@@ -30,6 +30,7 @@ try {
       if(!url.pathname.startsWith('/api/')) return route.continue();
       const p=url.pathname, method=request.method();
       const ok=data=>route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({ok:true,data})});
+      if(p==='/api/usage/events' && method==='POST')return ok({});
       if(p==='/api/health')return route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({ok:true,service:'clipflow_backend',instance_id:'sharing-fixture'})});
       if(p==='/api/auth/status')return ok({logged_in:true,user:{open_id:actor==='admin'?'ou_admin':'ou_one',name:'测试用户',role:actor==='admin'?'admin':'user',modules:['learning']},scope_options:[{value:'A',label:'A楼'}]});
       if(p==='/api/assistant/appearance')return ok({enabled:false});
@@ -50,7 +51,7 @@ try {
       if(p.endsWith('/publish')){ published++;batch.status='published';batch.version++;return ok({id:batch.id}); }
       unexpected.push(`${method} ${p}`);return route.fulfill({status:500,contentType:'application/json',body:JSON.stringify({ok:false,error:'Unexpected fixture endpoint'})});
     });
-    const entry=v2?'/assets/workspace-v2/index.html?__page=%2Flearning&tab=sharing':'/learning?tab=sharing';
+    const entry=v2?'/assets/workspace-v2/index.html?__page=%2Flearning&tab=sharing':'/learning?tab=sharing&frontend=legacy';
     await page.goto(base+entry);
     await page.getByRole('heading',{name:'分享会练习',exact:true}).waitFor();
     await page.getByRole('button',{name:'AI出题',exact:true}).click();
@@ -75,11 +76,14 @@ try {
     await dialog.getByRole('button',{name:'确认',exact:true}).click();
     await page.getByRole('button',{name:'关闭本批',exact:true}).waitFor();assert.equal(published,1);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),true);
+    await page.getByRole('button',{name:'修改试题',exact:true}).click();
+    await page.getByRole('button',{name:'取消修改',exact:true}).click();
     actor='personal';await page.reload();
     await page.locator('.sharing-batch').click();
     await page.locator('.v2-sharing-tabs .n-tabs-tab').filter({hasText:'我的题目'}).click();
     await page.getByRole('heading',{name:'我的5道题',exact:true}).waitFor();
     assert.equal(await page.getByRole('button',{name:'核对后发布给参会人',exact:true}).count(),0);
+    assert.equal(await page.getByRole('button',{name:'修改试题',exact:true}).count(),0);
     assert.equal(await page.locator('.sharing-answer').count(),0);
     assert.equal(await page.locator('.sharing-question').count(),5);
     await page.screenshot({path:path.join(output,`personal-${v2?'v2':'old'}-${width}.png`),fullPage:true});

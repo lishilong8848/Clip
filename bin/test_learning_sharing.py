@@ -87,6 +87,44 @@ class SharingTests(unittest.TestCase):
         with self.assertRaises(LearningError): self.core.create(URL, 'operation-fixture-01', {'id': 'ou_person0'})
         with self.assertRaises(LearningError): self.core.create('http://localhost/docx/Test', 'operation-fixture-02', ADMIN)
 
+    def test_delete_one_participant_tombstones_answers_and_stops_future_private_jobs(self):
+        self.publish()
+        oid = 'ou_person0'
+        aid = sharing.key(self.bid, oid)
+        person = {'id': oid}
+        version = self.core.batch(self.bid)['version']
+        with self.assertRaises(LearningError):
+            self.core.delete_participant(self.bid, oid, version, person)
+        with self.assertRaises(LearningError):
+            self.core.delete_participant(self.bid, oid, version - 1, ADMIN)
+        before = self.learning._get('sharing_attempt', aid)
+        with self.learning.transaction() as conn:
+            attempt = self.learning._get('sharing_attempt', aid, conn)
+            attempt.update(draft_answers={attempt['question_ids'][0]: [0]})
+            self.learning._put('sharing_attempt', aid, attempt, conn)
+            job = self.learning._get('sharing_delivery', 'paper:' + aid, conn)
+            job.update(status='sent', message_id='om_demo')
+            self.learning._put('sharing_delivery', job['id'], job, conn)
+            self.core.enqueue(conn, 'reminder', 'pending-reminder', batch_id=self.bid, attempt_id=aid)
+        self.assertTrue(next(p['can_recall'] for p in self.core.detail(self.bid, ADMIN)['participants'] if p['open_id'] == oid))
+        self.assertTrue(self.core.delete_participant(self.bid, oid, version, ADMIN)['deleted'])
+        tombstone = self.learning._get('sharing_attempt', aid)
+        self.assertTrue(tombstone['deleted_at'])
+        self.assertFalse(set(tombstone).intersection({'ticket', 'answers', 'draft_answers', 'correct'}))
+        self.assertEqual(self.learning._get('sharing_delivery', 'paper:' + aid)['message_id'], 'om_demo')
+        self.assertEqual(self.learning._get('sharing_delivery', 'pending-reminder')['status'], 'skipped')
+        self.assertEqual(self.core.detail(self.bid, ADMIN)['total'], 2)
+        self.assertEqual(len(self.core.attempts(self.bid)), 2)
+        with self.assertRaises(LearningError):
+            self.core.answer_detail(self.bid, ADMIN, oid)
+        with self.assertRaises(LearningError):
+            self.submit(before)
+        with patch.object(sharing, 'now', return_value=TODAY + dt.timedelta(hours=2)):
+            self.core.schedule(sharing.now())
+        day = TODAY.date().isoformat()
+        self.assertIsNone(self.learning._get('sharing_delivery', 'reminder:' + day + ':' + aid))
+        self.assertIsNotNone(self.learning._get('sharing_delivery', 'reminder:' + day + ':' + sharing.key(self.bid, 'ou_person1')))
+
     def test_delete_hides_batch_stops_jobs_and_preserves_uploaded_bank_receipts(self):
         self.publish()
         jobs = self.learning._all('sharing_delivery')
@@ -231,6 +269,114 @@ class SharingTests(unittest.TestCase):
         with self.assertRaises(LearningError):
             self.core.submit({'attempt_id': attempt['id'], 'ticket': 'wrong'}, {}, {'union_id': attempt['union_id']}, 'cli_bot', lambda _: True)
         self.assertFalse(self.learning._get('sharing_attempt', attempt['id'])['submitted_at'])
+
+    def test_revise_corrects_results_preserves_assignments_and_blocks_old_cards(self):
+        draft = self.core.edit(self.bid, {'version': 1, 'questions': questions(5)}, ADMIN)
+        self.core.publish(self.bid, draft['version'], ADMIN, 'cli_bot')
+        first, second, third = self.core.attempts(self.bid)
+        self.submit(first)
+        stored = self.learning._get('sharing_attempt', first['id'])
+        actor = {'id': second['open_id']}
+        saved = {'version': 0, 'operation_id': 'fixture-draft-first', 'answers': {'q1': ['0']}}
+        self.core.answer(self.bid, saved, actor, lambda _: True)
+        old_jobs = {j['id'] for j in self.learning._all('sharing_delivery')}
+        batch = self.core.batch(self.bid)
+        qs = batch['questions']
+        qs[0].update(stem='已订正的题干', correct=[1], explanation='订正解析')
+        qs[1].update(correct=[1, 3])
+        result = self.core.revise(self.bid, {'version': batch['version'], 'questions': qs, 'confirmed': True}, ADMIN)
+        self.assertEqual((result['changed'], result['regraded']), (2, 1))
+        self.assertEqual(old_jobs, {j['id'] for j in self.learning._all('sharing_delivery')})
+        current = self.learning._get('sharing_attempt', first['id'])
+        self.assertEqual((current['original_correct'], current['correct']), (5, 3))
+        for k in ('question_ids', 'answers', 'submitted_at', 'ticket'):
+            self.assertEqual(stored[k], current[k])
+        self.assertEqual(self.core.answer_detail(self.bid, ADMIN, first['open_id'])['correct'], 3)
+        draft = self.core.detail(self.bid, actor, compact=True)
+        self.assertEqual(draft['paper']['review_ids'], ['q1'])
+        self.assertEqual(draft['paper']['draft_answers'], {'q1': [0]})
+        self.assertEqual(draft['paper']['question_ids'], second['question_ids'])
+        self.assertTrue(all('correct' not in q and 'explanation' not in q for q in draft['questions']))
+        with self.assertRaisesRegex(LearningError, '试题已更新'):
+            self.core.answer(self.bid, saved, actor, lambda _: True)
+        old_card = self.core.submit({'attempt_id': third['id'], 'ticket': third['ticket'], 'version': 0},
+                                    {}, {'union_id': third['union_id']}, 'cli_bot', lambda _: True)
+        self.assertIn('试题已更新', old_card['toast'])
+        self.assertIn('已订正的题干', json.dumps(old_card['card'], ensure_ascii=False))
+        self.assertFalse(self.learning._get('sharing_attempt', third['id'])['submitted_at'])
+        fields = {q['id']: list(map(str, q['correct'])) for q in qs}
+        self.core.answer(self.bid, dict(saved, operation_id='fixture-revised-answer', answers=fields,
+                         version=draft['paper']['progress_version'], submit=True), actor, lambda _: True)
+        self.assertEqual(self.learning._get('sharing_attempt', second['id'])['correct'], 5)
+        self.assertEqual(len([j for j in self.learning._all('sharing_delivery') if j['kind']=='result']), 2)
+
+    def test_revise_earlier_page_requires_review_keeps_saved_answers(self):
+        draft = self.core.edit(self.bid, {'version':1, 'questions':[
+            {**q,'origin':'manual'} for q in questions(6)]}, ADMIN)
+        self.core.publish(self.bid, draft['version'], ADMIN, 'cli_bot')
+        a = self.core.attempts(self.bid)[0]
+        actor = {'id': a['open_id']}
+        batch = self.core.batch(self.bid)
+        page1 = {q['id']: list(map(str, q['correct'])) for q in batch['questions'][:5]}
+        def answer(version, page, fields, submit=False):
+            return self.core.answer(self.bid, {'page':page, 'operation_id':'fixture-operation-'+str(version),
+                'version':version, 'submit':submit, 'answers':fields}, actor, lambda _:True)
+        answer(0,0,page1)
+        batch['questions'][0]['options'][0] = '核实后订正的选项文字'
+        self.core.revise(self.bid, {'version':batch['version'],'questions':batch['questions'],'confirmed':True}, ADMIN)
+        with self.assertRaisesRegex(LearningError,'第1页'):
+            answer(2,1,{'q6':['0','2']},True)
+        self.assertEqual(self.learning._get('sharing_attempt',a['id'])['draft_answers']['q1'],[0])
+        answer(2,0,page1)
+        self.assertTrue(answer(3,1,{'q6':['0','2']},True)['submitted'])
+
+    def test_revise_version_scope_and_rollback(self):
+        self.publish()
+        batch = self.core.batch(self.bid)
+        payload = {'version': batch['version'], 'confirmed': True, 'questions': copy.deepcopy(batch['questions'])}
+        payload['questions'][0]['stem'] = '订正第一题题干'
+        with self.assertRaises(LearningError):
+            self.core.revise(self.bid, payload, {'id': 'ou_person0'})
+        for changes in ({'confirmed': False}, {'participant_ids': []}, {'version': 1},
+                        {'questions': payload['questions'][1:]}, {'questions': payload['questions'][::-1]}):
+            with self.assertRaises(LearningError):
+                self.core.revise(self.bid, {**payload, **changes}, ADMIN)
+        for changes in ({'origin':'manual'}, {'type':'interview'}, {'correct':[20]},
+                        {'options':['新内容','其它']}, {'options':batch['questions'][0]['options'][::-1]}):
+            invalid = copy.deepcopy(payload)
+            invalid['questions'][0].update(changes)
+            with self.assertRaises(LearningError):
+                self.core.revise(self.bid, invalid, ADMIN)
+        self.assertEqual(self.core.batch(self.bid), batch)
+        before = {a['id']:a for a in self.core.attempts(self.bid)}
+        self.core.revise(self.bid, payload, ADMIN)
+        with self.assertRaises(LearningError):
+            self.core.revise(self.bid, payload, ADMIN)
+        for a in self.core.attempts(self.bid):
+            self.assertEqual(a['progress_version'], int('q1' in a['question_ids']))
+            if 'q1' not in a['question_ids']:
+                self.assertEqual(a, before[a['id']])
+
+    def test_revise_closed_interview_preserves_answer_and_closed_state(self):
+        qs = typed_questions(['single','multiple','interview'], 5)
+        with self.learning.transaction() as conn:
+            batch = self.core.batch(self.bid, conn)
+            batch.update(questions=qs, question_types=['single','multiple','interview'])
+            self.learning._put('sharing_batch', self.bid, batch, conn)
+        self.publish()
+        a = self.core.attempts(self.bid)[0]
+        self.submit(a)
+        before = self.learning._get('sharing_attempt', a['id'])
+        with self.learning.transaction() as conn:
+            batch = self.core.batch(self.bid, conn)
+            batch['status'] = 'closed'
+            self.learning._put('sharing_batch', self.bid, batch, conn)
+        q = next(q for q in qs if q['type']=='interview')
+        q.update(reference_answer='已核对的参考答案')
+        self.core.revise(self.bid, {'version':batch['version'], 'confirmed':True,'questions':qs}, ADMIN)
+        self.assertEqual(self.core.batch(self.bid)['status'], 'closed')
+        self.assertEqual(self.core.batch(self.bid)['questions'], qs)
+        self.assertEqual(self.learning._get('sharing_attempt', a['id']),before)
 
     def test_closed_or_published_batch_cannot_edit(self):
         self.publish()
@@ -673,6 +819,39 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(setup.core.detail(setup.bid, ADMIN)['bank_sync']['synced'], 1)
         await worker.close(); worker.question_bank.close.assert_called_once()
 
+    async def test_revision_worker_uses_latest_question_and_original_receipt_for_stale_job(self):
+        setup = SharingTests(); setup.setUp(); self.addCleanup(setup.doCleanups)
+        setup.publish()
+        jid = f'bank:{setup.bid}:q1'
+        stale = setup.learning._get('sharing_delivery', jid)
+        worker = SharingRuntime(SimpleNamespace(), lambda: setup.learning); worker.core = setup.core
+        worker.bot = Mock(side_effect=AssertionError('Revision must not send cards'))
+        worker.question_bank = Mock()
+        worker.question_bank.save_sharing_question.return_value = 'recSaved'
+        guard = SimpleNamespace(external_real_write_guard=lambda: {'real_write_allowed': True})
+        with patch.dict(sys.modules, {'lan_bitable_template_portal.portal_service': guard}):
+            await worker.send(stale)
+            batch = setup.core.batch(setup.bid)
+            original = batch['questions'][0]['stem']
+            batch['questions'][0]['stem'] = '订正后的冷机故障分享会第一题'
+            setup.core.revise(setup.bid, {'version': batch['version'], 'confirmed': True,
+                                          'questions': batch['questions']}, ADMIN)
+            writes = []
+
+            def capture(current, question, job_id, *, revision):
+                writes.append((job_id, revision['record_id'], revision['previous_questions'][0]['stem'], question['stem']))
+                return revision['record_id']
+
+            worker.question_bank.save_sharing_question.side_effect = capture
+            await worker.send(stale)
+            await worker.send(stale)
+        self.assertEqual(writes, [(jid, 'recSaved', original, batch['questions'][0]['stem'])])
+        receipt = setup.learning._get('sharing_delivery', jid)
+        self.assertEqual((receipt['status'], receipt['record_id']), ('sent', 'recSaved'))
+        self.assertNotIn('previous_questions', receipt)
+        worker.bot.assert_not_called()
+        await worker.close()
+
     async def test_bank_guard_blocks_remote_write(self):
         setup = SharingTests(); setup.setUp(); self.addCleanup(setup.doCleanups)
         setup.publish()
@@ -818,6 +997,33 @@ class SharingRouteTests(unittest.TestCase):
         self.assertEqual(self.client.post(base + '/publish', json={'version': 1}).status_code, 200)
         self.assertEqual(len(self.fixture.core.attempts(self.fixture.bid)), 3)
         self.assertEqual(self.client.get(base).json()['data']['question_count'], 20)
+
+    def test_revise_endpoint_requires_admin_confirmed_version_and_original_bank_job(self):
+        self.fixture.publish()
+        url = '/api/learning/sharing/' + self.fixture.bid
+        doc = self.client.get(url+'?compact=1').json()['data']
+        doc['questions'][0]['stem'] = '改正后的第一道题目'
+        body = {'version':doc['version'], 'questions':doc['questions'], 'confirmed':True}
+        path = url+'/revise'
+        self.actor = {'id':'ou_person0'}
+        self.assertEqual(self.client.post(path,json=body).status_code,403)
+        self.actor = ADMIN
+        self.assertEqual(self.client.post(path,json=body,headers={'origin':'https://foreign.test'}).status_code,403)
+        store = self.fixture.learning
+        jid = 'bank:' + self.fixture.bid + ':q1'
+        with store.transaction() as conn:
+            job = store._get('sharing_delivery',jid,conn)
+            job.update(status='sent',record_id='recSaved')
+            store._put('sharing_delivery',jid,job,conn)
+        self.assertEqual(self.client.post(path,json=body).status_code,200)
+        self.assertEqual(self.client.post(path,json=body).status_code,409)
+        after = self.client.get(url+'?compact=1').json()['data']
+        self.assertEqual(after['questions'][0]['stem'],'改正后的第一道题目')
+        self.assertEqual(after['version'],doc['version']+1)
+        self.assertEqual(after['published_at'],doc['published_at'])
+        self.assertEqual(after['bank_sync']['total'],20)
+        job = store._get('sharing_delivery',jid)
+        self.assertEqual((job['status'],job['record_id'],len(job['previous_questions'])),('pending','recSaved',1))
 
     def test_create_types_and_bank_retry_leave_sent_cards_untouched(self):
         root = '/api/learning/sharing'

@@ -256,6 +256,8 @@ def project(service, date, *, current=None, data=None, scope='', entry_directory
         entry_directory = directory_for_learning(service)
     by_person, sharing_by_person = defaultdict(list), defaultdict(list)
     for attempt in data['sharing_attempt']:
+        if attempt.get('deleted_at'):
+            continue
         sharing_by_person[attempt.get('person_id')].append(attempt)
     batches = {b['id']: b for b in data['sharing_batch'] if b.get('status') in {'published', 'closed'}}
     data = {**data, '_sharing_batches': batches, '_sharing_by_person': sharing_by_person,
@@ -269,6 +271,8 @@ def project(service, date, *, current=None, data=None, scope='', entry_directory
         if paper.get('date') == date and paper.get('person'):
             people.setdefault(paper['person_id'], paper['person'])
     for attempt in data['sharing_attempt']:
+        if attempt.get('deleted_at'):
+            continue
         batch = batches.get(attempt.get('batch_id'), {})
         business_date = batch.get('business_date') or date_of(batch.get('published_at')) or batch.get('date')
         pid = attempt.get('person_id')

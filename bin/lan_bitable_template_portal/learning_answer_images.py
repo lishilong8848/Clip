@@ -77,7 +77,7 @@ def _sharing_attempt(service, batch_id, owner, conn):
     batch = service._get("sharing_batch", batch_id, conn)
     attempt = service._get("sharing_attempt", key(batch_id, owner), conn)
     if (not batch or batch.get("status") not in {"published", "closed"}
-            or not attempt or attempt.get("batch_id") != batch_id or attempt.get("open_id") != owner
+            or not attempt or attempt.get("deleted_at") or attempt.get("batch_id") != batch_id or attempt.get("open_id") != owner
             or owner in (batch.get("excluded_open_ids") or [])):
         raise LearningError("无权访问该分享会答卷。", 403)
     return batch, attempt

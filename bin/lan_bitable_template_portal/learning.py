@@ -798,7 +798,7 @@ class LearningService:
         if kind == 'sharing_batch' and payload.get('status') in {'published', 'closed'}:
             from .learning_sharing import assigned_participants
             with closing(self._connect()) as conn:
-                count, dirty = conn.execute("SELECT COUNT(*),COALESCE(SUM(dirty),0) FROM documents WHERE kind='sharing_attempt' AND json_extract(payload,'$.batch_id')=?", (key,)).fetchone()
+                count, dirty = conn.execute("SELECT COALESCE(SUM(COALESCE(json_extract(payload,'$.deleted_at'),'')=''),0),COALESCE(SUM(dirty),0) FROM documents WHERE kind='sharing_attempt' AND json_extract(payload,'$.batch_id')=?", (key,)).fetchone()
             if count != len(assigned_participants(payload)) or dirty:
                 return False
         # A grouped report contains its own weekly snapshot and delivery receipt.

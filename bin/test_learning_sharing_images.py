@@ -89,6 +89,8 @@ class SharingImageTests(unittest.TestCase):
         self.assertEqual(self.core.batch(self.bid)['version'], 2)
 
     def test_image_failure_keeps_message_pending_and_retry_reuses_uploaded_images(self):
+        # The worker imports its clock separately. Exercise live-card image retries on the fixture's publish date.
+        self.enterContext(patch('lan_bitable_template_portal.learning_sharing_routes.now', return_value=fixture.TODAY))
         self.draft()
         second = {**self.image, 'id': 'f' * 64, 'label': '第二张'}
         with self.learning.transaction() as conn:

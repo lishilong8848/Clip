@@ -266,7 +266,24 @@ onBeforeUnmount(()=>{disposed=true;controller?.abort();recipientController?.abor
 
 <style scoped>
 .ps-definition-count{align-self:center;margin-right:auto;color:var(--v2-muted)}
-.ps-desk{min-width:0;container:shift-check / inline-size}.ps-heading,.ps-context,.ps-controls,.ps-receipt,.ps-form-head{display:flex;align-items:center;flex-wrap:wrap;gap:.4rem .7rem}
+.ps-desk{min-width:0;container:shift-check / inline-size}
+.workspace-v2 .ps-desk:not(.v2-widget *) {
+  box-sizing:border-box;padding:12px;background:var(--soft-face);
+  border:1px solid var(--soft-edge);border-radius:var(--workbench-panel-radius,10px);
+}
+.workspace-v2 .ps-desk.has-pending-checks:not(.v2-widget *)::before {inset:0;background:none;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--cf-danger) 42%,transparent)}
+.workspace-v2 .ps-desk .ps-context .v2-check-alert {background:color-mix(in srgb,var(--cf-danger) 9%,var(--soft-face));color:var(--cf-danger);padding:3px 8px;border-radius:6px}
+.workspace-v2 .ps-desk .ps-controls .n-button {min-height:34px}
+.workspace-v2 .ps-desk .v2-check-choice {padding:10px 12px;gap:5px;border:1px solid var(--soft-edge);transition:border-color .15s,background-color .15s}
+.workspace-v2 .ps-desk .v2-check-choice:enabled:hover {border-color:var(--v2-blue)}
+.workspace-v2 .ps-desk .v2-check-choice.is-selected {box-shadow:inset 3px 0 var(--v2-blue);background:color-mix(in srgb,var(--v2-blue) 7%,var(--soft-face));border-color:color-mix(in srgb,var(--v2-blue) 40%,var(--soft-edge))}
+.workspace-v2 .ps-desk .v2-check-choice.is-selected > span {color:var(--v2-blue)}
+.workspace-v2 .ps-desk .v2-check-form>footer {background:var(--soft-face)}
+@media(max-width:600px) {
+  .workspace-v2 .ps-desk:not(.v2-widget *) {padding:10px}
+  .workspace-v2 .ps-desk .ps-controls .n-button {min-height:42px}
+}
+.ps-heading,.ps-context,.ps-controls,.ps-receipt,.ps-form-head{display:flex;align-items:center;flex-wrap:wrap;gap:.4rem .7rem}
 .ps-heading,.ps-receipt,.ps-form-head{justify-content:space-between}.ps-heading{border-bottom:1px solid var(--v2-palette-border,#cedbd7);padding:.3rem 0 .55rem}.ps-heading strong{font-size:var(--cf-font-section)}.ps-form-head strong{font-size:var(--cf-font-body);font-weight:600}
 .ps-context small,.ps-receipt small,.ps-form-head span,.ps-shifts-label small{color:var(--v2-muted,#556d66);font-size:.8rem}.ps-controls .n-select{width:6.8rem;max-width:100%}
 .ps-shifts-label{display:flex;align-items:center;justify-content:space-between;gap:.5rem;font-size:.9rem}

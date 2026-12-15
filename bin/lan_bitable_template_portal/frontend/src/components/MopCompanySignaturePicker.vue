@@ -147,17 +147,27 @@ function personHasUsableSignature(person: Dict | null | undefined): boolean {
   gap: 6px;
 }
 
-.inline-search input {
+.inline-search input, .inline-search .signature-refresh {
+  box-sizing: border-box;
   min-width: 0;
+  min-height: 36px;
+  border-radius: 7px;
+  border: 1px solid var(--soft-edge, #d6e3f2);
+  padding: 7px 10px;
+  font: 400 14px/1.4 var(--cf-font-family, sans-serif);
+  color: var(--v2-ink, #183252);
+  background: var(--soft-face, white);
 }
-
-.signature-refresh {
-  min-width: 42px;
-  min-height: 30px;
-  border-radius: 999px;
-  padding: 4px 9px;
-  font-size: 11px;
-  line-height: 1;
+.inline-search .signature-refresh {
+  color: var(--v2-blue, #1d4ed8);
+  font-weight: 600;
+  cursor: pointer;
+}
+.inline-search .signature-refresh:disabled {opacity:.55;cursor:wait}
+.inline-search .signature-refresh:enabled:hover, .inline-search input:focus {border-color:var(--v2-blue, #1d4ed8)}
+@media (max-width: 720px) {
+  .inline-search input, .inline-search .signature-refresh {min-height:44px}
+  .inline-search input {font-size:16px}
 }
 
 .search-inline-status {

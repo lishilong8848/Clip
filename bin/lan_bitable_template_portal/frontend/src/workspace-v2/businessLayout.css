@@ -1,6 +1,12 @@
 /* Route-owned panels and controls shared by the V2 business pages. Keep the workbook
    and attachment viewers as documents: their paper, cell geometry and ink are data. */
 @media screen {
+  .workspace-v2 :is(.entry-desk,.admin-shell) > .serenity-heading > button {
+    display:inline-flex;align-items:center;justify-content:center;min-height:36px;padding:6px 12px;
+    border:1px solid var(--soft-edge);border-radius:7px;background:var(--soft-face);
+    color:var(--v2-blue);font:500 14px/1.4 var(--cf-font-family);cursor:pointer;
+  }
+  .workspace-v2 :is(.entry-desk,.admin-shell) > .serenity-heading > button:hover {background:var(--soft-sky);border-color:currentColor}
   .signature-strip {min-width:0;margin-top:10px}
   .signature-strip > .serenity-heading {flex-wrap:wrap;align-items:flex-start}
   .signature-strip > .serenity-heading > div:first-child {flex:1 1 10rem;min-width:0}
@@ -19,18 +25,6 @@
   .signature-strip p,.signature-strip header span {color:var(--v2-muted);font-size:var(--cf-font-meta)}
   .sign-sample {margin:8px 0;padding:8px;display:inline-grid;background:white;border:1px solid var(--soft-edge);border-radius:8px}
   .sign-sample img {max-width:min(100%,275px);max-height:105px;object-fit:contain}
-  .guard-station h2,.guard-station h3 {margin:.25em 0;font-family:var(--soft-title)}
-  .guard-line,.guard-tags,.guard-file {display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
-  .guard-line>span,.guard-station small,.guard-file span {font-size:12px;color:var(--v2-muted)}
-  .guard-index,.guard-checks {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,235px),1fr));gap:9px;margin:8px 0}
-  .guard-index article,.guard-checks>div {display:grid;align-content:start;min-width:0;gap:5px;border:1px solid var(--soft-edge);border-radius:12px;padding:10px;background:var(--soft-face);overflow-wrap:anywhere}
-  .guard-index article[data-selected=true] {border-color:var(--v2-blue);background:var(--soft-mint)}
-  .guard-index article>button:first-child {display:grid;gap:4px;width:100%;text-align:start;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer}
-  .guard-index article>button:not(:first-child) {justify-self:start}.guard-station img {max-width:100%;max-height:240px;object-fit:contain}
-  .guard-inputs {display:grid;gap:10px;border:0;padding:0;margin:8px 0 14px;min-width:0}
-  .guard-inputs textarea,.guard-inputs input:not([type=checkbox]) {width:100%;min-width:0}
-  .guard-inputs .serenity-segment {justify-self:start}.guard-inputs textarea {min-height:45px}.guard-tags {justify-content:flex-start}
-  .guard-file {justify-content:flex-start;padding:15px;border:1px dashed var(--v2-muted);border-radius:12px}
   html.workspace-v2[data-v2-theme] {
     --soft-title:var(--cf-font-family);
     --soft-mint:color-mix(in srgb,var(--cf-success) 7%,var(--soft-face));

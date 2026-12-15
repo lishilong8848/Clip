@@ -58,7 +58,7 @@
       </article>
     </div>
     <div v-else-if="people.length" class="panel-empty">当前筛选下没有人员。</div>
-    <div v-else class="panel-empty">请从左侧选择公司人员。</div>
+    <div v-else class="panel-empty">请在公司人员列表中选择。</div>
   </section>
 </template>
 

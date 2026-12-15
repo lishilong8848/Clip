@@ -638,19 +638,9 @@ class LearningCloud:
             record = self._write_record(BANK_TABLES[bank], fields, operation_id, qid, rid)
         return {**q, "id": qid, "record_id": record["record_id"]}
 
-    def save_sharing_question(self, batch, question, operation_id):
-        self._require_write()
-        _nonempty(operation_id, "operation_id")
-        from .learning_sharing import QUESTION_TYPES, validate_questions
-
-        if not isinstance(batch, dict) or batch.get('status') not in {'published', 'closed'} or not isinstance(question, dict):
-            raise LearningCloudError('只能将已发布的纪要题目同步到题库')
-        bid = _identifier(batch.get('id'), 'batch.id', r'[0-9a-f]{32}')
-        checked = validate_questions(batch.get('questions'), batch.get('source', {}).get('text', ''), batch.get('question_types'), images=batch.get('source', {}).get('images', []))
-        q = next((item for item in checked if item['id'] == question.get('id')), None)
-        if q is None or q != question:
-            raise LearningCloudError('题库任务与已发布题目快照不一致，未写入')
-        identity = f"sharing:{bid}:{q['id']}"
+    @staticmethod
+    def _sharing_fields(batch, q, bid, identity):
+        from .learning_sharing import QUESTION_TYPES
         metadata = {'source': 'meeting-sharing', 'sync_id': identity, 'batch_id': bid, 'question_id': q['id'], 'type': q['type']}
         if q.get('image_ids'):
             metadata['image_ids'] = q['image_ids']
@@ -673,19 +663,57 @@ class LearningCloud:
             fields['选项'] = '\n'.join(f'{chr(65 + i)}. {option}' for i, option in enumerate(q['options']))
         if q.get('image_ids'):
             fields['备注'] += '\n题图（登录后查看）：' + batch.get('image_page_url', '')
+        return fields
+
+    def save_sharing_question(self, batch, question, operation_id, *, revision=None):
+        self._require_write()
+        _nonempty(operation_id, "operation_id")
+        from .learning_sharing import validate_questions
+
+        if not isinstance(batch, dict) or batch.get('status') not in {'published', 'closed'} or not isinstance(question, dict):
+            raise LearningCloudError('只能将已发布的纪要题目同步到题库')
+        bid = _identifier(batch.get('id'), 'batch.id', r'[0-9a-f]{32}')
+        checked = validate_questions(batch.get('questions'), batch.get('source', {}).get('text', ''), batch.get('question_types'), images=batch.get('source', {}).get('images', []))
+        q = next((item for item in checked if item['id'] == question.get('id')), None)
+        if q is None or q != question:
+            raise LearningCloudError('题库任务与已发布题目快照不一致，未写入')
+        identity = f"sharing:{bid}:{q['id']}"
+        fields = self._sharing_fields(batch, q, bid, identity)
         with self._lock:
             if not self._sharing_schema_ready:
                 self._check_fields(self._fields(SHARING_TABLE_ID), SHARING_FIELDS, required=True)
                 self._sharing_schema_ready = True
-            rows = self._list_all(f'tables/{SHARING_TABLE_ID}/records/search', {'filter': {
-                'conjunction': 'and', 'conditions': [{'field_name': META_FIELD, 'operator': 'contains', 'value': [f'"{identity}"']}],
-            }})
-            if len(rows) > 1:
-                raise LearningCloudError('该纪要题目存在多条入库记录，请核验；未重复新增')
-            if rows:
-                record = rows[0]
-                if not _same_fields(fields, record.get('fields')) or (not q['options'] and record.get('fields', {}).get('选项')):
-                    raise LearningCloudError('已入库题目与发布快照不一致，请核验；未覆盖或重复新增')
+            def find_question():
+                rows = self._list_all(f'tables/{SHARING_TABLE_ID}/records/search', {'filter': {
+                    'conjunction': 'and', 'conditions': [{'field_name': META_FIELD, 'operator': 'contains', 'value': [f'"{identity}"']}],
+                }})
+                if len(rows) > 1:
+                    raise LearningCloudError('该纪要题目存在多条入库记录，请核验；未重复新增')
+                return rows[0] if rows else None
+
+            record = find_question()
+            if record is not None:
+                rid = record.get('record_id')
+                if revision and revision.get('record_id') and revision['record_id'] != rid:
+                    raise LearningCloudError('题库记录 ID 已变化，未覆盖原题。')
+                actual = record.get('fields') or {}
+                if not _same_fields(fields, actual) or (not q['options'] and actual.get('选项')):
+                    previous = (revision or {}).get('previous_questions', [])
+                    if (not isinstance(rid, str) or not re.fullmatch(r'rec[A-Za-z0-9]+', rid)
+                            or not q['options'] and actual.get('选项')
+                            or not any(old['id'] == q['id'] and _same_fields(
+                                self._sharing_fields(batch, old, bid, identity), actual) for old in previous)):
+                        raise LearningCloudError('已入库题目与发布快照不一致，请核验；未覆盖或重复新增')
+                    patch = {k: fields[k] for k in ('题目', '选项', '答案', '备注')
+                             if k in fields and not _same_fields({k: fields[k]}, actual)}
+                    if not patch:
+                        raise LearningCloudError('题库标识或来源不一致，未覆盖原题。')
+                    self._request('PUT', f'tables/{SHARING_TABLE_ID}/records/{rid}', {'fields': patch})
+                    record = find_question()
+                    if not record or record.get('record_id') != rid or not _same_fields(fields, record.get('fields')):
+                        raise LearningCloudWriteUncertain('原题更新尚未回读确认，将核验原记录后重试。')
+            elif revision and (revision.get('record_id') or revision.get('require_existing')):
+                raise LearningCloudError('未找到原题库记录，未重新新增。')
             else:
                 data = self._request('POST', f'tables/{SHARING_TABLE_ID}/records', {'fields': fields},
                                      {'client_token': _client_token('record', SHARING_TABLE_ID, identity)})

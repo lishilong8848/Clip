@@ -357,6 +357,47 @@ class SharingExercises:
         self.changed_batch(batch, now().date().isoformat())
         return {'id': identity, 'deleted': True}
 
+    def delete_participant(self, identity, open_id, version, actor):
+        self.learning._admin(actor)
+        if not isinstance(open_id, str) or not re.fullmatch(r'ou_[A-Za-z0-9]+', open_id):
+            raise LearningError('参会人标识无效。')
+        with self.learning.transaction() as conn:
+            batch = self.batch(identity, conn)
+            if type(version) is not int or version != batch['version']:
+                raise LearningError('批次已变化，请刷新后再删除。', 409)
+            if batch['status'] not in {'draft', 'published', 'closed'}:
+                raise LearningError('该批次当前不能删除个人记录。', 409)
+            if not any(p['open_id'] == open_id for p in batch['participants']):
+                raise LearningError('本批次没有该参会人。', 404)
+            aid = key(identity, open_id)
+            dated = stamp()
+            attempt = self.learning._get('sharing_attempt', aid, conn)
+            if attempt:
+                if attempt.get('batch_id') != identity or attempt.get('open_id') != open_id:
+                    raise LearningError('答卷归属不一致，未删除。', 409)
+                # Keep only ownership and a sync tombstone; no answers, score or usable ticket.
+                tombstone = {k: attempt[k] for k in ('id', 'batch_id', 'open_id', 'person_id', 'scope', 'date', 'app_id') if k in attempt}
+                tombstone.update(deleted_at=dated, deleted_by=actor['id'])
+                self.learning._put('sharing_attempt', aid, tombstone, conn)
+            batch['participants'] = [p for p in batch['participants'] if p['open_id'] != open_id]
+            batch['requested_participants'] = [p for p in batch.get('requested_participants', []) if p['open_id'] != open_id]
+            batch['excluded_open_ids'] = [oid for oid in batch.get('excluded_open_ids', []) if oid != open_id]
+            batch.update(version=batch['version'] + 1, edited_at=dated, edited_by=actor['id'])
+            self.learning._put('sharing_batch', identity, batch, conn)
+            for row in conn.execute("""SELECT key,payload FROM documents WHERE kind='sharing_delivery'
+                AND json_extract(payload,'$.batch_id')=? AND json_extract(payload,'$.attempt_id')=?
+                AND json_extract(payload,'$.kind') IN ('paper','reminder','result')""", (identity, aid)).fetchall():
+                job = json.loads(row[1])
+                if job['status'] in {'pending', 'failed'}:
+                    job.update(status='skipped', error='本场个人答题记录已删除，停止后续通知。')
+                    self.learning._put('sharing_delivery', row[0], job, conn)
+            audit_id = 'sharing_delete_participant:' + aid
+            self.learning._put('audit', audit_id, {'id': audit_id, 'kind': 'sharing_delete_participant',
+                'batch_id': identity, 'person_id': (attempt or {}).get('person_id', ''), 'open_id': open_id,
+                'by': actor['id'], 'at': dated}, conn)
+        self.changed_batch(batch, (attempt or {}).get('date'), now().date().isoformat())
+        return {'id': identity, 'deleted': True}
+
     def create(self, url, operation_id, actor, question_types=None, *, material_urls=None, material_ids=None,
                participant_ids=None, auto_generate=True, title='', import_questions=False, initial_questions=None):
         self.learning._admin(actor)
@@ -418,7 +459,7 @@ class SharingExercises:
         conn = conn or self.learning._connect()
         try:
             projection = "json_remove(payload,'$.answers','$.draft_answers','$.saved_operations','$.ticket'),(SELECT count(*) FROM json_each(documents.payload,'$.draft_answers'))" if summary else 'payload'
-            rows = conn.execute("SELECT " + projection + " FROM documents WHERE kind='sharing_attempt' AND json_extract(payload,'$.batch_id')=? ORDER BY key", (identity,))
+            rows = conn.execute("SELECT " + projection + " FROM documents WHERE kind='sharing_attempt' AND json_extract(payload,'$.batch_id')=? AND COALESCE(json_extract(payload,'$.deleted_at'),'')='' ORDER BY key", (identity,))
             return [{**json.loads(row[0]), **({'saved_count': row[1]} if summary else {})} for row in rows]
         finally:
             if own: conn.close()
@@ -441,6 +482,24 @@ class SharingExercises:
                     ORDER BY COALESCE(json_extract(payload,'$.date'),'') DESC,updated DESC,key DESC) AS latest
                 FROM documents WHERE kind='sharing_delivery' AND json_extract(payload,'$.batch_id')=?
                     AND json_extract(payload,'$.kind') IN ('paper','reminder','result')) WHERE latest=1""", (identity,))]
+            recallable = set()
+            retryable = set()
+            active_attempts = {p['id']: p for p in all_attempts}
+            today = now().date().isoformat()
+            if actor.get('is_admin'):
+                for row in conn.execute("""SELECT json_extract(payload,'$.attempt_id'),json_extract(payload,'$.message_id'),
+                    json_extract(payload,'$.status'),json_extract(payload,'$.error'),
+                    json_extract(payload,'$.kind'),json_extract(payload,'$.date'),json_extract(payload,'$.retry_queued')
+                    FROM documents WHERE kind='sharing_delivery' AND json_extract(payload,'$.batch_id')=?
+                      AND json_extract(payload,'$.kind') IN ('paper','reminder','result')
+                      AND json_extract(payload,'$.status') IN ('sent','failed','pending')""", (identity,)):
+                    item = active_attempts.get(row[0], {})
+                    if (not row[1] and not row[6] and (row[2] == 'failed' or row[2] == 'pending' and row[3])
+                            and (row[4] == 'result' or batch['status'] == 'published' and not item.get('submitted_at')
+                                 and (row[4] != 'reminder' or row[5] == today))):
+                        retryable.add(row[0])
+                    if row[2] == 'sent' and isinstance(row[1], str) and re.fullmatch(r'om_[A-Za-z0-9]+', row[1]):
+                        recallable.add(row[0])
         # Original task receipts repair older mixed status fields without resending anything.
         by_attempt = {p['id']: p for p in attempts}
         for job in delivery:
@@ -452,6 +511,9 @@ class SharingExercises:
         excluded = set(batch.get('excluded_open_ids') or [])
         participants = [{k: p.get(k, '') for k in ('name', 'person_id', 'scope', 'open_id')} | {
             'exempted': p['open_id'] in excluded,
+            **({'can_recall': values.get(p['open_id'], {}).get('id') in recallable,
+                'can_retry_delivery': values.get(p['open_id'], {}).get('id') in retryable
+                and not values.get(p['open_id'], {}).get('notifications_recalled')} if actor.get('is_admin') else {}),
             'submitted_at': values.get(p['open_id'], {}).get('submitted_at', ''),
             'correct': values.get(p['open_id'], {}).get('correct'),
             'choice_count': sum(question_by_id.get(qid, {}).get('type') in {'single', 'multiple'} for qid in values.get(p['open_id'], {}).get('question_ids', [])),
@@ -464,6 +526,8 @@ class SharingExercises:
             'saved_count': values.get(p['open_id'], {}).get('saved_count', len(values.get(p['open_id'], {}).get('draft_answers', {}))),
         } for p in participants]
         result = {k: batch.get(k, '') for k in ('id', 'title', 'url', 'status', 'version', 'created_at', 'published_at', 'error', 'progress', 'generation_note')}
+        if batch.get('revised_at'):
+            result['revised_at'] = batch['revised_at']
         result.update(participants=participants, question_count=len(batch['questions']),
                       completed=sum(bool(p['submitted_at']) for p in participants if not p['exempted']),
                       total=sum(not p['exempted'] for p in participants), attendee_total=len(participants))
@@ -478,7 +542,7 @@ class SharingExercises:
             mine = self.learning._get('sharing_attempt', mine['id'])
         if mine and not actor.get('shared_account'):
             result['paper'] = {k: mine.get(k, '' if k == 'submitted_at' else {}) for k in ('id', 'open_id', 'question_ids', 'draft_answers', 'submitted_at')}
-            result['paper'].update(progress_version=mine.get('progress_version', 0), question_count=len(mine['question_ids']), page_size=5)
+            result['paper'].update(review_ids=mine.get('review_ids', []), progress_version=mine.get('progress_version', 0), question_count=len(mine['question_ids']), page_size=5)
         if actor.get('is_admin') and not progress_only:
             result['questions'] = copy.deepcopy(batch['questions'])
             result['source_text'] = (batch.get('source') or {}).get('text', '')
@@ -530,7 +594,7 @@ class SharingExercises:
         if not isinstance(open_id, str) or not re.fullmatch(r'ou_[A-Za-z0-9]+', open_id):
             raise LearningError('答卷人员标识无效。')
         attempt = self.learning._get('sharing_attempt', key(identity, open_id))
-        if not attempt or attempt['batch_id'] != identity or attempt['open_id'] != open_id:
+        if not attempt or attempt.get('deleted_at') or attempt['batch_id'] != identity or attempt['open_id'] != open_id:
             raise LearningError('此批次没有该人员答卷。', 404)
         return {k: attempt.get(k) for k in ('name', 'open_id', 'question_ids', 'answers', 'correct', 'submitted_at')}
 
@@ -601,6 +665,104 @@ class SharingExercises:
             self.learning._put('sharing_delivery', identity, {'id': identity, 'kind': kind, 'status': 'pending',
                 'due_at': now().timestamp(), 'failures': 0, **values}, conn)
 
+    @staticmethod
+    def _check_card_size(sizing_batch, attempt):
+        questions = sizing_batch['questions']
+        source_questions = {q['id']: q for q in questions}
+        completed = {**attempt, 'correct': sum(source_questions[qid]['type'] != 'interview' for qid in attempt['question_ids']),
+                     'answers': {qid: ('答' * 1000 if source_questions[qid]['type'] == 'interview' else list(range(len(source_questions[qid]['options'])))) for qid in attempt['question_ids']}}
+        for page in range((len(attempt['question_ids']) + 4) // 5):
+            for card in (exercise_card(sizing_batch, attempt, page=page), exercise_card(sizing_batch, completed, result=True, page=page)):
+                if len(json.dumps(card, ensure_ascii=False).encode()) > 28000:
+                    raise LearningError('题目或解析过长，超过飞书每页5题卡片大小限制；请缩短后重新发布，尚未发送。')
+
+    @staticmethod
+    def _sizing_batch(batch, questions, app_id):
+        # Reserve the full image-key size before publishing any recipient's paper.
+        return {**batch, 'questions': questions, 'app_id': app_id, 'card_images': {
+            image['id']: {'image_key': 'img_' + 'x' * 500, 'app_id': app_id, 'sha256': image['sha256']}
+            for image in batch['source'].get('images', [])}}
+
+    def revise(self, identity, payload, actor):
+        """Correct a published paper in place without changing its assignments or sending cards."""
+        self.learning._admin(actor)
+        if not self.learning._restored:
+            raise LearningError('学练历史数据尚未恢复完整，暂不能修改已发布试题。', 409)
+        if payload.get('confirmed') is not True or set(payload) != {'version', 'questions', 'confirmed'}:
+            raise LearningError('请核对修改范围和成绩影响后确认保存。')
+        with self.learning.transaction() as conn:
+            batch = self.batch(identity, conn)
+            if batch['status'] not in {'published', 'closed'} or payload['version'] != batch['version']:
+                raise LearningError('批次已变化，请重新读取后核对。', 409)
+            old = batch['questions']
+            incoming = payload['questions']
+            if not isinstance(incoming, list) or len(old) != len(incoming):
+                raise LearningError('发布后不能增删试题。')
+            for i, (before, after) in enumerate(zip(old, incoming), 1):
+                if (not isinstance(after, dict) or after.get('id') != before['id']
+                        or after.get('type') != before['type']
+                        or after.get('origin', 'ai') != before.get('origin', 'ai')
+                        or after.get('image_ids', []) != before.get('image_ids', [])
+                        or not isinstance(after.get('options'), list)
+                        or len(after['options']) != len(before['options'])):
+                    raise LearningError(f'第{i}题的题号、题型、来源、题图和选项数量须保持不变。')
+                if any(isinstance(opt, str) and opt.strip() in before['options'] and opt.strip() != before['options'][n]
+                       for n, opt in enumerate(after['options'])):
+                    raise LearningError(f'第{i}题不能调整原选项顺序，避免已有作答错位。')
+            source = batch.get('source') or {}
+            questions = validate_questions(incoming, source.get('text', ''), batch.get('question_types'),
+                                           images=source.get('images', []))
+            changes = {q['id']: prev for prev, q in zip(old, questions) if prev != q}
+            if not changes:
+                raise LearningError('试题内容没有变化。')
+            attempts = self.attempts(identity, conn)
+            expected = {p['open_id'] for p in assigned_participants(batch)}
+            if len(expected) != len(attempts) or expected != {a['open_id'] for a in attempts}:
+                raise LearningError('本批答卷尚未恢复完整，未修改试题和成绩。', 409)
+            by_id = {q['id']: q for q in questions}
+            changed_keys = {qid for qid, prev in changes.items() if prev['correct'] != by_id[qid]['correct']}
+            changed_text = {qid for qid, prev in changes.items()
+                            if any(prev[k] != by_id[qid][k] for k in ('stem', 'options'))}
+            sizing = self._sizing_batch(batch, questions, batch['app_id'])
+            regraded = 0
+            for attempt in attempts:
+                ids = attempt['question_ids']
+                if not changes.keys() & set(ids):
+                    continue
+                if not set(ids).issubset(by_id) or (attempt['submitted_at'] and set(ids) != set(attempt['answers'])):
+                    raise LearningError('原答卷不完整，请先核对分题和提交记录。', 409)
+                if attempt['submitted_at']:
+                    if changed_keys.intersection(ids):
+                        attempt.setdefault('original_correct', attempt['correct'])
+                        score = sum(by_id[qid]['type'] != 'interview' and attempt['answers'][qid] == by_id[qid]['correct']
+                                    for qid in ids)
+                        regraded += int(score != attempt['correct'])
+                        attempt['correct'] = score
+                else:
+                    # Keep draft data, including images. Require renewed page confirmation for changed prompts.
+                    review = set(attempt.get('review_ids', [])) | changed_text.intersection(attempt.get('draft_answers', {}))
+                    attempt['review_ids'] = [qid for qid in ids if qid in review]
+                    attempt['progress_version'] = attempt.get('progress_version', 0) + 1
+                    attempt['revision_progress'] = attempt['progress_version']
+                self._check_card_size(sizing, attempt)
+                if not attempt['submitted_at'] or changed_keys.intersection(ids):
+                    self.learning._put('sharing_attempt', attempt['id'], attempt, conn)
+            for qid, previous in changes.items():
+                jid = f'bank:{identity}:{qid}'
+                job = self.learning._get('sharing_delivery', jid, conn)
+                if not job or job.get('kind') != 'bank' or job.get('batch_id') != identity or job.get('question_id') != qid:
+                    raise LearningError('原题库同步回执缺失，请先恢复历史记录。', 409)
+                # A previous write may have committed even if its acknowledgement was lost.
+                job.setdefault('previous_questions', []).append(previous)
+                job.update(require_existing=bool(job.get('require_existing') or job.get('record_id') or job['status']=='sent'),
+                           status='pending', due_at=now().timestamp(), failures=0, error='')
+                self.learning._put('sharing_delivery', jid, job, conn)
+            batch.update(version=batch['version']+1, questions=questions, revised_by=actor['id'],
+                         revised_at=stamp(), revised_ids=list(changes))
+            self.learning._put('sharing_batch', identity, batch, conn)
+        self.changed_batch(batch, now().date().isoformat())
+        return {'id': identity, 'changed': len(changes), 'regraded': regraded}
+
     def publish(self, identity, version, actor, app_id):
         self.learning._admin(actor)
         if not self.learning._restored:
@@ -624,10 +786,7 @@ class SharingExercises:
             if not participants: raise LearningError('请至少保留一位参会人参加答题。')
             batch['date'] = now().date().isoformat()
             batch['business_date'] = batch['date']
-            # Reserve the full image-key size before publishing any recipient's paper.
-            sizing_batch = {**batch, 'questions': questions, 'app_id': app_id, 'card_images': {
-                image['id']: {'image_key': 'img_' + 'x' * 500, 'app_id': app_id, 'sha256': image['sha256']}
-                for image in batch['source'].get('images', [])}}
+            sizing_batch = self._sizing_batch(batch, questions, app_id)
             rng = random.SystemRandom()
             for person in participants:
                 aid = key(identity, person['open_id'])
@@ -636,13 +795,7 @@ class SharingExercises:
                            'question_ids': sample_questions(questions, rng), 'ticket': secrets.token_urlsafe(32),
                            'answers': {}, 'correct': None, 'submitted_at': '', 'delivery_status': 'pending'}
                 attempt.update(draft_answers={}, progress_version=0)
-                source_questions = {q['id']: q for q in questions}
-                completed = {**attempt, 'correct': sum(source_questions[qid]['type'] != 'interview' for qid in attempt['question_ids']),
-                             'answers': {qid: ('答' * 1000 if source_questions[qid]['type'] == 'interview' else list(range(len(source_questions[qid]['options'])))) for qid in attempt['question_ids']}}
-                for page in range((len(attempt['question_ids']) + 4) // 5):
-                    for card in (exercise_card(sizing_batch, attempt, page=page), exercise_card(sizing_batch, completed, result=True, page=page)):
-                        if len(json.dumps(card, ensure_ascii=False).encode()) > 28000:
-                            raise LearningError('题目或解析过长，超过飞书每页5题卡片大小限制；请缩短后重新发布，尚未发送。')
+                self._check_card_size(sizing_batch, attempt)
                 self.learning._put('sharing_attempt', aid, attempt, conn)
                 self.enqueue(conn, 'paper', 'paper:' + aid, batch_id=identity, attempt_id=aid)
             for question in questions:
@@ -660,7 +813,7 @@ class SharingExercises:
         with self.learning.transaction() as conn:
             attempt = self.learning._get('sharing_attempt', aid, conn)
             same_person = attempt and (operator.get('union_id') == attempt.get('union_id') if attempt.get('union_id') else operator.get('open_id') == attempt['open_id'])
-            if (not attempt or app_id != attempt['app_id'] or not same_person
+            if (not attempt or attempt.get('deleted_at') or app_id != attempt['app_id'] or not same_person
                     or not isinstance(value.get('ticket'), str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}', value['ticket'])
                     or not hmac.compare_digest(attempt['ticket'], value['ticket']) or not allowed(attempt['open_id'])):
                 raise LearningError('仅当前仍有学练权限的参会人本人可提交，转发卡片不能代答。', 403)
@@ -671,10 +824,14 @@ class SharingExercises:
                         'card': expired_card(self.learning.portal_url().rstrip('/') + '/learning?tab=sharing&batch_id=' + batch['id'])}
             if attempt['submitted_at']:
                 batch = self.batch(attempt['batch_id'], conn)
-                return {'ok': True, 'toast': '已提交，保留首次成绩；答案已安排发送。',
+                return {'ok': True, 'toast': '已提交，保留首次成绩。请在灯塔查看答卷。' if attempt.get('notifications_recalled') else '已提交，保留首次成绩；答案已安排发送。',
                         'card': exercise_card(batch, attempt, result=True, page=value.get('target_page', value.get('page', 0)))}
             batch = self.batch(attempt['batch_id'], conn)
             if batch['status'] != 'published': raise LearningError('此批次已关闭，不能继续提交。', 409)
+            if attempt.get('revision_progress') and (type(value.get('version')) is not int
+                    or value['version'] < attempt['revision_progress']):
+                return {'ok': True, 'toast': '试题已更新，未提交旧卡内容。请核对新版后再答题。',
+                        'card': exercise_card(batch, attempt, page=value.get('page', 0))}
             payload = {'page': value.get('page', 0), 'answers': fields,
                        'version': value.get('version', attempt.get('progress_version', 0)),
                        'operation_id': value.get('operation_id', 'legacy-' + key(aid, json.dumps(fields, sort_keys=True))),
@@ -692,7 +849,7 @@ class SharingExercises:
         with self.learning.transaction() as conn:
             batch = self.batch(identity, conn)
             attempt = self.learning._get('sharing_attempt', key(identity, actor['id']), conn)
-            if not attempt or attempt['open_id'] != actor['id']:
+            if not attempt or attempt.get('deleted_at') or attempt['open_id'] != actor['id']:
                 raise LearningError('答卷不属于当前账号。', 403)
             if attempt['submitted_at']:
                 return {'id': identity, 'submitted': True}
@@ -729,6 +886,9 @@ class SharingExercises:
         if not isinstance(fields, dict) or set(fields) - set(expected):
             raise LearningError('提交题目不属于本页答卷。')
         fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        if attempt.get('revision_progress') and (type(payload.get('version')) is not int
+                or payload['version'] < attempt['revision_progress']):
+            raise LearningError('试题已更新，请核对新题后再保存。', 409)
         operations = attempt.setdefault('saved_operations', {})
         if op in operations:
             if operations[op] != fingerprint:
@@ -759,6 +919,12 @@ class SharingExercises:
                 draft.pop(qid, None)
             else:
                 draft[qid] = self._checked_answer(questions[qid], raw)
+        remaining = [qid for qid in attempt.get('review_ids', []) if qid not in fields]
+        if remaining and payload.get('submit'):
+            first = attempt['question_ids'].index(remaining[0]) // 5 + 1
+            raise LearningError(f'第{first}页试题已更新，请核对并保存该页后再提交。')
+        if 'review_ids' in attempt:
+            attempt['review_ids'] = remaining
         if payload.get('submit') and set(draft) != set(attempt['question_ids']):
             raise LearningError(f"请完成全部{len(attempt['question_ids'])}道题后再提交；此前保存的进度仍保留。")
         if payload.get('submit'):
@@ -775,9 +941,10 @@ class SharingExercises:
         if payload.get('submit'):
             correct = sum(q['type'] != 'interview' and draft[qid] == q['correct'] for qid, q in questions.items() if qid in attempt['question_ids'])
             attempt.update(answers=copy.deepcopy(draft), correct=correct, submitted_at=stamp(), submitted_by=submitted_by)
-            self.enqueue(conn, 'result', 'result:' + attempt['id'], batch_id=batch['id'], attempt_id=attempt['id'])
+            if not attempt.get('notifications_recalled'):
+                self.enqueue(conn, 'result', 'result:' + attempt['id'], batch_id=batch['id'], attempt_id=attempt['id'])
         self.learning._put('sharing_attempt', attempt['id'], attempt, conn)
-        return {'ok': True, 'toast': '已完成，参考答案将发送给你。' if attempt['submitted_at'] else '本页进度已保存，尚未完成整卷。',
+        return {'ok': True, 'toast': ('已完成，请在灯塔查看答案与解析。' if attempt.get('notifications_recalled') else '已完成，参考答案将发送给你。') if attempt['submitted_at'] else '本页进度已保存，尚未完成整卷。',
                 'progress_version': attempt['progress_version']}
 
     def schedule(self, current):
@@ -819,7 +986,7 @@ class SharingExercises:
                     continue
                 if send_reminders:
                     for item in attempts:
-                        if not item['submitted_at'] and (published[:10] < day or published[11:16] < '13:00'):
+                        if not item['submitted_at'] and not item.get('notifications_recalled') and (published[:10] < day or published[11:16] < '13:00'):
                             self.enqueue(conn, 'reminder', f"reminder:{day}:{item['id']}", batch_id=batch['id'], attempt_id=item['id'], date=day)
                 if not included:
                     continue
@@ -842,6 +1009,9 @@ def exercise_card(batch, attempt, *, reminder=False, result=False, page=None):
         raise LearningError('答卷页码无效。')
     title = ('分享会练习 · 答题结果' if result else '分享会练习 · 未完成提醒' if reminder else f'分享会练习 · {count}道题')
     elements = [{'tag': 'div', 'text': plain(batch['title'])}, {'tag': 'div', 'text': plain(attempt['name'] + (' · 已完成' if result else f' · 共{count}题，已保存{len(attempt.get("draft_answers", {}))}题') + f' · 第{page + 1}/{pages}页')}]
+    if attempt.get('review_ids') and not result:
+        numbers = '、'.join(str(attempt['question_ids'].index(qid)+1) for qid in attempt['review_ids'])
+        elements.append({'tag': 'div', 'text': plain(f'第{numbers}题已修改，请核对原作答并保存对应页面。')})
     form = []
     questions = {q['id']: q for q in batch['questions']}
     image_hashes = {image['id']: image['sha256'] for image in batch.get('source', {}).get('images', [])}

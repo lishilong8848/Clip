@@ -290,11 +290,38 @@ export const detailCases={
     await p.waitForFunction(()=>document.querySelector('.gd-lightbox img')?.naturalWidth>0);
     await click('关闭',p.locator('.gd-lightbox'));
   },
+  async 班前检查({p,go,shot,click,origin,device}){
+    await isolatedCollab(p,origin,device,'pre-shift-checks');
+    await go('/?entry=pre_shift&scope=A');
+    const form=p.locator('.ps-desk .v2-check-form'),rows=form.locator('.ps-form-row');
+    await shot('当班检查清单',rows.first());
+    assert.equal(await rows.count(),3);
+    assert.equal(await form.getByRole('radio',{checked:true}).count(),0);
+    await click('提交检查',form);
+    await form.locator('.v2-check-form-error').waitFor();
+    for(const i of [0,1])await rows.nth(i).getByText('无异常',{exact:true}).click();
+    await rows.last().getByText('异常',{exact:true}).click();
+    await rows.last().locator('textarea').fill('隔离测试异常说明');
+    await shot('异常项与提交',rows.last());
+    const post=p.waitForRequest(r=>r.url()===origin+'/api/pre-shift-checks/submit'&&r.method()==='POST');
+    await click('提交检查',form);
+    const {answers}=(await post).postDataJSON();
+    assert.deepEqual(answers.map(a=>a.status),['normal','normal','abnormal']);
+    assert.equal(answers[2].note,'隔离测试异常说明');
+    await p.locator('.v2-check-choice.is-done').first().waitFor();
+    await click('历史检查记录');
+    await shot('历史记录',p.getByText('返回检查清单',{exact:true}));
+  },
   async 重保办理({p,go,shot,b,click,origin,device}){
     await isolatedCollab(p,origin,device,'critical-guard');
     await go(guard);const form=p.locator('.guard-sheet');
     await shot('楼栋任务与检查项',form.locator('.guard-checks'));await b('异常',form).first().click();await form.getByLabel('异常说明').fill('复查泵房水位');
     await shot('检查异常说明',form.getByLabel('异常说明'));
+    await form.locator('.gd-filter').click();
+    assert.equal(await form.locator('.gd-check:visible').count(),1);
+    await form.locator('.gd-filter').click();
+    assert.equal(await form.locator('.gd-check:visible').count(),3);
+    assert.equal(await form.getByLabel('异常说明').inputValue(),'复查泵房水位');
     await click('全部正常',form);await shot('全部正常覆盖确认',dialog(p));await click('取消',dialog(p));
     await click('刷新',p.locator('.guard-station'));await shot('未保存检查离开确认',dialog(p));await click('取消',dialog(p));
     await click('编辑模板',form);const editor=p.getByRole('dialog',{name:'编辑检查模板'});
@@ -304,6 +331,7 @@ export const detailCases={
     await go(guard);await form.getByLabel('异常说明').waitFor();assert.equal(await form.getByLabel('异常说明').inputValue(),'复查泵房水位');
     await shot('保存后的检查结果',form.getByLabel('异常说明'));await click('管理任务');await shot('管理天气与任务',p.getByRole('heading',{name:'天气戒备'}));
     await click('发布任务');await shot('发布任务表单',p.locator('.gd-publish'));
+    if(await p.locator('.gd-switch').isVisible())await click('切换任务');
     await b(/^删除 /).first().click();await shot('删除重保任务确认',dialog(p));await click('取消',dialog(p));
   }
 };

@@ -66,6 +66,7 @@ const pageStyles: Record<string, string[]> = {
   'CabinetPowerPage.vue': ['cabinetDesk'],
   'CabinetPowerBatchPage.vue': ['cabinetBatch','cabinetDesk'],
   'DailyTaskChecklistPage.vue': ['operationsDesk'],
+  'CriticalGuardPage.vue': ['criticalGuardDesk'],
   'EventManagementPage.vue': ['events','operationsDesk'],
   'WorkHandoverPage.vue': ['handover'],
   'DrillManagementPage.vue': ['drillRiskDesk'],

@@ -1010,6 +1010,8 @@ def _today_learning(service, current, data, scope='', identity=''):
     batches = {b['id']: b for b in data['sharing_batch'] if b.get('status') in {'published', 'closed'}}
     sharing_by_person, sharing_dates = defaultdict(list), set()
     for attempt in data['sharing_attempt']:
+        if attempt.get('deleted_at'):
+            continue
         sharing_by_person[attempt.get('person_id')].append(attempt)
         pid, batch = attempt.get('person_id'), batches.get(attempt.get('batch_id'))
         if (not pid or not batch or identity and pid != identity or scope and attempt.get('scope') != scope

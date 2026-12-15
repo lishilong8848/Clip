@@ -203,6 +203,36 @@ class LearningCloudTests(unittest.TestCase):
         self.assertTrue(all(uuid.UUID(token).version == 4 for token in tokens))
         self.assertEqual(len(set(tokens)), 5)
 
+    def test_sharing_revision_updates_original_once_and_guards_remote_changes(self):
+        batch = self.sharing_batch()
+        old = copy.deepcopy(batch['questions'][0])
+        rid = self.remote.save_sharing_question(batch, old, 'job')
+        job = {'record_id': rid, 'previous_questions':[old]}
+        q = batch['questions'][0]
+        q.update(stem='订正后的分享会题目', explanation='修订解析')
+        self.fake.calls.clear()
+        def lost(request, response):
+            if request.method == 'PUT':
+                raise httpx.ReadTimeout('response lost')
+        self.fake.after = lost
+        with self.assertRaises(cloud.LearningCloudWriteUncertain):
+            self.remote.save_sharing_question(batch,q,'job',revision=job)
+        self.fake.after = None
+        self.assertEqual(self.remote.save_sharing_question(batch,q,'job',revision=job),rid)
+        self.assertEqual([m[0] for m in self.fake.mutations()],['PUT'])
+        records = self.fake.records[cloud.SHARING_TABLE_ID]
+        self.assertEqual(records[0]['fields']['题目'],q['stem'])
+        self.fake.calls.clear()
+        with self.assertRaises(cloud.LearningCloudError):
+            self.remote.save_sharing_question(batch,q,'job',revision={**job,'record_id':'recWrong'})
+        records[0]['fields']['答案']='人工修订'
+        with self.assertRaises(cloud.LearningCloudError):
+            self.remote.save_sharing_question(batch,q,'job',revision=job)
+        records.clear()
+        with self.assertRaises(cloud.LearningCloudError):
+            self.remote.save_sharing_question(batch,q,'job',revision=job)
+        self.assertFalse(self.fake.mutations())
+
     def test_sharing_bank_recovers_committed_write_after_response_loss(self):
         batch = self.sharing_batch(); q = batch['questions'][0]
         def fail(request, response):

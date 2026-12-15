@@ -48,7 +48,7 @@
   }
 
   /* Short collections share spare columns. Keep upload and action rows together. */
-  .workspace-v2 .v2-main :is(.guard-index, .guard-checks, .drd-screen .drd-shortlist,
+  .workspace-v2 .v2-main :is(.drd-screen .drd-shortlist,
       .transfer-ledger, .scene-catalog) {
     grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--tile-width, 235px)), 1fr));
     align-items: stretch;
@@ -56,21 +56,18 @@
   }
   .workspace-v2 .transfer-ledger { --tile-width: 338px }
   .workspace-v2 .scene-catalog { --tile-width: 265px }
-  .workspace-v2 .v2-main :is(.guard-index, .guard-checks, .drd-shortlist, .transfer-ledger, .scene-catalog,
+  .workspace-v2 .v2-main :is(.drd-shortlist, .transfer-ledger, .scene-catalog,
     .account-directory, .people, .repair-desk-records) > :is(article,button,div) {
     min-width: 0;
     box-sizing: border-box;
     overflow-wrap: anywhere;
   }
-  .workspace-v2 .v2-main :is(.account-directory > article, .ssig .person-card, .guard-checks > div) {
+  .workspace-v2 .v2-main :is(.account-directory > article, .ssig .person-card) {
     display: flex;
     flex-direction: column;
     gap: 6px;
   }
-  .workspace-v2 .v2-main :is(.account-directory .serenity-actions, .ssig .person-card .ssig-actions,
-      .guard-checks > div > .serenity-segment) { margin-block-start: auto }
-  .workspace-v2 .v2-main .guard-checks > div > .serenity-segment { align-self: flex-start }
-  .workspace-v2 .v2-main :is(.gd-index, .guard-checks) { margin-bottom: 0 }
+  .workspace-v2 .v2-main :is(.account-directory .serenity-actions, .ssig .person-card .ssig-actions) { margin-block-start: auto }
   .workspace-v2 .v2-main :is(.identity-body, .access-grid, .overview-grid, .pair-columns, .zh-task-detail) {
     gap: var(--desk-card-gap);
     align-items: stretch;

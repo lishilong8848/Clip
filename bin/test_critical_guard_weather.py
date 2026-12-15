@@ -1028,6 +1028,61 @@ class CriticalGuardWeatherStateTests(unittest.TestCase):
         )
         self.assertNotIn("H", CRITICAL_GUARD_WEATHER_SCOPES)
 
+    def test_completion_highlights_local_findings_and_excludes_reused_drafts(self) -> None:
+        def response(scope, status, note):
+            return {
+                "scope": scope, "sheet_type": "环境安全", "status": status,
+                "cells": {
+                    "template_items": [{"key": "1", "content": "检查：排水" + "环境" * 94}],
+                    "checks": {"1": {"status": "abnormal", "note": note}},
+                },
+            }
+
+        progress = progress_summary({"responses": [
+            response("A", "submitted", "其他楼栋已提交现象"),
+            response("B", "submitted", "积水：深度 2cm\n<at id=all></at> **现场**"),
+            response("C", "draft", "草稿保留的上次异常"),
+        ]}, ("A", "B", "C"))
+        self.assertEqual(progress["abnormal"], 2)
+        params = dict(weather_task={"warning_title": "暴雨蓝色预警"}, progress=progress,
+                      registration_url="https://example.test/check", template_url="https://example.test/template")
+        card = build_weather_guard_card(**params, message_kind="completed", recipient_scope="B")
+        local, park, _ = [el["text"]["content"] for el in card["elements"] if el["tag"] == "div"]
+        self.assertEqual(card["header"]["template"], "orange")
+        self.assertIn('<font color="red">**异常 1 项**</font>', local)
+        self.assertIn('<font color="red">**现象**　积水：深度 2cm ＜at id=all＞＜/at＞ ＊＊现场＊＊</font>', local)
+        self.assertNotIn("其他楼栋", local)
+        self.assertNotIn("积水", park)
+        self.assertIn("其他楼栋已提交现象", park)
+        self.assertIn("异常 2 项", park)
+        self.assertNotIn("上次异常", str(card))
+        with self.assertRaises(ValueError):
+            build_weather_guard_card(**params, message_kind="completed", recipient_scope="C")
+        for kind in ("initial", "reminder"):
+            ongoing = build_weather_guard_card(**params, message_kind=kind, recipient_scope="C")
+            self.assertEqual([btn["url"] for btn in ongoing["elements"][-1]["actions"]],
+                             [params["registration_url"], params["template_url"]])
+            self.assertIn('**现象**　积水', ongoing["elements"][2]["text"]["content"])
+
+    def test_normal_completion_and_large_reports(self) -> None:
+        checks = {}
+        task = {"responses": [{"scope": "A", "status": "submitted", "cells": {"checks": checks}}]}
+        def build():
+            return build_weather_guard_card(weather_task={}, progress=progress_summary(task, ("A",)),
+                                            registration_url="", template_url="",
+                                            message_kind="completed", recipient_scope="A")
+
+        normal = build()
+        self.assertEqual(normal["header"]["template"], "green")
+        self.assertNotIn('color="red"', str(normal))
+        self.assertNotIn("异常 0", str(normal))
+        checks.update({str(i): {"status": "abnormal", "note": "模拟异常" * 45} for i in range(100)})
+        import json
+        large = json.dumps(build(), ensure_ascii=False)
+        self.assertIn("异常 100 项", large)
+        self.assertIn("查看完整记录", large)
+        self.assertLess(len(large.encode()), 28000)
+
     def test_scope_and_all_completion_cards_use_distinct_messages(self) -> None:
         weather_task = {
             "warning_title": "暴雨蓝色预警",
@@ -1040,7 +1095,7 @@ class CriticalGuardWeatherStateTests(unittest.TestCase):
             "scope_count": 5,
             "submitted": 2,
             "total": 10,
-            "abnormal": 0,
+            "abnormal": 1,
             "complete": False,
             "scopes": [
                 {
@@ -1066,8 +1121,9 @@ class CriticalGuardWeatherStateTests(unittest.TestCase):
             "A楼重保检查 · 本楼已完成",
         )
         scope_content = scope_card["elements"][0]["text"]["content"]
-        self.assertIn("A楼已完成本次 2/2 项检查", scope_content)
-        self.assertIn("　异常：设备安全 · 水泵状态：渗水", scope_content)
+        self.assertIn("**A楼**　已提交 2/2 张检查表", scope_content)
+        self.assertIn("设备安全 · 水泵状态", scope_content)
+        self.assertIn('<font color="red">**现象**　渗水</font>', scope_content)
         self.assertFalse(
             any(item.get("tag") == "action" for item in scope_card["elements"])
         )
@@ -1090,7 +1146,10 @@ class CriticalGuardWeatherStateTests(unittest.TestCase):
             all_card["header"]["title"]["content"],
             "南通天气重保 · 全部楼栋已完成",
         )
-        all_content = all_card["elements"][0]["text"]["content"]
+        all_content = "\n".join(el["text"]["content"] for el in all_card["elements"] if el["tag"] == "div")
+        self.assertEqual(all_card["header"]["template"], "orange")
+        self.assertIn('<font color="red">**现象**　渗水</font>', all_content)
+        self.assertEqual(all_content.count("渗水"), 1)
         self.assertIn("全部 5 个楼栋已完成本次重保检查", all_content)
         self.assertIn("戒备要求 · 5项", all_content)
         self.assertIn("5. 应急储备物资清点", all_content)
@@ -1193,28 +1252,21 @@ class CriticalGuardWeatherStateTests(unittest.TestCase):
             "weather-completion-group-key",
             scope_state=scope_state,
         )
-        complete_progress = {
-            "registered_scopes": 5,
-            "completed_scopes": 5,
-            "scope_count": 5,
-            "submitted": 5,
-            "total": 5,
-            "abnormal": 0,
-            "scopes": [
+        service._state_store.get_critical_guard_task = lambda *_args, **_kwargs: {
+            "task_id": "weather-completion-group-task",
+            "responses": [
                 {
                     "scope": scope,
-                    "submitted": 1,
-                    "total": 1,
-                    "complete": True,
-                    "registered": True,
+                    "sheet_type": "设备安全",
+                    "status": "submitted",
+                    "cells": {
+                        "template_items": [{"key": "1", "content": "水泵运行状态"}],
+                        "checks": {"1": {"status": "abnormal", "note": "水泵渗水"}
+                                   if scope == "B" else {"status": "normal"}},
+                    },
                 }
                 for scope in CRITICAL_GUARD_WEATHER_SCOPES
             ],
-            "complete": True,
-        }
-        service._state_store.get_critical_guard_task = lambda *_args, **_kwargs: {
-            "task_id": "weather-completion-group-task",
-            "responses": [],
         }
         service._archive_critical_guard_weather_task = (
             lambda *_args, **_kwargs: {
@@ -1228,15 +1280,9 @@ class CriticalGuardWeatherStateTests(unittest.TestCase):
             cards.append({"card": card, "chat_id": chat_id})
             return True, "ok"
 
-        with (
-            patch(
-                "lan_bitable_template_portal.portal_service.critical_guard_weather_progress",
-                return_value=complete_progress,
-            ),
-            patch(
-                "lan_bitable_template_portal.portal_service.send_interactive_to_chat_id",
-                side_effect=capture_group,
-            ),
+        with patch(
+            "lan_bitable_template_portal.portal_service.send_interactive_to_chat_id",
+            side_effect=capture_group,
         ):
             first = service._reconcile_critical_guard_weather_task(
                 weather_task,
@@ -1265,6 +1311,22 @@ class CriticalGuardWeatherStateTests(unittest.TestCase):
             cards[-1]["card"]["header"]["title"]["content"],
             "南通天气重保 · 全部楼栋已完成",
         )
+        for scope, delivery in zip((*CRITICAL_GUARD_WEATHER_SCOPES, "园区"), cards):
+            card = delivery["card"]
+            self.assertEqual(card["header"]["template"], "orange" if scope in ("B", "园区") else "green")
+            self.assertEqual([el["tag"] for el in card["elements"]], ["div", "hr", "div", "hr", "div"])
+            summary, park, requirements = [el["text"]["content"] for el in card["elements"] if el["tag"] == "div"]
+            self.assertIn("暴雨蓝色预警", summary)
+            self.assertIn("园区进度", park)
+            self.assertIn("戒备要求", requirements)
+            finding = '<font color="red">**现象**　水泵渗水</font>'
+            self.assertIn(finding, summary if scope == "B" else park)
+            self.assertEqual((summary + park).count("水泵渗水"), 1)
+            if scope == "B":
+                self.assertIn('<font color="red">**异常 1 项**</font>', summary)
+            elif scope != "园区":
+                self.assertIn("检查正常", summary)
+                self.assertNotIn("水泵渗水", summary)
         self.assertEqual(
             persisted["scope_state"]["_archive_completion_group"]["sent_at"],
             100,
