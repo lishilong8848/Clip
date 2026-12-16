@@ -81,6 +81,62 @@ async function fixture(page) {
   return ()=>drafts;
 }
 
+async function checkPictureRecovery(page,root,legacyMode,save,step) {
+  const base='/api/eop-scenarios/recEop', uploads=[], attempts=[];
+  let reads=0;
+  const renewed=base+'/image/renewed';
+  const images=scenario.images.map(p=>({...p,url:renewed}));
+  await page.route(url=>url.pathname===base+'/image/fixture'&&url.searchParams.has('original'),
+    route=>route.fulfill({status:403,body:'expired'}));
+  await page.route(url=>url.pathname===renewed,route=>route.fulfill({contentType:'image/svg+xml',
+    body:'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24"/></svg>'}));
+  await page.route(url=>url.pathname===base+'/image',route=>{
+    uploads.push(new URL(route.request().url()).searchParams.get('name'));
+    return route.fulfill({json:{ok:true,data:{token:'new'+uploads.length,ticket:'proof'+uploads.length,name:uploads.at(-1)}}});
+  });
+  await page.route(url=>url.pathname===base,route=>{
+    if (route.request().method()==='GET') {
+      reads++;
+      return route.fulfill({json:{ok:true,data:{...scenario,revision:'v2',images}}});
+    }
+    const body=route.request().postDataJSON();
+    attempts.push(body);
+    if (attempts.length===1) return route.fulfill({status:409,json:{ok:false,error:'隔离版本冲突'}});
+    if (attempts.length===2) return route.fulfill({status:403,json:{ok:false,error:'隔离凭据失效',
+      code:'eop_upload_unverified',image_indexes:[2]}});
+    const persisted=body.images.map(p=>({token:p.token,name:p.name,url:renewed}));
+    return route.fulfill({json:{ok:true,data:{saved:true,record:{...scenario,revision:'v3',fields:body.fields,
+      steps:body.steps,images:persisted}}}});
+  });
+  const first=root.locator('.eop-step').first();
+  const chooser=page.waitForEvent('filechooser');
+  await first.getByRole('button',{name:legacyMode?'为第 1 步添加图片':'加图片',exact:true}).click();
+  const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/w8AAusB9Wl2S+gAAAAASUVORK5CYII=','base64');
+  await (await chooser).setFiles(['场景一.png','场景二.png'].map(name=>({name,buffer:pixel,mimeType:'image/png'})));
+  await first.getByRole('button',{name:'预览 场景二.png'}).waitFor();
+  await first.getByRole('button',{name:'预览 已关联图片'}).click();
+  await page.getByRole('dialog').locator('img[src*="renewed?original=1"]').waitFor();
+  await page.keyboard.press('Escape');
+  await page.getByRole('dialog').waitFor({state:'hidden'});
+  assert.equal(reads,1);
+  assert.equal(await step.inputValue(),'未保存的步骤');
+  await save.click();
+  await root.getByText('隔离版本冲突',{exact:true}).first().waitFor();
+  assert.equal(attempts.length,1);
+  assert.equal(uploads.length,2);
+  await save.click();
+  await root.getByText('记录已保存到飞书。',{exact:true}).waitFor();
+  assert.equal(attempts.length,3);
+  assert.deepEqual(uploads,['场景一.png','场景二.png','场景一.png']);
+  assert.deepEqual(attempts[1].steps[0].images,['photo1','new1','new2']);
+  assert.deepEqual(attempts[2].steps[0].images,['photo1','new3','new2']);
+  assert.equal(attempts[2].images[2].ticket,'proof3');
+  assert.equal(attempts[2].steps[0].text,'未保存的步骤');
+  assert.equal(attempts[2].fields['场景编号'],'EOP-002');
+  assert(!JSON.stringify(attempts).includes('localFile'));
+  await step.fill('再次修改');
+}
+
 try {
   if(!eopOnly)for(const legacyMode of [false,true]){
     const page=await browser.newPage({viewport:{width:1440,height:900}});
@@ -170,6 +226,7 @@ try {
     await page.getByRole('dialog').getByText(legacyMode?'有未保存的更改':'放弃本次修改？').waitFor();
     await page.getByRole('button',{name:'继续编辑'}).click();
     assert.equal(await step.inputValue(),'未保存的步骤');
+    if(width!==440) await checkPictureRecovery(page,root,legacyMode,save,step);
     await root.getByRole('button',{name:'返回场景列表'}).click();
     await page.getByRole('button',{name:legacyMode?'放弃更改':'放弃修改'}).click();
     await root.getByRole('button',{name:/隔离测试场景/}).waitFor();

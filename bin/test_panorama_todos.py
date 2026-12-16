@@ -112,6 +112,13 @@ class PersonalTodoTests(unittest.IsolatedAsyncioTestCase):
         os.environ['LIGHTHOUSE_PANORAMA_TODO_KEY']='off'
         self.assertEqual((await self.client.get(peer.KEY_PATH)).status_code,404)
 
+    async def test_panorama_reuses_verified_ca_context_without_disabling_certificate_checks(self):
+        import ssl
+        first=await peer.panorama_tls_context()
+        self.assertIs(first,await peer.panorama_tls_context())
+        self.assertTrue(first.check_hostname)
+        self.assertEqual(first.verify_mode,ssl.CERT_REQUIRED)
+
     async def test_automatic_key_restarts_and_rejects_invalid_peer(self):
         import asyncio
         remote = peer.PeerKey()

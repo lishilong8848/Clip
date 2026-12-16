@@ -443,6 +443,8 @@
           :scope="scope"
           :summary-record-id="editingRecordId"
           :summary-title="selectedRecordTitle"
+          :parts-scopes="partsScopes"
+          :parts-specialty="partsSpecialty"
           :read-only="selectedRecordReadOnly"
           :can-delete="canDelete"
           :refresh-version="repairSourceRefreshVersion"
@@ -529,6 +531,8 @@
       @reconcile="runRemoteReconcile"
     />
 
+    <ConfirmDialog :open="!!partsClosure.message" title="结案前核对备件" tone="warning"
+      :message="partsClosure.message" confirm-label="仍然保存" @resolve="partsClosure.answer" />
     <ConfirmDialog
       :open="confirmDialog.open"
       :tone="confirmDialog.tone"
@@ -629,6 +633,7 @@ import ConfirmDialog from "./ConfirmDialog.vue";
 import MessageBanner from "./MessageBanner.vue";
 import RepairFieldControl from "./RepairFieldControl.vue";
 import RepairFollowupPanel from "./RepairFollowupPanel.vue";
+import { useRepairClosure, repairScopes, repairSpecialty } from "../repair-parts/lighthouse";
 import RepairPeoplePicker from "./RepairPeoplePicker.vue";
 import RepairTaskCenter from "./RepairTaskCenter.vue";
 import RecordPickerDialog from "./RecordPickerDialog.vue";
@@ -836,6 +841,9 @@ const virtualRecordRows = computed(() => recordVirtualizer.value.getVirtualItems
 const recordVirtualTotalSize = computed(() => recordVirtualizer.value.getTotalSize());
 const total = ref(0);
 const selectedRecord = ref<LooseDict | null>(null);
+const partsScopes = computed(() => repairScopes(props.scope, selectedRecord.value, props.scopeOptions));
+const partsSpecialty = computed(() => repairSpecialty(selectedRecord.value));
+const partsClosure = useRepairClosure();
 const fieldDraft = reactive<Record<string, string>>({});
 const projectWorkerPeople = ref<LooseDict[]>([]);
 const eventLoading = ref(false);
@@ -3429,6 +3437,14 @@ async function saveRecord(): Promise<boolean> {
   const wasEditing = Boolean(editingRecordId.value);
   saving.value = true;
   try {
+    const closing = [...dirtyFieldNames].some(name =>
+      (name === CURRENT_PROJECT_PROGRESS_FIELD_NAME && Number(fieldDraft[name]) === 1)
+      || (name.startsWith("维修结束时间") && !!fieldDraft[name])
+      || (name.startsWith("流程") && fieldDraft[name] === "维修完成"));
+    if (wasEditing && closing) {
+      const repairId = editingRecordId.value;
+      if (!await partsClosure.confirmRepairClosure(partsScopes.value, repairId) || repairId !== editingRecordId.value) return false;
+    }
     if (!editingRecordId.value && !createOperationId.value) {
       createOperationId.value = createRepairOperationId("repair-project");
     }

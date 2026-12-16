@@ -1,4 +1,5 @@
-<section class="cabinet-page cab-desk">
+<section class="cabinet-page cab-desk"
+  :style="{'--cab-formal':stateColors.formal,'--cab-test':stateColors.test,'--cab-off':stateColors.off}">
   <header class="cab-head cab-inline-heading">
     <div><p class="cab-muted">机柜上下电</p><h1>{{ props.scope ? props.scope+'楼机柜工作台' : '园区机柜工作台' }}</h1></div>
       <span v-if="props.scope && !props.readOnly" data-v2-layout-tools="cabinet"></span>
@@ -53,9 +54,20 @@
   </template>
   <PageCanvas v-else page="cabinet" label="机柜管理" :plain="props.readOnly" :blocks="[{id:'summary',title:'供电状态',w:12,h:2,minH:2},{id:'workspace',title:'机柜查询与办理',w:12,h:12,minH:5}]">
     <template #summary><section class="cab-panel cab-summary">
-        <div class="cab-section-head"><h2>供电状态</h2><span>{{ overview.updated_at || '等待读取楼栋资料' }}</span></div>
-      <div class="cab-metrics"><div class="cab-rate"><small>上电率</small><strong>{{ v2CabinetRate }}</strong></div>
-        <button v-for="metric in metricItems" :key="metric.key" @click="showStateRacks(metric.key)"><small>{{ metric.label }}</small><b>{{ overview.counts?.[metric.key] ?? (metric.key==='powered' && overview.counts ? v2CabinetPowered : '—') }}</b></button>
+      <div class="cab-section-head"><h2>{{ props.scope }}楼供电状态</h2><small>{{ overview.updated_at || (loading ? '正在读取楼栋资料…' : '更新时间待核对') }}</small></div>
+      <div class="cab-supply">
+        <div class="cab-supply-rate">
+          <div><span>上电率</span><strong>{{ v2CabinetRate }}</strong></div>
+          <div v-if="v2CabinetRate !== '—'" class="cab-rate-track" aria-hidden="true"><i :style="{width:Math.min(100,parseFloat(v2CabinetRate))+'%'}"></i></div>
+          <small v-if="v2CabinetRate !== '—'">已上电 {{ v2CabinetPowered }} / {{ v2CabinetTotal }} 台</small>
+          <small v-else>{{ overview.counts?.total === 0 ? '当前没有可统计的机柜' : '暂无可计算的上电率' }}</small>
+        </div>
+        <div class="cab-supply-counts" role="group" aria-label="按供电状态查看机柜">
+          <button v-for="metric in metricItems" :key="metric.key" :disabled="!overview.counts" :data-power="metric.key"
+            @click="showStateRacks(metric.key)">
+            <small>{{ metric.label }}</small><b>{{ overview.counts?.[metric.key] ?? (metric.key==='powered' && overview.counts ? v2CabinetPowered : '—') }}</b>
+          </button>
+        </div>
       </div>
     </section>
     </template><template #workspace><div class="cab-workspace-content">

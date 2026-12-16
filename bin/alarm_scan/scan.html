@@ -13,7 +13,7 @@
     main { max-width: 620px; margin: 5vh auto; padding: 30px; background: white; border: 1px solid #dce4ed; border-radius: 16px; }
     .eyebrow { color: #375a7f; font-size: 14px; margin: 0; }
     h1 { font-size: 26px; margin: 8px 0 22px; line-height: 1.4; }
-    #status { border-left: 4px solid #2563eb; padding: 12px 16px; background: #eff6ff; }
+    #status { border-left: 4px solid #2563eb; padding: 12px 16px; background: #eff6ff; overflow-wrap: anywhere; }
     #status.error { border-color: #c2410c; background: #fff7ed; }
     .muted { color: #52647c; font-size: 14px; }
     pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; margin: 20px 0; max-height: 42vh; overflow: auto; }
@@ -30,11 +30,12 @@
   <script type="module" referrerpolicy="no-referrer" src="/assets/usage-pages.js"></script>
 <main>
   <p class="eyebrow">扫码数据中转</p>
-  <h1>正在提交告警</h1>
+  <h1>正在核对告警</h1>
   <p id="status" role="status" aria-live="polite">正在读取二维码内容…</p>
-  <p class="muted" id="hint">本地接收后，将自动打开原有扫码网页。</p>
+  <p class="muted" id="hint">核对完成前请留在此页。</p>
   <pre id="content" aria-label="告警内容"></pre>
   <div class="actions">
+    <a class="primary" id="event" hidden rel="noreferrer">登录灯塔查看原单</a>
     <a class="primary" id="continue" hidden rel="noreferrer">打开原网页</a>
     <button id="retry" hidden>重试提交</button>
     <button id="stay" hidden>停留查看</button>
@@ -48,11 +49,15 @@
   const statusEl = document.getElementById('status');
   const hintEl = document.getElementById('hint');
   const retryBtn = document.getElementById('retry');
+  const eventLink = document.getElementById('event');
   const continueLink = document.getElementById('continue');
   const stayBtn = document.getElementById('stay');
-  let payload, redirectTimer, busy = false;
+  const titleEl = document.querySelector('h1');
+  let payload, next, redirectTimer, busy = false;
 
   function scheduleNext(delay) {
+    continueLink.href = next.href;
+    continueLink.hidden = false;
     stayBtn.hidden = false;
     redirectTimer = setTimeout(() => location.replace(continueLink.href), delay);
   }
@@ -60,21 +65,43 @@
   async function submit() {
     if (busy) return;
     clearTimeout(redirectTimer);
+    for (const link of [continueLink, eventLink]) {
+      link.hidden = true;
+      link.removeAttribute('href');
+    }
     stayBtn.hidden = true;
     busy = true;
     retryBtn.disabled = true;
     retryBtn.hidden = true;
     statusEl.classList.remove('error');
-    statusEl.textContent = '正在提交到本地服务…';
+    titleEl.textContent = '正在核对告警';
+    statusEl.textContent = '正在等待灯塔确认…';
+    hintEl.textContent = '核对完成前请留在此页。';
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 12000);
-    let failureMessage = '灯塔接收暂未确认，可以重试或先打开原网页。';
+    let failureMessage = '暂未收到灯塔确认，请检查网络后重试。';
     try {
       const response = await fetch('/api/alarm-scan/events', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload), signal: controller.signal, keepalive: true
       });
       const result = await response.json();
+      if (controller.signal.aborted) throw new Error();
+      if (response.ok && ['existing', 'review'].includes(result.status)) {
+        const existing = result.status === 'existing';
+        titleEl.textContent = existing ? '告警已关联' : '告警待核对';
+        statusEl.classList.toggle('error', !existing);
+        statusEl.textContent = result.message;
+        hintEl.textContent = '本次扫码未发群，已停止自动跳转。';
+        const scope = payload.louhao;
+        if (existing && ['A', 'B', 'C', 'D', 'E', 'H', '110'].includes(scope)
+            && typeof result.event_id === 'string' && /^web_[a-zA-Z0-9_-]+$/.test(result.event_id)) {
+          const query = new URLSearchParams({ work_type: 'event', scope, alarm_event_id: result.event_id });
+          eventLink.href = '/workbench-lite?' + query.toString();
+          eventLink.hidden = false;
+        }
+        return;
+      }
       if (!response.ok || !['accepted', 'duplicate'].includes(result.status)) {
         failureMessage = result.error || failureMessage;
         throw new Error(failureMessage);
@@ -82,14 +109,10 @@
       const archive = result.archive && result.archive.status;
       const headline = archive === 'deleted' ? '原事件已删除' : archive ? '灯塔事件已登记' : '本地已接收';
       const archiveLabel = ({synced:'多维表已同步', pending:'多维表后台同步中', retry:'多维表等待后台重试', deleted:'原事件保持删除'})[archive];
-      document.querySelector('h1').textContent = headline;
+      titleEl.textContent = headline;
       const feishu = result.feishu && result.feishu.status;
       const ding = result.dingtalk && result.dingtalk.status;
-      if (result.dingtalk_managed) {
-        const target = new URL(continueLink.href);
-        target.searchParams.delete('webhook');
-        continueLink.href = target.href;
-      }
+      if (result.dingtalk_managed) next.searchParams.delete('webhook');
       const label = (name, status) => ({sent:name + '已发送', duplicate:name + '此前已发送', disabled:name + '群推送已关闭', failed:name + '发送未确认', uncertain:name + '回执待核对'})[status] || name + '状态未知';
       const channels = result.dingtalk_managed ? label('钉钉', ding) + '；' + label('飞书', feishu) : label('飞书', feishu);
       statusEl.textContent = [archiveLabel || headline, channels].join('；') + '。';
@@ -103,12 +126,11 @@
         scheduleNext(1800);
       }
     } catch (error) {
-      document.querySelector('h1').textContent = '本地提交未确认';
+      titleEl.textContent = '灯塔接收未确认';
       statusEl.classList.add('error');
       statusEl.textContent = failureMessage;
-      hintEl.textContent = '5 秒后仍将打开原网页。点击“停留查看”可暂停并重试。';
+      hintEl.textContent = '已停止自动跳转，请先核对处理结果。';
       retryBtn.hidden = false;
-      scheduleNext(5000);
     } finally {
       clearTimeout(timeout);
       retryBtn.disabled = false;
@@ -116,28 +138,37 @@
     }
   }
 
+  function decode(encoded) {
+    encoded = encoded.replace(/-/g, '+').replace(/_/g, '/');
+    encoded += '='.repeat((4 - encoded.length % 4) % 4);
+    const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  }
+
   function init() {
     try {
       const target = params.get('target') || PUBLIC_PAGE;
       if (![PUBLIC_PAGE, LEGACY_PAGE].includes(target)) throw new Error('原网页地址不受支持');
-      if (!location.hash.startsWith('#b64:')) throw new Error('二维码缺少告警内容');
-      let encoded = location.hash.slice(5).replace(/-/g, '+').replace(/_/g, '/');
-      encoded += '='.repeat((4 - encoded.length % 4) % 4);
-      const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
-      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      const v2 = location.hash.startsWith('#v2:');
+      if (!v2 && !location.hash.startsWith('#b64:')) throw new Error('二维码缺少告警内容');
+      const parts = location.hash.slice(v2 ? 4 : 5).split('.');
+      if (parts.length !== (v2 ? 2 : 1) || parts.some(part => !part)) throw new Error('二维码信息不完整');
+      const text = decode(parts[0]);
       if (!text.trim() || text.length > 12000) throw new Error('告警内容为空或过长');
-      const next = new URL(target);
+      next = new URL(target);
       if (params.get('l_hao')) next.searchParams.set('l_hao', params.get('l_hao'));
       if (!DINGTALK_MANAGED && target === LEGACY_PAGE && params.get('webhook')) next.searchParams.set('webhook', params.get('webhook'));
-      next.hash = location.hash;
-      continueLink.href = next.href;
-      continueLink.hidden = false;
+      next.hash = 'b64:' + parts[0];
       document.getElementById('content').textContent = text;
       payload = { louhao: params.get('l_hao') || '', content: text, ts: Date.now(), signature: params.get('sig') || '' };
+      if (v2) {
+        payload.version = 2;
+        payload.identity = JSON.parse(decode(parts[1]));
+      }
       submit();
     } catch (error) {
-      document.querySelector('h1').textContent = '二维码无效';
-      statusEl.textContent = error.message;
+      titleEl.textContent = '二维码无效';
+      statusEl.textContent = '无法读取完整的告警信息。';
       statusEl.classList.add('error');
       hintEl.textContent = '请重新生成二维码。';
     }

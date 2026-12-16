@@ -39,6 +39,8 @@ MAX_UPLOAD = 18 * 1024 * 1024
 MAX_DOWNLOAD = 36 * 1024 * 1024
 SCHEMA_TTL = 120
 PREVIEW_WINDOW = 900
+UPLOAD_RECEIPTS = 'eop_upload_receipts'
+UPLOAD_RECOVERY_SECONDS = 24 * 3600
 MIME = {'PNG': 'image/png', 'JPEG': 'image/jpeg', 'GIF': 'image/gif', 'WEBP': 'image/webp'}
 NUMBER = re.compile(r'^\s*(?:第\s*\d+\s*步[：:]?|\d+[、.．）)])\s*')
 STEP_SIDES = {'field', 'ecc', 'unassigned'}
@@ -213,6 +215,12 @@ async def send_disposition_cards(runtime, cards, user, rid, revision, delivery_i
     )
 
 
+class UnverifiedImages(RiskError):
+    def __init__(self, indexes):
+        super().__init__('部分新增图片未能核验，已保留编辑内容，请重新选择对应图片。', 403)
+        self.indexes = indexes
+
+
 class EopEditor:
     def __init__(self, cloud, store=None):
         self.cloud = cloud
@@ -363,6 +371,26 @@ class EopEditor:
         except (AttributeError, TypeError, ValueError):
             raise RiskError('图片凭据已失效，请重新打开记录或选择图片。', 403) from None
 
+    def uploaded_here(self, rid, user, token, ticket):
+        if not isinstance(ticket, str) or not ticket or len(ticket) > 4096:
+            return False
+        try:
+            return self.check_ticket(ticket, rid, user, 'upload')[0] == token
+        except RiskError:
+            # After restart the old signing key is gone. Trust only a receipt
+            # from a successful upload, bound to this exact submission.
+            if self.store is None:
+                return False
+            receipt = self.store.get_document(UPLOAD_RECEIPTS, digest([rid, user, token, ticket]))
+            return bool(receipt and receipt.get('expires', 0) > time.time())
+
+    def prune_upload_receipts(self):
+        if self.store is not None:
+            cutoff = time.time() - UPLOAD_RECOVERY_SECONDS
+            for row in self.store.list_document_meta(UPLOAD_RECEIPTS):
+                if row['updated_at'] < cutoff:
+                    self.store.delete_document(UPLOAD_RECEIPTS, row['key'])
+
     @staticmethod
     def revision(fields):
         values = {name: plain(fields.get(name)) for name in (*MAIN, *LONG, STEPS, LINK)}
@@ -433,12 +461,13 @@ class EopEditor:
             except (ValueError, AttributeError, TypeError):
                 previous_names = {}
             files, used, groups, labels, sides, names = [], set(), [], [], [], {}
-            for item in images:
+            unverified = []
+            for index, item in enumerate(images):
                 if not isinstance(item, dict) or not isinstance(item.get('token'), str) or item['token'] in files:
                     raise RiskError('图片列表无效或存在重复项。')
                 token = item['token']
-                if token not in original and token != self.check_ticket(item.get('ticket'), rid, user, 'upload')[0]:
-                    raise RiskError('此图片未上传到当前场景。', 403)
+                if token not in original and not self.uploaded_here(rid, user, token, item.get('ticket')):
+                    unverified.append(index)
                 files.append(token)
                 name = item.get('name', previous_names.get(token, ''))
                 if not isinstance(name, str) or len(name) > 180 or '\x00' in name:
@@ -449,6 +478,8 @@ class EopEditor:
                 raise RiskError('移除图片的清单无效。')
             if set(original).difference(files) != set(removed):
                 raise RiskError('图片清单与主动移除的图片不一致，请刷新核对。', 409)
+            if unverified:
+                raise UnverifiedImages(unverified)
             for index, step in enumerate(steps, 1):
                 if not isinstance(step, dict) or not isinstance(step.get('images'), list):
                     raise RiskError('步骤内容不完整。')
@@ -550,7 +581,15 @@ class EopEditor:
         token = result.get('file_token', '')
         if not isinstance(token, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,180}', token):
             raise RiskError('飞书未确认图片上传。', 503)
-        return {'token': token, 'ticket': self.ticket(rid, user, token, 'upload'), 'name': name}
+        ticket = self.ticket(rid, user, token, 'upload')
+        if self.store is not None:
+            try:
+                self.store.put_document(UPLOAD_RECEIPTS, digest([rid, user, token, ticket]),
+                                        {'expires': time.time() + UPLOAD_RECOVERY_SECONDS})
+            except Exception:
+                # The upload already succeeded. Its normal short-lived ticket still works.
+                logging.warning('EOP 图片回执暂未持久化，本次上传仍可用原凭据保存。')
+        return {'token': token, 'ticket': ticket, 'name': name}
 
     @staticmethod
     def check_image(content, thumb=False):
@@ -696,6 +735,10 @@ def install_eop_scenario_routes(app, controller, runtime):
             else:
                 with sync_lock:
                     sync_status = 'idle'
+            try:
+                manager().prune_upload_receipts()
+            except Exception:
+                logging.warning('暂未清理过期 EOP 图片回执。')
 
     def startup():
         request_sync()
@@ -796,6 +839,10 @@ def install_eop_scenario_routes(app, controller, runtime):
                             raise RiskError('提交格式无效。')
                         data = await asyncio.to_thread(svc.save, rid, user, body)
             return JSONResponse({'ok': True, 'data': data}, headers={'Cache-Control': 'private, no-store'})
+        except UnverifiedImages as exc:
+            return JSONResponse({'ok':False, 'error':str(exc), 'code':'eop_upload_unverified',
+                                 'image_indexes':exc.indexes}, status_code=exc.status,
+                                headers={'Cache-Control':'private, no-store'})
         except RiskError as exc:
             return JSONResponse({'ok': False, 'error': str(exc)}, status_code=exc.status)
         except Exception:

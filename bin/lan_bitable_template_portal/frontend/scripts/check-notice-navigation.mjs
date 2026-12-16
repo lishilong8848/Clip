@@ -19,7 +19,7 @@ const branches = {
   administration: [
     ['人员与权限', ['settings:permissions', 'signatures']],
     ['业务配置', ['settings:mop']],
-    ['消息推送', ['settings:feishu', 'settings:dingtalk', 'settings:alarm-scan', 'dingtalk_sync']],
+    ['消息推送', ['settings:feishu', 'settings:dingtalk', 'settings:alarm-scan', 'settings:alarm-auto', 'dingtalk_sync']],
     ['数据与系统', ['usage_statistics', 'zhihang_data', 'notice_history', 'settings:development']],
     ['待下架功能', ['plan_convergence', 'daily']],
   ],
@@ -28,7 +28,7 @@ const otherKeys = ['settings:status', 'settings:pressure'];
 const accounts = {
   full: { grants: ['maintenance', 'change', 'notice_timeline', 'dingtalk_sync', 'daily_inspection', 'cold_source', 'water', 'drills',
     'handover', 'work_handover', 'handover_settings', 'event', 'repair_management', 'risk_inspection', 'critical_guard',
-    'accounts', 'signatures', 'mop_settings', 'feishu_settings', 'dingtalk_settings', 'zhihang_data', 'notice_history',
+    'accounts', 'signatures', 'mop_settings', 'feishu_settings', 'dingtalk_settings', 'alarm_scan_status', 'zhihang_data', 'notice_history',
     'release_journal', 'plan_convergence', 'daily', 'backend_status', 'backend_diagnostics',
     'learning', 'knowledge', 'documents', 'inventory_stocktake'], entries: noticeKeys, workType: 'all' },
   maintenance: { grants: ['maintenance'], entries: ['notices'], workType: 'maintenance' },

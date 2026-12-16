@@ -19,7 +19,7 @@ def form_index(book):
     return {(row[1], row[2]): row[0] for row in book[ORIGINAL_INDEX_SHEET].iter_rows(min_row=2, values_only=True) if row[0]}
 
 
-def apply_cells(book, scope, edits, actor, *, enforce_exclusions=False, slot=None, exemptions=None):
+def apply_cells(book, scope, edits, actor, *, enforce_exclusions=False, slot=None, exemptions=None, readings_only=False):
     if not isinstance(edits, list) or not edits or len(edits) > 2000:
         raise RiskError('请提交有效的单元格修改。', 400)
     index = form_index(book)
@@ -54,6 +54,10 @@ def apply_cells(book, scope, edits, actor, *, enforce_exclusions=False, slot=Non
         sheet_key = (edit.get('template'), edit.get('sheet'))
         layout = layouts.get(sheet_key)
         is_remark = (*sheet_key, address) in remarks
+        if readings_only and (not layout or row <= 2 or row > len(layout['rows']) or cell.coordinate != address or
+                (not is_remark and (name, address) not in mappings and
+                 col <= len(layout['rows'][row-1]) and str(layout['rows'][row-1][col-1] or '').strip())):
+            raise RiskError('免登录只能填写本轮读数和备注。', 403)
         if layout and cell.coordinate in layout.get('slash_cells', ()):
             raise RiskError('该单元格固定填写 /，无需修改。', 409)
         if layout and not is_remark and enforce_exclusions and cell_excluded(layout, address):

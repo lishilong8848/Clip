@@ -36,6 +36,7 @@ export function taskIsRunning(item:WorkItem):boolean {
 export function currentAction(item:WorkItem):boolean {
   if(taskDeadline(item)!==undefined)return false;
   switch(item.kind) {
+    case 'inspection': return item.status==='待开始';
     case 'signatures': return item.status==='未签名'||item.status==='需重新签名';
     case 'accounts': return item.status==='待审核';
     case 'cabinet':
@@ -47,6 +48,8 @@ export function currentAction(item:WorkItem):boolean {
 export function visibleInWorkStatus(item:WorkItem,range:Pick<ReturnType<typeof taskPeriodRange>,'start'|'end'>):boolean {
   if(item.planEvidenceOnly || item.planOutcome==='已完成' || statusTone(item.status)==='done')return false;
   if(item.kind==='notices')return item.ongoing===true;
+  // The inspection source returns only the assigned shift's next unfinished round.
+  if(item.kind==='inspection')return taskIsRunning(item)||currentAction(item);
   if(item.kind==='panorama'&&item.dueAt!==undefined)return item.dueAt<range.end;
   if(/未开始|待开始|待发起|待实施/.test(item.sourceStatus||item.status))return false;
   // Ongoing work carries over. Pending work belongs to its Beijing-time due period.

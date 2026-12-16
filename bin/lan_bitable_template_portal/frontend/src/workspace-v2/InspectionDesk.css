@@ -13,8 +13,8 @@
 .ins-workbook.full-height{border-radius:0;max-width:none}
 /* Anchor fixed dialog layers to the unrotated workbook inside the immersive page transition. */
 .ins-workbook.full-height:not(.rotate-portrait):not(.rotate-landscape){transform:translate(0)}
-.ins-workbook:not(.full-height){height:max(380px,var(--available-height,65vh))}
-.ins-workbook .book-scroll{flex:1 1 0;min-height:0}
+.ins-workbook.ins-workbook:not(.full-height) .book-scroll{flex:0 1 auto;min-height:0;max-height:max(220px,calc(var(--available-height,65dvh) - 132px))}
+.ins-workbook.full-height .book-scroll{flex:1 1 0;min-height:0}
 .ins-bar,.ins-controls,.ins-foot,.ins-status,.ins-editbar{flex:none;padding:.48rem .8rem}.ins-bar{background:var(--ins-mint);border-bottom:1px solid var(--ins-edge)}
 .ins-controls{display:grid;gap:.45rem;max-height:38vh;overflow:auto;border-bottom:1px solid var(--ins-edge)}
 .ins-foot{border-top:1px solid var(--ins-edge)}.ins-status{background:var(--v2-palette-selection,#e0eef9)}.ins-record,.ins-audit-row{border-top:1px solid var(--ins-edge);padding:.55rem 0}

@@ -480,6 +480,38 @@
         "夜1": "E11",
         "夜2": "E13"
       }
+    },
+    {
+      "scope": "D",
+      "profession": "暖通",
+      "point_id": "70_0_775_1_600_0",
+      "source_device": "118-CRAC-02",
+      "source_name": "1#回风温度",
+      "target_device": "118-CRAC-02",
+      "template": "21V-JSNTFOC-RM-423 南通数据中心D栋暖通巡检表单(2024.11.30）.xlsx",
+      "sheet": "辅助区空调巡检表 (2)",
+      "cells": {
+        "白1": "F6",
+        "白2": "F8",
+        "夜1": "F10",
+        "夜2": "F12"
+      }
+    },
+    {
+      "scope": "D",
+      "profession": "暖通",
+      "point_id": "70_0_775_1_602_0",
+      "source_device": "118-CRAC-02",
+      "source_name": "1#回风湿度",
+      "target_device": "118-CRAC-02",
+      "template": "21V-JSNTFOC-RM-423 南通数据中心D栋暖通巡检表单(2024.11.30）.xlsx",
+      "sheet": "辅助区空调巡检表 (2)",
+      "cells": {
+        "白1": "F7",
+        "白2": "F9",
+        "夜1": "F11",
+        "夜2": "F13"
+      }
     }
   ]
 }

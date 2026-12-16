@@ -330,7 +330,11 @@ def build_notice_display_snapshot(data_dict: dict | None) -> dict:
     if str(normalized.get("routing_state") or "").strip().lower() == "conflicted":
         subtitle = f"{subtitle} | 条目路由冲突" if subtitle else "条目路由冲突"
 
-    if normalized.get("lan_created_from_portal"):
+    if normalized.get("auto_alarm"):
+        count = normalized.get('auto_count', 1)
+        repeat = f" · 累计{count}次" if isinstance(count, int) and count > 1 else ""
+        subtitle = f"自动首报 · 钉钉{normalized.get('auto_delivery') or '待核对'}{repeat} | {subtitle}"
+    elif normalized.get("lan_created_from_portal"):
         subtitle = f"{subtitle} | 网页工作台" if subtitle else "网页工作台"
 
     return {

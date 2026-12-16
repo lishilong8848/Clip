@@ -116,6 +116,7 @@
       <FeishuAssistantSettings v-else-if="tab === 'feishu'" />
       <DingTalkNoticeSettings v-else-if="tab === 'dingtalk'" ref="dingTalkSettings" />
       <AlarmScanStatus v-else-if="tab === 'alarm-scan'" />
+      <AlarmAutoSettings v-else-if="tab === 'alarm-auto' && allowedTabs?.includes(tab)" ref="alarmAutoSettings" />
       <ReleaseJournalPage v-else-if="tab === 'development'" />
 
       <AdminPressurePane
@@ -158,6 +159,7 @@ import ConfirmDialog from "./ConfirmDialog.vue";
 import MessageBanner from "./MessageBanner.vue";
 const DingTalkNoticeSettings=asyncResourceComponent(()=>import('./DingTalkNoticeSettings.vue'));
 const AlarmScanStatus = asyncResourceComponent(() => import('./AlarmScanStatus.vue'));
+const AlarmAutoSettings = asyncResourceComponent(() => import('./AlarmAutoSettings.vue'));
 const ReleaseJournalPage = asyncResourceComponent(() => import('./ReleaseJournalPage.vue'));
 
 type Dict = Record<string, any>;
@@ -181,6 +183,7 @@ const buildingScopes = adminBuildingScopes;
 
 const tab = ref<AdminTabKey>("permissions");
 const dingTalkSettings = ref<{canLeave:(proceed:()=>void)=>boolean}>();
+const alarmAutoSettings = ref<{canLeave:(proceed:()=>void)=>boolean}>();
 const busy = ref(false);
 const message = ref("");
 const statusUnavailable = ref("");
@@ -305,6 +308,7 @@ const adminTabs = computed(() => {
     { key: "feishu" as AdminTabKey, label: "飞书智能体", description: "", badge: "" },
     { key: "dingtalk" as AdminTabKey, label: "钉钉推送", description: "", badge: "" },
     { key: "alarm-scan" as AdminTabKey, label: "告警扫码中转", description: "", badge: "" },
+    { key: "alarm-auto" as AdminTabKey, label: "告警自动通报", description: "", badge: "" },
     { key: "development" as AdminTabKey, label: "开发问题与更新记录", description: "", badge: "" },
   ];
   if (advancedDiagnosticsVisible.value) {
@@ -315,7 +319,7 @@ const adminTabs = computed(() => {
       badge: "",
     });
   }
-  return props.allowedTabs ? tabs.filter(item=>props.allowedTabs!.includes(item.key)) : tabs.filter(item=>item.key!=="alarm-scan");
+  return props.allowedTabs ? tabs.filter(item=>props.allowedTabs!.includes(item.key)) : tabs.filter(item=>item.key!=="alarm-scan" && item.key!=="alarm-auto");
 });
 const selectedPendingRequestIds = computed(() => (
   Array.from(selectedRequestIds).filter((id) => {
@@ -337,15 +341,15 @@ watch([() => props.open, () => props.initialTab], ([open]) => {
 function selectAdminTab(next: AdminTabKey): void {
   if (props.systemAdmin === false) { tab.value = 'permissions'; return; }
   if (props.allowedTabs && !props.allowedTabs.includes(next)) return;
-  if (next === "alarm-scan" && !props.allowedTabs?.includes(next)) return;
+  if ((next === "alarm-scan" || next === "alarm-auto") && !props.allowedTabs?.includes(next)) return;
   if (initializedTab && tab.value === next) return;
   const proceed = () => applyAdminTab(next);
-  if (dingTalkSettings.value?.canLeave(proceed) !== false) proceed();
+  if ((alarmAutoSettings.value ?? dingTalkSettings.value)?.canLeave(proceed) !== false) proceed();
 }
 
 function closeAdmin(): void {
   const proceed = () => emit('close');
-  if (dingTalkSettings.value?.canLeave(proceed) !== false) proceed();
+  if ((alarmAutoSettings.value ?? dingTalkSettings.value)?.canLeave(proceed) !== false) proceed();
 }
 
 function applyAdminTab(next: AdminTabKey): void {

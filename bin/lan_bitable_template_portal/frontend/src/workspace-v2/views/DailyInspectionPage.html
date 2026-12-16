@@ -1,7 +1,8 @@
-<section class="ins-desk ins-page">
+<InspectionEntry v-if="visitor && !visitScope" @select="enterBuilding" @back="back" />
+<section v-else class="ins-desk ins-page">
   <header v-if="!props.immersive || !state" class="ins-head ins-hero"><div><h1>日常巡检</h1>
-    <small>{{ duty ? dutyLabel(duty) : '巡检工作簿与历史归档' }}<template v-if="state"> · 已归档 {{ archivedRounds }}/{{ state.round_limit }} 轮</template></small></div>
-    <div class="ins-actions"><button v-if="!props.embedded" @click="back()">返回</button>
+    <small>{{ duty ? dutyLabel(duty) : visitor ? '当班巡检表' : '巡检工作簿与历史归档' }}<template v-if="visitor"> · 免登录</template><template v-if="state"> · 已归档 {{ archivedRounds }}/{{ state.round_limit }} 轮</template></small></div>
+    <div class="ins-actions"><button v-if="visitor || !props.embedded" @click="back()">{{ visitor ? '返回登录' : '返回' }}</button>
       <button :disabled="!!busy" @click="load()">刷新状态</button></div>
   </header>
   <p v-if="!state && !error">正在读取巡检状态…</p>
@@ -10,14 +11,14 @@
     <p v-if="message">{{ message }}</p><div v-if="previewError" class="ins-head"><span>{{ previewError }}</span><button :disabled="previewBusy" @click="refreshPreview()">重读设备数据</button></div>
     <div v-if="autoError" class="ins-head"><span>{{ autoError }}</span><button :disabled="autoSaving || readOnly || !!conflicts.size || !!orphanedDrafts.length" @click="retryAutoSave()">重试共享草稿</button></div>
     <p v-if="storageError">本机草稿保存失败，请保持页面打开直至修改保存。</p></div>
-  <DailyInspectionWorkbook v-if="state && (state.history_scopes?.length || state.view_scopes?.length || duty)" ref="workbookPage"
+  <DailyInspectionWorkbook v-if="state && (state.history_scopes?.length || state.view_scopes?.length || duty)" ref="workbookPage" :visitor="visitor"
     :immersive="props.immersive" :scopes="state.history_scopes?.length ? state.history_scopes : state.view_scopes?.length ? state.view_scopes : duty ? [duty.scope] : []"
     :default-scope="state.view_scope || duty?.scope || state.history_scopes?.[0]" :default-date="duty?.date" :default-shift="duty?.shift" :next-round="nextRound"
     :source-time="batch?.source_time ?? preview?.source_time" :template-version="state.template_version" :archive-revision="state.archive_revision"
     :active="active || undefined" :planned-groups="state.planned_sheet_groups" :parent-busy="!!busy" :read-only="readOnly || !duty"
     @changed="load" @scope="scope=>(state?.view_scopes || []).includes(scope) && switchView(scope)" @exit="back" @round-state="acceptRoundState">
     <template v-if="state.history.length" #archive-trigger="{target}">
-      <InspectionDeskArchive compact :target="target" :records="state.history" :duty-label="dutyLabel" :time="time"/>
+      <InspectionDeskArchive compact :target="target" :records="state.history" :time="time"/>
     </template>
     <template #round-status>
       <p v-if="collectionStatus || error" class="ins-round-status" role="status">{{ collectionStatus || error }}</p>
@@ -39,7 +40,7 @@
       <div v-for="(d,id) in item.drafts" :key="id">{{ d.label || id }} · {{ d.result }} {{ d.note }}<p v-for="(v,k) in d.values" :key="k">{{ d.parameterLabels?.[k] || k }} · {{ v }}</p></div></details></div><button @click="recoveryRemoval=item">清理本机留存</button></div>
   </section>
   <section v-if="state?.history.length" class="ins-panel ins-archive-list"><h2>巡检归档记录</h2>
-    <InspectionDeskArchive :records="state.history" :duty-label="dutyLabel" :time="time"/>
+    <InspectionDeskArchive :records="state.history" :time="time"/>
   </section>
   <p v-if="state && !duty && !state.history.length && !state.history_scopes?.length" class="ins-empty">当前没有可办理的当班巡检。</p>
   <NModal :show="!!recoveryRemoval" preset="card" title="清理本机留存" style="width:min(430px,94vw)" @update:show="!$event && (recoveryRemoval=undefined)"><div v-if="recoveryRemoval" class="ins-desk ins-head"><p>{{ dutyLabel(recoveryRemoval.duty) }} · 第 {{ recoveryRemoval.round }} 轮的本机草稿将被清除。</p><button @click="clearRecovery()">确认清除</button></div></NModal>

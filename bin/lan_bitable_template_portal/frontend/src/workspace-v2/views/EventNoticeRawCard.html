@@ -7,7 +7,10 @@
     <span aria-hidden="true">{{composeExpanded?'收起':'展开'}}</span>
   </summary>
   <header v-else class="evt-record-head">
-    <div><small>{{[stateLabel,metadata.level,metadata.specialty].filter(Boolean).join(' · ')}}</small><h3>{{title}}</h3></div>
+    <div><small>{{[stateLabel,metadata.level,metadata.specialty].filter(Boolean).join(' · ')}}</small><h3>{{title}}</h3>
+      <small v-if="current.auto_alarm">{{alarmDeliveryLabel(current)}}</small>
+    </div>
+    <button v-if="current.auto_alarm && !focused && isAlarmEventId(current.event_id)" type="button" :disabled="busy" @click="openOriginal">打开原单</button>
     <button v-if="options.can_delete" class="evt-delete" type="button" :disabled="busy" @click="deleteOpen=true">删除</button>
   </header>
 

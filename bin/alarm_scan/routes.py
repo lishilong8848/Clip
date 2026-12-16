@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 import math
+import re
 import secrets
 import sqlite3
 import time
@@ -23,6 +24,7 @@ from .receiver import Settings, create_app as create_receiver, qt_status
 PUBLIC_PAGE = 'https://lishilong8848.github.io/NanTongJiFangDianChi/copy.html'
 LEGACY_PAGE = 'https://lsldiyige-sys.github.io/ntsjhl/copy.html'
 MAX_REQUEST_BYTES = 96 * 1024
+ALARM_MATCH_TIMEOUT = 10
 
 
 REASONS = {
@@ -94,7 +96,27 @@ async def alarm_scan_status(app):
     return status
 
 
-def install_alarm_scan_routes(app, config_path=None, transport=None, *, archive_event=None):
+def _signed_alarm(payload, building, content):
+    if 'version' not in payload and 'identity' not in payload:
+        identity = None
+        fields = [building, content]
+    else:
+        identity = payload.get('identity')
+        if (type(payload.get('version')) is not int or payload['version'] != 2
+                or not isinstance(identity, dict) or set(identity) != {'id', 'table', 'time', 'point'}
+                or not all(isinstance(identity[k], str) and identity[k].strip() for k in ('id', 'table', 'point'))
+                or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}', identity['table'])
+                or len(identity['id']) > 128 or len(identity['point']) > 1024
+                or '\0' in identity['id'] + identity['point']
+                or type(identity['time']) not in (int, float) or not 0 < identity['time'] < 10**11):
+            raise ValueError()
+        fields = [2, building, content, identity]
+    # The scan timestamp is per attempt. The original event time is part of the signed identity.
+    signed = json.dumps(fields, ensure_ascii=False, separators=(',', ':'), sort_keys=True).encode('utf-8')
+    return signed, identity
+
+
+def install_alarm_scan_routes(app, config_path=None, transport=None, *, archive_event=None, alarm_match=None):
     use_release_bootstrap = config_path is None
     config_path = Path(config_path) if config_path is not None else configuration.data_dir() / 'config.json'
     receipt_path = config_path.parent / 'delivered.sqlite3'
@@ -208,15 +230,43 @@ def install_alarm_scan_routes(app, config_path=None, transport=None, *, archive_
                 raise ValueError()
             if not isinstance(signature, str) or len(signature) != 64:
                 return reply({'error': '二维码签名无效，请重新生成'}, 403)
-            signed = json.dumps([building, content], ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+            signed, identity = _signed_alarm(payload, building, content)
             expected = hmac.new(state['signing_key'].encode('utf-8'), signed, hashlib.sha256).hexdigest()
             if not hmac.compare_digest(expected.encode('ascii'), signature.encode('utf-8')):
                 return reply({'error': '二维码签名无效，请重新生成'}, 403)
-        except (ValueError, TypeError, UnicodeError):
+        except (ValueError, TypeError, UnicodeError, RecursionError):
             return reply({'error': '告警数据格式错误'}, 400)
 
-        archive_status=None
-        if archive_event is not None:
+        archive_status = None
+        if alarm_match is None and identity is not None:
+            return reply({'error': '灯塔尚未启用原告警核对，请联系管理员。'}, 503)
+        if alarm_match is not None:
+            try:
+                match = await asyncio.wait_for(
+                    asyncio.to_thread(alarm_match, building, content, identity), timeout=ALARM_MATCH_TIMEOUT)
+                if match is not None:
+                    if not isinstance(match, dict):
+                        raise ValueError()
+                    if match.get('status') in ('existing', 'review'):
+                        message = match.get('message')
+                        if not isinstance(message, str) or not message.strip():
+                            raise ValueError()
+                        body = {'status': match['status'], 'message': message}
+                        event_id = match.get('event_id')
+                        if (match['status'] == 'existing' and isinstance(event_id, str)
+                                and re.fullmatch(r'web_[a-zA-Z0-9_-]+', event_id)):
+                            body['event_id'] = event_id
+                        return reply(body)
+                    # The matcher can check and register under a single lock.
+                    archive_status = match.get('archive_status')
+                    if (match.get('status') != 'registered' or not isinstance(archive_status, str)
+                            or not archive_status.strip()):
+                        raise ValueError()
+            except Exception as exc:
+                logging.getLogger(__name__).warning('扫码告警核对未确认: %s', type(exc).__name__)
+                return reply({'error': '灯塔告警核对未确认，请稍后重试。'}, 503)
+
+        if archive_status is None and archive_event is not None:
             try:
                 archive_status=await asyncio.to_thread(archive_event,building,content)
             except ValueError:

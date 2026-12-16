@@ -7,12 +7,13 @@ from urllib.parse import urlsplit
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from lan_bitable_template_portal.module_access import PREFIXES
+from lan_bitable_template_portal.inspection_visit import VISIT_ROUTES
 from lan_bitable_template_portal.page_errors import page_error
 
 MARKER = b'x-clipflow-public-ingress'
 HOP = {b'connection', b'keep-alive', b'proxy-authenticate', b'proxy-authorization',
        b'te', b'trailer', b'transfer-encoding', b'upgrade'}
-DENIED = ('/api/qt/', '/api/backend/', '/api/assistant/feishu-event',
+DENIED = ('/api/qt/', '/api/backend/', '/api/assistant/feishu-event', '/api/alarm-auto/ingest','/api/alarm-auto/peer',
           '/api/notice-cards/', '/docs', '/redoc', '/openapi.json')
 API_ROOTS = frozenset(('auth assistant admin bootstrap scope-overview records workbench '
     'workbench-actions workbench-events maintenance-actions maintenance-refresh change-refresh repair-refresh '
@@ -149,7 +150,7 @@ class PublicGuard:
             if not cabinet_guest_api_allowed(method, path):
                 return await reject(scope, receive, send, 403, '访客仅可查看机柜数据和导出单楼文件。')
         signed_photo = method == 'GET' and path.startswith('/api/polling-work-orders/photos/')
-        if path.startswith('/api/') and (method, path) not in ANONYMOUS | SIGNED | ALARM_SCAN_PUBLIC and not signed_photo and not session:
+        if path.startswith('/api/') and (method, path) not in ANONYMOUS | SIGNED | ALARM_SCAN_PUBLIC | VISIT_ROUTES and not signed_photo and not session:
             return await reject(scope, receive, send, 401, '请先登录灯塔。')
 
         async def secure_send(message):

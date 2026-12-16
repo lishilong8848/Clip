@@ -7,9 +7,10 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import httpx
 from fastapi import FastAPI, Request
@@ -126,6 +127,140 @@ class AlarmScanPublicTests(unittest.IsolatedAsyncioTestCase):
         body = json.dumps([building, text], ensure_ascii=False, separators=(',', ':')).encode('utf-8')
         return {'louhao': building, 'content': text, 'ts': stamp,
                 'signature': hmac.new(self.signing_key.encode(), body, hashlib.sha256).hexdigest()}
+
+    def v2_payload(self, stamp):
+        payload = self.payload(stamp)
+        identity = {'table': 'event_2025_12', 'point': '园区/E/配电间/UPS-01',
+                    'id': '9007199254740993', 'time': 1767225540.25}
+        signed = json.dumps([2, payload['louhao'], payload['content'], identity],
+                            ensure_ascii=False, separators=(',', ':'), sort_keys=True).encode()
+        return {**payload, 'version': 2, 'identity': identity,
+                'signature': hmac.digest(self.signing_key.encode(), signed, 'sha256').hex()}
+
+    async def matching_client(self, match, archive):
+        app = FastAPI()
+        install_alarm_scan_routes(app, self.config_path, self.transport, alarm_match=match, archive_event=archive)
+        await self.enterAsyncContext(app.router.lifespan_context(app))
+        return await self.enterAsyncContext(httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url='https://scan.example',
+            headers={'Origin': 'https://scan.example'}))
+
+    async def test_match_runs_only_after_valid_signature_without_version_downgrade(self):
+        match, archive = Mock(return_value=None), Mock(return_value='pending')
+        client = await self.matching_client(match, archive)
+        payload = self.v2_payload(1)
+        legacy = self.payload(1)
+        path = '/api/alarm-scan/events'
+        for key, value in [('id', 'other'), ('point', 'UPS-01'), ('table', 'event_2026_01'), ('time', 1767225541)]:
+            changed = {**payload, 'identity': {**payload['identity'], key: value}}
+            self.assertEqual((await client.post(path, json=changed)).status_code, 403)
+        for changed in ({**payload, 'version': 3}, {**payload, 'version': 2.0},
+                        {**payload, 'content': '改过的正文'}, {**payload, 'louhao': 'D'},
+                        {**payload, 'identity': {**payload['identity'], 'time': True}},
+                        {**payload, 'identity': {**payload['identity'], 'time': 1767225540000}},
+                        {**payload, 'identity': {**payload['identity'], 'extra': ''}},
+                        {**payload, 'signature': legacy['signature']},
+                        {**legacy, 'identity': payload['identity']}, {**legacy, 'version': 2},
+                        {**legacy, 'signature': payload['signature']}):
+            self.assertIn((await client.post(path, json=changed)).status_code, (400, 403))
+        absent = await self.client.post(path, json=payload, headers={'Origin': 'https://dt.sjhl.online'})
+        self.assertEqual(absent.status_code, 503)
+        match.assert_not_called()
+        archive.assert_not_called()
+        self.assertFalse(self.calls)
+
+    async def test_existing_and_review_block_new_and_legacy_before_archive_and_feishu(self):
+        match, archive = Mock(), Mock(return_value='pending')
+        client = await self.matching_client(match, archive)
+        for payload in (self.payload(1), self.v2_payload(2)):
+            for status in ('existing', 'review'):
+                match.return_value = {'status': status, 'message': '请查看原单', 'event_id': 'web_fixture',
+                                      'internal': 'private'}
+                response = await client.post('/api/alarm-scan/events', json=payload)
+                match.assert_called_with('E', payload['content'], payload.get('identity'))
+                self.assertEqual(response.status_code, 200)
+                expected = {'status': status, 'message': '请查看原单'}
+                if status == 'existing':
+                    expected['event_id'] = 'web_fixture'
+                self.assertEqual(response.json(), expected)
+        archive.assert_not_called()
+        self.assertFalse(self.calls)
+
+    async def test_none_uses_original_archive_and_registered_skips_it_for_both_versions(self):
+        hooks = Mock()
+        hooks.archive.return_value = 'pending'
+        client = await self.matching_client(hooks.match, hooks.archive)
+        for number, factory in enumerate((self.payload, self.v2_payload)):
+            payload = factory(2 * number + 1)
+            args = ('E', payload['content'], payload.get('identity'))
+            for result, expected in ((None, 'pending'), ({'status': 'registered', 'archive_status': 'synced'}, 'synced')):
+                hooks.reset_mock()
+                hooks.match.return_value = result
+                response = await client.post('/api/alarm-scan/events', json=payload)
+                self.assertEqual(hooks.mock_calls, [call.match(*args)] + ([call.archive(*args[:2])] if result is None else []))
+                self.assertEqual(response.json()['archive'], {'status': expected})
+                self.assertEqual(response.json()['feishu']['status'], 'sent')
+                payload['ts'] += 1
+        self.assertEqual(len(self.sent), 4)
+
+    async def test_matcher_can_register_under_one_lock_across_old_and_new_scans(self):
+        lock = threading.Lock()
+        registered = set()
+        def register(building, content, identity):
+            with lock:
+                key = (building, content)
+                if key in registered:
+                    return {'status': 'existing', 'event_id': 'web_once', 'message': '已登记'}
+                registered.add(key)
+                return {'status': 'registered', 'archive_status': 'pending'}
+
+        archive = Mock()
+        client = await self.matching_client(register, archive)
+        results = await asyncio.gather(*(client.post('/api/alarm-scan/events', json=data)
+                                         for data in (self.payload(10), self.v2_payload(11))))
+        self.assertCountEqual([r.json()['status'] for r in results], ['accepted', 'existing'])
+        archive.assert_not_called()
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_registered_keeps_disabled_feishu_switch_and_existing_still_blocks(self):
+        configuration.write_feishu_send_enabled(self.config_path.with_name('feishu-send.json'), False)
+        match = Mock(side_effect=[{'status': 'registered', 'archive_status': 'pending'},
+                                  {'status': 'existing', 'message': '已关联', 'event_id': 'web_first'}])
+        archive = Mock()
+        client = await self.matching_client(match, archive)
+        first = await client.post('/api/alarm-scan/events', json=self.v2_payload(1))
+        self.assertEqual(first.json()['feishu']['status'], 'disabled')
+        self.assertEqual(first.json()['archive']['status'], 'pending')
+        second = await client.post('/api/alarm-scan/events', json=self.v2_payload(2))
+        self.assertEqual(second.json()['status'], 'existing')
+        archive.assert_not_called()
+        self.assertFalse(self.calls)
+
+    async def test_exception_timeout_or_invalid_result_never_fall_through(self):
+        match = Mock(side_effect=[RuntimeError('internal details'), False, {}, {'status': 'registered'},
+                                  {'status': 'registered', 'archive_status': ''}, {'status': 'unexpected'}])
+        archive = Mock(return_value='pending')
+        client = await self.matching_client(match, archive)
+        path = '/api/alarm-scan/events'
+        with self.assertLogs('alarm_scan.routes', 'WARNING') as logs:
+            for i in range(6):
+                response = await client.post(path, json=self.v2_payload(i + 1))
+                self.assertEqual(response.status_code, 503)
+                self.assertNotIn('internal details', response.text)
+            release, finished = threading.Event(), threading.Event()
+            def slow(*args):
+                release.wait(2)
+                finished.set()
+                return None
+            match.side_effect = slow
+            with patch('alarm_scan.routes.ALARM_MATCH_TIMEOUT', 0.05):
+                response = await client.post(path, json=self.payload(7))
+            release.set()
+            self.assertEqual(response.status_code, 503)
+            self.assertTrue(await asyncio.to_thread(finished.wait, 2))
+        self.assertNotIn('internal details', str(logs.output))
+        archive.assert_not_called()
+        self.assertFalse(self.calls)
 
     async def test_public_scan_sends_each_new_scan_without_portal_login(self):
         page = await self.client.get('/alarm-scan/scan', params={'target': PUBLIC_PAGE})

@@ -130,7 +130,7 @@
               <figure v-for="photo in stepPictures(step)" :key="photo.token">
                 <button type="button" class="eop-thumb" :aria-label="'预览 '+photo.name"
                   @click="openPreview(photo, stepPictures(step), `第 ${index+1} 步`, $event)">
-                  <img v-if="!broken.has(photo.token)" :src="photo.url" alt="" loading="lazy" @error="broken.add(photo.token)" />
+                  <img v-if="!broken.has(photo.token)" :src="photo.url" alt="" loading="lazy" @error="imageFailed(photo)" />
                   <span v-else>打开原图</span>
                 </button>
                 <figcaption><input v-if="editing" v-model="photo.name" maxlength="180" aria-label="图片名称" :disabled="busy" /><span v-else :title="photo.name">{{ photo.name }}</span>
@@ -161,7 +161,7 @@
               :draggable="editing && !busy && record.steps.length>0"
               @dragstart="startPictureDrag(photo.token,$event)" @dragend="clearPictureDrag"
               @click="openPreview(photo, unassigned, '待分配图片', $event)">
-              <img v-if="!broken.has(photo.token)" :src="photo.url" alt="" loading="lazy" decoding="async" draggable="false" @error="broken.add(photo.token)" />
+              <img v-if="!broken.has(photo.token)" :src="photo.url" alt="" loading="lazy" decoding="async" draggable="false" @error="imageFailed(photo)" />
               <span v-else>打开原图</span>
             </button>
             <figcaption><input v-if="editing" v-model="photo.name" maxlength="180" aria-label="图片名称" :disabled="busy" /><span v-else :title="photo.name">{{ photo.name }}</span>
@@ -203,7 +203,7 @@
     </template>
     <NModal :show="!!preview" preset="card" :title="previewTitle" class="eop-preview" style="width:min(94vw,1200px)" @update:show="show => { if (!show) closePreview(); }" @after-leave="restorePreviewFocus">
       <div v-if="preview" @keydown.left.prevent="changePreview(-1)" @keydown.right.prevent="changePreview(1)">
-        <img :key="preview.token" :src="preview.ticket ? preview.url : preview.url + '?original=1'" :alt="preview.name" class="eop-original" @error="previewError = true" />
+        <img :key="preview.token" :src="preview.ticket ? preview.url : preview.url + '?original=1'" :alt="preview.name" class="eop-original" @error="imageFailed(preview, true)" />
         <NAlert v-if="previewError" type="warning" :bordered="false">图片暂时无法读取，可关闭后重试。</NAlert>
         <div class="eop-preview-actions">
           <span>{{ preview.name }}</span>
@@ -224,7 +224,8 @@ import { warnBeforeUnload } from '../pageResources';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { NAlert, NButton, NEmpty, NInput, NModal, NPagination, NSelect } from 'naive-ui';
 import { ArrowDown, ArrowLeft, ArrowUp, ChevronRight, ImagePlus, Pencil, Plus, RefreshCw, Search, Trash2, Upload } from 'lucide-vue-next';
-import { requestBinaryJson, requestJson } from '../api/client';
+import { ApiError, requestBinaryJson, requestJson } from '../api/client';
+import { readIdentityVersion } from '../api/readCache';
 import {defaultProfessionView,professionChoices,professionMatches,useProfessionUser} from '../workspace-v2/professionBrowse';
 import { registerNavigationGuard } from '../navigation';
 import EopDisposition from './EopDisposition.vue';
@@ -236,7 +237,7 @@ defineProps<{embedded?:boolean}>();
 const emit=defineEmits<{close:[]}>();
 
 interface Row { id: string; fields: Record<string,string>; has_steps?:boolean; has_template?:boolean; has_images?:boolean }
-interface Photo { token: string; name: string; url: string; ticket?: string }
+interface Photo { token: string; name: string; url: string; ticket?: string; localFile?: File }
 const sideLabels = { field: '现场', ecc: 'ECC（H楼）', unassigned: '待分配' } as const;
 type StepSide = keyof typeof sideLabels;
 interface Step { key: string; text: string; images: string[]; side: StepSide }
@@ -281,6 +282,9 @@ const message = ref('');
 let cardDelivery: { key:string; deliveryId:string } | undefined;
 const saved = ref('');
 const removedImages = new Set<string>();
+let originalImages = new Set<string>();
+let recordOwner = 0;
+let nextImageRefresh = 0;
 const previewPhotos = shallowRef<Photo[]>([]);
 const previewIndex = ref(0);
 const previewGroup = ref('');
@@ -415,6 +419,10 @@ function changeListMode(mode:'p0'|'other'){if(busy.value||mode===listMode.value)
 watch(specialty,()=>{if(professionUser)void loadList();});
 function applyRecord(data: Detail) {
   revokePictures();
+  closePreview();
+  recordOwner = readIdentityVersion();
+  nextImageRefresh = 0;
+  originalImages = new Set(data.images.map(p => p.token));
   clearPictureDrag();
   pictureTarget = undefined;
   record.value = { ...data, steps: data.steps.map(step => ({...step,side:step.side || 'unassigned',key:String(++stepKey)})) };
@@ -432,6 +440,32 @@ function openFromList(id: string, event: MouseEvent) {
   if (container) listPosition = {scroller:container, top:container.scrollTop, id};
   openRecord(id);
 }
+function detailPath(id: string, refresh=false) {
+  const params=new URLSearchParams();
+  if(professionUser)params.set('profession_view',specialty.value||'all');
+  if(refresh)params.set('refresh','1');
+  return api+'/'+id+(params.size ? '?'+params : '');
+}
+async function imageFailed(photo: Photo, full=false) {
+  const current = record.value;
+  if (!current || !current.images.includes(photo)) return;
+  if (full) previewError.value = true;
+  else broken.value.add(photo.token);
+  // One read renews all expired preview URLs. Never replace draft text or assignments.
+  if (photo.ticket || Date.now() < nextImageRefresh || recordOwner !== readIdentityVersion()) return;
+  nextImageRefresh = Date.now() + 30_000;
+  try {
+    const data = await requestJson(detailPath(current.id), {fresh:true,cache:'no-store'}) as Detail;
+    if (disposed || current !== record.value || data.id !== current.id || data.revision !== current.revision) return;
+    for (const incoming of data.images) {
+      const existing = photos.value.get(incoming.token);
+      if (!existing || existing.ticket || !incoming.url || existing.url === incoming.url) continue;
+      existing.url = incoming.url;
+      broken.value.delete(existing.token);
+      if (preview.value === existing) previewError.value = false;
+    }
+  } catch { /* Keep the broken-image indicator and the draft. */ }
+}
 function openRecord(id: string, refresh=false) {
   clearTimeout(syncCheck);
   message.value = '';
@@ -439,10 +473,7 @@ function openRecord(id: string, refresh=false) {
     opening.value = rows.value.find(row => row.id === id);
     void nextTick(focusRecordHeading);
   }
-  const params=new URLSearchParams();
-  if(professionUser)params.set('profession_view',specialty.value||'all');
-  if(refresh)params.set('refresh','1');
-  void read<Detail>(api+'/'+id+(params.size ? '?'+params : ''), data => {
+  void read<Detail>(detailPath(id, refresh), data => {
     applyRecord(data);
     void nextTick(focusRecordHeading);
   });
@@ -521,6 +552,12 @@ async function uploadPictures(event: Event) {
   if (!target) return;
   await uploadFiles(files,target);
 }
+async function uploadImage(current: Detail, file: File) {
+  if (recordOwner !== readIdentityVersion()) throw new Error('登录身份已变化，请切回原账号核对。');
+  const added = await requestBinaryJson(`${api}/${current.id}/image?name=${encodeURIComponent(file.name)}`,file);
+  if (!added.token || !added.ticket) throw new Error('图片上传结果未确认，请重试。');
+  return {token:String(added.token),ticket:String(added.ticket),name:String(added.name || file.name)};
+}
 async function uploadFiles(files:File[],target:{record:Detail;stepKey:string}) {
   if (target.record !== record.value || !editing.value || busy.value || !files.length) return;
   const current = target.record;
@@ -535,10 +572,11 @@ async function uploadFiles(files:File[],target:{record:Detail;stepKey:string}) {
   try {
     for (const [index,file] of files.entries()) {
       progress.value = `正在上传图片 ${index+1}/${files.length}`;
-      const added = await requestBinaryJson(`${api}/${current.id}/image?name=${encodeURIComponent(file.name)}`,file) as Omit<Photo,'url'>;
+      const added = await uploadImage(current, file);
       if (disposed || current !== record.value) break;
       if (!current.images.some(photo => photo.token === added.token)) {
-        current.images.push({...added,url:URL.createObjectURL(file)});
+        removedImages.delete(added.token);
+        current.images.push({...added,url:URL.createObjectURL(file),localFile:file});
         step?.images.push(added.token);
       }
     }
@@ -613,8 +651,29 @@ function dropPicture(key: string, event: DragEvent) {
 function removePicture(photo: Photo) {
   if (!record.value) return;
   if (photo.ticket) URL.revokeObjectURL(photo.url);
-  else removedImages.add(photo.token);
+  if (originalImages.has(photo.token)) removedImages.add(photo.token);
   record.value.images = record.value.images.filter(item => item.token !== photo.token);
+}
+async function renewUploads(current: Detail, error: unknown) {
+  // Only this response proves that validation stopped the save before any record write.
+  if (!(error instanceof ApiError) || error.status !== 403 || error.payload.code !== 'eop_upload_unverified') throw error;
+  const indexes = error.payload.image_indexes;
+  if (!Array.isArray(indexes) || !indexes.length || new Set(indexes).size !== indexes.length ||
+      !indexes.every(i => Number.isInteger(i) && current.images[i]?.localFile)) throw error;
+  for (const i of indexes) {
+    if (disposed || record.value !== current) throw error;
+    const photo = current.images[i];
+    progress.value = '正在恢复图片凭据';
+    const fresh = await uploadImage(current, photo.localFile!);
+    if (disposed || record.value !== current) throw error;
+    const old = photo.token;
+    if (old !== fresh.token && photos.value.has(fresh.token)) throw new Error('图片已存在，已保留编辑内容，请核对图片。');
+    for (const step of current.steps) step.images = step.images.map(t => t === old ? fresh.token : t);
+    if (lastAssignment.value?.token === old) lastAssignment.value.token = fresh.token;
+    removedImages.delete(fresh.token);
+    photo.token = fresh.token;
+    photo.ticket = fresh.ticket;
+  }
 }
 async function save() {
   const current = record.value;
@@ -628,10 +687,16 @@ async function save() {
   progress.value = '正在保存记录';
   error.value = message.value = '';
   try {
-    const result = await requestJson(api+'/'+current.id,{
+    const submit = () => requestJson(api+'/'+current.id,{
       method:'PUT', timeoutMs:120_000,
       body:JSON.stringify({...payload.value,revision:current.revision,removed_images:[...removedImages]}),
-    }) as {saved: boolean; record: Detail};
+    }) as Promise<{saved: boolean; record: Detail}>;
+    const result = await submit().catch(async error => {
+      await renewUploads(current,error);
+      if (disposed || current !== record.value || recordOwner !== readIdentityVersion()) throw error;
+      progress.value = '正在保存记录';
+      return submit();
+    });
     if (disposed || record.value !== current) return;
     if (!result.saved || result.record?.id !== current.id) throw new Error('保存结果未确认，请重新打开核对。');
     applyRecord(result.record);

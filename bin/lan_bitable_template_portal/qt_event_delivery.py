@@ -3,7 +3,7 @@ import copy
 import hashlib
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 
 from . import event_priority
@@ -190,7 +190,11 @@ class QtEventDelivery:
         if prior:
             return self.replay(prior, identity, target)
         event_id = self.bound_event(target, active, record) or target or active or record
-        with self.lock(event_id):
+        from .event_notice_delivery import EventNoticeDelivery
+        from .alarm_automation import needs_match
+        check_auto = action == 'start' and not target and needs_match(self.store, data['text'])
+        admission = EventNoticeDelivery(self.runtime).lock('auto-settings') if check_auto else nullcontext()
+        with admission, self.lock(event_id):
             prior = self.operation(operation_id)
             if prior:
                 return self.replay(prior, identity, target)
@@ -324,6 +328,9 @@ class QtEventDelivery:
             event.update(latest=operation_id, target_record_id=target,
                          active_item_id=active or event.get("active_item_id") or record)
             documents = {(OPERATIONS, operation_id): operation, (EVENTS, event_id): event}
+            if check_auto:
+                from .alarm_automation import manual_start
+                manual_start(self.runtime, data["text"], data.get("building_codes") or [identity[3]], documents)
             for key in {active, record, target} - {""}:
                 documents[(BINDINGS, key)] = {"event_id": event_id}
             self.store.enqueue_outbox_event(MESSAGES, {"operation_id": operation_id, "idempotency_key": operation_id},

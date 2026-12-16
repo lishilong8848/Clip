@@ -9,8 +9,7 @@ export const businessViews:Record<string,Layout>={
     {label:'事件台账',blocks:['records']},{label:'运行分析',blocks:['overview','trend']}]},
   daily:{zones:[zone('tasks'),zone('summary')],views:[
     {label:'当班任务',blocks:['tasks']},{label:'任务统计',blocks:['summary']}]},
-  cabinet:{zones:[zone('workspace'),zone('summary')],views:[
-    {label:'包间与台账',blocks:['workspace']},{label:'上下电统计',blocks:['summary']}]},
+  cabinet:{zones:[zone('summary'),zone('workspace')]},
   signatures:{zones:[zone('people'),zone('duplicates')],views:[
     {label:'人员签名',blocks:['people']},{label:'重名核对',blocks:['duplicates']}]},
   'learning-profile':{zones:[zone('trend',7),zone('completion',5),zone('method',6),zone('interview',6)]},

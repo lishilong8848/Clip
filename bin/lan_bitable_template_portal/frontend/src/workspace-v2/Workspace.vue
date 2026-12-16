@@ -4,7 +4,7 @@
       <AsyncPageState v-if="checking" startup />
       <div v-else :key="impersonationSession" class="v2-shell" :class="{ 'has-topnav':desktopNavigation&&loggedIn&&!publicLink&&user.role!=='guest', 'is-mobile-workspace':!desktopNavigation&&loggedIn&&!publicLink&&user.role!=='guest', 'is-inspection-immersive':immersiveInspection, 'has-impersonation':!!user.impersonation, 'is-print': printMode, 'is-public': publicLink, 'is-guest': user.role === 'guest', 'is-auth':!loggedIn&&!publicLink }" @dragstart.capture="preventSignatureDrag">
         <div v-if="loggedIn && !printMode && activeModule !== 'life_guide' && route.pathname !== '/workbench-lite'" class="v2-watermark" aria-hidden="true"><span v-for="n in 24" :key="n">内部资料 · {{ user.name }} · {{ watermarkDay }}</span></div>
-        <header v-if="!printMode && !impersonationBlocked && (!loggedIn || publicLink)" class="v2-header">
+        <header v-if="!printMode && !impersonationBlocked && !immersiveInspection && (!loggedIn || publicLink)" class="v2-header">
           <a :href="workspaceUrl(user.role === 'guest' ? '/cabinet-power' : '/')" class="v2-brand">
             <img :src="vnetLogo" alt="世纪互联 VNET" /><span>南通灯塔运维平台<small>园区运维协作工作台</small></span>
           </a>
@@ -100,7 +100,7 @@
             <NoticeSopManager v-else-if="activeModule==='sops'" :key="identityKey" :initial-scope="currentScope" :initial-type="route.searchParams.get('work_type')||''" :scopes="scopes.filter(s=>['110',...'ABCDEH'].includes(s.value))" :types="modules.filter(m=>SOP_IDS.includes(m.id)).map(m=>({value:m.id,label:m.label}))" :can-delete="user.can_delete_business===true" />
             <WorkOrderWorkspace v-else-if="route.pathname.startsWith('/polling-work-order')" :key="route.pathname+route.search" :url="route.pathname + route.search + route.hash" />
             <template v-else-if="route.pathname === '/workbench-lite'" />
-            <component v-else-if="activeComponent" :is="activeComponent" :key="componentKey" @vue:mounted="enableAssistant" v-bind="{...componentProps,...(componentName==='daily_inspection'?{immersive:immersiveInspection}:{})}" :embedded="['tool_management','daily_inspection','eop_scenarios'].includes(componentName) || undefined" @switch-scope="changeScope" @status="onStatus" @close="activeModule==='accounts'?navigate('/?view=my'):['daily_inspection','eop_scenarios'].includes(activeModule)?navigate('/?view=functions'):navigateBack()" @select-tab="selectAdminTab" @changed="loadAuth" />
+            <component v-else-if="activeComponent" :is="activeComponent" :key="componentKey" @vue:mounted="enableAssistant" v-bind="{...componentProps,...(componentName==='daily_inspection'?{immersive:immersiveInspection}:{})}" :embedded="['tool_management','daily_inspection','eop_scenarios'].includes(componentName) || undefined" @switch-scope="changeScope" @status="onStatus" @close="inspectionVisit?navigate('/'):activeModule==='accounts'?navigate('/?view=my'):['daily_inspection','eop_scenarios'].includes(activeModule)?navigate('/?view=functions'):navigateBack()" @select-tab="selectAdminTab" @changed="loadAuth" />
             <NResult v-else status="404" title="没有找到此页面" description="请从功能导航选择要使用的模块。" />
             <NoticeWorkspace v-if="noticeView" v-show="noticeActive" :key="noticeView.identity" :url="noticeView.url" :active="noticeActive" :scope="currentScope" :scopes="scopes" :user="user" @list-settled="enableAssistant" />
           </template>
@@ -254,7 +254,8 @@ const view = computed(() => activeModule.value === 'pre_shift' ? 'pre_shift' : r
 const workbenchActive = computed(() => route.value.pathname === '/' && view.value === 'home' && !route.value.searchParams.get('mode'));
 const homeViews = ['home', 'tasks', 'functions'];
 const mobileActive = computed(() => route.value.pathname === '/' && (route.value.searchParams.get('account') === 'password' || ['my', 'permission'].includes(view.value)) ? 'my' : route.value.pathname === '/' && !route.value.searchParams.get('mode') && (homeViews.includes(view.value)||view.value==='assistant') ? view.value : 'functions');
-const publicLink = computed(() => route.value.pathname.startsWith('/polling-work-order') || route.value.pathname === '/signature' && ['record_id', 'request_id', 'temporary_id'].some(k => route.value.searchParams.has(k)));
+const inspectionVisit = computed(() => !checking.value && !loggedIn.value && !authError.value && route.value.pathname === '/daily-inspection');
+const publicLink = computed(() => inspectionVisit.value || route.value.pathname.startsWith('/polling-work-order') || route.value.pathname === '/signature' && ['record_id', 'request_id', 'temporary_id'].some(k => route.value.searchParams.has(k)));
 const printMode = computed(() => route.value.pathname.endsWith('/print'));
 const assignedRiskPage = computed(() => activeModule.value === 'risk_inspection' && user.value.risk_inspection_assigned === true);
 const zhihangDataAllowed = computed(() => canManageZhihangData(user.value));
@@ -279,7 +280,7 @@ const denied = computed(() => {
   const hasGrant = activeModule.value === 'all' ? NOTICE_IDS.some(id=>granted.value.includes(id)) : granted.value.includes(modulePermission(activeModule.value));
   return !!activeModule.value && !hasGrant || !(activeModule.value==='tool_management' && user.value.tool_management_full_access===true) && !assignedRiskPage.value && !!route.value.searchParams.get('scope') && !scopes.value.some(s=>s.value===route.value.searchParams.get('scope'));
 });
-const immersiveInspection=computed(()=>phoneViewport.value && !desktopNavigation.value && loggedIn.value && !checking.value && !denied.value && !publicLink.value && !printMode.value && !impersonationBlocked.value && user.value.role!=='guest' && activeModule.value==='daily_inspection');
+const immersiveInspection=computed(()=>phoneViewport.value && !desktopNavigation.value && (inspectionVisit.value || loggedIn.value && !publicLink.value) && !checking.value && !denied.value && !printMode.value && !impersonationBlocked.value && user.value.role!=='guest' && activeModule.value==='daily_inspection');
 watch(immersiveInspection,value=>document.documentElement.classList.toggle('inspection-mobile-active',value),{immediate:true});
 onBeforeUnmount(()=>document.documentElement.classList.remove('inspection-mobile-active'));
 const rememberedScopes=ref<Record<string,string>>({});
@@ -344,7 +345,7 @@ const passwordPage = computed(() => loggedIn.value && route.value.searchParams.g
 const permissionPage = computed(() => view.value === 'permission');
 const levelLabel = computed(() => ({ L0:'超级管理员',L1:'全楼管理员',L2:'工程师',L3:'楼栋主管',L4:'成员' }[String(user.value.level)] || '成员'));
 const categoryLabel = computed(() => ({ manager:'经理',supervisor:'主管',engineer:'工程师',duty:'值班账号',operator:'值班员',shift_leader:'值班长' }[String(user.value.category)] || '工作空间'));
-const settingsTabs = [{key:'permissions',label:'账号与权限'},{key:'status',label:'后台状态'},{key:'handover',label:'交接班链接配置'},{key:'mop',label:'MOP 配置'},{key:'feishu',label:'飞书智能体'},{key:'dingtalk',label:'钉钉推送'},{key:'alarm-scan',label:'告警扫码中转'},{key:'development',label:'开发问题与更新记录'},{key:'pressure',label:'高级诊断'}];
+const settingsTabs = [{key:'permissions',label:'账号与权限'},{key:'status',label:'后台状态'},{key:'handover',label:'交接班链接配置'},{key:'mop',label:'MOP 配置'},{key:'feishu',label:'飞书智能体'},{key:'dingtalk',label:'钉钉推送'},{key:'alarm-scan',label:'告警扫码中转'},{key:'alarm-auto',label:'告警自动通报'},{key:'development',label:'开发问题与更新记录'},{key:'pressure',label:'高级诊断'}];
 const diagnosticsAvailable = ref(true);
 const visibleSettings = computed(() => {
   const allowed = allowedSettingsFor(user.value, diagnosticsAvailable.value);
@@ -398,6 +399,7 @@ const breadcrumb=computed(()=>{
 });
 const accountConfirm=ref(false),accountAction=ref('logout'),accountMenuOpen=ref(false);
 const pageTitle = computed(() => {
+  if (inspectionVisit.value) return '当班巡检';
   if (publicLink.value) return route.value.pathname === '/signature' ? '签名办理' : '工单办理';
   if (!loggedIn.value) return checking.value ? '' : '登录';
   if (user.value.role === 'guest') return '机柜查询';
@@ -538,6 +540,7 @@ const componentProps = computed(() => {
   const p = route.value.searchParams, admin = user.value.role === 'admin';
   const common = { scope:currentScope.value, scopeOptions:scopes.value, isAdmin:admin, checking:false, loggedIn:loggedIn.value, loginUrl:loginUrl.value };
   switch(componentName.value) {
+    case 'daily_inspection': return { visitor:inspectionVisit.value, initialScope:['D','E'].includes(p.get('scope')||'')?p.get('scope'):undefined };
     case 'pre_shift': return {user:user.value,fixedScope:p.get('scope')||undefined};
     case zhihangDataModule.id: return {};
     case usageStatisticsModule.id: return {};

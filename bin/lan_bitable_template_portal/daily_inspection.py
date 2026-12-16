@@ -41,6 +41,7 @@ from .daily_inspection_original import (ORIGINAL_INDEX_COLUMNS, ORIGINAL_INDEX_S
 from .daily_inspection_sheet_edit import apply_cells, form_extras, overlay_views, frozen_readings
 from .daily_inspection_template_art import preserve_artwork, read_artwork
 from .eop_scenario_editor import plain
+from .inspection_visit import VISIT_COOKIE, VISIT_PATH, VISIT_ROUTES, visit_identity, visit_state
 from .module_access import allowed_modules, engineer_professions, profession_visible
 from .inspection_collection import InspectionCollection, minimum_source_time, FRESH_SECONDS
 from .risk_inspection import RiskError, digest
@@ -79,6 +80,7 @@ E_212_FAN_IDS = {
     f'E-212-CRAH-{number:02d}': f'55_0_{controller}_1_608_0'
     for number, controller in enumerate(range(439, 449), 1)
 }
+AUX_FAN_SHEETS = {'D': '辅助区空调巡检表 (2)', 'E': '辅助区空调巡检表 (3)'}
 HANDOVER_MODE = 'inspection_handover_mode'
 HANDOVER_PRESSURE = 'inspection_handover_pressure'
 HANDOVER_POINT_SOURCES = frozenset({HANDOVER_MODE, HANDOVER_PRESSURE})
@@ -718,6 +720,48 @@ def load_climate_cells(filename, kind):
         return {}
 
 
+E144_VOLTAGE_ID = '1_0_164_1_604_0'
+
+
+def _e144_voltage_target(fields, raw, points, configs):
+    """Only use the operator-identified E west incomer. Never infer an adjacent meter ID."""
+    device = key_name('E', plain(fields.get('设备编号')))
+    metric = re.sub(r'[\s_()]', '', unicodedata.normalize('NFKC', plain(fields.get('测点名称')))).lower()
+    line_voltage = r'(?:(?:平均|u?(?:ab|bc|ca))?线电压|线电压u?(?:ab|bc|ca)|电压)kv'
+    if (device not in {'144-AH-202', '144-AH-202_2#市电进线_电量仪'}
+            or plain(fields.get('楼栋')).strip() not in ('', 'E', 'E楼')
+            or re.search(r'[ABCD](?:楼|-\d{3})', plain(fields.get('位置')), flags=re.I)
+            or not re.fullmatch(line_voltage, metric)):
+        return None, '西区 144-AH-202 的设备或电压单位不符'
+    try:
+        valid = Decimal(raw).is_finite()
+    except InvalidOperation:
+        valid = False
+    if not valid or plain(fields.get('数据完整性')).strip() not in ('', '完整'):
+        return None, '西区 144-AH-202 缺少电压实测值'
+    target = catalog_locations().get(('E楼', '144-AH-202', '电气', '电气系统西区', '电气系统西区', '电压(kV)'))
+    if not target:
+        return None, '西区 144-AH-202 电压位置不唯一'
+    slots = set(target['cells'].values())
+    seen = False
+    for collection in (configs, points):
+        for row in collection:
+            f = row['fields']
+            if plain(f.get('测点ID')).strip() == E144_VOLTAGE_ID:
+                if collection is points and plain(f.get('专业')).strip() == '电气':
+                    if seen:
+                        return None, '西区 144-AH-202 电压测点重复'
+                    seen = True
+                continue
+            if (plain(f.get('目标工作表')).strip() != target['sheet']
+                    or plain(f.get('目标巡检表')).strip() != target['template']):
+                continue
+            if any(plain(f.get(name)).strip().upper() in slots
+                   for name in ('目标单元格', *ROUND_LOCATION_FIELDS.values())):
+                return None, '西区 144-AH-202 电压位置已分配给其他测点'
+    return target, ''
+
+
 def devices_for(scope, rows, point_configs, templates):
     devices, point_rows, configurations = {}, [], {}
     for row in point_configs:
@@ -766,6 +810,10 @@ def devices_for(scope, rows, point_configs, templates):
         name = plain(fields.get('设备编号')).strip()
         location = plain(fields.get('位置'))
         point_id = plain(fields.get('测点ID')).strip()
+        e144_voltage = (scope, profession, point_id) == ('E', '电气', E144_VOLTAGE_ID)
+        if e144_voltage and not name and plain(fields.get('数据完整性')).strip() == '缺少源数据':
+            # Missing-row placeholders from the collector carry no device identity.
+            continue
         if not name or not point_id:
             raise RiskError('测点记录缺少设备编号或测点 ID。', 503)
         if LOCAL_POINT_ID.fullmatch(point_id):
@@ -815,15 +863,31 @@ def devices_for(scope, rows, point_configs, templates):
             template, sheet = mapped['template'], mapped['sheet']
             round_cells = dict(mapped['cells'])
             cell = round_cells['白1']
-        if ambiguous_config:
-            mapping_issue = '测点配置重复，请核对配置后再使用自动值'
         reading = fields.get('测点值')
         raw_value = plain(fields.get('测点原始值')) if '测点原始值' in fields else None
+        if e144_voltage and not ambiguous_config and (not config or config.get('启用') is True):
+            raw = fields.get('测点原始值', reading)
+            raw_value = str(raw) if type(raw) in (int, float) else plain(raw).strip()
+            target, issue = _e144_voltage_target(fields, raw_value, point_rows, point_configs)
+            if issue:
+                round_cells, cell, mapping_issue = {}, '', issue
+            elif round_cells and (template != target['template'] or sheet != target['sheet']
+                                  or any(target['cells'].get(slot) != address for slot, address in round_cells.items())):
+                round_cells, cell, mapping_issue = {}, '', '西区 144-AH-202 的电压位置与原表不一致'
+            elif not any(explicit_cells.values()) and (not (template or sheet or cell) or
+                    (template == target['template'] and sheet == target['sheet'] and cell in target['cells'].values())):
+                # Old configurations have one anchor (usually L6). Use the
+                # template's four verified addresses, not offsets from the anchor.
+                template, sheet = target['template'], target['sheet']
+                round_cells = dict(target['cells'])
+                cell, mapping_issue = round_cells['白1'], ''
+        if ambiguous_config:
+            mapping_issue = '测点配置重复，请核对配置后再使用自动值'
         corrected_value = plain(fields.get('测点修正值')) or None
         value_type = plain(config.get('测点类型') or fields.get('测点类型'))
         if value_type == '直接填充':
             reading = corrected_value if corrected_value is not None else raw_value if raw_value is not None else reading
-        if ambiguous_config:
+        if ambiguous_config or (e144_voltage and mapping_issue):
             reading = ''
         point = {
             'id': row['record_id'], 'point_id': point_id,
@@ -1719,6 +1783,39 @@ def hvac_switch_state(fields):
     return states.pop() if len(states) == 1 else None
 
 
+@lru_cache(maxsize=2)
+def aux_fan_targets(scope):
+    """Join verified indoor fans to the two readings on the same unit and worksheet."""
+    path = Path(__file__).resolve().parents[1] / 'resources' / 'daily_inspection_aux_fans.json'
+    targets, occupied = {}, set()
+    sheet = AUX_FAN_SHEETS[scope]
+    try:
+        points = json.loads(path.read_text(encoding='utf-8'))
+        catalog = catalog_locations()
+        for key, temp in catalog.items():
+            building, device, profession, _, form, field = key
+            if (building, profession, form, field) != (scope + '楼', '暖通', sheet, '回风温度(℃)'):
+                continue
+            name = scope + '-' + device
+            point_id = points.get(name)
+            if not point_id:
+                continue
+            humidity = catalog.get((*key[:-1], '回风湿度(%)'))
+            if (not temp or not humidity or temp['template'] != humidity['template']
+                    or point_id in targets or point_id in hvac_switch_map(scope)):
+                raise ValueError(f'{name} 的风机或回风位置不唯一')
+            slots = {s: (temp['cells'][s], humidity['cells'][s]) for s in ROUND_LOCATION_FIELDS}
+            cells = {cell for pair in slots.values() for cell in pair}
+            if len(cells) != 8 or occupied.intersection(cells):
+                raise ValueError(f'{name} 的回风温湿度位置重复')
+            occupied.update(cells)
+            targets[point_id] = dict(device=name, template=temp['template'], sheet=sheet, slots=slots)
+        return targets
+    except (OSError, TypeError, KeyError, ValueError, AttributeError):
+        logging.exception('%s楼辅助区风机映射不可用，保留原始读数', scope)
+        return {}
+
+
 def stopped_hvac_cells(scope, batch, slot, start, end, *, manual_humidifiers=False):
     """Freeze this slot's display coordinates from one complete result-table upload."""
     rows = batch['rows']
@@ -1731,6 +1828,9 @@ def stopped_hvac_cells(scope, batch, slot, start, end, *, manual_humidifiers=Fal
     if manual_humidifiers:
         mapping = {fans.get(item['device'], point): item for point, item in mapping.items()
                    if item['sheet'] != HUMIDIFIER_SHEET}
+    auxiliary = aux_fan_targets(scope)
+    mapping = {**mapping, **auxiliary}
+    fans = set(fans) | {target['device'] for target in auxiliary.values()}
     states = {}
     device_samples = {}
     devices = {key_name(scope, target['device']) for target in mapping.values()}
@@ -1742,7 +1842,6 @@ def stopped_hvac_cells(scope, batch, slot, start, end, *, manual_humidifiers=Fal
             continue
         device = key_name(scope, plain(fields.get('设备编号')))
         metric = re.split(r'[（(%％]', plain(fields.get('测点名称')).strip(), maxsplit=1)[0].strip()
-        is_fan = metric == '室内风机转速'
         sampled = fields.get('采样时间')
         source_time = fields.get('源文件时间')
         if (device in devices and plain(fields.get('专业')) == '暖通' and not LOCAL_POINT_ID.fullmatch(point_id)):
@@ -1763,12 +1862,21 @@ def stopped_hvac_cells(scope, batch, slot, start, end, *, manual_humidifiers=Fal
                  and not plain(fields.get('缺少源数据')).strip()
                  and plain(fields.get('数据完整性')).strip() in ('', '完整'))
         state = None
-        if valid and fan_speed and is_fan:
+        if valid and fan_speed:
             source = fields.get('测点原始值')
             raw = (str(source) if type(source) in (float, int) else plain(source)).strip().removesuffix('%').removesuffix('％').strip()
             try:
                 speed = Decimal(raw)
-                if speed.is_finite() and speed != 5:
+                if point_id in auxiliary:
+                    label = unicodedata.normalize('NFKC', plain(fields.get('测点名称'))).strip()
+                    if (speed.is_finite() and 0 <= speed <= 100
+                            and plain(fields.get('单位')).strip() in ('', '%', '％')
+                            and re.fullmatch(r'(?:室内)?风机转速(?:[ _]*%|\s*\(%\))?', label)):
+                        measured = 'on' if speed > 20 else 'off'
+                        verdict = plain(fields.get('状态判定')).strip()
+                        if not verdict or verdict == ('√' if measured == 'on' else '△'):
+                            state = measured
+                elif metric == '室内风机转速' and speed.is_finite() and speed != 5:
                     measured = 'off' if speed < 5 else 'on'
                     configured = {'△': 'off', '√': 'on'}.get(plain(fields.get('状态判定')).strip())
                     if configured == measured:
@@ -2453,13 +2561,15 @@ class DailyInspection:
                     next_number = max(next_number, number)
         return next_number
 
-    def note_target(self, duty, can_edit):
+    def note_target(self, duty, can_edit, *, include_progress=False):
         state = self.load(duty['scope'])
         active = state.get('active') or {}
         current = active and duty_key(active['duty']) == duty_key(duty) and 'completed' not in active
         number = active['round'] if current else self.next_round(state, duty)
-        return {'duty': {k: duty[k] for k in ('date', 'shift', 'scope')}, 'round': number,
-                'round_limit': ROUNDS_PER_SHIFT, 'can_edit': bool(can_edit)}
+        entry = {'duty': duty_key(duty), 'round': number, 'round_limit': ROUNDS_PER_SHIFT, 'can_edit': bool(can_edit)}
+        if include_progress:
+            entry['in_progress'] = bool(current and self.source_locked(active))
+        return entry
 
     @staticmethod
     def history_with_keys(history, owner):
@@ -2814,13 +2924,18 @@ class DailyInspection:
         finally:
             worker_lock.release()
 
-    def change(self, owner, actor, duty, action, data):
+    def change(self, owner, actor, duty, action, data, *, current_shift_only=False):
         if action == 'view-sheet':
             return self.view_sheet_progress(owner, actor, duty, data)
         scope = duty['scope']
         state_key = 'building:' + scope
         with self.locks[scope]:
             state = self.load(scope)
+            if current_shift_only:
+                current = state.get('active')
+                if ((duty['date'], duty['shift']) != duty_period(dt.datetime.now(CN))
+                        or current and duty_key(current['duty']) != duty_key(duty)):
+                    raise RiskError('当班轮次已变化，请重新打开巡检表。', 409)
             if action == 'start':
                 submitted_duty = data.get('duty')
                 if not isinstance(submitted_duty, dict) or any(submitted_duty.get(key) != value
@@ -2965,7 +3080,7 @@ class DailyInspection:
                             with archived_workbook(workbook(active, {scope: []}, strict_original=False, presentation=False), active['id'], scope) as book:
                                 edits = apply_cells(book, scope, data['sheet_cells'], actor, enforce_exclusions=True,
                                                     slot=active['duty']['shift'] + str(active['round']),
-                                                    exemptions=active.get('cell_exemptions'))
+                                                    exemptions=active.get('cell_exemptions'), readings_only=current_shift_only)
                                 submitted = {}
                                 for device in devices:
                                     change = edits.get(device['id'])
@@ -3748,7 +3863,7 @@ def archived_report_content(content, scope, identity, shift, number, frozen, exe
                    'original_cells': entries, 'extra_cells': extras, 'sheet_groups': groups}
 
 
-def inspection_report(service, scope, day, owner, actor, *, include_active=False, drafts=None, active_id=None,
+def inspection_report(service, scope, day, owner, actor, *, include_active=False, drafts=None, active_id=None, only_shift=None,
                       summary_only=False, view_sheet=None, lookup=None, lookup_round=None, archive_mode=None, professions=None):
     """Read one duty date's archived sheets and, when authorized, the current snapshot."""
     try:
@@ -3762,9 +3877,11 @@ def inspection_report(service, scope, day, owner, actor, *, include_active=False
     with service.locks[scope]:
         state = service.load(scope)
         pending_rounds = [service.store.get_document(NS, 'rollover:' + identity) or {}
-                          for identity, item in state.get('rollovers', {}).items() if item['duty']['date'] == day]
+                          for identity, item in state.get('rollovers', {}).items() if item['duty']['date'] == day
+                          and (not only_shift or item['duty']['shift'] == only_shift)]
         tracked_active = state.get('active')
-        if tracked_active and tracked_active['duty']['date'] != day:
+        if tracked_active and (tracked_active['duty']['date'] != day
+                               or only_shift and tracked_active['duty']['shift'] != only_shift):
             tracked_active = None
         tracked_active = copy.deepcopy(tracked_active)
         active = tracked_active if include_active else None
@@ -3891,6 +4008,8 @@ def inspection_report(service, scope, day, owner, actor, *, include_active=False
 
     archived_ids = set()
     for summary in archives:
+        if only_shift and (summary.get('shift') or '').removesuffix('班') != only_shift:
+            continue
         confirmed, attachment = summary, None
         if lookup and lookup_round and summary['round_id'] != lookup_round:
             continue
@@ -3929,6 +4048,7 @@ def inspection_report(service, scope, day, owner, actor, *, include_active=False
     for pending in pending_rounds:
         saved = pending.get('active')
         if (saved and saved['duty']['scope']==scope and saved['duty']['date']==day and saved['id'] not in archived_ids
+                and (not only_shift or saved['duty']['shift'] == only_shift)
                 and (not lookup or not lookup_round or saved['id'] == lookup_round)):
             collect({'round_id':saved['id'],'scope':scope,'date':day,'shift':saved['duty']['shift'],
                      'round':saved['round'],'version':saved.get('review_version',0),'status':'自动确认·待上传',
@@ -3966,7 +4086,7 @@ def inspection_report(service, scope, day, owner, actor, *, include_active=False
     attempts = service.store.get_document(NS, f'scheduled-attempt:{scope}:{day}') or {}
     now = dt.datetime.now(CN)
     result['slot_states'] = []
-    for shift in ('白', '夜'):
+    for shift in (only_shift,) if only_shift else ('白', '夜'):
         for number in (1, 2):
             slot = shift + str(number)
             scheduled_at = slot_time(day, shift, number)
@@ -4118,22 +4238,40 @@ def install_daily_inspection(app, controller, runtime):
     async def endpoint(request: Request):
         try:
             session = await asyncio.to_thread(controller._current_session, request)
-            if not session:
-                return controller._auth_required_response()
-            user = session.get('user') or {}
             auth = runtime.auth_manager
-            granted, scopes = await asyncio.gather(asyncio.to_thread(allowed_modules, auth, session),
-                                                    asyncio.to_thread(auth.session_scopes, session))
-            owner = user.get('open_id')
-            scopes = [scope for scope in SOURCES if scope in scopes or 'ALL' in scopes]
-            if not owner or not scopes:
-                raise RiskError('需要日常巡检权限及 D 楼或 E 楼范围。', 403)
-            if 'daily_inspection' not in granted:
-                raise RiskError('需要日常巡检权限。', 403)
-            profile = await asyncio.to_thread(auth.account_profile, owner)
-            professions = engineer_professions(profile)
-            can_manage = not profile.get('inspection_home_only')
-            home_scopes = await asyncio.to_thread(inspection_history_scopes, auth, session)
+            action = request.path_params.get('action', '')
+            selected_scope = request.query_params.get('view_scope', '')
+            visit = (request.method, request.url.path) in VISIT_ROUTES
+            if request.url.path.startswith(VISIT_PATH) and not visit:
+                raise RiskError('免登录入口不支持该操作。', 403)
+            if visit:
+                if session is not None:
+                    raise RiskError('当前已登录，请刷新后按账号权限办理巡检。', 403)
+                if (action not in ('templates', 'day-sheet') and selected_scope not in SOURCES
+                        or 'note_target' in request.query_params):
+                    raise RiskError('请先选择 D 楼或 E 楼的当班巡检。', 400)
+                key, owner, actor = visit_identity(request)
+                if action and request.cookies.get(VISIT_COOKIE) != key:
+                    raise RiskError('请从免登录巡检入口重新选择楼栋。', 403)
+                user, session = {'name': actor}, {}
+                scopes = home_scopes = list(SOURCES)
+                professions, can_manage = None, False
+            else:
+                if not session:
+                    return controller._auth_required_response()
+                user = session.get('user') or {}
+                granted, scopes = await asyncio.gather(asyncio.to_thread(allowed_modules, auth, session),
+                                                        asyncio.to_thread(auth.session_scopes, session))
+                owner = user.get('open_id')
+                scopes = [scope for scope in SOURCES if scope in scopes or 'ALL' in scopes]
+                if not owner or not scopes:
+                    raise RiskError('需要日常巡检权限及 D 楼或 E 楼范围。', 403)
+                if 'daily_inspection' not in granted:
+                    raise RiskError('需要日常巡检权限。', 403)
+                profile = await asyncio.to_thread(auth.account_profile, owner)
+                professions = engineer_professions(profile)
+                can_manage = not profile.get('inspection_home_only')
+                home_scopes = await asyncio.to_thread(inspection_history_scopes, auth, session)
             from .portal_service import LI_SHILONG_OPEN_ID
             viewer = owner == LI_SHILONG_OPEN_ID and not session.get('impersonation') and session.get('source') != 'admin_impersonation'
             history_scopes = scopes if can_manage or viewer else home_scopes
@@ -4141,12 +4279,32 @@ def install_daily_inspection(app, controller, runtime):
                 raise RiskError('没有可查看的巡检记录。', 403)
             local_write = bool(home_scopes and not session.get('impersonation') and session.get('source') != 'admin_impersonation')
             impersonating = session.get('impersonation') or session.get('source') == 'admin_impersonation'
-            selected_scope = request.query_params.get('view_scope', '')
             if selected_scope and not ((viewer and selected_scope in scopes) or selected_scope in home_scopes
                                        or (can_manage and selected_scope in scopes)):
                 raise RiskError('没有该楼栋的当前巡检查看权限。', 403)
             svc = await asyncio.to_thread(manager)
-            action = request.path_params.get('action', '')
+            if not visit and request.method == 'GET' and action == 'status' and request.query_params.get('task') == '1':
+                # The workbench needs the active slot, not the full meter snapshot.
+                from .daily_inspection_reminders import slot_time
+                from .personnel_source import daily_roster
+                if profile.get('category') == 'duty':
+                    scope = profile.get('home_scope')
+                    date, shift = duty_period(dt.datetime.now(CN))
+                    duty = {'scope': scope, 'date': date, 'shift': shift} if scope in scopes else None
+                else:
+                    duty = await asyncio.to_thread(resolve_duty, lambda date: daily_roster(runtime.service, date), user, scopes)
+                if not duty or duty['scope'] != selected_scope:
+                    data = {'viewer_on_duty': False, 'duty': None}
+                else:
+                    scope = duty['scope']
+                    entry = await asyncio.to_thread(svc.note_target, duty, not impersonating, include_progress=True)
+                    number = entry['round']
+                    started = entry.pop('in_progress')
+                    data = {**entry, 'view_scope': scope, 'viewer_on_duty': True, 'next_round': number,
+                            'active': {'duty': entry['duty'], 'round': number, 'pending': False} if started else None}
+                    if svc.scheduled and number <= ROUNDS_PER_SHIFT:
+                        data['opens_at'] = int(slot_time(duty['date'], duty['shift'], number).timestamp() * 1000)
+                return JSONResponse({'ok': True, 'data': data}, headers={'Cache-Control': 'private, no-store'})
             if request.method == 'GET' and action == 'collection-settings':
                 if impersonating or not can_manage or not await asyncio.to_thread(auth.is_admin, session):
                     raise RiskError('需要管理员权限才能配置巡检采集联动。', 403)
@@ -4187,7 +4345,13 @@ def install_daily_inspection(app, controller, runtime):
                     data.update(history_scopes=history_scopes,view_scope=scope,view_scopes=scopes if viewer else home_scopes,can_edit=not session.get('impersonation') and session.get('source')!='admin_impersonation')
                     if professions is not None:
                         narrow_inspection_state(data, scope, professions)
-                return JSONResponse({'ok':True,'data':data},headers={'Cache-Control':'private, no-store'})
+                if visit:
+                    visit_state(data)
+                response = JSONResponse({'ok':True,'data':data},headers={'Cache-Control':'private, no-store'})
+                if visit and not action:
+                    response.set_cookie(VISIT_COOKIE, key, path=VISIT_PATH, httponly=True,
+                                        secure=request.url.scheme == 'https', samesite='strict')
+                return response
             report_action = action in {'day-sheet', 'day-export'}
             if request.method == 'POST':
                 local_actions = {'start', 'order', 'draft', 'cancel', 'finish', 'confirm-profession', 'history-edit',
@@ -4206,6 +4370,11 @@ def install_daily_inspection(app, controller, runtime):
                 if not isinstance(payload, dict) or (action not in {'start', 'exemptions', 'collection-settings'} and
                         not report_action and not isinstance(payload.get('id'), str)):
                     raise RiskError('巡检请求格式无效。', 400)
+                if visit and (payload.get('reviews') or (action != 'draft' and payload.get('sheet_cells'))
+                              or action == 'draft' and (not isinstance(payload.get('sheet_cells'), list) or not payload['sheet_cells'])
+                              or action == 'start' and (payload.get('worksheet_mode') is not True or not payload.get('professions'))
+                              or action == 'finish' and payload.get('sheet_workflow') is not True):
+                    raise RiskError('免登录仅可通过当班巡检表办理。', 403)
                 if action == 'collection-settings':
                     if impersonating or not can_manage or not await asyncio.to_thread(auth.is_admin, session):
                         raise RiskError('需要管理员权限才能配置巡检采集联动。', 403)
@@ -4236,6 +4405,11 @@ def install_daily_inspection(app, controller, runtime):
                 if scope not in history_scopes:
                     raise RiskError('没有该楼栋的巡检权限。', 403)
                 submitted = payload.get('drafts', {})
+                if visit:
+                    current_date, current_shift = duty_period(dt.datetime.now(CN))
+                    if (payload.get('date') != current_date or payload.get('form_only') is not True
+                            or submitted or (selected_scope and selected_scope != scope)):
+                        raise RiskError('免登录仅可查看当班巡检表。', 403)
                 duty = None
                 if can_manage and not (viewer or local_write and scope in home_scopes):
                     from .personnel_source import daily_roster
@@ -4271,6 +4445,8 @@ def install_daily_inspection(app, controller, runtime):
                     include_active=viewer or can_write_scope or scope in home_scopes,
                     drafts=submitted, active_id=payload.get('active_id'), summary_only=summary_only, view_sheet=sheet_filter,
                     lookup=lookup.strip().casefold() if lookup else None, lookup_round=lookup_round)
+                if visit:
+                    report_args['only_shift'] = current_shift
                 if report_professions is not None:
                     report_args['professions'] = report_professions
                 report = await asyncio.to_thread(inspection_report, svc, scope, payload.get('date'), owner,
@@ -4288,6 +4464,12 @@ def install_daily_inspection(app, controller, runtime):
                 if form_only:
                     for item in report['rounds']:
                         item.pop('sheets', None)
+                        if visit:
+                            for field in ('url', 'id', 'actor', 'editor', 'shift_names', 'file_token', 'attachment'):
+                                item.pop(field, None)
+                            # The original second row contains named day and night rosters.
+                            item['extra_cells'] = [cell for cell in item.get('extra_cells', [])
+                                                   if not re.fullmatch(r'[A-Z]+2', cell.get('cell', ''))]
                 if action=='day-sheet' and report_professions is not None:
                     allowed = {form_sheet_key(template['name'], sheet['name']) for template in report['original_templates']
                                for sheet in template['sheets']}
@@ -4297,7 +4479,7 @@ def install_daily_inspection(app, controller, runtime):
                 elif action=='day-sheet':
                     report['original_templates']=display_templates(scope)
                 report['template_version'] = template_version() if report_professions is None else digest([template_version(), report_professions])
-                report['can_edit_history'] = bool(not browse_professions and (viewer or can_manage or (local_write and scope in home_scopes)) and not impersonating)
+                report['can_edit_history'] = bool(not visit and not browse_professions and (viewer or can_manage or (local_write and scope in home_scopes)) and not impersonating)
                 if action == 'day-sheet':
                     report['can_edit_exemptions'] = bool(not browse_professions and can_manage and not impersonating
                         and await asyncio.to_thread(auth.is_admin, session))
@@ -4450,13 +4632,16 @@ def install_daily_inspection(app, controller, runtime):
             else:
                 if action not in local_actions - {'history-edit'}:
                     raise RiskError('巡检操作不存在。', 404)
-                data = await asyncio.to_thread(svc.change, owner, user.get('name') or owner, duty, action, payload)
+                data = await asyncio.to_thread(svc.change, owner, user.get('name') or owner, duty, action, payload,
+                                               **({'current_shift_only': True} if visit else {}))
                 if action == 'view-sheet':
                     if professions is not None:
                         active = svc.load(scope).get('active') or {}
                         narrow_inspection_progress(data, allowed_inspection_sheets(scope, professions, active.get('sheet_groups')))
                     return JSONResponse({'ok': True, 'data': data}, headers={'Cache-Control': 'private, no-store'})
             data['history_scopes'] = history_scopes
+            if visit:
+                visit_state(data)
             if action == 'status' and request.method == 'GET':
                 data['viewer_on_duty'] = roster_scope == scope
             if professions is not None:
@@ -4472,4 +4657,6 @@ def install_daily_inspection(app, controller, runtime):
             return JSONResponse({'ok': False, 'error': '巡检操作暂未确认，请保留本次巡检并重试。'}, status_code=503)
 
     app.add_api_route('/api/daily-inspection', endpoint, methods=['GET'])
+    app.add_api_route(VISIT_PATH, endpoint, methods=['GET'])
+    app.add_api_route(VISIT_PATH + '/{action}', endpoint, methods=['GET', 'POST'])
     app.add_api_route('/api/daily-inspection/{action}', endpoint, methods=['GET', 'POST'])

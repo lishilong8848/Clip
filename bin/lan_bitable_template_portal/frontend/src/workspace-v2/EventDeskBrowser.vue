@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
 import type { Dict } from './client';
+import {alarmDeliveryLabel} from '../alarmEvent';
 
 const props = defineProps<{
   ongoing:Dict[]; history:Dict[]; acceptedId?:string; loading:boolean; failed:boolean;
@@ -62,6 +63,7 @@ function delivery(state?:string){
           <span class="evt-index-meta"><span>{{[row.metadata?.building,row.metadata?.specialty,row.metadata?.level].filter(Boolean).join(' · ') || '资料待补充'}}</span>
             <b v-if="delivery(row.delivery?.state)" :data-state="row.delivery.state">{{delivery(row.delivery.state)}}</b></span>
           <strong>{{titleOf(row)}}</strong>
+          <small v-if="row.auto_alarm">{{alarmDeliveryLabel(row)}}</small>
           <small>{{dateOf(row)}}<span v-if="row.missing?.length"> · 待补 {{row.missing.length}} 项</span></small>
         </button>
       </div>

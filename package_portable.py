@@ -454,6 +454,8 @@ SMOKE_IMPORT_MODULES = [
     "alarm_scan.receiver",
     "lan_bitable_template_portal.server",
     "lan_bitable_template_portal.qt_event_delivery",
+    "lan_bitable_template_portal.alarm_auto_routes",
+    "lan_bitable_template_portal.repair_parts",
     "lan_bitable_template_portal.inspection_collection",
     "lan_bitable_template_portal.risk_inspection_imports",
     "lan_bitable_template_portal.learning_shift_storage",

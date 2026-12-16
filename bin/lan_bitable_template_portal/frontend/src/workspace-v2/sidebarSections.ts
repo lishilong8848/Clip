@@ -37,7 +37,7 @@ const sections = {
   administration: { label: '平台运维', icon: Settings, branches: [
     { key: 'permissions', label: '人员与权限', entries: ['settings:permissions', 'signatures'] },
     { key: 'configuration', label: '业务配置', entries: ['settings:mop'] },
-    { key: 'channels', label: '消息推送', entries: ['settings:feishu', 'settings:dingtalk', 'settings:alarm-scan', 'dingtalk_sync'] },
+    { key: 'channels', label: '消息推送', entries: ['settings:feishu', 'settings:dingtalk', 'settings:alarm-scan', 'settings:alarm-auto', 'dingtalk_sync'] },
     { key: 'system', label: '数据与系统', entries: ['usage_statistics', 'zhihang_data', 'notice_history', 'settings:development'] },
     { key: 'retiring', label: '待下架功能', entries: ['plan_convergence', 'daily'] },
   ] },

@@ -6464,14 +6464,16 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
                 "事件发现来源": "BMS",
                 "事件发生时间": "2026-07-16 09:30",
                 "是否转检修": True,
-                "事件状态": "已结束",
+                "事件状态": "进行中",
             }
             def write_end(record_id, notice_type, notice_payload):
+                self.assertEqual(remote_fields["事件状态"], "进行中")
                 fields = EventNoticeHandler(notice_type).build_update_fields(
                     notice_payload
                 )
                 setattr(notice_payload, "_clipflow_written_fields", dict(fields))
                 remote_fields.update(fields)
+                remote_fields["事件状态"] = "已结束"
                 return True, record_id
 
             try:

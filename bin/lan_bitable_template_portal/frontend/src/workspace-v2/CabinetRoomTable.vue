@@ -87,7 +87,7 @@ function display(key:Key,n:number|null){
       <table class="room-matrix" :aria-label="(kind||'全部机柜')+'包间汇总'">
         <thead><tr>
           <th scope="col" :aria-sort="order('name')"><button type="button" @click="sortBy('name')">包间<component :is="sortKey==='name'?(ascending?ArrowUp:ArrowDown):ArrowUpDown" :size="13" aria-hidden="true"/></button></th>
-          <th v-for="col in columns" :key="col.key" scope="col" :aria-sort="order(col.key)">
+          <th v-for="col in columns" :key="col.key" scope="col" :aria-sort="order(col.key)" :data-power="col.key">
             <button type="button" @click="sortBy(col.key)">{{col.label}}<component :is="sortKey===col.key?(ascending?ArrowUp:ArrowDown):ArrowUpDown" :size="13" aria-hidden="true"/></button>
           </th>
           <th scope="col">操作</th>
@@ -95,7 +95,7 @@ function display(key:Key,n:number|null){
         <tbody>
           <tr v-for="row in matching" :key="row.id">
             <th scope="row" :title="row.name"><button type="button" class="room-name" :aria-label="row.id+'包间台账'" @click="emit('records',row.id)">{{ row.name }}</button></th>
-            <td v-for="col in columns" :key="col.key" :data-state="col.key">
+            <td v-for="col in columns" :key="col.key" :data-state="col.key" :data-power="col.key">
               <span v-if="row.values[col.key]===null" class="room-missing">—</span>
               <span v-else-if="col.key==='rate'" class="room-rate"><i aria-hidden="true"><i :style="{width:Math.min(row.values.rate??0,100)+'%'}"/></i>{{display('rate',row.values.rate)}}</span>
               <button v-else type="button" :aria-label="row.id+'包间'+(col.key==='total'?'全部机柜':col.label)"
@@ -107,7 +107,7 @@ function display(key:Key,n:number|null){
           <tr v-if="!matching.length"><td colspan="9" class="room-empty">{{query?'没有匹配的包间':'暂无包间数据'}}</td></tr>
         </tbody>
         <tfoot v-if="matching.length"><tr><th scope="row">{{query.trim()?'筛选合计':'全楼合计'}}</th>
-          <td v-for="col in columns" :key="col.key">{{ display(col.key,totals[col.key]) }}</td><td></td>
+          <td v-for="col in columns" :key="col.key" :data-power="col.key">{{ display(col.key,totals[col.key]) }}</td><td></td>
         </tr></tfoot>
       </table>
     </div>
@@ -125,7 +125,7 @@ function display(key:Key,n:number|null){
 .room-comparison .room-switch button,.room-comparison .room-matrix button{background:transparent;box-shadow:none;border:0;border-radius:5px;color:inherit;min-height:30px;min-width:0;margin:0;padding:4px 9px;display:inline-flex;align-items:center;justify-content:center;gap:4px;font:inherit;white-space:nowrap}
 .room-comparison .room-switch button{font-size:13px}
 .room-comparison .room-switch button[aria-pressed=true]{background:var(--cab-face);color:var(--cab-accent);font-weight:600;box-shadow:0 1px 3px #19354d1a}
-.room-scroll{isolation:isolate;max-height:clamp(275px,calc(100dvh - 492px),740px);min-width:0;max-width:100%;overflow:auto;border:1px solid var(--cab-line);border-radius:8px;scrollbar-width:thin;overscroll-behavior-inline:contain}
+.room-scroll{isolation:isolate;min-width:0;max-width:100%;overflow-x:auto;border:1px solid var(--cab-line);border-radius:8px;scrollbar-width:thin;overscroll-behavior-inline:contain}
 .room-matrix{border-collapse:separate;border-spacing:0;width:100%;text-align:center;font-size:14px;font-variant-numeric:tabular-nums;white-space:nowrap}
 .room-matrix :is(td,th){padding:4px 5px;vertical-align:middle;border:0;border-bottom:1px solid var(--cab-line);line-height:1.4;text-align:center;background:var(--cab-face)}
 .room-matrix :is(thead th,tfoot td,tfoot th){position:sticky;z-index:2;background:var(--cab-field);font-weight:600}
@@ -139,6 +139,8 @@ function display(key:Key,n:number|null){
 .room-comparison .room-matrix button:hover{text-decoration:underline}
 .room-matrix .room-missing,.room-comparison .room-matrix .room-zero{color:var(--cab-muted)}
 .room-comparison .room-matrix .needs-check{font-weight:650;background:color-mix(in srgb,#e58c25 13%,transparent);color:var(--cf-warning,#b36108)}
+.room-comparison .room-matrix [data-power]:is([data-power="powered"],[data-power="formal"],[data-power="test"],[data-power="off"]){color:color-mix(in srgb,var(--power-color) 50%,var(--cab-ink));font-weight:650}
+.room-comparison .room-matrix th[data-power]:is([data-power="powered"],[data-power="formal"],[data-power="test"],[data-power="off"]) button::before{content:"";width:6px;height:6px;flex:none;border-radius:50%;background:var(--power-color)}
 .room-rate{display:inline-flex;align-items:center;justify-content:space-between;gap:8px;min-width:108px}
 .room-rate i{display:block;height:5px;border-radius:3px}
 .room-rate>i{width:52px;background:var(--cab-line)}

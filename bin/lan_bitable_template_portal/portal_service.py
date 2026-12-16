@@ -8357,6 +8357,8 @@ class MaintenancePortalService(RepairOperationsMixin):
                 page_offset = (focus_index // max_limit) * max_limit
         page_records = selected[page_offset : page_offset + max_limit]
         repair_ledger.add_followup_selections(self, summary_id, page_records, scope)
+        from .repair_parts import followup_usage
+        followup_usage(self._state_store, summary_id, page_records, self._normalize_scope(scope), professions)
         current_mapping = self._repair_followup_brand_model_options(
             records=records,
             summary_record=summary_record,

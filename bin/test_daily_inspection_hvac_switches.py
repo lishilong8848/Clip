@@ -331,6 +331,98 @@ class HvacSwitchTests(unittest.TestCase):
             self.assert_copy(self.export_round(active), expected)
 
     @isolated_case
+    def test_e141_percent_threshold_and_four_slot_workbook(self):
+        sheet = '辅助区空调巡检表 (3)'
+        for index, slot in enumerate(SLOTS):
+            duty = dict(scope='E', date=DAY, shift=slot[0])
+            when = slot_time(DAY, slot[0], int(slot[1]))
+            stamp = int(when.timestamp() * 1000)
+            rows, expected = [], {}
+            speeds = [(0, 80), ('20%', '20.01'), (80, '20.00'), (20.01, 0)][index]
+            def add(kind, **fields):
+                rows.append({'record_id':f'r{len(rows)}', 'fields':dict(
+                    记录类型=kind, 专业='暖通', 楼栋='E楼', 上传日期=stamp, 源文件时间=stamp, **fields)})
+            for n, speed in enumerate(speeds):
+                device = f'141-CRAC-0{n+1}'
+                add('设备巡检', 设备编号=device,位置='电池室P1',巡检表单=sheet,
+                    **{'回风温度(℃)':'25.50','回风湿度(%)':'29.60'})
+                for metric, suffix, value in [('回风温度','602','25.50'),('回风湿度','603','29.60'),('风机转速','614',speed)]:
+                    add('测点明细', 设备编号='E-'+device, 采样时间=stamp, 测点名称=metric,
+                        测点ID=f'55_0_{653+n}_1_{suffix}_0', 测点原始值=value, 测点值=str(value), 数据完整性='完整')
+                for offset, value in enumerate(('25.50','29.60')):
+                    cell='CD'[n]+str(6+index*2+offset)
+                    expected[cell]='△' if float(str(speed).rstrip('%'))<=20 else value
+            ids = sorted(r['record_id'] for r in rows)
+            rows[0]['fields']['备注'] = inspection.INSPECTION_BATCH_PREFIX + json.dumps(dict(
+                status='completed', building='E楼', upload_time=stamp, device_count=2, point_count=6,
+                record_ids_sha256=hashlib.sha256(json.dumps(ids,separators=(',',':')).encode()).hexdigest()))
+            batch = dict(batch=stamp,rows=rows,devices=inspection.devices_for('E', rows, [], {}))
+            active = self.service.new_round({}, duty, int(slot[1]), {'E':batch}, '隔离', when)
+            marked = {c for item in active['hvac_stopped_cells'] for c in item['cells']}
+            self.assertEqual(marked,{c for c,v in expected.items() if v=='△'})
+            book = load_workbook(self.export_round(active),read_only=True,data_only=True)
+            try:
+                view=book[sheet_name(sheet)]
+                for address, expected_value in expected.items():
+                    actual=view[address].value
+                    if expected_value=='△':
+                        self.assertEqual(actual,expected_value,(slot,address))
+                    else:
+                        self.assertEqual(float(actual),float(expected_value),(slot,address))
+            finally:
+                book.close()
+            if index==0:
+                for changes in ({'设备编号':'E-141-CRAC-02'}, {'测点名称':'风机运行时间'}, {'测点名称':'风机转速(rpm)'},
+                                {'采样时间':stamp-1}, {'测点原始值':''}, {'测点原始值':'-1'},
+                                {'数据完整性':'缺少源数据'}, {'测点原始值':'NaN'}, {'测点ID':'55_0_653_1_615_0'},
+                                {'测点名称':'1#外风机转速'}, {'单位':'rpm'}, {'状态判定':'√'}, {'测点原始值':101}):
+                    invalid=copy.deepcopy(batch)
+                    invalid['rows'][3]['fields'].update(changes)
+                    self.assertFalse(inspection.stopped_hvac_cells('E', invalid, slot, stamp-100, stamp+100),changes)
+
+    @isolated_case
+    def test_aux_fans_follow_individual_controllers_in_all_four_rounds(self):
+        # Actual worksheet order, including the non-sequential replacement controller E-118-01.
+        for scope, blocks in {
+            'D': [[(141,772,773), (118,774,775), (246,1220,1221), (217,1222,1223), (346,1224,1225)],
+                  [(316,1226,1227), (446,1228,1229), (416,1230,1231)]],
+            'E': [[(141,653,654), (118,1242,656), (246,657,658), (221,661,662), (217,659,660),
+                   (251,663,664), (346,665,666)],
+                  [(320,669,670), (316,667,668), (350,671,672), (446,673,674), (420,677,678),
+                   (416,675,676), (450,679,680)]],
+        }.items():
+            sheet = '辅助区空调巡检表 (2)' if scope == 'D' else '辅助区空调巡检表 (3)'
+            expected = {}
+            for block, rooms in enumerate(blocks):
+                for i, (room, first, second) in enumerate(rooms):
+                    for j, controller in enumerate((first, second)):
+                        name = f'{scope}-{room}-CRAC-0{j+1}'
+                        signal = 606 if room in (141,118) else 610
+                        pid = (f'70_0_{controller}_1_{signal}_0' if scope == 'D' else f'55_0_{controller}_1_614_0')
+                        expected[pid] = (name, chr(ord('C') + 2*i+j), 6+10*block)
+            self.assertEqual(set(inspection.aux_fan_targets(scope)), set(expected))
+            for n, slot in enumerate(SLOTS):
+                stamp = int(slot_time(DAY, slot[0], int(slot[1])).timestamp()*1000)
+                rows, cells = [], set()
+                for i, (pid, (device, column, row)) in enumerate(expected.items()):
+                    speed = ['20.00', '20.001', '0', '80%'][(n+i) % 4]
+                    off = (n+i) % 2 == 0
+                    if off:
+                        cells.update(f'{column}{row+2*n+offset}' for offset in (0,1))
+                    common = dict(楼栋=scope+'楼', 专业='暖通', 上传日期=stamp, 源文件时间=stamp, 设备编号=device)
+                    rows.append(dict(record_id='d'+pid, fields=dict(common, 记录类型='设备巡检')))
+                    rows.append(dict(record_id='p'+pid, fields=dict(common, 记录类型='测点明细', 采样时间=stamp,
+                        测点ID=pid, 测点名称='风机转速', 测点原始值=speed, 状态判定='△' if off else '√')))
+                ids = sorted(r['record_id'] for r in rows)
+                rows[0]['fields']['备注'] = inspection.INSPECTION_BATCH_PREFIX + json.dumps(dict(
+                    status='completed', building=scope+'楼', upload_time=stamp, device_count=len(expected),
+                    point_count=len(expected), record_ids_sha256=hashlib.sha256(
+                        json.dumps(ids,separators=(',',':')).encode()).hexdigest()))
+                marks = inspection.stopped_hvac_cells(scope, dict(rows=rows,batch=stamp), slot,
+                                                       stamp-1, stamp+1, manual_humidifiers=True)
+                self.assertEqual([(m['sheet'],set(m['cells'])) for m in marks], [(sheet,cells)], (scope,slot))
+
+    @isolated_case
     def test_unsealed_mixed_upload_and_old_round_controls_do_not_mark(self):
         scope = 'E'
         key = next(key for key, item in hvac_switch_map(scope).items() if item['device'] == 'E-212-CRAH-06')

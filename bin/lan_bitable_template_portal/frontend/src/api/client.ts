@@ -34,6 +34,17 @@ export function checkReadSignal(signal?: AbortSignal | null): void {
 let impersonationContext = '';
 export function setImpersonationContext(id: string): void { impersonationContext = id || ''; }
 
+// Repair parts uses POST even for reads. Polling must not invalidate unrelated workbench caches.
+export const repairPartsImpersonating = () => !!impersonationContext;
+export async function requestRepairParts(command: import('../repair-parts/contract').RepairPartsCommand, signal?: AbortSignal) {
+  if (impersonationContext) throw new ApiError('代登录不能办理维修备件。', { status: 403 });
+  const path = '/api/repair-management/parts';
+  const write = command.action === 'create' || command.action === 'act';
+  const options = {method:'POST', body:JSON.stringify(command), signal, timeoutMs:write ? 120000 : 15000};
+  return write ? requestJson(path, options)
+    : requestResponseJson(path, options, {}, buildHeaders(options, true, path));
+}
+
 let assistantClient = '';
 let assistantClientReady: Promise<string> | undefined;
 // The response may outlive an account switch, including entering/leaving delegated access.

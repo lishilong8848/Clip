@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from lan_bitable_template_portal.eop_scenario_editor import (
     EopEditor, MAIN, LONG, SELECTS, STEPS, IMAGES, LINK, SCENARIO_CODE, RiskError,
-    disposition_cards, disposition_steps, install_eop_scenario_routes,
+    disposition_cards, disposition_steps, install_eop_scenario_routes, UnverifiedImages, UPLOAD_RECEIPTS,
 )
 from lan_bitable_template_portal.state_store import LanPortalStateStore
 
@@ -45,6 +45,71 @@ class EopPriorityTests(unittest.TestCase):
     def setUp(self):
         self.folder=self.enterContext(tempfile.TemporaryDirectory())
         self.store=LanPortalStateStore(Path(self.folder)/'state.sqlite3');self.cloud=Cloud();self.editor=EopEditor(self.cloud,self.store)
+
+    def upload_draft(self):
+        from PIL import Image
+        source = io.BytesIO()
+        Image.new('RGB', (16, 16), 'red').save(source, 'PNG')
+        record = self.editor.detail('recHigh', 'admin', True)
+        new = []
+        for index in range(2):
+            with patch.object(self.cloud, 'request', side_effect=[
+                    {'record':{'record_id':'recHigh','fields':self.cloud.rows['recHigh']}},
+                    {'file_token':f'newPhoto{index}'}]):
+                new.append(self.editor.upload('recHigh', 'admin', f'image{index}.png', source.getvalue()))
+        steps = [{'text':f'隔离步骤 {i}', 'side':'field' if i%2 else 'ecc','images':[]} for i in range(15)]
+        steps[0]['images'] = ['photo1','newPhoto1']
+        steps[-1]['images'] = ['newPhoto0']
+        return {'revision':record['revision'], 'fields':record['fields'], 'steps':steps, 'images':record['images']+new}
+
+    def test_eop_upload_survives_editor_restart_and_long_edit(self):
+        draft = self.upload_draft()
+        restarted = EopEditor(self.cloud, LanPortalStateStore(self.store.db_path))
+        ticket = draft['images'][1]['ticket']
+        self.assertTrue(restarted.uploaded_here('recHigh','admin','newPhoto0',ticket))
+        with self.assertRaises(RiskError):
+            restarted.check_ticket(ticket,'recHigh','admin','preview')
+        with patch('lan_bitable_template_portal.eop_scenario_editor.time.time',return_value=time.time()+3*3600):
+            with self.assertRaises(RiskError):
+                self.editor.check_ticket(ticket,'recHigh','admin','upload')
+            self.assertTrue(self.editor.uploaded_here('recHigh','admin','newPhoto0',ticket))
+            with patch.object(self.cloud,'request',wraps=self.cloud.request) as calls:
+                saved = restarted.save('recHigh','admin',draft)['record']
+        self.assertEqual(saved['steps'],draft['steps'])
+        self.assertEqual([item['token'] for item in saved['images']],['photo1','newPhoto0','newPhoto1'])
+        self.assertEqual([c.args[0] for c in calls.call_args_list if c.args[0]!='GET'],['PUT'])
+        self.assertNotIn('ticket',self.cloud.rows['recHigh'][LINK])
+        with self.assertRaisesRegex(RiskError,'已变化'):
+            restarted.save('recHigh','admin',draft)
+
+    def test_eop_upload_recovery_rejects_cross_record_user_token_and_forgery(self):
+        draft = self.upload_draft()
+        restarted = EopEditor(self.cloud,self.store)
+        original = copy.deepcopy(self.cloud.rows)
+        for scenario, actor, ticket in [
+                ('recHigh','other',draft['images'][1]['ticket']),
+                ('recOther','admin',draft['images'][1]['ticket']),
+                ('recHigh','admin',draft['images'][2]['ticket']),
+                ('recHigh','admin',draft['images'][1]['ticket']+'0'),
+                ('recHigh','admin',None),
+                ('recHigh','admin',self.editor.ticket('recHigh','admin','newPhoto0','preview'))]:
+            body = copy.deepcopy(draft)
+            body['revision'] = self.editor.revision(self.cloud.rows[scenario])
+            body['images'][1]['ticket'] = ticket
+            with self.subTest(scenario=scenario,actor=actor):
+                with self.assertRaises(UnverifiedImages) as invalid:
+                    restarted.save(scenario,actor,body)
+                self.assertEqual(invalid.exception.indexes, [1, 2] if actor=='other' or scenario=='recOther' else [1])
+        restarted.prune_upload_receipts()
+        self.assertEqual(len(self.store.list_document_meta(UPLOAD_RECEIPTS)),2)
+        with patch('lan_bitable_template_portal.eop_scenario_editor.time.time',return_value=time.time()+25*3600):
+            with self.assertRaises(UnverifiedImages) as expired:
+                restarted.save('recHigh','admin',draft)
+            self.assertEqual(expired.exception.indexes,[1,2])
+            restarted.prune_upload_receipts()
+            self.assertFalse(self.store.list_document_meta(UPLOAD_RECEIPTS))
+        self.assertEqual(self.cloud.rows,original)
+
     def test_home_is_p0_and_other_contains_unset_after_cache_upgrade(self):
         self.store.put_document('eop_scenario_cache','snapshot',{'records':{'recHigh':self.cloud.rows['recHigh']}})
         self.assertEqual([r['id'] for r in self.editor.cached_list()['items']],['recHigh'])

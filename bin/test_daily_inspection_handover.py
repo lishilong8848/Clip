@@ -138,11 +138,13 @@ class HandoverInspectionTests(unittest.TestCase):
 
     def test_remote_control_does_not_require_mode_to_be_known(self):
         from lan_bitable_template_portal.daily_inspection_reminders import slot_time
+        from lan_bitable_template_portal.state_store import LanPortalStateStore
 
         duty = {'scope': 'D', 'date': '2026-11-14', 'shift': '白'}
         _, _, batch = scope_fixture('D')
         batch.update(batch=int(slot_time(duty['date'], duty['shift'], 1).timestamp() * 1000), rows=[{'fields': {}}])
-        service = inspection.DailyInspection(None, None)
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        service = inspection.DailyInspection(LanPortalStateStore(Path(root) / 'state.sqlite3'), None)
         active = {'duty': duty, 'round': 1}
         self.assertTrue(service.fill_handover_points('D', active, batch, batch))
         self.assertEqual(batch['operating_marks'], {f'{column}5': '√' for column in 'KLMNOP'})

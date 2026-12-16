@@ -23,6 +23,8 @@
         <div class="feature-title-block">
           <span class="section-kicker">{{ activeConfig.kicker }}</span>
           <h2>{{ activeConfig.title }}</h2>
+          <RepairPartsEntry v-if="activeMode === 'repair_management' && hasModule('repair_management') && !currentUser?.impersonation"
+            :initial-scope="currentUser?.home_scope" :scopes="scopeOptions.map(option => option.value)" />
         </div>
         <div
           v-if="!isEntryMenu && activeMode !== 'risk_inspection'"
@@ -275,6 +277,7 @@
 
 <script setup lang="ts">
 import { useUsagePage } from '../usageNavigation';
+import RepairPartsEntry from './RepairPartsEntry.vue';
 import { legacyHome } from '../usageRoutes';
 
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";

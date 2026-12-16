@@ -1,6 +1,13 @@
 <template>
   <section class="workbench-frame-page" :class="{'event-mode':eventMode}" :aria-busy="!eventMode&&loading">
-    <template v-if="eventMode"><nav class="event-nav"><strong>事件通告</strong><button type="button" @click="navigate('/workbench-lite?scope='+encodeURIComponent(eventScope)+'&work_type=all')">其他通告</button></nav><EventNoticeBoard :scope="eventScope" :active="active" /></template>
+    <template v-if="eventMode">
+      <nav class="event-nav">
+        <strong>事件通告</strong>
+        <button v-if="params.has('alarm_event_id')" type="button" @click="navigate(alarmEventUrl(eventScope))">返回事件列表</button>
+        <button v-else type="button" @click="navigate('/workbench-lite?scope='+encodeURIComponent(eventScope)+'&work_type=all')">其他通告</button>
+      </nav>
+      <EventNoticeBoard ref="eventBoard" :scope="eventScope" :active="active" :alarm-event-id="params.get('alarm_event_id')" />
+    </template>
     <iframe v-else ref="frame" :src="frameUrl" title="通告管理" @load="onLoaded" />
     <div v-if="!eventMode&&(loading || error)" class="frame-state" role="status">
       <AsyncPageState :error="error ? new Error(error) : undefined" :retry="reload" />
@@ -18,11 +25,14 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import AsyncPageState from './AsyncPageState.vue';
 import NoticeHistory from './NoticeHistory.vue';
 import EventNoticeBoard from './EventNoticeBoard.vue';
+import { alarmEventUrl } from '../alarmEvent';
 import { navigate, registerNavigationGuard } from '../navigation';
 
 const props = withDefaults(defineProps<{ search: string; active?: boolean }>(), { active: true });
-const eventMode=computed(()=>new URLSearchParams(props.search).get('work_type')==='event');
-const eventScope=computed(()=>new URLSearchParams(props.search).get('scope')||'ALL');
+const eventBoard=ref<InstanceType<typeof EventNoticeBoard>>();
+const params=computed(()=>new URLSearchParams(props.search));
+const eventMode=computed(()=>params.value.get('work_type')==='event');
+const eventScope=computed(()=>params.value.get('scope')||'ALL');
 const frame = ref<HTMLIFrameElement | null>(null), loading = ref(true), error = ref('');
 const navigationError = ref('');
 const nativeSearch = ref(props.search), retry = ref(0);
@@ -132,6 +142,7 @@ function setGuard(): void {
   setVisibility();
   if (!props.active) return;
   unregister = registerNavigationGuard((_target, proceed) => {
+    if(eventBoard.value?.guardNavigation()===false)return false;
     const resume = () => { historyOpen.value = false; if (guardNativeNavigation(proceed)) proceed(); };
     if (historyOpen.value && history.value) {
       if (!history.value.guardNavigation(resume)) return false;

@@ -312,7 +312,7 @@ def test_portal_app_with_real_event_snapshot(tmp_path, monkeypatch):
     notice = {'work_type':'maintenance','notice_type':'维保通告','active_item_id':'active-1',
               'target_record_id':'recTarget','building_codes':['D'],'specialty':'电气',
               'title':'同名维保','status':'进行中'}
-    def ongoing(scope, *, require_available):
+    def ongoing(scope, *, require_available, include_images=True):
         assert require_available
         return [notice]
     monkeypatch.setattr(controller, '_get_ongoing', ongoing)

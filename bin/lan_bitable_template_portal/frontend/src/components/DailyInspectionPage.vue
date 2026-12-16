@@ -1,8 +1,10 @@
 <template>
-  <section class="inspection-page inspection-theme" :class="{'is-inspection-immersive':immersive}" aria-label="日常巡检" data-v2-inline-feedback>
+  <InspectionEntry v-if="visitor && !visitScope" @select="enterBuilding" @back="back" />
+  <section v-else class="inspection-page inspection-theme" :class="{'is-inspection-immersive':immersive}" aria-label="日常巡检" data-v2-inline-feedback>
     <header class="inspection-heading">
-      <NButton v-if="!embedded || immersive" quaternary aria-label="返回" @click="back"><ArrowLeft :size="18" /></NButton>
-      <div class="inspection-title"><h1>日常巡检</h1><p>{{ duty ? dutyLabel(duty) : '设备参数与测点读数' }}</p></div>
+      <NButton v-if="visitor || !embedded || immersive" quaternary aria-label="返回" @click="back"><ArrowLeft :size="18" /></NButton>
+      <div class="inspection-title"><h1>日常巡检</h1><p>{{ duty ? dutyLabel(duty) : '设备参数与测点读数' }}{{ visitor ? ' · 免登录' : '' }}</p></div>
+      <NButton v-if="visitor" size="small" @click="back">返回登录</NButton>
     </header>
     <NAlert v-if="error" type="error" role="alert">{{ error }}</NAlert>
     <NAlert v-if="message" type="success" role="status">{{ message }}</NAlert>
@@ -33,7 +35,7 @@
     </details>
     <p v-if="!state && busy" role="status">正在读取巡检状态…</p>
     <p v-if="pollError" class="warning" role="status">{{ pollError }}</p>
-    <DailyInspectionWorkbook :immersive="immersive" ref="workbookPage" v-if="state?.history_scopes?.length" :scopes="state.history_scopes"
+    <DailyInspectionWorkbook :immersive="immersive" :visitor="visitor" ref="workbookPage" v-if="state?.history_scopes?.length" :scopes="state.history_scopes"
       :visible-professions="state.visible_professions"
       :template-version="state.template_version" :archive-revision="state.archive_revision" :default-scope="state.view_scope || duty?.scope" :default-date="duty?.date"
       :default-shift="duty?.shift" :next-round="state.next_round" :active="active || undefined" :source-time="batch?.source_time"
@@ -72,12 +74,18 @@ import { warnBeforeUnload } from '../pageResources';
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { NAlert, NButton, NModal } from 'naive-ui';
 import { ArrowLeft } from 'lucide-vue-next';
+import InspectionEntry from './InspectionEntry.vue';
 import './inspection.css';
 import { ApiError, requestJson, type ApiRequestOptions } from '../api/client';
 import { registerNavigationGuard } from '../navigation';
 import DailyInspectionWorkbook from './DailyInspectionWorkbook.vue';
 
-const props=defineProps<{embedded?:boolean;immersive?:boolean;initialScope?:string}>();
+const props=defineProps<{embedded?:boolean;immersive?:boolean;initialScope?:string;visitor?:boolean}>();
+const visitScope=ref(['D','E'].includes(props.initialScope || '') ? props.initialScope : undefined);
+function enterBuilding(building:string) {
+  visitScope.value=building;
+  void load();
+}
 const emit = defineEmits<{close:[]}>();
 
 type Value = string | number | boolean | null;
@@ -100,7 +108,7 @@ type State = {collection?:{state:string;error?:string};template_version?:string;
     orders?:Record<string,string[]>};
   history:{id:string; duty:Duty; round:number; actor:string; completed:number; url:string;draft_key?:string}[]};
 
-const api = '/api/daily-inspection';
+const api = props.visitor ? '/api/daily-inspection/visit' : '/api/daily-inspection';
 const state = ref<State>();
 const busy = ref('');
 const error = ref('');
@@ -443,6 +451,7 @@ async function refreshSharedStatus() {
   }
 }
 async function refreshPreview() {
+  if (props.visitor) return;
   const scope=state.value?.view_scope || duty.value?.scope;
   if (previewController && previewScope===scope && !active.value) return;
   previewController?.abort();
@@ -475,7 +484,8 @@ async function refreshPreview() {
 }
 watch([()=>state.value?.view_scope,()=>state.value?.duty?.scope,()=>state.value?.can_edit,()=>state.value?.active?.id],()=>void refreshPreview());
 const load = async()=>{
-  if (await fetchState('load',undefined,state.value?.view_scope||props.initialScope) && !active.value) void refreshPreview();
+  if (props.visitor && !visitScope.value) return;
+  if (await fetchState('load',undefined,state.value?.view_scope||visitScope.value) && !active.value) void refreshPreview();
 };
 function switchView(scope:string) {
   if (scope!==state.value?.view_scope) void fetchState('load',undefined,scope);

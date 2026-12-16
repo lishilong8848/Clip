@@ -64,6 +64,7 @@
         <button class="btn blue guest-btn" type="submit">访客查看机柜</button>
       </form>
     </div>
+    <InspectionEntry compact />
   </section>
 
   <section v-else-if="loggedIn && passwordSettings" class="center-state request-panel">
@@ -150,6 +151,7 @@ import { useUsagePage } from '../usageNavigation';
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { NSelect } from "naive-ui";
 import { QrCode, UserRound, Eye, ShieldCheck } from "lucide-vue-next";
+import InspectionEntry from "./InspectionEntry.vue";
 import VnetBackButton from "./VnetBackButton.vue";
 import AsyncPageState from "./AsyncPageState.vue";
 import PersonnelPasswordLogin from "./PersonnelPasswordLogin.vue";

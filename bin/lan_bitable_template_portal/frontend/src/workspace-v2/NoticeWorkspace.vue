@@ -32,7 +32,7 @@
       <NAlert v-if="error" role="alert" type="error" :bordered="false">{{ error }} <NButton text @click="load(true)">重新读取</NButton></NAlert>
       <p v-else-if="data.partial_buildings && loading" class="notice-progress" role="status">已显示部分楼栋 · 其余读取中…</p>
       <NAlert v-if="syncStatus" type="info" :bordered="false" role="status">{{ syncStatus }}</NAlert>
-      <EventNoticeBoard v-if="kind==='event'" :scope="scope" :active="active" />
+      <EventNoticeBoard v-if="kind==='event'" ref="eventBoard" :scope="scope" :active="active" :alarm-event-id="params.get('alarm_event_id')" />
       <template v-else>
         <div class="desk-switch" role="group" aria-label="当前列表">
           <button v-for="lane in lanes" :key="lane.id" type="button" :aria-pressed="list===lane.id" @click="list=lane.id">
@@ -260,6 +260,7 @@ const NoticeChangeConfirmations=asyncResourceComponent(()=>import('./NoticeChang
 const NoticeTaskRecords=asyncResourceComponent(()=>import('./NoticeTaskRecords.vue'));
 const NoticeHistory=asyncResourceComponent(()=>import('../components/NoticeHistory.vue'));
 const EventNoticeBoard=asyncResourceComponent(()=>import('../components/EventNoticeBoard.vue'));
+const eventBoard=ref<{guardNavigation:()=>boolean}>();
 const LighthouseNoticeSop=asyncResourceComponent(()=>import('../components/LighthouseNoticeSop.vue'));
 const editorUi=shallowRef<typeof import('./noticeEditorUi')>();
 const props=defineProps<{url:string;scope:string;scopes:{value:string;label:string}[];selectedScopes?:string[];user:Dict;active:boolean;recordOnly?:boolean}>();
@@ -1199,6 +1200,7 @@ function undo(item:Dict){
 function guardNoticeNavigation(proceed:()=>void){if(busy.value||uploading.value||saving.value||parsing.value){message.warning('正在提交或上传，请等待结果。');return false;}if(editing.value&&dirty.value&&!job.value){askLeave(proceed);return false;}return !editing.value||persist();}
 function guardNavigation(proceed:()=>void){
   if(!props.active)return true;
+  if(eventBoard.value?.guardNavigation()===false)return false;
   if(historyOpen.value&&historyDialog.value){
     const resume=()=>{historyOpen.value=false;if(guardNoticeNavigation(proceed))proceed();};
     if(historyDialog.value.guardNavigation?.(resume)===false)return false;

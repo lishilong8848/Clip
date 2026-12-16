@@ -49,7 +49,7 @@ import {businessViews} from './businessViews';
 const WidgetView=asyncResourceComponent(()=>import('./dashboard/WidgetView.vue'));
 const NFormItem=asyncResourceComponent(()=>import('naive-ui/es/form').then(module=>module.NFormItem));
 const props=withDefaults(defineProps<{page:string;label:string;blocks:PageBlock[];active?:boolean;plain?:boolean}>(),{active:true,plain:false});
-const contentSizedIds=computed(()=>props.page==='repair'?['block_records']:props.page==='events'?['block_overview','block_trend','block_records']:props.page==='daily'?['block_summary']:undefined);
+const contentSizedIds=computed(()=>props.page==='repair'?['block_records']:props.page==='events'?['block_overview','block_trend','block_records']:props.page==='daily'?['block_summary']:props.page==='cabinet'?['block_summary','block_workspace']:undefined);
 const context=inject(pageContext)!;
 const embedded=inject(embeddedContextKey,null);
 const toolsTarget=ref<HTMLElement|null>(null);

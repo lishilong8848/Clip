@@ -8,7 +8,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 from .portal_service import PortalError,external_real_write_guard
 from .dingtalk_notices import DingTalkNotices,DingTalkError
@@ -25,6 +25,11 @@ SCOPES=('110','A','B','C','D','E','H')
 
 def missing(metadata):
     return [label for key,label in FIELD_NAMES.items() if not metadata.get(key)]
+
+
+def scan_event_id(code,text):
+    content=json.dumps([code,text],ensure_ascii=False,separators=(',',':')).encode()
+    return 'web_'+hashlib.sha256(b'alarm-scan-event\0'+content).hexdigest()[:32]
 
 
 def feishu_destination(text,info=None):
@@ -113,8 +118,7 @@ class EventNoticeDelivery:
         status = re.search(r'(?m)^[ \t]*状态[ \t]*[:：][ \t]*([^\r\n]*)', header[1].strip()) if header else None
         if code not in SCOPES or not header or status and status[1].strip() not in {'新增', '开始', '首报'}:
             raise ValueError('扫码只登记楼栋明确的新增事件通告。')
-        content = json.dumps([code, text], ensure_ascii=False, separators=(',', ':')).encode()
-        event_id = 'web_' + hashlib.sha256(b'alarm-scan-event\0' + content).hexdigest()[:32]
+        event_id = scan_event_id(code,text)
         with self.lock('event:' + event_id):
             row = self.get(event_id)
             if row is None:
@@ -170,7 +174,7 @@ class EventNoticeDelivery:
             self.store.put_document(NS,event_id,row)
             return self.public(row)
 
-    def accept(self,event_id,operation_id,actor,scopes,action,text,*,mention_buildings=None,prepare_metadata=None,listing_check=None):
+    def accept(self,event_id,operation_id,actor,scopes,action,text,*,mention_buildings=None,prepare_metadata=None,listing_check=None,automatic=None):
         if action not in ('start','update','end'):raise PortalError('请选择新增、更新或结束。')
         if not isinstance(text,str) or not text.strip() or len(text.encode('utf-8'))>15000:raise PortalError('请粘贴事件通告原文，单条不超过15000字节。')
         if not re.fullmatch(r'[a-f0-9]{32}',operation_id):raise PortalError('发送操作标识无效。')
@@ -180,7 +184,10 @@ class EventNoticeDelivery:
             if listing_check is not None:
                 data['list_visible']=listing_check({**row,'state':data['state']})
             return data
-        with self.lock('event:'+event_id):
+        from .alarm_automation import needs_match
+        check_auto=action=='start' and not automatic and needs_match(self.store,text)
+        admission=self.lock('auto-settings') if check_auto else nullcontext()
+        with admission, self.lock('event:'+event_id):
             previous=self.store.get_document(OPS,operation_id)
             if previous:
                 if previous['intent']!=intent:raise PortalError('原任务内容不一致，请勿复用操作编号。')
@@ -206,7 +213,14 @@ class EventNoticeDelivery:
             if action == 'start' and not row['metadata'].get('building') and mention_buildings and set(mention_buildings) <= set(scopes):
                 row['access_scopes'] = list(mention_buildings)
             targets=[]
-            selected=self.preference(actor)['robot_ids']
+            if automatic:
+                if action!='start' or scopes != [automatic['source']['scope']]:
+                    raise PortalError('自动首报楼栋或动作无效。')
+                self._apply_metadata(row,scopes,automatic['metadata'],{})
+                if missing(row['metadata']) or row.get('metadata_issues'):
+                    raise PortalError('自动首报资料未核实。')
+                row.update(auto_alarm=automatic['source'],auto_count=1,auto_delivery='待投递',state='active')
+            selected=automatic['routes'] if automatic else self.preference(actor)['robot_ids']
             if not selected:raise PortalError('请至少选择一个默认钉钉机器人后发送。')
             selection={'buildings':list(scopes),'mention_buildings':mention_buildings or [],'dingtalk_robot_ids':selected}
             try:
@@ -222,15 +236,26 @@ class EventNoticeDelivery:
                     except DingTalkError as exc:
                         target={'id':identity,'name':robots.get(identity,{}).get('name','已失效机器人'),'invalid':str(exc)}
                 targets.append({'channel':'dingtalk',**target})
-            feishu=feishu_destination(text,info)
+            feishu=None if automatic else feishu_destination(text,info)
             if feishu is not None:targets.append({'channel':'feishu',**feishu})
             if not targets:raise PortalError('非I3事件不发飞书群，请先在右上角设置默认钉钉机器人。')
             row['sequence']+=1
             op={'operation_id':operation_id,'intent':intent,'access_scopes':list(scopes),'sequence':row['sequence'],'targets':targets,'dingtalk_selection':list(selected),'receipts':{},'state':'pending','created_at':time.time()}
             row['operations'].append(operation_id);row.update(text=text,updated_at=time.time(),sync_next_at=0)
             if action=='start':row['start_requested_at']=op['created_at']
+            documents={(NS,event_id):row,(OPS,operation_id):op}
+            if automatic:
+                from .alarm_automation import AUTO, legacy_links
+                pointer={'event_id':event_id}
+                documents[(AUTO,'id:'+automatic['source']['key'])]=pointer
+                documents[(AUTO,'open:'+automatic['fingerprint'])]=pointer
+                documents.update(legacy_links(self.store,automatic['source'],event_id))
+                documents.update(self._priority_documents(row))
+            elif check_auto:
+                from .alarm_automation import manual_start
+                manual_start(self.runtime,text,row['access_scopes'],documents,event_id)
             queued=self.store.enqueue_outbox_event(CHANNEL,{'operation_id':operation_id,'event_id':event_id,'idempotency_key':operation_id},
-                documents={(NS,event_id):row,(OPS,operation_id):op},require_new_key=True)
+                documents=documents,require_new_key=True)
             if not queued:raise PortalError('发送操作编号已用于其他任务，请核对原任务。')
         deps=None if row.get('target_record_id') else ({operation_id:op},{},{})
         return {**accepted(row,deps), **warnings}
@@ -247,10 +272,25 @@ class EventNoticeDelivery:
             if dependencies[2].get(row['target_record_id'])=='completed':
                 value['state']='deleted'
         value['missing']=missing(row.get('metadata') or {})
+        if row.get('auto_alarm'):
+            value.update(auto_alarm=True,auto_delivery=row['auto_delivery'],auto_count=row['auto_count'])
         op=(dependencies[0].get(row['operations'][-1]) if dependencies is not None else self.store.get_document(OPS,row['operations'][-1])) if row.get('operations') else None
         value['delivery']={'operation_id':op['operation_id'],'state':op['state'],'action':op['intent']['action'],
             'targets':[{'channel':target['channel'],'name':target.get('name') or '飞书I3群',**(op['receipts'].get(target['channel']+':'+target['id']) or {'state':'pending'})} for target in op['targets']]} if op else None
         return value
+
+    @staticmethod
+    def _automatic_status(row,op):
+        if not row.get('auto_alarm') or op['sequence']!=1:
+            return False
+        from .alarm_automation import STATUS_FIELD, delivery_label
+        label=delivery_label(op)
+        if label==row.get('auto_delivery'):
+            return False
+        row.update(auto_delivery=label,metadata_revision=row['metadata_revision']+1,
+                   sync_state='pending',sync_next_at=0,updated_at=time.time(),
+                   auto_dirty=list(dict.fromkeys([*row.get('auto_dirty',[]),STATUS_FIELD])))
+        return True
 
     def _receipt(self,op,target,receipt,*,task_id=None):
         identity=op['operation_id'];event_id=op['intent']['event_id'];key=target['channel']+':'+target['id']
@@ -262,10 +302,10 @@ class EventNoticeDelivery:
             if delivered:
                 current['state']='sent'
             documents={(OPS,identity):current}
-            apply_receipt=receipt.get('state')=='sent'
-            if apply_receipt:
-                row=self.get(event_id)
-                apply_receipt=not self._closed_for_delivery(row,op)
+            row=self.get(event_id)
+            if self._automatic_status(row,current):
+                documents[(NS,event_id)]=row
+            apply_receipt=receipt.get('state')=='sent' and not self._closed_for_delivery(row,op)
             if apply_receipt:
                 before=self.system_fields(row)
                 stamp=receipt.get('sent_at') or time.time()
@@ -389,6 +429,15 @@ class EventNoticeDelivery:
                         return
                 if not external_real_write_guard().get('real_write_allowed'):
                     self.store.mark_outbox_event(task['id'],'deferred',error='当前运行环境禁止真实消息发送',count_attempt=False);return
+                if row.get('auto_alarm') and op['sequence']==1 and not op.get('manual_retry'):
+                    from .alarm_automation import pending_block_reason
+                    with self.lock('auto-settings'):
+                        reason=pending_block_reason(self.store,row)
+                    if reason:
+                        for target in op['targets']:
+                            if op['receipts'].get('dingtalk:'+target['id'],{}).get('state') not in ('sent','failed','uncertain'):
+                                self._receipt(op,target,{'state':'failed','reason':reason})
+                        op=self.store.get_document(OPS,op['operation_id'])
                 actual=[target for target in op['targets'] if target['channel']=='dingtalk']
                 selected=op.get('dingtalk_selection')
                 if selected is not None and not self.ding.selection_matches({'request':{'dingtalk_robot_ids':selected},'result':{'dingtalk_targets':actual}}):
@@ -455,6 +504,10 @@ class EventNoticeDelivery:
                     if not target.get('name'):target['name']=str(config.group_name_event_i3 or '')
                 op['receipts'][key]={'state':'pending',**({'chat_id':receipt['chat_id']} if receipt.get('chat_id') else {})}
             op['state']='pending';documents[(OPS,operation_id)]=op
+            if row.get('auto_alarm') and op['sequence']==1:
+                op['manual_retry']=True
+                self._automatic_status(row,op)
+                documents[(NS,event_id)]=row
             self.store.enqueue_outbox_event(CHANNEL,{'operation_id':operation_id,'event_id':event_id,'idempotency_key':operation_id},documents=documents,requeue=True)
         return self.public(row)
 
@@ -523,12 +576,19 @@ class EventNoticeDelivery:
 
     @staticmethod
     def _projection_version(row):
-        return [row.get('target_record_id'),row.get('lifecycle_sequence'),row.get('metadata_revision'),row.get('state')]
+        version=[row.get('target_record_id'),row.get('lifecycle_sequence'),row.get('metadata_revision'),row.get('state')]
+        if row.get('auto_alarm'):
+            version.append(row['auto_count'])
+        return version
 
     def project_qt(self,candidate):
         target=candidate.get('target_record_id')
+        if candidate.get('auto_alarm') and not candidate.get('sync_revision'):
+            # A create receipt alone has not verified this record's source alarm ID.
+            return
         scan_ready=candidate.get('scan_registered_at') and candidate.get('sync_revision',0)>0
-        if (not target or not (candidate.get('lifecycle_sequence') or scan_ready) or candidate['state'] not in ('active','ended')
+        auto_ready=candidate.get('auto_alarm') and candidate.get('sync_revision',0)>0
+        if (not target or not (candidate.get('lifecycle_sequence') or scan_ready or auto_ready) or candidate['state'] not in ('active','ended')
                 or candidate.get('qt_projection')==self._projection_version(candidate)):
             return
         with self.lock('event:'+candidate['event_id']),self.lock(target,target_lock=True):
@@ -547,8 +607,8 @@ class EventNoticeDelivery:
                     return
                 action,text,created=op['intent']['action'],op['intent']['text'],op['created_at']
             else:
-                if not row.get('scan_registered_at') or row.get('sync_revision',0)<=0:return
-                action,text,created='start',row.get('scan_original_text') or row['text'],row['scan_registered_at']
+                if not (row.get('scan_registered_at') or row.get('auto_alarm')) or row.get('sync_revision',0)<=0:return
+                action,text,created='start',row.get('scan_original_text') or row.get('auto_alarm',{}).get('text') or row['text'],row['created_at']
             lifecycle=cycles.get(target) or {}
             if target in deletes or (lifecycle.get('qt_event_id') and lifecycle.get('updated_at',0)>created):
                 row['qt_projection']=version
@@ -557,6 +617,8 @@ class EventNoticeDelivery:
             binding=self.store.resolve_notice_identity(work_type='event',target_record_id=target) or {}
             active=binding.get('active_item_id') or target
             data=self._qt_payload(row,active,text)
+            if row.get('auto_alarm'):
+                data.update(auto_alarm=True,auto_delivery=row['auto_delivery'],auto_count=row['auto_count'])
             status={'start':'新增','update':'更新','end':'结束'}[action]
             data.update(status=status,action=action,ui_only=True,
                         _is_placeholder_record=False,_upload_in_progress=False,_has_unuploaded_changes=False)
@@ -569,8 +631,9 @@ class EventNoticeDelivery:
                 kind,payload='active_upsert',{'item':{'section':'event','origin':'portal','payload':data,
                     'notice_type':'事件通告','active_item_id':active,'record_id':target}}
             row['qt_projection']=version
+            suffix = ':'+str(row['auto_count']) if row.get('auto_alarm') else ''
             self.store.enqueue_outbox_event('qt_action',{'kind':kind,'payload':payload,
-                'idempotency_key':f"web-event:{row['event_id']}:{target}:{seq}:{row['metadata_revision']}:{kind}"},
+                'idempotency_key':f"web-event:{row['event_id']}:{target}:{seq}:{row['metadata_revision']}:{kind}{suffix}"},
                 documents={(NS,row['event_id']):row})
 
     def _repair_qt_projection(self,row):
@@ -593,6 +656,11 @@ class EventNoticeDelivery:
 
     def system_fields(self,row):
         result={}
+        if row.get('auto_alarm'):
+            from .alarm_automation import STATUS_FIELD, SOURCE_FIELD
+            source=row['auto_alarm']
+            result[SOURCE_FIELD]=f"{source['scope']}/{source['table']}/{source['id']}"
+            result[STATUS_FIELD]=row['auto_delivery']
         response_time=row.get('scan_registered_at') or (row.get('first_sent_at') and (row.get('dingtalk_start_at') or row.get('start_requested_at') or row['first_sent_at']))
         if response_time:result[EVENT_NOTICE_FIELDS['response_time']]=int(response_time*1000)
         if row.get('ended_at'):result[EVENT_NOTICE_FIELDS['end_time']]=int(row['ended_at']*1000)
@@ -601,6 +669,33 @@ class EventNoticeDelivery:
             lines=(row.get('progress_time_base') or '').splitlines()+[datetime.fromtimestamp(stamp,timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M:%S') for stamp in sorted(row['update_times'].values())]
             result[EVENT_NOTICE_FIELDS['progress_update']]='\n'.join(dict.fromkeys(value for value in lines if value))
         return result
+
+    def _enqueue_verified_repair(self, row, remote):
+        """Use the same durable, record-ID keyed handoff as a Qt end notice."""
+        if (row.get('state') != 'ended' or row.get('sync_state') != 'synced'
+                or row.get('delete_requested') or not row.get('target_record_id')
+                or not row.get('metadata', {}).get('transfer_to_overhaul')):
+            return
+        try:
+            service = self.runtime.service
+            if (not remote.get(EVENT_NOTICE_FIELDS['end_time'])
+                    or not service._repair_transfer_eligible(remote)):
+                return
+            from .notice_history import ZONE, ledger_timestamp
+            from datetime import datetime
+            occurred = ledger_timestamp(type(service),remote[EVENT_NOTICE_FIELDS['occurrence_time']])
+            scopes = service._repair_building_codes_from_value(remote.get(EVENT_NOTICE_FIELDS['building']))
+            self.runtime.enqueue_event_repair_project(
+                event_record_id=row['target_record_id'],
+                notice_data={'transfer_to_overhaul': True},
+                remote_fields={'是否转检修': True},
+                scope=scopes[0] if len(scopes)==1 else 'ALL',
+                source_month=datetime.fromtimestamp(occurred / 1000,ZONE).strftime('%Y-%m'),
+            )
+        except Exception as exc:
+            # The event is already verified. Failure of the fast path must not
+            # retry the message or modify the event. The regular scan recovers it.
+            logging.getLogger(__name__).warning('网页转检修等待后台补查 %s', type(exc).__name__)
 
     def process_metadata(self):
         writable=external_real_write_guard().get('real_write_allowed')
@@ -612,7 +707,7 @@ class EventNoticeDelivery:
             if not writable or row.get('delete_requested'):continue
             if row.get('state')=='deleted' or row.get('sync_state') not in ('pending','retry') or row.get('sync_next_at',0)>time.time():continue
             if not (row.get('operations') or row.get('target_record_id') or row.get('scan_registered_at')):continue
-            if not row.get('target_record_id') and not (row.get('first_delivery_at') or row.get('scan_registered_at')):continue
+            if not row.get('target_record_id') and not (row.get('first_delivery_at') or row.get('scan_registered_at') or row.get('auto_alarm')):continue
             if attempted>=8:continue
             attempted+=1
             try:
@@ -622,6 +717,10 @@ class EventNoticeDelivery:
                         if (row.get('state')=='deleted' or row.get('delete_requested') or self._delete_status(row)
                                 or row.get('sync_state') not in ('pending','retry')):continue
                         snapshot=row
+                        if snapshot.get('auto_alarm'):
+                            from .alarm_auto_rules import digest
+                            if snapshot['auto_alarm']['table_key']!=digest(*self.runtime.service._event_source_config()[:2]):
+                                raise PortalError('自动首报的事件表已变更，待管理员核对。')
                         target=row.get('target_record_id')
                         fields=self.metadata_fields(snapshot)
                         intent=row.get('create_intent')
@@ -631,14 +730,22 @@ class EventNoticeDelivery:
                             attempt['create_intent']=intent
                         self.store.put_document(NS,row['event_id'],attempt)
                     if not fields and not target:continue
-                    if not target:
-                        ok,target=create_bitable_record_fields('事件通告',intent['fields'],client_token=intent['client_token'],audit_action='事件资料自动新增')
+                    if not target and snapshot.get('auto_alarm') and snapshot.get('create_intent'):
+                        from .alarm_automation import SOURCE_FIELD,find_source_record
+                        target=find_source_record(self.runtime.service,intent['fields'][SOURCE_FIELD])
+                        if not target and time.time()-intent['created_at']>23*3600:
+                            raise PortalError('自动首报创建结果待人工确认，请核对来源告警ID。')
+                    if not snapshot.get('target_record_id'):
+                        if not target:
+                            ok,target=create_bitable_record_fields('事件通告',intent['fields'],client_token=intent['client_token'],audit_action='事件资料自动新增')
+                        else:
+                            ok=True
                         if not ok or not isinstance(target,str) or not re.fullmatch(r'rec[A-Za-z0-9_-]+',target):
                             raise PortalError('多维表新增尚未完成，消息发送不受影响。')
                         with self.lock('event:'+row['event_id']):
                             current=self.get(row['event_id']);current['target_record_id']=target
                             from .event_priority import STATE_LOCK
-                            with STATE_LOCK:self.store.put_documents_atomic({(NS,row['event_id']):current,**(self._priority_documents(current) if current.get('lifecycle_sequence') or current.get('scan_registered_at') else {})})
+                            with STATE_LOCK:self.store.put_documents_atomic({(NS,row['event_id']):current,**(self._priority_documents(current) if current.get('lifecycle_sequence') or current.get('scan_registered_at') or current.get('auto_alarm') else {})})
                         self._repair_qt_projection(current)
                     ok,remote=query_record_by_id(target,'事件通告')
                     if not ok or not isinstance(remote,dict):raise PortalError('多维表记录暂未读回，资料保留等待同步。')
@@ -648,6 +755,11 @@ class EventNoticeDelivery:
                             from upload_event_module.services.handlers.base import notice_field_text
                             return notice_field_text(actual)==expected
                         return actual==expected
+                    if snapshot.get('auto_alarm'):
+                        from .alarm_automation import SOURCE_FIELD
+                        expected_source = self.system_fields(snapshot)[SOURCE_FIELD]
+                        if not same((remote.get('fields') or {}).get(SOURCE_FIELD),expected_source):
+                            raise PortalError('告警编号与原记录不符，已暂停同步，请人工核对。')
                     baseline=snapshot.get('synced_fields') or (snapshot.get('create_intent') or {}).get('fields') or {}
                     progress_key=EVENT_NOTICE_FIELDS['progress_update']
                     if progress_key in fields:
@@ -664,6 +776,8 @@ class EventNoticeDelivery:
                         ok,_=update_bitable_record_fields(target,'事件通告',changed)
                         if not ok:raise PortalError('资料同步尚未完成，后台将重试。')
                         ok,remote=query_record_by_id(target,'事件通告')
+                    if snapshot.get('auto_alarm'):
+                        fields[SOURCE_FIELD]=expected_source
                     if not ok or any(not same((remote.get('fields') or {}).get(k),v) for k,v in fields.items()):raise PortalError('资料写入待回读核验。')
                     with self.lock('event:'+row['event_id']):
                         current=self.get(row['event_id'])
@@ -673,8 +787,9 @@ class EventNoticeDelivery:
                         current.update(sync_revision=snapshot['metadata_revision'],dirty_keys=dirty,auto_dirty=automatic,synced_fields={**(current.get('synced_fields') or {}),**fields,**preserved},sync_error='',sync_state='synced' if current['metadata_revision']==snapshot['metadata_revision'] else 'pending')
                         from .event_priority import STATE_LOCK
                         with STATE_LOCK:self.store.put_documents_atomic({(NS,row['event_id']):current,
-                            **(self._priority_documents(current) if current.get('lifecycle_sequence') or current.get('scan_registered_at') else {})})
+                            **(self._priority_documents(current) if current.get('lifecycle_sequence') or current.get('scan_registered_at') or current.get('auto_alarm') else {})})
                     self._repair_qt_projection(current)
+                    self._enqueue_verified_repair(current, remote.get('fields') or {})
                     self.runtime.service.clear_target_record_cache();self.runtime.clear_payload_cache()
             except Exception as exc:
                 with self.lock('event:'+row['event_id']):

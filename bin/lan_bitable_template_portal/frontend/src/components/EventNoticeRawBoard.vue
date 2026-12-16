@@ -1,7 +1,7 @@
 <template>
   <NDialogProvider>
   <section class="event-board" aria-label="事件通告">
-    <header v-if="!focusEventId" class="event-board-tools"><strong>事件通告</strong><span>I3 发飞书 I3 群，其它级别不发飞书</span><button type="button" :disabled="!options.user_id" @click="openDefaults">默认钉钉机器人 · {{ defaultNames }}</button><button type="button" :disabled="loading" @click="load(true)">刷新</button></header>
+    <header v-if="!focusEventId" class="event-board-tools"><strong>事件通告</strong><span>手动 I3 通告发飞书 I3 群，告警自动首报不发飞书</span><button type="button" :disabled="!options.user_id" @click="openDefaults">默认钉钉机器人 · {{ defaultNames }}</button><button type="button" :disabled="loading" @click="load(true)">刷新</button></header>
     <div v-if="defaultsOpen" class="event-defaults" role="dialog" aria-label="默认钉钉机器人">
       <strong>我的默认钉钉机器人</strong><p>新增、更新、结束自动使用默认选择，可选多个并行发送；不改变已提交任务的重试对象。</p>
       <div class="default-choices"><label v-for="robot in options.robots||[]" :key="robot.id"><input v-model="selected" type="checkbox" :value="robot.id" />{{ robot.name }}<small v-if="robot.remark"> · {{ robot.remark }}</small></label></div>
@@ -11,7 +11,7 @@
     <p v-if="error" role="alert">{{ error }} <button @click="initialize">重试读取</button></p>
     <div v-if="!focusEventId && !options.user_id" class="event-defaults"><h2>新建事件通告</h2><p>{{error?'暂未取得操作权限，请重试读取。':'正在读取权限和默认机器人…'}}</p></div>
     <template v-if="focusEventId">
-      <EventNoticeRawCard v-if="focused && options.user_id" ref="focusedCard" :key="context+':'+focused.event_id" :row="focused" :scope="scope" :options="options" @changed="changed" />
+      <EventNoticeRawCard v-if="focused && options.user_id" ref="focusedCard" focused :key="context+':'+focused.event_id" :row="focused" :scope="scope" :options="options" @changed="changed" />
       <p v-else-if="!error" role="status">{{ loading || !sourceSettled ? '正在读取这条事件通告…' : '当前范围内找不到这条事件通告。' }}</p>
     </template>
     <template v-else-if="options.user_id">
@@ -19,7 +19,7 @@
       <div class="event-grid"><EventNoticeRawCard :key="context+':new'" creation :options="options" :scope="scope" @changed="changed" @accepted="accepted" /><EventNoticeRawCard v-for="row in ongoing" :key="context+':'+row.event_id" :row="row" :scope="scope" :options="options" @changed="changed" /></div>
       <p v-if="!ongoing.length&&!loading">暂无进行中事件</p>
       <header class="event-board-tools"><h2>历史事件 <small>本月及上月</small></h2></header>
-      <details v-for="row in history" :key="row.event_id" class="event-history" @toggle="openHistory(row.event_id,$event)"><summary><strong>{{ historyTitle(row) }}</strong><span>{{ eventNoticeTimeLabel(row) }}</span><b v-if="row.missing?.length" class="missing">待补充资料 · {{ row.missing.length }} 项</b><span v-else>资料已补齐</span></summary><EventNoticeRawCard v-if="openedHistory.has(row.event_id)" :row="row" :scope="scope" :options="options" @changed="changed" /></details>
+      <details v-for="row in history" :key="row.event_id" class="event-history" @toggle="openHistory(row.event_id,$event)"><summary><strong>{{ historyTitle(row) }}</strong><span v-if="row.auto_alarm">{{ alarmDeliveryLabel(row) }}</span><span>{{ eventNoticeTimeLabel(row) }}</span><b v-if="row.missing?.length" class="missing">待补充资料 · {{ row.missing.length }} 项</b><span v-else>资料已补齐</span></summary><EventNoticeRawCard v-if="openedHistory.has(row.event_id)" :row="row" :scope="scope" :options="options" @changed="changed" /></details>
       <p v-if="!history.length&&!loading">本月及上月暂无已结束事件</p>
     </template>
   </section>
@@ -31,6 +31,7 @@ import {NDialogProvider} from 'naive-ui';
 import {ApiError,requestJson,type Dict} from '../workspace-v2/client';
 import {eventNoticeTimeLabel,recentEventNoticeHistory} from '../workspace-v2/eventPeriod';
 import EventNoticeRawCard from './EventNoticeRawCard.vue';
+import {alarmDeliveryLabel} from '../alarmEvent';
 const props=defineProps<{scope:string;active?:boolean;focusEventId?:string}>();
 const options=ref<Dict>({}),rows=shallowRef<Dict[]>([]),error=ref(''),warning=ref(''),loading=ref(false);
 const openedHistory=ref(new Set<string>()),sourceSettled=ref(false);
@@ -43,7 +44,11 @@ let lastSourceRead=0,lastLocalRead=0,rapidUntil=0;
 const acceptedId=ref('');
 const context=computed(()=>props.scope+':'+options.value.user_id);
 const ongoing=computed(()=>rows.value.filter(row=>row.state!=='ended'));
-const focused=computed(()=>props.focusEventId ? rows.value[0] : undefined);
+const focused=computed(()=>{
+  const id=props.focusEventId;
+  // 历史 remote_ 编号可能已由服务端合并到同一多维记录的 web_ 原单。
+  return id && rows.value.find(row=>row.event_id===id || (id.startsWith('remote_') && 'remote_'+row.target_record_id===id));
+});
 const history=computed(()=>recentEventNoticeHistory(rows.value));
 const defaultNames=computed(()=> (options.value.defaults?.robot_ids||[]).map((id:string)=>options.value.robots?.find((r:Dict)=>r.id===id)?.name||'需核对的机器人').join('、')||'未设置');
 const historyTitle=(row:Dict)=>row.metadata?.summary||String(row.text||'事件通告').split('\n').slice(0,2).join(' ').slice(0,160);

@@ -268,17 +268,21 @@ export function workbenchSources(ctx: HomeContext, get: TodoRead): Source[] {
           {time:String(item.started_at||item.start_time||'')})]:[]),delayed:!!data.warning};
     });
   }
-  if(['operator','shift_leader','duty'].includes(ctx.user.category)&&['D','E'].includes(ctx.scope)
+  const inspectionScope=['ALL','CAMPUS'].includes(ctx.scope)?ctx.user.home_scope:ctx.scope;
+  if(['operator','shift_leader','duty'].includes(ctx.user.category)&&['D','E'].includes(inspectionScope)
+    && (!ctx.selectedScopes?.length||ctx.selectedScopes.includes(inspectionScope))
+    && ctx.scopes.some(option=>option.value===inspectionScope||option.value==='ALL')
     &&ctx.user.modules?.includes('daily_inspection')){
-    const url=link('/daily-inspection');
-    add('inspection',url,[ctx.scope],async(scope,signal)=>{
-      const data=await get(scopedUrl('/api/daily-inspection/status',{view_scope:scope}),signal);
+    const url=link('/daily-inspection',{scope:inspectionScope});
+    add('inspection',url,[inspectionScope],async(scope,signal)=>{
+      const data=await get(scopedUrl('/api/daily-inspection/status',{view_scope:scope,task:'1'}),signal);
       if(data.duty_warning)return {rows:[],delayed:true};
+      if(data.viewer_on_duty===false&&!data.duty)return {rows:[]};
       if(ctx.user.category!=='duty'&&(!(data.viewer_on_duty??ctx.inspectionOnDuty)||data.can_edit===false&&!ctx.user.impersonation))return {rows:[]};
       if((data.view_scope||data.duty?.scope)!==scope||data.duty?.scope!==scope||!Number.isSafeInteger(data.next_round)||!Number.isSafeInteger(data.round_limit))
         return {rows:[],delayed:true};
       const sameShift=data.active?.duty?.date===data.duty.date&&data.active?.duty?.shift===data.duty.shift;
-      const active=sameShift&&data.active?.pending===false;
+      const active=sameShift&&data.active?.pending===false&&data.active?.source_locked!==false;
       const round=active?data.active.round:data.next_round;
       if(!Number.isSafeInteger(round)||round<1) return {rows:[],delayed:true};
       if(round>data.round_limit) return {rows:[]};

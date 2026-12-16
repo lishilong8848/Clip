@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse
 from .cabinet_guest import is_cabinet_guest
 from .personnel_source import TABLE_ID
 
-from .panorama_peer import KEY_PATH, ORIGIN, PeerKey, automatic, signing_key
+from .panorama_peer import KEY_PATH, ORIGIN, PeerKey, automatic, panorama_tls_context, signing_key
 
 ENDPOINT = ORIGIN + "/api/lighthouse/personal-todos"
 SCOPES = frozenset([*"ABCDEH", "110"])
@@ -119,7 +119,7 @@ def project(data, nonce, scopes):
 
 async def fetch_tasks(key, rid, scopes):
     body, headers = signed_request(key, rid, scopes)
-    async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=4) as client:
+    async with httpx.AsyncClient(verify=await panorama_tls_context(), trust_env=False, follow_redirects=False, timeout=4) as client:
         headers["X-Lighthouse-Request"] = base64.urlsafe_b64encode(json.dumps(body).encode()).decode().rstrip("=")
         response = await client.get(ENDPOINT, headers=headers)
         response.raise_for_status()
@@ -135,6 +135,9 @@ def recheck(controller, auth, request, scope):
 
 def install_panorama_todos(app, controller, runtime):
     peer = PeerKey()
+    # Both services must use the same ephemeral public key advertised below.
+    from .repair_parts import install_repair_parts
+    install_repair_parts(app,controller,runtime,peer)
 
     @app.get(KEY_PATH, include_in_schema=False)
     async def public_key():

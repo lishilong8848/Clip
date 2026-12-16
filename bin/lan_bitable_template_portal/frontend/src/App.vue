@@ -100,6 +100,8 @@
       />
     </KeepAlive>
 
+    <DailyInspectionPage v-else-if="inspectionVisit" key="inspection-visit" visitor
+      :initial-scope="routeParams.get('scope') || undefined" @close="navigate('/')" />
     <AuthPanels
       v-else-if="isPasswordSettingsPage || showPermissionRequestPanel || authChecking || auth.directoryPending || !auth.loggedIn || (auth.loggedIn && !auth.scopeOptions.length && !isLearningPage && !isKnowledgeBasePage && !isDocumentLibraryPage && !isEopScenarioPage && !assignedRiskPage)"
       :checking="authChecking || auth.directoryPending"
@@ -159,7 +161,8 @@
 
     <LinkDirectoryPage v-else-if="isLinkDirectoryPage" />
     <EopScenarioPage v-else-if="isEopScenarioPage" @close="navigate('/?entry=special')" />
-    <DailyInspectionPage v-else-if="routePath === '/daily-inspection'" :key="auth.user?.open_id" @close="navigate('/?entry=tools')" />
+    <DailyInspectionPage v-else-if="routePath === '/daily-inspection'" :key="auth.user?.open_id"
+      :initial-scope="['D','E'].includes(routeParams.get('scope') || '') ? routeParams.get('scope') || undefined : undefined" @close="navigate('/?entry=tools')" />
     <KnowledgeBasePage v-else-if="isKnowledgeBasePage" />
     <InventoryStocktakePage v-else-if="routePath === '/stocktake'" :key="overviewKey(auth.user, auth.scopeOptions) + impersonationIdentity(auth.user)"
       :impersonation-id="auth.user?.impersonation?.id || ''" />
@@ -513,6 +516,8 @@ const diagnosticsAvailable = ref(true);
 const allowedSettings = computed(() => allowedSettingsFor(auth.user, diagnosticsAvailable.value));
 const canManageAccounts = computed(() => allowedSettings.value.length > 0);
 const isGuest = computed(() => auth.user?.role === 'guest');
+const inspectionVisit = computed(() => routePath.value === '/daily-inspection' && !authChecking.value &&
+  !auth.loggedIn && !homeReadIssues.value['/api/auth/status']);
 const assignedRiskPage = computed(() => routePath.value === '/risk-inspections' && auth.user?.risk_inspection_assigned === true);
 
 // ---- Module-based authorisation ----
@@ -752,6 +757,7 @@ function currentLoginUrl(): string {
 }
 
 function shouldSuppressAuthRedirect(): boolean {
+  if (routePath.value === '/daily-inspection' && !auth.loggedIn) return true;
   if (!isSignaturePage.value) return false;
   return signatureLinkMode.value;
 }

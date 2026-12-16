@@ -8843,6 +8843,28 @@ class LanPortalStateStore:
                                 deletions[row["target_record_id"]] = row["status"]
         return receipts, lifecycles, deletions
 
+    def alarm_event_statuses(self, event_ids):
+        """Read only the receipt and projection fields needed by the alarm monitor."""
+        ids = list(dict.fromkeys(key for key in event_ids if key))
+        if not ids or not self.db_path.exists():
+            return {}
+        result = {}
+        with self._lock, closing(self._connect()) as conn:
+            self._ensure_schema_locked(conn)
+            conn.execute("BEGIN")
+            for start in range(0, len(ids), 400):
+                batch = ids[start:start+400]
+                slots = ",".join("?" for _ in batch)
+                for row in conn.execute(f"""
+                    SELECT key, json_extract(payload_json,'$.target_record_id') AS target_record_id,
+                           json_extract(payload_json,'$.sync_state') AS sync_state,
+                           json_extract(payload_json,'$.auto_delivery') AS delivery,
+                           coalesce(json_extract(payload_json,'$.auto_count'),1) AS count
+                    FROM json_documents WHERE namespace='web_event_notices' AND key IN ({slots})
+                """, batch):
+                    result[row['key']] = {k: row[k] for k in ('target_record_id','sync_state','delivery','count')}
+        return result
+
     def web_event_owners(self, target):
         if not target or not self.db_path.exists():
             return []
@@ -8852,6 +8874,25 @@ class LanPortalStateStore:
                 SELECT key FROM json_documents WHERE namespace='web_event_notices'
                     AND key GLOB 'web_*' AND json_extract(payload_json, '$.target_record_id')=?
             """, (target,))]
+
+    def recent_sent_event_starts(self):
+        """Project only successful first messages. Never expose robot settings or delivery payloads."""
+        if not self.db_path.exists():
+            return []
+        with self._lock, closing(self._connect()) as conn:
+            self._ensure_schema_locked(conn)
+            return [dict(row) for row in conn.execute("""
+                SELECT updated_at, '网页' AS channel, json_extract(payload_json,'$.intent.text') AS body
+                FROM json_documents WHERE namespace='web_event_deliveries'
+                    AND json_extract(payload_json,'$.intent.action')='start'
+                    AND json_extract(payload_json,'$.state')='sent'
+                UNION ALL
+                SELECT updated_at, 'Qt', json_extract(payload_json,'$.command.data_dict.text')
+                FROM json_documents WHERE namespace='qt_event_delivery_operations'
+                    AND json_extract(payload_json,'$.action')='start'
+                    AND json_extract(payload_json,'$.delivery_state')='sent'
+                ORDER BY updated_at DESC LIMIT 500
+            """)]
 
     def latest_event_notice_texts(self, targets):
         if not targets or not self.db_path.exists():

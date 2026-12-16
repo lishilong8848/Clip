@@ -3,20 +3,21 @@
   :class="{'full-height':mobileSheet,'rotate-landscape':rotation==='landscape','rotate-portrait':rotation==='portrait','compact-editor-view':mobileSheet && editing && (availableHeight<260 || rotatedWidth<300)}"
   :style="{'--available-height':availableHeight+'px','--rotated-width':rotatedWidth+'px'}">
   <div class="ins-toolbar"><header class="ins-bar ins-head">
-    <div class="ins-title"><strong :title="currentPage?.name">{{ currentPage?.name || '巡检工作簿' }}</strong><small v-if="!mobileSheet">{{ scope }}楼 · {{ mobilePhase || day }}</small></div>
+    <div class="ins-title"><strong :title="currentPage?.name">{{ visitor && mobileSheet ? scope+'楼 · ' : '' }}{{ currentPage?.name || '巡检工作簿' }}</strong><small v-if="!mobileSheet">{{ scope }}楼 · {{ mobilePhase || day }}</small></div>
     <div class="ins-actions">
       <slot v-if="!browseProfessions" name="round-start" :current="isCurrentDate" :target="dialogRoot" :locked="actionLocked" :compact="mobileSheet"/>
       <button v-if="mobileSheet" :aria-expanded="compactMenu" @click="compactMenu=!compactMenu">{{ compactMenu?'收起操作':'轮次与选表' }}</button>
       
-      <button v-if="!mobileSheet" @click="openSettings()" :disabled="!!abnormal || exemptionSaving">表格设置</button>
+      <button v-if="!mobileSheet" v-show="!visitor" @click="openSettings()" :disabled="!!abnormal || exemptionSaving">表格设置</button>
       
     </div>
   </header>
   <div v-show="!mobileSheet || compactMenu" class="ins-controls">
     <div class="ins-line">
       <label>楼栋<select data-native-select :value="scope" :disabled="actionLocked || !!lockReason || exemptionSaving" @change="changeScope"><option v-for="s in props.scopes" :key="s" :value="s">{{ s }}楼</option></select></label>
-      <label>日期<input type="date" :value="day" :disabled="actionLocked || !!lockReason" @change="changeDay"/></label>
-      <template v-if="mobileSheet"><button @click="openSettings()" :disabled="!!abnormal || exemptionSaving">表格设置</button><button v-if="mobileSheet" @click="toggleScreenLayout()">转{{ screenLayout==='portrait'?'横':'竖' }}屏</button><button v-if="mobileSheet" @click="allowNavigation() && emit('exit')">返回</button></template>
+      <span v-if="visitor">{{ day }} · {{ defaultShift }}班 · 免登录</span>
+      <label v-else>日期<input type="date" :value="day" :disabled="actionLocked || !!lockReason" @change="changeDay"/></label>
+      <template v-if="mobileSheet"><button v-show="!visitor" @click="openSettings()" :disabled="!!abnormal || exemptionSaving">表格设置</button><button v-if="mobileSheet" @click="toggleScreenLayout()">转{{ screenLayout==='portrait'?'横':'竖' }}屏</button><button v-if="mobileSheet" @click="allowNavigation() && emit('exit')">返回</button></template>
       <slot v-if="mobileSheet" name="archive-trigger" :target="dialogRoot"/>
       <div class="ins-rounds" aria-label="巡检轮次"><button v-for="slot in roundStates" :key="slot.slot" :aria-pressed="shownSlot===slot.slot" :disabled="!!abnormal || saving" @click="selectSlot(slot.slot)">
         {{ slot.slot }} <small>{{ slot.label }} {{ slot.sourceClock || slot.scheduledClock }}</small></button></div>
@@ -29,7 +30,7 @@
       <button @click="openLookup('search')">查找单元格</button><button @click="openLookup('abnormal')">异常 {{ roundAbnormal.length }}</button>
       <button v-if="pendingRows.length && !readOnly && viewedRound?.round_id===activeRound?.round_id" :disabled="!!abnormal || saving" @click="gotoNextEmpty()">下一待填格 · {{ pendingRows.length }}</button>
       <button :disabled="!sheetLoaded || !activeRound || viewedRound?.round_id!==activeRound.round_id" @click="openComparison()">本表复核</button>
-      <button :disabled="browseProfessions || !report?.rounds.length || report.archive_incomplete || exporting || dirty || saving || !!editing" @click="download()">导出工作簿</button>
+      <button v-if="!visitor" :disabled="browseProfessions || !report?.rounds.length || report.archive_incomplete || exporting || dirty || saving || !!editing" @click="download()">导出工作簿</button>
     </div>
     <div v-if="!browseProfessions && currentActive && viewedRound?.round_id===currentActive.id && !awaitingStart" class="ins-line">
       <strong>本轮确认</strong><small>已查看 {{ visitedCount }}/{{ requiredPages.length }}</small>

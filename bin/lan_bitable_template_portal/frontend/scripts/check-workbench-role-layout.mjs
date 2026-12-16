@@ -936,7 +936,8 @@ try {
   inspectionOnDuty=true;
   const operator=actor('independent-inspection','operator',['daily_inspection'],{level:'L4',home_scope:'D',testScopes:['D']});
   await set(operator);
-  assert.equal(await page.locator('button.desk-record').filter({hasText:'D楼白班第 1 轮巡检'}).count(),0,'待开始的巡检不进入工作状态');
+  await personalCard.getByRole('button',{name:/D楼白班第 1 轮巡检/}).first().waitFor();
+  assert.equal(await page.locator('button.desk-record').filter({hasText:'D楼白班第 1 轮巡检'}).count(),1,'当班待开始的巡检只在个人待办中显示一次');
   await openQueue();await tile('inspection').waitFor();
   assert.equal(await page.locator('.period-card[data-card=building]').getByText(/第 1 轮巡检/).count(),0);
   inspectionOnDuty=false;

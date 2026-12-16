@@ -766,8 +766,11 @@ class FastAPIPortalController:
     def _build_app(self) -> FastAPI:
         app = FastAPI(title="ClipFlow LAN Backend")
         from alarm_scan.routes import install_alarm_scan_admin_routes, install_alarm_scan_routes
-        from lan_bitable_template_portal.event_notice_delivery import register_scan
-        install_alarm_scan_routes(app, archive_event=lambda building,text:register_scan(PortalRuntime,building,text))
+        from lan_bitable_template_portal.alarm_auto_routes import install_alarm_auto
+        from lan_bitable_template_portal.alarm_automation import AlarmAutomation
+        install_alarm_auto(app, self, PortalRuntime)
+        install_alarm_scan_routes(app, alarm_match=lambda building,text,identity:
+                                  AlarmAutomation(PortalRuntime).scan(building,text,identity))
         install_alarm_scan_admin_routes(app, self._require_admin_response)
 
         @app.middleware('http')

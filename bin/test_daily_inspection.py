@@ -228,10 +228,14 @@ class DailyInspectionTests(unittest.TestCase):
         self.assertEqual(fields['电流(A)']['reference'], 0)
         self.assertEqual(fields['运行状态']['reference'], '')
         self.assertEqual(fields['启停状态']['reference'], '')
-        saved = self.service.change('owner', '甲', DAY, 'draft', {
-            'id': active['id'], 'reviews': {device['id']: {'revision': 0, 'result': '', 'note': '',
-                'values': {fields['运行状态']['id']: '正常', fields['启停状态']['id']: '运行'}}}})['active']
-        self.assertEqual(saved['reviews'][device['id']]['values'][fields['运行状态']['id']], '正常')
+        draft = {'id': active['id'], 'reviews': {device['id']: {'revision': 0, 'result': '', 'note': '',
+                 'values': {fields['运行状态']['id']: '正常', fields['启停状态']['id']: '运行'}}}}
+        with self.assertRaisesRegex(RiskError, '现场填写无效'):
+            self.service.change('owner', '甲', DAY, 'draft', draft)
+        marks = {fields[name]['id']: '√' for name in ('运行状态', '启停状态')}
+        draft['reviews'][device['id']]['values'] = marks
+        saved = self.service.change('owner', '甲', DAY, 'draft', draft)['active']
+        self.assertEqual(saved['reviews'][device['id']]['values'], marks)
         from lan_bitable_template_portal.daily_inspection import finalize_reviews
         completed = finalize_reviews([device], saved['reviews'], '甲')[device['id']]
         self.assertEqual(completed['result'], '正常')
@@ -458,6 +462,56 @@ class DailyInspectionTests(unittest.TestCase):
         rows[0]['fields']['设备编号']='E-124-DDC-101'
         self.assertEqual(devices_for('E',rows[:1],[],{})[0]['points'][0]['round_cells'],{})
 
+    def test_e_west_incomer_voltage_uses_604_only_and_keeps_the_current(self):
+        from lan_bitable_template_portal.daily_inspection import devices_for, validate_round_locations
+        meter = 'E-144-AH-202_2#市电进线_电量仪'
+        voltage = '1_0_164_1_604_0'
+        sheet = '电气系统西区'
+        def record(rid, **fields):
+            return {'record_id': rid, 'fields': {'楼栋':'E楼', '专业':'电气', **fields}}
+        device = record('main', 记录类型='设备巡检', 设备编号='144-AH-202', 位置=sheet,
+                        巡检表单=sheet, 缺少源数据='电压(kV)', **{'电流(A)':16.80})
+        sample = record('voltage', 记录类型='测点明细', 设备编号=meter, 测点ID=voltage,
+                        测点名称='平均_线电压_kV', 测点值='10.21', 测点原始值=[{'text':'10.21'}],
+                        数据完整性='完整')
+        def inspect(*extra, configs=(), **changes):
+            reading = {'record_id':'v', 'fields':{**sample['fields'], **changes}}
+            data = devices_for('E', [device, reading, *extra], configs, {})
+            return data[0]['sections'][0]['values']
+        point = devices_for('E',[device,sample],[],{})[0]['points'][0]
+        expected = {'白1':'L5','白2':'L6','夜1':'L7','夜2':'L8'}
+        self.assertEqual(point['round_cells'], expected)
+        self.assertEqual(validate_round_locations('E','电气',point['template'],sheet,expected),expected)
+        self.assertEqual(inspect(),{'电压(kV)':'10.21','电流(A)':16.80})
+        for name in ('线电压_kV', '电压(kV)', 'BC_线电压_kV', '线电压_BC_kV', 'Ubc_线电压_kV'):
+            self.assertEqual(inspect(测点名称=name)['电压(kV)'],'10.21')
+        self.assertEqual(inspect(测点值='0',测点原始值='0')['电压(kV)'],'0')
+        self.assertEqual(inspect(测点值=0,测点原始值=0,测点类型='直接填充')['电压(kV)'],'0')
+        self.assertEqual(inspect(测点值='0',测点原始值='',数据完整性='缺少源数据')['电压(kV)'],'')
+        self.assertEqual(inspect(测点值='0',测点原始值=[],数据完整性='缺少源数据')['电压(kV)'],'')
+        for changes in ({'设备编号':'E-144-AH-102_1#市电进线_电量仪'}, {'楼栋':'D楼'},
+                        {'测点ID':'1_0_164_1_614_0'}, {'测点ID':'1_0_164_1_606_0'},
+                        {'测点名称':'平均_线电压_V'}, {'测点名称':'平均_电流_A'},
+                        {'测点名称':'A相电压_kV'}, {'测点原始值':'NaN'}, {'位置':'D楼/D-144-AH-202'}):
+            with self.subTest(changes=changes):
+                self.assertEqual(inspect(**changes)['电压(kV)'],'')
+        self.assertEqual(devices_for('D',[sample],[],{})[0]['points'][0]['round_cells'],{})
+        self.assertEqual(inspect(sample)['电压(kV)'],'')
+        cfg = record('cfg',测点ID=voltage,启用=True,目标巡检表=point['template'],目标工作表=sheet,目标单元格='L6')
+        self.assertEqual(inspect(configs=[cfg])['电压(kV)'],'10.21')
+        cfg['fields'].update({slot+'目标单元格': cell for slot,cell in expected.items()})
+        self.assertEqual(inspect(configs=[cfg])['电压(kV)'],'10.21')
+        cfg['fields']['白1目标单元格']='M5'
+        self.assertFalse(devices_for('E',[device,sample],[cfg],{})[0]['points'][0]['round_cells'])
+        cfg['fields']['白1目标单元格']='L5'
+        self.assertEqual(inspect(configs=[cfg,cfg])['电压(kV)'],'')
+        cfg['fields']['启用'] = False
+        self.assertEqual(inspect(configs=[cfg])['电压(kV)'],'')
+        occupied = record('other',测点ID='other',启用=True,目标巡检表=point['template'],目标工作表=sheet,夜2目标单元格='L8')
+        self.assertEqual(inspect(configs=[occupied])['电压(kV)'],'')
+        device['fields']['电压(kV)'] = '10.18'
+        self.assertEqual(inspect()['电压(kV)'],'10.18')
+
     def test_confirmed_d_dc_screen_uses_four_distinct_form_cells(self):
         from lan_bitable_template_portal.daily_inspection import devices_for, confirmed_dc_screen_cells
         self.assertEqual(len(confirmed_dc_screen_cells()),3)
@@ -503,20 +557,27 @@ class DailyInspectionTests(unittest.TestCase):
                   巡检表单='柴发巡检表',缺少源数据='柴油液位(cm)'),
               row('point',记录类型='测点明细',设备编号='D-178-燃油自控系统',专业='电气',
                   测点ID='oil-1',测点名称='1#油箱体积',测点值='554.29')]
-        config=[row('config',专业='电气',测点ID='oil-1',测点名称='1#油箱体积',
+        config=[row('config',专业='电气',测点ID='oil-1',测点名称='1#油箱体积',启用=True,
                     目标巡检表=template,目标工作表='柴发巡检表',
                     白1目标单元格='D5',白2目标单元格='D6',夜1目标单元格='D7',夜2目标单元格='D8')]
         devices=devices_for('D',rows,config,{})
         section=next(item for item in devices if item['name']=='1#柴发')['sections'][0]
         self.assertEqual(section['values']['柴油液位(cm)'],'55.43')
         self.assertEqual(next(item for item in devices if item['points'])['points'][0]['value'],'554.29')
+        disabled = copy.deepcopy(config)
+        del disabled[0]['fields']['启用']
+        self.assertEqual(devices_for('D',rows,disabled,{})[0]['sections'][0]['values']['柴油液位(cm)'],'')
         rows[1]['fields']['设备编号']='其他来源'
         devices=devices_for('D',rows,config,{})
         self.assertEqual(next(item for item in devices if item['name']=='1#柴发')['sections'][0]['values']['柴油液位(cm)'],'')
 
     def test_return_air_mapping_uses_correct_temperature_rows(self):
         from lan_bitable_template_portal.daily_inspection import devices_for, confirmed_return_air_cells
-        self.assertEqual(len(confirmed_return_air_cells()), 30)
+        self.assertEqual(len(confirmed_return_air_cells()), 32)
+        for signal, row in (('600', 6), ('602', 7)):
+            item = confirmed_return_air_cells()['D', '暖通', f'70_0_775_1_{signal}_0']
+            self.assertEqual(item['source_device'], '118-CRAC-02')
+            self.assertEqual(list(item['cells'].values()), [f'F{row + offset}' for offset in (0, 2, 4, 6)])
         rows = [
             {'record_id': 'recDevice', 'fields': {'记录类型':'设备巡检','设备编号':'246-CRAC-01','专业':'暖通'}},
             {'record_id': 'recPoint', 'fields': {'记录类型':'测点明细','设备编号':'D-246-CRAC-01','专业':'暖通',
@@ -596,7 +657,7 @@ class DailyInspectionTests(unittest.TestCase):
                 self.service.change('b', '乙', DAY, 'start', {'duty': DAY})
             result = self.service.change('b', '乙', DAY, 'finish', self.submission(active))
             self.assertEqual(result['completed_rounds'], number)
-        with self.assertRaisesRegex(RiskError, '两次巡检'):
+        with self.assertRaisesRegex(RiskError, '本楼本班已无可开始的巡检轮次'):
             self.service.change('a', '甲', DAY, 'start', {'duty': DAY})
         self.assertEqual(self.service.change('a', '甲', NIGHT, 'start', {'duty': NIGHT})['active']['round'], 1)
         e_day = {**DAY, 'scope': 'E'}
@@ -667,7 +728,7 @@ class DailyInspectionTests(unittest.TestCase):
         changed['reviews'][first]['note'] = '过时的写入'
         with self.assertRaisesRegex(RiskError, '已被其他页面更新'):
             restarted.change('b', '乙', DAY, 'draft', changed)
-        with self.assertRaisesRegex(RiskError, '资料已变化'):
+        with self.assertRaisesRegex(RiskError, '取消本轮功能已移除'):
             restarted.change('b', '乙', DAY, 'cancel', {'id': active['id'], 'review_version': 0})
         with self.assertRaisesRegex(RiskError, '资料已变化'):
             restarted.change('b', '乙', DAY, 'finish', submitted)

@@ -274,11 +274,11 @@ export function useWorkbenchReads(context: Ref<string>, sources: Ref<Source[]>, 
       const status=states.value[id]?.status;
       const age=Date.now()-(checkedAt.get(id)||0);
       if(!status) void load(id);
-      else if (dirty.has(id)||(status!=='deny'&&age>=(status==='ok'?120000:30000))) void load(id,true);
+      else if (dirty.has(id)||(status!=='deny'&&age>=(status==='ok'&&id!=='inspection'?120000:30000))) void load(id,true);
     }
   }
   watch(context,()=>{reset();scheduleReceipts(true);},{flush:'sync'});
-  onActivated(()=>{visible=true;refreshExpired();scheduleReceipts(true);});
+  onActivated(()=>{visible=true;refreshInspection();refreshExpired();scheduleReceipts(true);});
   onDeactivated(()=>{
     visible=false;
     flushCompleted();
@@ -291,8 +291,12 @@ export function useWorkbenchReads(context: Ref<string>, sources: Ref<Source[]>, 
   window.addEventListener(NOTICE_ACCEPTED,wakeReceipts);
   document.addEventListener('visibilitychange',wakeReceipts);
   scheduleReceipts(true);
+  function refreshInspection(){
+    if(wanted.has('inspection')&&states.value.inspection?.status==='ok'&&!active.has('inspection'))dirty.add('inspection');
+  }
   function resumeDesk() {
     if (!visible||document.hidden)return;
+    refreshInspection();
     if (wanted.has('panorama')&&!active.has('panorama')) dirty.add('panorama');
     refreshExpired();
   }

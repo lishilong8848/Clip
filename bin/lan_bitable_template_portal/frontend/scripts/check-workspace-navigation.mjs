@@ -44,7 +44,8 @@ for(const item of modules){
   assert.equal(moduleForRoute(logical(entries[0].path)),item.id,'round-trip: '+grant);
 }
 for(const [tab,id] of Object.entries(settingsPermissions)){
-  assert.deepEqual(allowedSettingsFor({role:'admin',modules:[id]}),[tab]);
+  const expected=id==='alarm_scan_status'?['alarm-scan','alarm-auto']:[tab];
+  assert.deepEqual(allowedSettingsFor({role:'admin',modules:[id]}),expected);
   assert.deepEqual(allowedSettingsFor({role:'building',modules:[id],can_manage_accounts:false}),[]);
   assert.deepEqual(allowedSettingsFor({role:'admin',modules:[id],impersonation:{}}),[]);
 }

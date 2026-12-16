@@ -41,7 +41,7 @@ export default function workspaceInspectionDesign(){
     const styles=page?'':descriptor.styles.map(s=>'<style'+(s.scoped?' scoped':'')+'>'+s.content+'</style>').join('\n');
     const imports=page?"import InspectionDeskStart from '../workspace-v2/InspectionDeskStart.vue';\nimport InspectionDeskArchive from '../workspace-v2/InspectionDeskArchive.vue';":
       "import InspectionDeskDialog from '../workspace-v2/InspectionDeskDialog.vue';";
-    const confirmation=page?'':"\nconst deskProfession=ref('');\nwatch(awaitingStart,(waiting,previous)=>{if(previous && !waiting && currentActive.value)void load(true)});\nwatch(()=>[currentActive.value?.id,currentActive.value?.review_version,scope.value,day.value],()=>{deskProfession.value='';confirmSubmit.value=false});\n";
+    const confirmation=page?'':"\nconst deskProfession=ref('');\nwatch(awaitingStart,(waiting,previous)=>{if(previous && !waiting && currentActive.value)void load(true)});\nwatch([()=>currentActive.value?.id,()=>currentActive.value?.review_version,scope,day],()=>{deskProfession.value='';confirmSubmit.value=false});\n";
     return {code:'<template>'+view+'</template>\n<script setup lang="ts">\n'+imports+
       "\nimport '../workspace-v2/InspectionDesk.css';\n"+descriptor.scriptSetup.content+confirmation+'\n</script>\n'+styles,map:null};
   }};

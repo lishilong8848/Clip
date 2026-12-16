@@ -3,13 +3,16 @@
     <Teleport to="body"><div data-v2-inline-feedback data-notice-send-confirmation style="--cf-z-confirm:5300"><ConfirmDialog v-bind="sealConfirmation" @resolve="resolveSealConfirmation" /></div></Teleport>
   <article class="raw-event-card" :style="{height:creation&&!composerOpen?'auto':cardHeight+'px'}">
     <header><button type="button" aria-label="缩小事件卡片" :disabled="cardHeight<=360" @click="cardHeight=Math.max(360,cardHeight-120)">−</button><button type="button" aria-label="放大事件卡片" :disabled="cardHeight>=960" @click="cardHeight=Math.min(960,cardHeight+120)">＋</button><div><h3>{{ creation?'新建事件通告':title }}</h3><small>{{ stateLabel }}<span v-if="!creation&&unfilled.length"> · 待补充 {{ unfilled.length }} 项资料</span></small></div><button v-if="!creation&&options.can_delete" class="danger" :disabled="busy" @click="deleteOpen=true">删除</button></header>
+    <div v-if="current.auto_alarm" class="feedback">{{ alarmDeliveryLabel(current) }}
+      <button v-if="!focused && isAlarmEventId(current.event_id)" type="button" :disabled="busy" @click="openOriginal">打开原单</button>
+    </div>
     <div v-if="deleteOpen" role="alertdialog" class="feedback"><p>确认删除这条事件？已发群消息不会撤回，后台确认删除成功后才移除卡片。</p><button :disabled="busy" @click="deleteOpen=false">保留</button><button class="danger" :disabled="busy" @click="remove"><span v-if="busy" class="delete-spinner" aria-hidden="true"></span>{{busy?'正在删除…':'确认删除'}}</button></div>
     <div v-if="creation&&!composerOpen" class="feedback"><button class="primary" :disabled="busy" @click="edit('start')">填写独立事件通告</button></div>
     <div v-else class="raw-event-layout">
       <section class="message-side" aria-label="事件通告原文">
         <template v-if="creation||editingAction">
           <label>本次通告原文<textarea ref="textBox" v-model="text" rows="9" maxlength="15000" :disabled="busy||!!frozen" placeholder="粘贴本次完整的事件通告。按原文发送，并自动识别右侧事件资料。" @input="scheduleParse" /></label>
-          <p class="muted">I3 自动发飞书 I3 群；非 I3 不发飞书。钉钉使用右上角的默认机器人。</p>
+          <p class="muted">手动 I3 通告发飞书 I3 群，钉钉使用默认机器人。告警自动首报不发飞书。</p>
           <footer><button v-if="!creation&&!frozen" :disabled="busy" @click="editingAction=''">收起，保留填写</button><button v-if="!frozen" class="primary" :disabled="busy||!text.trim()" @click="send">{{ busy?'正在受理…':creation?'发送新增':'发送'+(editingAction==='end'?'结束':'更新') }}</button><button v-else class="primary" :disabled="busy" @click="send">核验并重试原发送</button></footer>
         </template>
         <template v-else><pre>{{ current.text }}</pre><footer v-if="current.state==='active'"><button :disabled="busy" @click="edit('update')">更新</button><button class="primary" :disabled="busy" @click="edit('end')">结束</button></footer></template>
@@ -48,7 +51,9 @@ import {ApiError,requestJson,type Dict} from '../workspace-v2/client';
 import ConfirmDialog from './ConfirmDialog.vue';
 import {useNoticeSealConfirmation} from '../workspace-v2/noticeSeal';
 import {noticeBuildings} from '../workspace-v2/noticeExperience';
-const props=defineProps<{row?:Dict;creation?:boolean;scope:string;options:Dict}>();
+import {alarmDeliveryLabel,alarmEventUrl,isAlarmEventId} from '../alarmEvent';
+import {navigate} from '../navigation';
+const props=defineProps<{row?:Dict;creation?:boolean;scope:string;options:Dict;focused?:boolean}>();
 const emit=defineEmits<{changed:[receipt?:Dict];accepted:[receipt:Dict]}>();
 const composerOpen=ref(false);
 const {confirmation:sealConfirmation,confirmNoticeSeal,resolveConfirmation:resolveSealConfirmation}=useNoticeSealConfirmation();
@@ -76,6 +81,9 @@ function guardNavigation(){
   return !text.value&&!frozen.value&&!Object.keys(patch()).length || persist();
 }
 defineExpose({guardNavigation});
+function openOriginal(){
+  if(guardNavigation())navigate(alarmEventUrl(props.scope,eventId.value));
+}
 try{const saved=JSON.parse(sessionStorage.getItem(cacheKey())||'null');if(saved){metadata.value={...empty(),...saved.metadata};base.value={...empty(),...saved.base};text.value=saved.text||'';editingAction.value=saved.editingAction||'';frozen.value=saved.frozen||null;manualFields.value=Array.isArray(saved.manualFields)?saved.manualFields:[];autoFields.value=saved.autoFields||{};}}catch{}
 composerOpen.value=!!frozen.value;
 function merge(value:Dict){

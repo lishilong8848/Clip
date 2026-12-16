@@ -15,6 +15,13 @@ KEY_PATH = "/api/personal-todos/peer-key"
 HOST = "https://dt.sjhl.online:18443"
 
 
+async def panorama_tls_context():
+    # Loading the same CA bundle per poll blocks the portal event loop on Windows.
+    # Only the trust context is reusable. Clients, sessions and signatures stay per request.
+    from upload_event_module.services.http_client import verified_tls_context
+    return await asyncio.to_thread(verified_tls_context, trust_env=False)
+
+
 def signing_key():
     value = os.environ.get("LIGHTHOUSE_PANORAMA_TODO_KEY", "").strip()
     return bytes.fromhex(value) if re.fullmatch("[a-f0-9]{64}", value) else None
@@ -43,7 +50,7 @@ class PeerKey:
             if now < self._retry:
                 raise ValueError
             self._retry = now + 5
-            async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=1.8) as client:
+            async with httpx.AsyncClient(verify=await panorama_tls_context(), trust_env=False, follow_redirects=False, timeout=1.8) as client:
                 reply = await client.get(PEER_URL, headers={"Cache-Control": "no-store"})
                 reply.raise_for_status()
                 data = reply.json()

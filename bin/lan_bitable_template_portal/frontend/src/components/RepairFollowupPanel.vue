@@ -185,6 +185,13 @@
           </section>
         </div>
 
+        <div class="cmdb-line">
+          <div><b>维修备件</b><span>{{ editingRecordId ? '按实际出库统计使用量，原跟进填写仅作记录。' : '先保存本次跟进，再新增备件需求。' }}</span></div>
+          <RepairPartsEntry :scopes="partsScopes || [scope]" :repair-id="summaryRecordId" :followup-id="editingRecordId"
+            :title="summaryTitle" :specialty="partsSpecialty" :read-only="readOnly" :disabled="saving || loading || binding" />
+        </div>
+        <RepairPartsUsage v-if="editingRecordId" :repair-id="summaryRecordId" :followup-id="editingRecordId"
+            :read-only="readOnly" :record="selectedRecord" :scopes="partsScopes || [scope]" />
         <footer v-if="!readOnly" class="followup-action-bar">
           <div class="followup-save-state" :class="followupSaveStateTone">
             <component :is="followupSaveStateIcon" :size="17" aria-hidden="true" />
@@ -221,6 +228,8 @@
       </main>
     </div>
 
+    <ConfirmDialog :open="!!partsClosure.message" title="结案前核对备件" tone="warning"
+      :message="partsClosure.message" confirm-label="仍然保存" @resolve="partsClosure.answer" />
     <ConfirmDialog
       :open="deleteDialogOpen"
       tone="danger"
@@ -348,11 +357,17 @@ import RecordPickerDialog from "./RecordPickerDialog.vue";
 import RepairFieldControl from "./RepairFieldControl.vue";
 import RepairPeoplePicker from "./RepairPeoplePicker.vue";
 import RepairLedgerPicker from "./RepairLedgerPicker.vue";
+import RepairPartsEntry from "./RepairPartsEntry.vue";
+import RepairPartsUsage from "./RepairPartsUsage.vue";
+import { useRepairClosure } from "../repair-parts/lighthouse";
+import type { RepairPartsScope } from "../repair-parts/contract";
 
 const props = withDefaults(defineProps<{
   scope: string;
   summaryRecordId: string;
   summaryTitle: string;
+  partsScopes?: RepairPartsScope[];
+  partsSpecialty?: string;
   embedded?: boolean;
   readOnly?: boolean;
   canDelete?: boolean;
@@ -492,6 +507,7 @@ const bindCandidatesHaveMore = ref(false);
 const bindCandidateNote = ref("");
 const workerPeople = ref<LooseDict[]>([]);
 const involvesSpareParts = ref(false);
+const partsClosure = useRepairClosure();
 const brandModelOptions = ref<Record<string, string[]>>({});
 const deviceBrandModelOptions = ref<Record<string, Record<string, string[]>>>({});
 const equipmentRefreshing = ref(false);
@@ -1415,6 +1431,12 @@ async function saveRecord(): Promise<void> {
   }
   saving.value = true;
   try {
+    if (Number(draft["维修进度"]) === 1 && (!wasEditing || dirtyFieldNames.has("维修进度"))) {
+      const repairId = props.summaryRecordId;
+      const followupId = editingRecordId.value;
+      if (!await partsClosure.confirmRepairClosure(props.partsScopes || [], repairId)
+        || repairId !== props.summaryRecordId || followupId !== editingRecordId.value) return;
+    }
     if (!editingRecordId.value && !createOperationId.value) {
       createOperationId.value = createRepairOperationId("repair-followup");
     }

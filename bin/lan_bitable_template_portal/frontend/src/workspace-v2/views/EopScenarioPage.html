@@ -68,7 +68,7 @@
               <figure v-for="photo in stepPictures(step)" :key="photo.token">
                 <button type="button" :aria-label="'预览 '+photo.name" :draggable="editing"
                   @dragstart="startPictureDrag(photo.token,$event)" @dragend="clearPictureDrag" @click="openPreview(photo,stepPictures(step),'步骤 '+(index+1),$event)">
-                  <img v-if="!broken.has(photo.token)" :src="photo.url" :alt="photo.name" loading="lazy" decoding="async" @error="broken.add(photo.token)">
+                  <img v-if="!broken.has(photo.token)" :src="photo.url" :alt="photo.name" loading="lazy" decoding="async" @error="imageFailed(photo)">
                   <span v-else>打开原图</span>
                 </button>
                 <figcaption v-if="editing"><NButton text size="tiny" :disabled="busy" @click="step.images=step.images.filter(token=>token!==photo.token)">移回待分配</NButton></figcaption>
@@ -85,7 +85,7 @@
     <section v-if="editing||unassigned.length" class="serenity-panel" @paste="pastePictures($event,'')" @dragover="overFiles" @drop="dropFiles($event,'')">
       <header class="serenity-heading"><h2 ref="poolHeading" tabindex="-1">待分配图片 · {{ unassigned.length }}</h2><NButton v-if="editing" :disabled="busy" @click="choosePictures('')">添加图片</NButton></header>
       <div class="scene-gallery"><figure v-for="photo in unassigned" :key="photo.token">
-        <button type="button" :draggable="editing" @dragstart="startPictureDrag(photo.token,$event)" @dragend="clearPictureDrag" @click="openPreview(photo,unassigned,'待分配图片',$event)"><img :src="photo.url" :alt="photo.name" loading="lazy"></button>
+        <button type="button" :draggable="editing" @dragstart="startPictureDrag(photo.token,$event)" @dragend="clearPictureDrag" @click="openPreview(photo,unassigned,'待分配图片',$event)"><img :src="photo.url" :alt="photo.name" loading="lazy" @error="imageFailed(photo)"></button>
         <figcaption v-if="editing"><select :aria-label="'将 '+photo.name+' 分配至步骤'" @change="assign(photo.token,$event)"><option value="">选择步骤</option><option v-for="(step,i) in record.steps" :key="step.key" :value="step.key">步骤 {{ i+1 }}</option></select>
           <NButton size="tiny" :disabled="busy" @click="removePicture(photo)">移除图片</NButton></figcaption></figure></div>
     </section>
@@ -100,7 +100,7 @@
   </template>
   <NModal :show="!!preview" preset="card" class="scene-lightbox" :title="previewTitle" @update:show="v=>{if(!v)closePreview()}" @after-leave="restorePreviewFocus">
     <figure v-if="preview" style="margin:0">
-      <img v-if="!previewError" :key="preview.token" :src="preview.ticket ? preview.url : preview.url + '?original=1'" :alt="preview.name" @error="previewError=true">
+      <img v-if="!previewError" :key="preview.token" :src="preview.ticket ? preview.url : preview.url + '?original=1'" :alt="preview.name" @error="imageFailed(preview, true)">
       <p v-else role="status">图片未能加载</p>
       <figcaption class="serenity-actions" style="margin-top:8px">
         <span style="flex:1 1 8rem;min-width:0;overflow-wrap:anywhere">{{ preview.name }}</span>

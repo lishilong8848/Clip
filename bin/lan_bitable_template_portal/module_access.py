@@ -30,6 +30,7 @@ SETTINGS_MODULES = {
     "permissions": "accounts", "handover": "handover_settings", "mop": "mop_settings",
     "feishu": "feishu_settings", "dingtalk": "dingtalk_settings", "development": "release_journal",
     "alarm-scan": "alarm_scan_status",
+    "alarm-auto": "alarm_scan_status",
     "status": "backend_status", "pressure": "backend_diagnostics",
 }
 SYSTEM_MODULES = frozenset(SETTINGS_MODULES.values()) - {"accounts"} | {"zhihang_data", "notice_history"}
@@ -135,6 +136,12 @@ PREFIXES = (
     ("/api/handover-links", "handover_settings"),
     ("/api/admin/mop-settings", "mop_settings"),
     ("/api/admin/alarm-scan/status", "alarm_scan_status"),
+    ("/api/alarm-auto/status", "alarm_scan_status"),
+    ("/api/alarm-auto/settings", "alarm_scan_status"),
+    ("/api/alarm-auto/preview", "alarm_scan_status"),
+    ("/api/alarm-auto/replay", "alarm_scan_status"),
+    ("/api/alarm-auto/firsts", "alarm_scan_status"),
+    ("/api/alarm-auto/pair", "alarm_scan_status"),
     ("/api/assistant", "assistant"), ("/assistant", "assistant"),
     ("/api/message-delivery", "assistant"),
     ("/api/feishu-workpartner", "assistant"),

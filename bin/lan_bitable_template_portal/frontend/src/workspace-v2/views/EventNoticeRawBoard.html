@@ -1,6 +1,6 @@
 <div class="evt-board" data-v2-inline-feedback>
   <header v-if="!focusEventId" class="evt-bar">
-    <div><h1>事件通告</h1><small>{{ ['ALL','CAMPUS'].includes(scope)?'授权楼栋':/^[A-EH]$/.test(scope)?scope+'楼':scope }} · I3 事件推送飞书 I3 群，钉钉按默认机器人发送</small></div>
+    <div><h1>事件通告</h1><small>{{ ['ALL','CAMPUS'].includes(scope)?'授权楼栋':/^[A-EH]$/.test(scope)?scope+'楼':scope }} · 手动 I3 通告发飞书 I3 群，告警自动首报不发飞书</small></div>
     <div class="evt-actions">
       <button type="button" :disabled="!options.user_id || defaultsBusy" @click="openDefaults">默认钉钉机器人 · {{defaultNames}}</button>
       <button type="button" :disabled="loading || !options.user_id" @click="load(true)">{{loading?'读取中…':'刷新'}}</button>
@@ -9,7 +9,7 @@
   <p v-if="error" class="evt-error" role="alert">{{error}} <button type="button" @click="initialize">重试读取</button></p>
   <p v-if="warning" class="evt-warning" role="status">{{warning}}</p>
   <template v-if="focusEventId">
-    <EventNoticeRawCard v-if="focused && options.user_id" ref="focusedCard" :key="context+':'+focused.event_id" :row="focused" :scope="scope" :options="options" @changed="changed" />
+    <EventNoticeRawCard v-if="focused && options.user_id" ref="focusedCard" focused :key="context+':'+focused.event_id" :row="focused" :scope="scope" :options="options" @changed="changed" />
     <p v-else-if="!error" role="status">{{loading || !sourceSettled?'正在读取这条事件通告…':'当前范围内找不到这条事件通告。'}}</p>
   </template>
   <template v-else>

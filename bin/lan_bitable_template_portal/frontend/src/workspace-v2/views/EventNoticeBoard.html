@@ -1,3 +1,5 @@
 <section class="evt-desk" aria-label="事件通告办理">
-  <EventNoticeRawBoard :scope="scope" :active="active" :focus-event-id="focusEventId" />
+  <header v-if="alarmEventId!=null" class="evt-bar"><h1>事件通告</h1><button type="button" @click="navigate(alarmEventUrl(scope))">返回事件列表</button></header>
+  <p v-if="alarmEventId!=null && !isAlarmEventId(alarmEventId)" class="evt-error" role="alert">事件编号无效，请核对原单链接。</p>
+  <EventNoticeRawBoard v-else ref="board" :scope="scope" :active="active" :focus-event-id="alarmEventId ?? focusEventId" />
 </section>

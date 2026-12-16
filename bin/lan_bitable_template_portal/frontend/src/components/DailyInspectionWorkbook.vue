@@ -4,7 +4,7 @@
     <div class="mobile-sheet-bar">
       <button aria-label="退出巡检表" @click="emit('exit')">返回</button>
       <div class="mobile-sheet-context">
-        <span>{{ scope }}楼 · {{ day.slice(5) }}</span>
+        <span>{{ scope }}楼 · {{ day.slice(5) }}{{ visitor?' · 免登录':'' }}</span>
         <strong aria-live="polite">{{ mobilePhase }}</strong>
       </div>
       <button :aria-label="screenLayout==='landscape'?'切换竖屏':'切换横屏'" @click="toggleScreenLayout">{{ screenLayout==='landscape'?'竖屏':'横屏' }}</button>
@@ -17,16 +17,17 @@
             <small>{{ item.profession }}{{ item.profession!==item.homeProfession?' · 已调整':'' }}</small>
           </button>
         </div>
-        <button class="sheet-sort" aria-label="调整工作表顺序" :disabled="!preferencesReady || saving || dirty || orderedBase.length<2" @click="openSort">排序</button>
+        <button v-if="!visitor" class="sheet-sort" aria-label="调整工作表顺序" :disabled="!preferencesReady || saving || dirty || orderedBase.length<2" @click="openSort">排序</button>
       </div>
     </div>
     <div class="book-options" :class="{expanded:compactMenu}">
     <div class="book-toolbar">
     <div class="book-tools" aria-label="巡检楼栋与日期">
       <label :title="lockReason"><span class="toolbar-label">楼栋</span> <select aria-label="楼栋" :value="scope" data-native-select :disabled="parentBusy || saving || dirty || !!editing || !!abnormal || sortOpen" @change="changeScope"><option v-for="s in scopes" :key="s" :value="s">{{ s }}楼</option></select></label>
-      <label :title="lockReason"><span class="toolbar-label">日期</span> <input aria-label="巡检日期" :value="day" type="date" :disabled="parentBusy || saving || dirty || !!editing || !!abnormal || sortOpen" @change="changeDay"></label>
+      <span v-if="visitor" class="visitor-duty">{{ day }} · {{ defaultShift }}班</span>
+      <label v-else :title="lockReason"><span class="toolbar-label">日期</span> <input aria-label="巡检日期" :value="day" type="date" :disabled="parentBusy || saving || dirty || !!editing || !!abnormal || sortOpen" @change="changeDay"></label>
       <NButton size="small" :disabled="loading || saving || dirty || !!editing" :title="lockReason" @click="load(true)">刷新</NButton>
-      <NButton size="small" :loading="exporting" :disabled="exporting || saving || dirty || !!editing || !report?.rounds.length" :title="!report?.rounds.length ? '本楼本日尚无巡检记录' : lockReason" @click="download">{{ exporting ? '正在导出' : '导出' }}</NButton>
+      <NButton v-if="!visitor" size="small" :loading="exporting" :disabled="exporting || saving || dirty || !!editing || !report?.rounds.length" :title="!report?.rounds.length ? '本楼本日尚无巡检记录' : lockReason" @click="download">{{ exporting ? '正在导出' : '导出' }}</NButton>
       <NButton size="small" class="book-settings" @click="openSettings">表格设置</NButton>
       <NButton v-if="canGroup" size="small" @click="openGroups">专业分工<template v-if="Object.keys(currentGroups).length"> · {{ Object.keys(currentGroups).length }} 已调整</template></NButton>
     </div>
@@ -141,7 +142,7 @@
     <NModal v-model:show="settingsOpen" :to="dialogRoot" class="inspection-theme" preset="card" title="表格设置" style="width:min(94%,520px)" :mask-closable="!exemptionSaving" :close-on-esc="!exemptionSaving" :closable="!exemptionSaving">
       <div class="book-settings-content">
         <div class="settings-section"><strong>表格字号</strong><div class="settings-choices" aria-label="表格字号"><button v-for="(label,i) in ['紧凑','标准','放大','更大']" :key="i" :aria-pressed="zoom===[12,14,18,22][i]" @click="zoom=[12,14,18,22][i]">{{ label }}</button></div></div>
-        <div v-if="!mobileSheet" class="settings-section settings-inline"><span>阅读顺序 · {{ professionView==='ALL'?'全部专业':professionView }}</span><NButton size="small" :disabled="!preferencesReady || saving || dirty" @click="openSort">调整顺序</NButton></div>
+        <div v-if="!visitor && !mobileSheet" class="settings-section settings-inline"><span>阅读顺序 · {{ professionView==='ALL'?'全部专业':professionView }}</span><NButton size="small" :disabled="!preferencesReady || saving || dirty" @click="openSort">调整顺序</NButton></div>
         <div v-if="report?.can_edit_exemptions" class="settings-section">
           <strong>免填范围</strong>
           <div class="exemption-targets">
@@ -254,7 +255,8 @@ type Active=InspectionVisibilityActive & Progress & {
  profession_confirmations?:Record<string,{actor?:string;confirmed?:number;version?:string}>;
  profession_versions?:Record<string,string>;confirmation_invalidations?:Record<string,string>;other_professions_pending?:boolean;
 };
-const props=defineProps<{immersive?:boolean;scopes:string[];sourceTime?:number;templateVersion?:string;archiveRevision?:string;defaultScope?:string;defaultDate?:string;defaultShift?:string;nextRound?:number;active?:Active;plannedGroups?:Record<string,string>;visibleProfessions?:string[];readOnly:boolean;parentBusy:boolean}>();
+const inspectionApi = () => props.visitor ? '/api/daily-inspection/visit/' : '/api/daily-inspection/';
+const props=defineProps<{visitor?:boolean;immersive?:boolean;scopes:string[];sourceTime?:number;templateVersion?:string;archiveRevision?:string;defaultScope?:string;defaultDate?:string;defaultShift?:string;nextRound?:number;active?:Active;plannedGroups?:Record<string,string>;visibleProfessions?:string[];readOnly:boolean;parentBusy:boolean}>();
 const emit=defineEmits<{changed:[];scope:[scope:string];exit:[];'round-state':[state:any]}>();
 const compactMenu=ref(false);
 const phoneMedia=window.matchMedia('(max-width:760px), (max-height:500px) and (pointer:coarse)');
@@ -310,7 +312,7 @@ const roundsBySlot=computed(()=>{
 });
 function hasArchiveReceipt(round:RoundMeta){return round.status==='已归档'&&!!round.id&&typeof round.version==='string'&&!!round.version;}
 const roundClock=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
-const roundStates=computed(()=>slots.map(slot=>{
+const roundStates=computed(()=>slots.filter(slot=>!props.visitor || slot[0]===props.defaultShift).map(slot=>{
  const state=report.value?.slot_states?.find(item=>item.slot===slot),round=roundsBySlot.value.get(slot);
  const status=state?.status||round?.status||(slot===activeSlot.value?(currentActive.value?.pending?'待归档核验':'进行中'):'未开始');
  const label=['待归档','自动确认·待上传'].includes(status)?'待上传':status;
@@ -527,7 +529,8 @@ const grid=computed(()=>{
   const excluded=!remark&&(policy ? policy.has(a) :
    defaultRanges.some(([r,c,rr,cc])=>cell.rowIndex>=r&&cell.rowIndex<=rr&&cell.colIndex>=c&&cell.colIndex<=cc));
   const exempt=excluded&&(current||!round)&&!text(cell.raw).trim();
-  const editable=!browseProfessions.value&&sheetLoaded.value&&!!round&&!collisions.has(a)&&!v?.readonly&&(current
+  const editable=(!props.visitor || cell.rowIndex>=2 && (remark || !!v || !text(cell.raw).trim()))
+   &&!browseProfessions.value&&sheetLoaded.value&&!!round&&!collisions.has(a)&&!v?.readonly&&(current
    ? !awaitingStart.value&&!excluded&&!props.readOnly&&!currentActive.value?.pending&&round.status==='进行中'
      && (!currentActive.value?.worksheet_mode || requiredPages.value.some(page=>page.key===p.key))
    : report.value?.can_edit_history&&hasArchiveReceipt(round));
@@ -632,7 +635,7 @@ watch([lookupMode,lookupQuery,()=>viewedRound.value?.round_id],([mode,query,id],
  lookupPending.value=true;
  const timer=window.setTimeout(async()=>{
   try{
-   const data=await requestJson('/api/daily-inspection/day-sheet',{method:'POST',body:JSON.stringify({
+   const data=await requestJson(inspectionApi()+'day-sheet',{method:'POST',body:JSON.stringify({
     scope:scope.value,date:day.value,drafts:{},form_only:true,lookup:query,lookup_round:id,browse_professions:browseProfessions.value,
    }),signal:ctl.signal,timeoutMs:15000}) as {matches?:Reading[]};
    if(!ctl.signal.aborted&&key===context())lookupMatches.value=data.matches || [];
@@ -740,7 +743,7 @@ async function syncProgress(){
  const controller=progressRequest=new AbortController();
  const key=context(),id=active.id;
  try{
-  const data=await requestJson('/api/daily-inspection/view-sheet?view_scope='+encodeURIComponent(scope.value),{
+  const data=await requestJson(inspectionApi()+'view-sheet?view_scope='+encodeURIComponent(scope.value),{
    method:'POST',body:JSON.stringify({id,sheet:page.key,visited_sheets:[...visited.value]}),signal:controller.signal,timeoutMs:8000,
   }) as Progress;
   if(disposed||controller.signal.aborted||key!==context()||id!==currentActive.value?.id)return;
@@ -830,7 +833,7 @@ function cacheTemplates(templates:Report['original_templates'],version:string){c
 function attachTemplates(value:Report){if(Array.isArray(value.original_templates)){cacheTemplates(value.original_templates,value.template_version||'');return;}if(value.template_version!==layoutVersion.value)throw new Error('巡检模板已更新，请刷新后核对。');value.original_templates=cachedTemplates.value;}
 function showTemplate(){if(!report.value?.draft_key&&cachedTemplates.value.length)report.value={scope:scope.value,date:day.value,draft_key:'',can_edit_history:false,rounds:[],original_templates:cachedTemplates.value};}
 async function loadTemplates(){if(browseProfessions.value)return;const key=context();try{const cached=JSON.parse(localStorage.getItem('inspection-layout:'+scope.value)||'null');if(cached?.version&&cached.version===props.templateVersion&&Array.isArray(cached.templates)&&cached.templates.every((t:{scope?:string})=>t.scope===scope.value)){cachedTemplates.value=cached.templates;layoutVersion.value=cached.version;showTemplate();return;}}catch{}
- try{const data=await requestJson('/api/daily-inspection/templates?scope='+scope.value+'&v='+encodeURIComponent(props.templateVersion||''),{cache:'no-store'}) as {scope:string;version:string;templates:Report['original_templates']};if(disposed||key!==context()||data.scope!==scope.value||(props.templateVersion&&data.version!==props.templateVersion)||!Array.isArray(data.templates))return;cacheTemplates(data.templates,data.version);showTemplate();await nextTick();measureHeight();}catch{/* The data response can still provide the template; its error remains visible. */}}
+ try{const data=await requestJson(inspectionApi()+'templates?scope='+scope.value+'&v='+encodeURIComponent(props.templateVersion||''),{cache:'no-store'}) as {scope:string;version:string;templates:Report['original_templates']};if(disposed||key!==context()||data.scope!==scope.value||(props.templateVersion&&data.version!==props.templateVersion)||!Array.isArray(data.templates))return;cacheTemplates(data.templates,data.version);showTemplate();await nextTick();measureHeight();}catch{/* The data response can still provide the template; its error remains visible. */}}
 async function load(force=false){
  if(disposed||dirty.value||saving.value||editing.value||abnormal.value)return;
  const selected=currentPage.value,cacheKey=sheetCacheKey(selected?.baseKey);
@@ -841,7 +844,7 @@ async function load(force=false){
  const selection=selected ? {view_sheet:[selected.template,selected.name]} : {summary_only:true};
  const cached=sheetCache.get(cacheKey);
  const valid=()=>!disposed&&!ctl.signal.aborted&&controller===ctl&&key===context()&&stamp===mutation&&!dirty.value&&!editing.value&&!abnormal.value;
- const request=(archive_mode:'local'|'refresh')=>requestJson('/api/daily-inspection/day-sheet',{method:'POST',
+ const request=(archive_mode:'local'|'refresh')=>requestJson(inspectionApi()+'day-sheet',{method:'POST',
   body:JSON.stringify({scope:scope.value,date:day.value,drafts:{},form_only:true,template_version:layoutVersion.value,archive_mode,browse_professions:browseProfessions.value,...selection}),
   signal:ctl.signal,timeoutMs:180000}) as Promise<Report>;
  const accept=async(value:Report)=>{
@@ -914,12 +917,12 @@ async function flush(){
    inFlight=job;job.attempted=true;persist();
    let result:any,version:string|number;
    if(r.round_id===currentActive.value?.id){
-    result=await requestJson('/api/daily-inspection/draft?view_scope='+encodeURIComponent(job.scope),{method:'POST',body:JSON.stringify({id:r.round_id,review_version:r.version,sheet_cells:job.cells}),timeoutMs:180000});
+    result=await requestJson(inspectionApi()+'draft?view_scope='+encodeURIComponent(job.scope),{method:'POST',body:JSON.stringify({id:r.round_id,review_version:r.version,sheet_cells:job.cells}),timeoutMs:180000});
     if(result.active?.id!==r.round_id||typeof result.active.review_version!=='number')throw new Error('保存回执未确认原巡检轮次');
     version=result.active.review_version;
    }else{
-    if(r.status!=='已归档'||!r.id)throw new Error('原巡检状态已变化，请核对最新数据');
-    result=await requestJson('/api/daily-inspection/history-edit?scope='+encodeURIComponent(job.scope),{method:'POST',body:JSON.stringify({id:r.id,version:r.version,cells:job.cells}),timeoutMs:180000});
+    if(props.visitor||r.status!=='已归档'||!r.id)throw new Error('原巡检状态已变化，请核对最新数据');
+    result=await requestJson(inspectionApi()+'history-edit?scope='+encodeURIComponent(job.scope),{method:'POST',body:JSON.stringify({id:r.id,version:r.version,cells:job.cells}),timeoutMs:180000});
     if(result.id!==r.id||result.scope!==job.scope||typeof result.version!=='string')throw new Error('历史修改回执未确认原记录');
     version=result.version;
    }
@@ -934,7 +937,7 @@ async function flush(){
 }
 async function compareLatest(){
  if(saving.value||loading.value)return;finishEdit();controller?.abort();const ctl=controller=new AbortController(),key=context();loading.value=true;
- try{const value=await requestJson('/api/daily-inspection/day-sheet',{method:'POST',body:JSON.stringify({scope:scope.value,date:day.value,drafts:{},form_only:true,template_version:layoutVersion.value}),signal:ctl.signal,timeoutMs:180000}) as Report;
+ try{const value=await requestJson(inspectionApi()+'day-sheet',{method:'POST',body:JSON.stringify({scope:scope.value,date:day.value,drafts:{},form_only:true,template_version:layoutVersion.value}),signal:ctl.signal,timeoutMs:180000}) as Report;
  if(!disposed&&!ctl.signal.aborted&&key===context()&&value.scope===scope.value&&value.date===day.value){attachTemplates(value);comparison.value=value;}}
  catch(e){if(!disposed&&!ctl.signal.aborted&&key===context())error.value=e instanceof Error?e.message:'最新数据读取失败';}
  finally{if(controller===ctl)loading.value=false;}
@@ -948,9 +951,10 @@ function resolveJob(job:Job,keep:boolean){
  if(!unresolved){report.value=comparison.value;comparison.value=undefined;error.value='';persist();if(dirty.value)void flush();}else persist();
 }
 async function submit(){if(readOnly.value||!currentActive.value||actionLocked.value||!canSubmit.value)return;saving.value=true;error.value='';
- try{await requestJson('/api/daily-inspection/finish?view_scope='+scope.value,{method:'POST',body:JSON.stringify({id:currentActive.value.id,review_version:currentActive.value.review_version,sheet_workflow:true,visited_sheets:[...visited.value]}),timeoutMs:180000});emit('changed');}
+ try{await requestJson(inspectionApi()+'finish?view_scope='+scope.value,{method:'POST',body:JSON.stringify({id:currentActive.value.id,review_version:currentActive.value.review_version,sheet_workflow:true,visited_sheets:[...visited.value]}),timeoutMs:180000});emit('changed');}
  catch(e){error.value=e instanceof Error?e.message:'提交未确认，请重试原任务。';}finally{saving.value=false;await load();}}
 async function download(){
+ if(props.visitor)return;
  if(browseProfessions.value||exporting.value||dirty.value||saving.value||editing.value)return;
  exporting.value=true;error.value='';const key=context();
  try{await downloadFile('/api/daily-inspection/day-export',{method:'POST',body:JSON.stringify({scope:scope.value,date:day.value,drafts:{}}),timeoutMs:180000});}
@@ -963,10 +967,15 @@ function chooseScope(value:string){
  return true;
 }
 function changeScope(e:Event){chooseScope((e.target as HTMLSelectElement).value);}
-function changeDay(e:Event){if(props.parentBusy||storageUnverified||dirty.value||saving.value||editing.value||abnormal.value||sortOpen.value)return;day.value=(e.target as HTMLInputElement).value;reset();}
+function changeDay(e:Event){if(props.visitor||props.parentBusy||storageUnverified||dirty.value||saving.value||editing.value||abnormal.value||sortOpen.value)return;day.value=(e.target as HTMLInputElement).value;reset();}
 function clearProgress(){progressRequest?.abort();progressRequest=undefined;syncedVisited.value=new Set();presence.value=[];}
 function reset(){cachedTemplates.value=[];layoutVersion.value='';settingsOpen.value=false;exemptionSheet.value=null;exemptionPicking.value=false;exemptionInput.value='';exemptionNotice.value='';sortOpen.value=false;lookupMode.value='';lookupTarget.value=undefined;reviewOpen.value=false;groupDraft.value={};sortTarget=undefined;controller?.abort();window.clearTimeout(timer);storageKey='';mutation++;scrollPositions.clear();editor=undefined;editing.value='';comparison.value=undefined;report.value=undefined;visited.value=new Set();clearProgress();pageKey.value='';selectedSlot.value='';chillerSelection.value='';void loadTemplates();void load();}
 watch(()=>props.defaultScope,v=>{if(v&&v!==scope.value&&!dirty.value&&!saving.value&&!editing.value&&!abnormal.value){scope.value=v;void loadPreferences();reset();}});
+watch([()=>props.defaultDate,()=>props.defaultShift],([date])=>{
+ if(!props.visitor||!date)return;
+ if(!allowNavigation()){error.value='班次已变化，未提交的填写保留在本机，请登录核对。';return;}
+ day.value=date;reset();
+});
 watch(()=>currentActive.value?.id,()=>{clearProgress();restoreViewed();void nextTick(markViewed);if(!saving.value&&!dirty.value)void load();});
 watch([()=>currentActive.value?.visited_sheets,()=>currentActive.value?.presence],restoreViewed);
 watch(()=>currentActive.value?.review_version,version=>{
@@ -1022,7 +1031,7 @@ onMounted(()=>{measureHeight();phoneMedia.addEventListener('change',updatePhoneS
 watch(orderedBase,()=>{if(!currentPage.value)pageKey.value=preferredPage();});
 let preferenceGeneration=0;
 function preferencesUrl(){return '/api/workspace-layouts/desktop/inspection-sheets-'+scope.value;}
-async function loadPreferences(){const generation=++preferenceGeneration;preferencesReady.value=false;preferencesError.value='';orders.value={ALL:[],电气:[],暖通:[]};
+async function loadPreferences(){if(props.visitor)return;const generation=++preferenceGeneration;preferencesReady.value=false;preferencesError.value='';orders.value={ALL:[],电气:[],暖通:[]};
  try{const result=await requestJson(preferencesUrl()) as {revision:number;value:{orders:Record<string,string[]>}|null};if(disposed||generation!==preferenceGeneration)return;preferencesRevision.value=result.revision;orders.value=result.value?.orders||{ALL:[],电气:[],暖通:[]};preferencesReady.value=true;}
  catch(e){if(generation===preferenceGeneration)preferencesError.value=e instanceof Error?e.message:'个人排序读取失败';}}
 const showGroups=ref(false),groupPanel=ref<HTMLElement>();
@@ -1064,7 +1073,7 @@ async function saveExemption(operation:'add'|'remove'){
  const key=context(),revision=before.exemptions?.revision||0;
  exemptionSaving.value=true;exemptionFailed.value=false;exemptionNotice.value='';
  try{
-  const policy=await requestJson('/api/daily-inspection/exemptions',{method:'POST',body:JSON.stringify({
+  const policy=await requestJson(inspectionApi()+'exemptions',{method:'POST',body:JSON.stringify({
    scope:scope.value,template:page.template,sheet:page.name,ranges:exemptionInput.value,revision,operation})}) as Exemptions;
   if(disposed||key!==context()||!report.value)return;
   report.value={...report.value,exemptions:policy};
@@ -1093,7 +1102,7 @@ const pendingSwap=ref(false);
 const confirmedProfessions=computed(()=>Object.entries(currentActive.value?.profession_confirmations || {})
  .filter(([name,item])=>item.version && (!currentActive.value?.profession_versions || item.version===currentActive.value.profession_versions[name]))
  .map(([name])=>name));
-const canGroup=computed(()=>isCurrentDate.value && !props.readOnly && !!props.defaultShift &&
+const canGroup=computed(()=>!props.visitor && isCurrentDate.value && !props.readOnly && !!props.defaultShift &&
  (!currentActive.value || (!currentActive.value.pending && viewedRound.value?.round_id===currentActive.value.id)));
 const groupValue=(page:Page)=>page.key in groupDraft.value ? groupDraft.value[page.key] || page.homeProfession : currentGroup(page);
 const swapWarning=computed(()=>`调整归属会使 ${confirmedProfessions.value.join('、')} 的已有确认作废，需要重新核对。`);
@@ -1130,7 +1139,7 @@ async function writeRoundAction(action:string,body:object){
  saving.value=true;error.value='';
  try{
   const key=context(),activeId=currentActive.value?.id;
-  const state=await requestJson('/api/daily-inspection/'+action+'?view_scope='+encodeURIComponent(scope.value),{
+  const state=await requestJson(inspectionApi()+action+'?view_scope='+encodeURIComponent(scope.value),{
    method:'POST',body:JSON.stringify(body),timeoutMs:30000,
   });
   if(!disposed&&key===context()&&activeId===currentActive.value?.id)emit('round-state',state);

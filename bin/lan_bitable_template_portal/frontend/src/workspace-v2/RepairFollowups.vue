@@ -16,8 +16,19 @@
         </section>
 
         <NCollapse><NCollapseItem title="智航 CMDB 设备关联（可选）" name="cmdb"><div class="v2-repair-cmdb-line"><span>{{r.selectedCmdbLabel}}</span><NButton v-if="!r.v2Locked" data-v2-navigation size="small" :disabled="r.saving" @click="r.openCmdbPicker">{{r.cmdbRecordIds.length?'重新选择':'选择 CMDB 设备'}}</NButton></div></NCollapseItem></NCollapse>
+        <section class="v2-repair-followup-section">
+          <header><h3>维修备件</h3>
+            <RepairPartsEntry v-if="!browseOtherProfession" :scopes="partsScopes || [scope]" :repair-id="summaryRecordId"
+              :followup-id="r.editingRecordId" :title="summaryTitle" :specialty="partsSpecialty" :read-only="readOnly"
+              :disabled="r.saving || r.loading || r.binding || r.v2Submission.pending.value" />
+          </header>
+          <small>{{r.editingRecordId?'按实际出库统计使用量，原跟进填写仅作记录。':'先保存本次跟进，再新增备件需求。'}}</small>
+          <RepairPartsUsage v-if="r.editingRecordId && !browseOtherProfession" :scopes="partsScopes || [scope]"
+            :repair-id="summaryRecordId" :followup-id="r.editingRecordId" :read-only="readOnly" :record="r.selectedRecord" />
+        </section>
         <footer v-if="!embedded" class="followup-action-bar v2-repair-followup-footer"><span :class="r.followupSaveStateTone">{{r.editingRecordId&&!r.v2EditingHistory?'查看历史记录':r.followupSaveStateText}}</span><div class="v2-repair-inline-actions"><NButton v-if="r.editingRecordId&&canDelete&&!readOnly&&r.v2EditingHistory" data-v2-navigation quaternary type="error" :disabled="r.saving" @click="r.requestDeleteRecord">删除这条</NButton><NButton v-if="!r.v2Locked" type="primary" :disabled="action.disabled" :loading="r.saving" data-v2-submit @click="r.saveRecord"><Save :size="16" />{{r.editingRecordId?'保存跟进修改':'保存本次跟进'}}</NButton></div></footer>
       </template>
+      <ConfirmDialog :open="!!r.partsClosure.message" tone="warning" title="结案前核对备件" :message="r.partsClosure.message" confirm-label="仍然保存" @resolve="r.partsClosure.answer" />
       <ConfirmDialog :open="r.deleteDialogOpen" tone="danger" title="删除当前跟进？" message="删除后无法恢复，只删除当前这一条跟进记录。" confirm-label="确认删除" @resolve="r.resolveDeleteConfirmation" />
       <ConfirmDialog :open="r.discardDialogOpen" tone="warning" title="放弃当前跟进修改？" message="继续后，当前未保存的跟进内容会丢失。" confirm-label="放弃并继续" @resolve="r.resolveDiscardConfirmation" />
       <RepairLedgerPicker compact-mobile :open="r.ledgerPickerOpen" :scope="scope" :selected-ids="r.ledgerDeviceIds" :selected-records="r.ledgerDevices" @close="r.ledgerPickerOpen=false" @confirm="r.confirmLedger" />
@@ -33,11 +44,14 @@ import {CloudDownload,Pencil,Plus,RefreshCw,Save,Server} from 'lucide-vue-next';
 import FollowupController from '../components/RepairFollowupPanel.vue';
 import RepairPeoplePicker from '../components/RepairPeoplePicker.vue';
 import RepairLedgerPicker from '../components/RepairLedgerPicker.vue';
+import RepairPartsEntry from '../components/RepairPartsEntry.vue';
+import RepairPartsUsage from '../components/RepairPartsUsage.vue';
+import type { RepairPartsScope } from '../repair-parts/contract';
 import RecordPickerDialog from '../components/RecordPickerDialog.vue';
 import ConfirmDialog from './RepairConfirmation.vue';
 import RepairField from './RepairField.vue';
 import RepairHistoryPicker from './RepairHistoryPicker.vue';
-const props=defineProps<{scope:string;summaryRecordId:string;summaryTitle:string;embedded?:boolean;readOnly?:boolean;browseOtherProfession?:boolean;canDelete?:boolean;refreshVersion?:number;userId?:string}>();
+const props=defineProps<{scope:string;summaryRecordId:string;summaryTitle:string;partsScopes?:RepairPartsScope[];partsSpecialty?:string;embedded?:boolean;readOnly?:boolean;browseOtherProfession?:boolean;canDelete?:boolean;refreshVersion?:number;userId?:string}>();
 defineOptions({inheritAttrs:false});
 const emit=defineEmits<{changed:[];'source-refreshed':[];'dirty-changed':[value:boolean];'count-changed':[value:number];busy:[value:boolean]}>();
 const tone=(value:string)=>value==='failed'?'error':value==='warning'?'warning':'success';

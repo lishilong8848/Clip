@@ -14,13 +14,15 @@ import WorkbenchPlanReport from './WorkbenchPlanReport.vue';
 import PeriodOverview, { type OverviewFilter, type OverviewMetric } from './PeriodOverview.vue';
 import WorkbenchDailyLayout from './WorkbenchDailyLayout.vue';
 import WorkbenchTaskRows from './WorkbenchTaskRows.vue';
+import RepairPartsEntry from '../../components/RepairPartsEntry.vue';
 import RecordViewSwitch from '../../components/RecordViewSwitch.vue';
 import AsyncPageState from '../../components/AsyncPageState.vue';
 import { recordPickerModalHostKey } from '../../modalState';
 import { recipes, workbenchModules, workbenchRole, workbenchScopes, type ScopeOption } from './recipes';
 import { scopedUrl, workbenchPlanSource, workbenchSources, type Source, type SourceId, type WorkItem } from './sources';
 import { readWorkbenchRequest, useLearningBootstrap, useReadOnlyLayout, useWorkbenchReads } from './useWorkbenchReads';
-import { isCardTask, openPanorama, panoramaSource } from './panoramaTasks';
+import { isCardTask, openPanorama, panoramaEnabled, panoramaSource } from './panoramaTasks';
+import { useRepairPartTasks } from './repairPartTasks';
 import { deskActionOrder, deskRole, deskSources, deskTaskVisible, inDeskScope } from './deskPolicy';
 import { todoTimestamp } from '../businessTodos';
 import { eventLevelTone } from '../../eventManagementUtils';
@@ -38,6 +40,7 @@ const accessKey=computed(()=>JSON.stringify([props.user.open_id,props.user.union
   props.user.category,props.user.specialties,props.user.home_scope,props.user.modules,props.user.scope_rules,props.user.impersonation,
   props.user.panorama_todos_enabled,props.user.tool_management_enabled,props.user.tool_management_full_access,props.user.can_manage_accounts,props.user.enabled,props.scopes]));
 const concreteScopes=computed(()=>authorizedScopes.value.filter(option=>/^[A-EH]$|^110$/.test(option.value)));
+const showRepairParts = computed(() => !props.user.impersonation && props.user.modules?.includes('repair_management') && concreteScopes.value.length > 0);
 const ownScope=computed(()=>concreteScopes.value.find(option=>option.value===props.user.home_scope)?.value
   || (concreteScopes.value.length===1?concreteScopes.value[0]?.value:'' )||'');
 const checkScope=computed(()=>preShiftHomeAccount(props.user)?ownScope.value:'');
@@ -80,6 +83,11 @@ const readScopes=computed(()=>composite(dataScope.value)&&concreteScopes.value.l
   &&(dataScope.value==='CAMPUS'||!authorizedScopes.value.some(option=>option.value==='ALL'))
   ?concreteScopes.value.map(option=>option.value):undefined);
 const context=computed(()=>JSON.stringify([accessKey.value,dataScope.value]));
+const partsEntry = ref<InstanceType<typeof RepairPartsEntry>>();
+const assignedParts = useRepairPartTasks(context,computed(() =>
+  showRepairParts.value && panoramaEnabled(props.user)
+    ? concreteScopes.value.map(s=>s.value).filter(s=>composite(selectedScope.value)||s===selectedScope.value)
+    : []));
 const readBootstrap=useLearningBootstrap(context);
 const overviewFilter=ref<OverviewFilter>('today');
 const overviewPeriod=ref<TaskPeriod>('day');
@@ -191,6 +199,7 @@ const taskView=ref<TaskView>('all');
 const allTasks=computed(()=>orderedSources.value
   .filter(source=>source.id!=='notice_plans')
   .flatMap(source=>(states.value[source.id]?.result?.rows||[]).map(item=>source.readOnly?{...item,readOnly:true}:item))
+  .concat(assignedParts.rows.value)
   .filter(item=>(item.kind!=='drills'||(item.drillShiftExpiry??0)>clock.value)
     &&(accountLevel.value!=='L2'||inDeskScope(item,dataScope.value))
     &&deskTaskVisible(accountLevel.value,props.user,item,ownScope.value)));
@@ -421,6 +430,7 @@ function taskWhen(item:WorkItem){
 let trigger:HTMLElement|null=null;
 const readOnly=(item:WorkItem)=>!!item.readOnly||sources.value.some(source=>source.id===item.kind&&source.readOnly);
 function actionLabel(item:WorkItem) {
+  if (item.key.startsWith('repair-parts:')) return '查看备件并接单';
   if (item.kind==='panorama') return isCardTask(item.url)?'打开全景飞书机器人，在原卡片办理':'去全景办理';
   if (readOnly(item)) return '查看';
   if (item.kind==='accounts'&&globalDesk.value) return '授权审核';
@@ -437,6 +447,12 @@ function openItem(item:WorkItem){
     const current=queueTasks.value.find(row=>row.kind==='panorama'&&row.key===item.key);
     if(!current)return;
     markRead(current);
+    if(current.key.startsWith('repair-parts:')){
+      const part=assignedParts.find(current.key);
+      if (part && partsEntry.value) partsEntry.value.openAssignment(part);
+      else message.warning('备件任务已变化，请核对最新待办。');
+      return;
+    }
     openPanorama(current);
     return;
   }
@@ -619,8 +635,10 @@ function shortcutIcon(icon:string){return moduleIcons[icon as keyof typeof modul
         <span v-else-if="currentScopeLabel" class="scope-current">{{ currentScopeLabel }}</span>
       </template>
       <template #shortcuts>
-        <nav v-if="shortcuts.length" class="wb-shortcuts business-strip" aria-label="常用业务">
+        <nav v-if="shortcuts.length || showRepairParts" class="wb-shortcuts business-strip" aria-label="常用业务">
           <strong>常用业务</strong>
+          <RepairPartsEntry v-if="showRepairParts" ref="partsEntry" :key="accessKey"
+            :initial-scope="selectedScope" :scopes="concreteScopes.map(option => option.value)" />
           <button v-for="entry in visibleShortcuts" :key="entry.id" class="wb-shortcut business-key" @click="emit('open',entry.url)"><component :is="shortcutIcon(entry.icon)" :size="15" />{{ entry.label }}</button>
           <button v-if="shortcuts.length>6" class="more-key" :aria-expanded="allShortcuts" @click="allShortcuts=!allShortcuts">{{ allShortcuts?'收起入口':'全部入口 ('+shortcuts.length+')' }}</button>
         </nav>
