@@ -16,7 +16,7 @@ def photo_fields(index, work_type):
              "accept": ".png,.jpg,.jpeg,.webp,.gif,.bmp", "max_bytes": 8 * 1024 * 1024,
              "purpose": "notice_photo",
              "maxItems": 10 if kind == "site" else 1}
-            for kind in (["site", "ali"] if work_type == "change" else ["site"])]
+            for kind in (["site", "ali"] if work_type in {"change", "repair", "polling", "adjust"} else ["site"])]
 
 
 def restore_photo_form(plan, index, message, *, required=False):

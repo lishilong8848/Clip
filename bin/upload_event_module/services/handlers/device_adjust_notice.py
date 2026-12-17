@@ -80,6 +80,7 @@ class AdjustNoticeHandler(BaseNoticeHandler):
                 ADJUST_NOTICE_FIELDS["work_order_reviewer"]: str(payload.polling_reviewer_name or "").strip(),
             })
 
+        self.add_ali_confirmation(fields, payload)
         return fields
 
     def build_update_fields(self, payload: NoticePayload) -> dict:
@@ -145,6 +146,7 @@ class AdjustNoticeHandler(BaseNoticeHandler):
                 {"file_token": token} for token in notice_tokens
             ]
 
+        self.add_ali_confirmation(fields, payload)
         return fields
 
     def _normalize_status(self, status: str) -> str:

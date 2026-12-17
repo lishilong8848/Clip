@@ -33,18 +33,18 @@ try {
   const modal=page.locator('.change-inbox'),proof=modal.locator('.change-proof');
   await proof.getByRole('heading',{name:rows[0].title}).waitFor();
   assert.equal(await modal.getByText('其他楼记录').count(),0);
-  await proof.getByText('变更开始 · 2026-11-19 09:30').waitFor();
+  await proof.getByText('通告开始 · 2026-11-19 09:30').waitFor();
   await proof.getByRole('img',{name:'现场确认.png'}).click();await page.locator('.n-image-preview').waitFor();
   await page.keyboard.press('Escape');await page.locator('.n-image-preview').waitFor({state:'hidden'});
   await modal.locator('.change-queue button').filter({hasText:rows[1].title}).click();
-  assert(await proof.getByRole('button',{name:'确认变更'}).isDisabled());
+  assert(await proof.getByRole('button',{name:'确认通过'}).isDisabled());
   await page.setViewportSize({width:390,height:844});
   await modal.locator('.change-queue button').filter({hasText:rows[0].title}).click();
-  await proof.getByRole('button',{name:'确认变更'}).click();
-  await page.locator('.n-dialog').getByRole('button',{name:'确认变更'}).click();
+  await proof.getByRole('button',{name:'确认通过'}).click();
+  await page.locator('.n-dialog').getByRole('button',{name:'确认通过'}).click();
   await proof.getByText('已确认',{exact:true}).waitFor();
   assert.deepEqual(writes,['/api/change-confirmations/demo-a/confirm']);
-  assert(await proof.getByRole('button',{name:'确认变更'}).isDisabled());
+  assert(await proof.getByRole('button',{name:'确认通过'}).isDisabled());
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false);
   let edited;
   await page.route('**/api/critical-guard/responses/*',async route=>{

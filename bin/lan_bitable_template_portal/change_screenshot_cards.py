@@ -52,23 +52,29 @@ def render(task, token, link, done=False, *, image_keys=()):
     from upload_event_module.core.notice_titles import canonical_notice_title, record_notice_buildings
     text=lambda s:{'tag':'plain_text','content':s}
     start = format_start_time(task.get('started_at'))
+    label = {"change": "变更", "repair": "检修", "polling": "设备轮巡", "adjust": "设备调整"}.get(task.get("work_type"), "变更")
     details = '\n'.join((
-        '变更名称：' + (canonical_notice_title(plain(task.get('title')), record_notice_buildings(task) or ()) or '未记录'),
+        label + '名称：' + (canonical_notice_title(plain(task.get('title')), record_notice_buildings(task) or ()) or '未记录'),
         '楼栋：' + (plain(task.get('building')) or '未记录'),
         '开始时间：' + (start + '（北京时间）' if start else '未记录'),
     ))
     elements = [{'tag': 'div', 'text': text(details)}]
+    reason = (task.get("ai_review") or {}).get("reason")
+    if reason and not done:
+        elements.append({"tag": "div", "text": text("AI 初审 · " + reason)})
     elements.extend(
         {'tag': 'img', 'img_key': key, 'alt': text(f'阿里确认截图 {index}'),
          'preview': True, 'scale_type': 'fit_horizontal'}
         for index, key in enumerate(image_keys, 1)
     )
     elements.append({'tag': 'div', 'text': text(
-        '已确认阿里截图。' if done else '请核对截图后确认。通告实际结束两小时后，卡片确认失效。'
+        '已确认阿里截图。' if done else
+        '请核对截图后确认。通告实际结束两小时后，卡片确认失效。' if token else
+        '图片暂时无法在卡片显示，请打开灯塔核对原图后确认。'
     )})
-    if not done:elements.append({'tag':'button','text':text('确认阿里截图'),'type':'primary','behaviors':[{'type':'callback','value':{'kind':'change_screenshot_confirm','token':token}}]})
+    if not done and token:elements.append({'tag':'button','text':text('确认阿里截图'),'type':'primary','behaviors':[{'type':'callback','value':{'kind':'change_screenshot_confirm','token':token}}]})
     if link:elements.append({'tag':'button','text':text('打开灯塔处理'),'type':'default','behaviors':[{'type':'open_url','default_url':link}]})
-    return {'schema':'2.0','header':{'title':text('变更阿里确认截图'+('已确认' if done else '待确认')),'template':'green' if done else 'blue'},'body':{'elements':elements}}
+    return {'schema':'2.0','header':{'title':text(label + '阿里确认截图'+('已确认' if done else '待确认')),'template':'green' if done else 'blue'},'body':{'elements':elements}}
 
 def _upload_card_image(runtime, record_id, file_token, credentials):
     from upload_event_module.services.robot_webhook import current_app_credentials
@@ -102,7 +108,10 @@ def _upload_card_image(runtime, record_id, file_token, credentials):
 
 
 def _identity(app_id, task):
-    return hashlib.sha256((app_id + ':' + task['target_record_id'] + ':'
+    # Keep the original change UUID so upgrades do not re-send existing receipts.
+    kind = task.get('work_type') or 'change'
+    prefix = '' if kind == 'change' else kind + ':'
+    return hashlib.sha256((app_id + ':' + prefix + task['target_record_id'] + ':'
                            + str(task.get('screenshot_fingerprint') or '')).encode()).hexdigest()
 
 
@@ -130,7 +139,8 @@ def prepare(runtime,task,recipient,link, *, credentials=None):
                 image_map[file_token] = _upload_card_image(runtime, task['target_record_id'], file_token, credentials)
                 runtime.state_store.put_document(NS, target_key, existing)
         existing.update(link=link, image_keys=[image_map[file_token] for file_token in tokens],
-                        display={'title': plain(task.get('title')), 'building': plain(task.get('building')),
+                        display={'work_type': task.get('work_type') or 'change', 'ai_review': task.get('ai_review'),
+                                 'title': plain(task.get('title')), 'building': plain(task.get('building')),
                                  'started_at': format_start_time(task.get('started_at'))})
         callback_key = hashlib.sha256(existing['token'].encode()).hexdigest()
         runtime.state_store.put_documents(NS, {target_key: existing, callback_key: existing})
@@ -143,7 +153,7 @@ def send(runtime,task,recipient,link):
     from .server import external_real_write_guard
     from upload_event_module.services.robot_webhook import current_app_credentials, send_interactive_to_open_ids
     guard=external_real_write_guard()
-    if guard.get('mock_external'):return True,'mock external send skipped',[]
+    if guard.get('mock_external'):return False,'隔离模式未投递确认卡片',[]
     if not guard.get('real_write_allowed'):return False,str(guard.get('reason') or '真实外部写入未确认'),[]
     credentials = current_app_credentials()
     identity = _identity(credentials[0], task)
@@ -161,10 +171,20 @@ def send(runtime,task,recipient,link):
             return True, '原确认卡已送达', []
         if prior and prior.get('status') != 'not_sent':
             return False, '原确认卡片投递结果待核对，等待核验。', []
-    try:
-        card, message_uuid = prepare(runtime, task, recipient, link, credentials=credentials)
-    except ValueError as exc:
-        return False, str(exc), []
+    # Keep a stable fallback payload and UUID for ambiguous send outcomes as well.
+    fallback_key = 'manual:' + identity
+    fallback = runtime.state_store.get_document(NS, fallback_key)
+    if not fallback:
+        try:
+            card, message_uuid = prepare(runtime, task, recipient, link, credentials=credentials)
+        except ValueError as exc:
+            if not (link and recipient and credentials[0] and task.get('ai_review')):
+                return False, str(exc), []
+            fallback = render(task, '', link)
+            runtime.state_store.put_document(NS, fallback_key, fallback)
+    if fallback:
+        card = fallback
+        message_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, 'change-screenshot-link:' + identity))
     if current_app_credentials(refresh=False) != credentials:
         return False, '飞书应用已变化，等待使用当前应用重试。', []
     return send_interactive_to_open_ids(card,[recipient],message_uuid=message_uuid)
@@ -187,7 +207,8 @@ def apply(runtime,data,app_id):
     if not (sender==str(BUILDING_OPEN_ID_MAP.get('H') or '') or auth.is_admin(session)):
         raise ValueError('只有管理员或H楼账号可以确认。')
     task=runtime.confirm_change_confirmation(row['record_id'],actor_open_id=sender,actor_name='飞书卡片确认',
-        expected_fingerprint=row['fingerprint'],allow_recently_ended=True)
+        expected_fingerprint=row['fingerprint'],allow_recently_ended=True,
+        expected_work_type=(row.get('display') or {}).get('work_type') or 'change')
     runtime.clear_payload_cache()
     display = dict(row.get('display') or {})
     display.update({key: task[key] for key in ('title', 'building', 'started_at') if task.get(key)})

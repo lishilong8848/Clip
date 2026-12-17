@@ -7353,12 +7353,12 @@ class FastAPIPortalController:
                     if not isinstance(confirmation_task, dict) or str(
                         confirmation_task.get("state") or ""
                     ) == "stopped":
-                        raise PortalError("当前变更确认任务不存在或已停止。")
+                        raise PortalError("当前截图确认任务不存在或已停止。")
                     local_building_codes = list(
                         confirmation_task.get("building_codes") or []
                     )
-                    identity = f"change:{target_record_id}"
-                    local_work_type = "change"
+                    local_work_type = str(confirmation_task.get("work_type") or "change")
+                    identity = f"{local_work_type}:{target_record_id}"
                 scope = ""
                 if identity:
                     if target_record_id:
@@ -7588,7 +7588,7 @@ class FastAPIPortalController:
                 or open_id == str(BUILDING_OPEN_ID_MAP.get("H") or "")
             ):
                 return JSONResponse(
-                    {"ok": False, "error": "只有管理员或H楼账号可以查看变更确认。"},
+                    {"ok": False, "error": "只有管理员或H楼账号可以查看阿里截图确认。"},
                     status_code=403,
                 )
             try:
@@ -7717,13 +7717,14 @@ class FastAPIPortalController:
                     status_code=403,
                 )
             try:
-                await self._read_model_request(
+                confirmation = await self._read_model_request(
                     request,
                     ChangeConfirmationConfirmRequest,
                 )
                 item = await asyncio.to_thread(
                     PortalRuntime.confirm_change_confirmation,
                     record_id,
+                    expected_fingerprint=confirmation.expected_fingerprint,
                     actor_open_id=open_id,
                     actor_name=str(user.get("name") or user.get("en_name") or ""),
                 )
@@ -13828,12 +13829,12 @@ class FastAPIPortalController:
                 (result or {}).get("seed_error") or ""
             ).strip():
                 log_warning(
-                    "变更确认任务仍有失败项，将继续重试: "
+                    "通告截图确认任务仍有失败项，将继续重试: "
                     f"failed={result.get('failed')}, "
                     f"seed_error={result.get('seed_error') or ''}"
                 )
         except Exception as exc:
-            log_warning(f"变更确认任务处理失败: {exc}")
+            log_warning(f"通告截图确认任务处理失败: {exc}")
 
     def _run_scheduled_polling_work_orders(self) -> None:
         if _mock_external_enabled():

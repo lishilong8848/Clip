@@ -257,14 +257,14 @@ export function workbenchSources(ctx: HomeContext, get: TodoRead): Source[] {
       }),delayed:Boolean(data.warning)};
     });
   }
-  if (ctx.user.category==='duty' && ctx.user.home_scope==='H' && (ctx.scope==='H'||['ALL','CAMPUS'].includes(ctx.scope)) && enabled('ali_confirmation','change')) {
+  if (ctx.user.category==='duty' && ctx.user.home_scope==='H' && (ctx.scope==='H'||['ALL','CAMPUS'].includes(ctx.scope)) && ['change','repair','polling','adjust'].some(module=>enabled('ali_confirmation',module))) {
     const url=link('/workbench-lite',{work_type:'change'});
     add('ali_confirmation',url,['H'],async(scope,signal)=>{
       const data=await get('/api/change-confirmations',signal);
       if(data.can_confirm!==true) return {rows:[],delayed:true};
       return {rows:array(data.items).flatMap(item=>item.state==='awaiting_confirmation' && item.target_record_id
         ?[row('ali_confirmation',item.target_record_id,scope,item.title||'阿里截图待确认','待确认',
-          scopedUrl('/workbench-lite',{scope,work_type:'change',change_confirmation:item.target_record_id}),
+          scopedUrl('/workbench-lite',{scope:'ALL',work_type:item.work_type||'change',change_confirmation:item.target_record_id}),
           {time:String(item.started_at||item.start_time||'')})]:[]),delayed:!!data.warning};
     });
   }

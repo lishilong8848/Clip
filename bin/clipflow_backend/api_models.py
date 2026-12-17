@@ -93,6 +93,8 @@ class ChangeConfirmationScreenshotRequest(APIModel):
 
 
 class ChangeConfirmationConfirmRequest(APIModel):
+    expected_fingerprint: str | None = Field(default=None, max_length=128)
+
     class Config(APIModel.Config):
         extra = "forbid"
 

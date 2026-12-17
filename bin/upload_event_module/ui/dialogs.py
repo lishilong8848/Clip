@@ -127,6 +127,7 @@ from ..building_normalizer import (
 )
 
 from ..config import (
+    ALI_CONFIRMATION_TYPES,
 
     STATUS_VALUES,
 
@@ -3220,6 +3221,16 @@ class ScreenshotConfirmDialog(QDialog):
         inner_layout.addWidget(self.preview_label, 1)
 
         inner_layout.addWidget(self.extra_upload_container)
+        self.ali_row = QWidget()
+        ali_layout = QHBoxLayout(self.ali_row)
+        ali_layout.setContentsMargins(0, 0, 0, 0)
+        self.ali_label = QLabel("阿里确认截图 · 结束前须上传")
+        ali_layout.addWidget(self.ali_label, 1)
+        for text, action in (("选择截图", "file"), ("粘贴截图", "paste"), ("移除", "remove")):
+            button = QPushButton(text)
+            button.clicked.connect(lambda _checked=False, mode=action: self._select_ali_image(mode))
+            ali_layout.addWidget(button)
+        inner_layout.addWidget(self.ali_row)
 
         inner_layout.addLayout(time_row)
 
@@ -3468,6 +3479,9 @@ class ScreenshotConfirmDialog(QDialog):
         self._ocr_vote_summary = {}
 
         self.extra_upload_container.setVisible(self.enable_extra_upload)
+        self.ali_image = None
+        self.ali_row.setVisible(self.notice_type in ALI_CONFIRMATION_TYPES.values())
+        self.ali_label.setText("阿里确认截图 · 结束前须上传")
 
         self._update_extra_images_label()
 
@@ -6264,6 +6278,31 @@ class ScreenshotConfirmDialog(QDialog):
 
 
 
+    def _select_ali_image(self, mode):
+        if mode == "remove":
+            self.ali_image = None
+            self.ali_label.setText("阿里确认截图 · 结束前须上传")
+            return
+        if mode == "file":
+            path, _ = QFileDialog.getOpenFileName(self, "选择阿里确认截图", "", "图片 (*.png *.jpg *.jpeg *.webp)")
+            if not path:
+                return
+            image = QImage(path)
+        else:
+            image = QGuiApplication.clipboard().image()
+        content = self._qimage_to_bytes(image) if not image.isNull() else None
+        if not content or len(content) > 8 * 1024 * 1024:
+            show_simple_message(self, "请选择或粘贴 8 MB 内的阿里确认截图。", self.theme)
+            return
+        self.ali_image = content
+        self.ali_label.setText("阿里确认截图 · 已选 1 张")
+
+    def _submission_images(self):
+        items = list(self.extra_images)
+        if getattr(self, "ali_image", None) and self.notice_type in ALI_CONFIRMATION_TYPES.values():
+            items.append({"kind": "ali", "image_bytes": self.ali_image})
+        return items
+
     def _update_extra_images_label(self):
 
         count = len(self.extra_images)
@@ -8509,7 +8548,7 @@ class ScreenshotConfirmDialog(QDialog):
 
         buildings = list(self.selected_buildings) if self.selected_buildings else []
 
-        extra_images = list(self.extra_images)
+        extra_images = self._submission_images()
 
         change_level = self.selected_change_level if self.enable_change_level_select else ""
 
@@ -8634,7 +8673,7 @@ class ScreenshotConfirmDialog(QDialog):
 
 
 
-        extra_images = list(self.extra_images)
+        extra_images = self._submission_images()
 
         change_level = (
 

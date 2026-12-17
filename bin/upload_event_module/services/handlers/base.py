@@ -5,7 +5,7 @@ import re
 from typing import List, Optional, Sequence, Union
 
 from ...core.parser import extract_event_info
-from ...config import STATUS_END
+from ...config import ALI_CONFIRMATION_FIELDS, STATUS_END
 from ...time_parser import parse_single_datetime, parse_time_only
 
 
@@ -107,6 +107,17 @@ class BaseNoticeHandler:
         if new_tokens:
             tokens.extend(new_tokens)
         return tokens
+
+    def add_ali_confirmation(self, fields: dict, payload: NoticePayload) -> None:
+        if not payload.ali_confirmation_file_tokens:
+            return
+        tokens = self.merge_tokens(
+            payload.existing_ali_confirmation_file_tokens, payload.ali_confirmation_file_tokens
+        )
+        fields[ALI_CONFIRMATION_FIELDS["ali_confirmation_snapshot"]] = [
+            {"file_token": token} for token in dict.fromkeys(tokens)
+        ]
+        fields[ALI_CONFIRMATION_FIELDS["h_confirmation"]] = False
 
     def send_group_robot_message(
         self,

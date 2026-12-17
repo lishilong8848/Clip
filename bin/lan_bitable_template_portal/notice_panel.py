@@ -170,7 +170,7 @@ def _migrate_legacy_notice_photos(doc):
         if not isinstance(draft, dict):
             continue
         draft.setdefault("extra_images", [])
-        if work_type == "change":
+        if work_type in {"change", "repair", "polling", "adjust"}:
             draft.setdefault("ali_confirmation_images", [])
             if not isinstance(draft["ali_confirmation_images"], list):
                 draft["ali_confirmation_images"] = []

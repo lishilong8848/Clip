@@ -89,6 +89,24 @@ class CardTests(unittest.TestCase):
    deliver.assert_called_once()
    self.assertNotEqual(deliver.call_args.kwargs['message_uuid'],old_uuid)
 
+ def test_failed_image_delivery_leaves_h_only_a_review_link(self):
+  recipient=BUILDING_OPEN_ID_MAP['H']
+  task=dict(self.task,work_type='repair',screenshot_fingerprint='new',
+            ai_review={'status':'manual','reason':'请人工核对原图'})
+  self.runtime.get_change_confirmation_screenshot_bytes.side_effect=TimeoutError()
+  with patch('lan_bitable_template_portal.server.external_real_write_guard',return_value={'real_write_allowed':True}),patch(
+     'upload_event_module.services.robot_webhook.send_interactive_to_open_ids',return_value=(True,'ok',[])) as deliver:
+   self.assertTrue(cards.send(self.runtime,task,recipient,'https://example.test/proof')[0])
+   card, recipients=deliver.call_args.args
+   self.assertEqual(recipients,[recipient])
+   self.assertIn('检修',card['header']['title']['content'])
+   self.assertIn('请人工核对原图',str(card))
+   self.assertNotIn('callback',str(card))
+   self.assertIn('https://example.test/proof',str(card))
+   first=deliver.call_args
+   self.assertTrue(cards.send(self.runtime,task,recipient,'https://example.test/new')[0])
+   self.assertEqual(first,deliver.call_args)
+
  def test_task_reads_real_start_from_target_record(self):
   start=dt.datetime(2026,11,5,12,30,tzinfo=dt.timezone(dt.timedelta(hours=8)))
   record={'fields':{CHANGE_NOTICE_FIELDS['title']:self.task['title'],'楼栋':'D楼',

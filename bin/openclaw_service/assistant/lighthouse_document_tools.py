@@ -58,6 +58,9 @@ def _worker(kind, payload, sender, max_bytes=20 * 1024 * 1024):
         elif kind == 'flowchart':
             from .lighthouse_diagrams import render_flowchart
             result = render_flowchart(**payload)
+        elif kind == 'ali_screenshot':
+            from .lighthouse_ali_review import extract_redacted
+            result = extract_redacted(payload['image'])
         elif kind in {'markdown', 'ocr'}:
             path = Path(payload['path'])
             content = checked_file(payload, max_bytes=max_bytes)
@@ -117,6 +120,23 @@ def document_markdown(content, suffix):
     return {**extract_document(content, suffix, markdown=True), 'method': 'Local document extraction'}
 
 
+def local_ocr_engine():
+    """Use the same offline CPU weights for document reading and text-only models."""
+    import onnxruntime  # noqa: F401 - load the Windows runtime before OpenCV
+    import cv2
+    import rapidocr
+    from rapidocr import RapidOCR
+    cv2.setNumThreads(1)
+    model_dir = Path(rapidocr.__file__).parent / 'models'
+    models = {'Det': 'PP-OCRv6_det_small.onnx', 'Rec': 'PP-OCRv6_rec_small.onnx',
+              'Cls': 'ch_ppocr_mobile_v2.0_cls_mobile.onnx'}
+    if not all((model_dir / name).is_file() for name in models.values()):
+        raise AssistantError('本地OCR模型不完整，请更新运行依赖；不会临时联网下载。', 503)
+    return RapidOCR(params={'EngineConfig.onnxruntime.intra_op_num_threads': 1,
+        'EngineConfig.onnxruntime.inter_op_num_threads': 1, 'EngineConfig.onnxruntime.use_cuda': False,
+        'Global.log_level': 'error', **{key + '.model_path': str(model_dir / name) for key, name in models.items()}})
+
+
 def ocr_text(content, suffix, page=1):
     from PIL import Image
     from .lighthouse_files import IMAGE_EXTENSIONS, safe_document
@@ -142,19 +162,8 @@ def ocr_text(content, suffix, page=1):
         image.thumbnail((2200, 2200))
     else:
         raise AssistantError('OCR支持图片或PDF，图片页码须为1。')
-    import cv2
     import numpy as np
-    import rapidocr
-    from rapidocr import RapidOCR
-    cv2.setNumThreads(1)
-    model_dir = Path(rapidocr.__file__).parent / 'models'
-    models = {'Det': 'PP-OCRv6_det_small.onnx', 'Rec': 'PP-OCRv6_rec_small.onnx',
-              'Cls': 'ch_ppocr_mobile_v2.0_cls_mobile.onnx'}
-    if not all((model_dir / name).is_file() for name in models.values()):
-        raise AssistantError('本地OCR模型不完整，请更新运行依赖；不会临时联网下载。', 503)
-    engine = RapidOCR(params={'EngineConfig.onnxruntime.intra_op_num_threads': 1,
-        'EngineConfig.onnxruntime.inter_op_num_threads': 1, 'EngineConfig.onnxruntime.use_cuda': False,
-        'Global.log_level': 'error', **{key + '.model_path': str(model_dir / name) for key, name in models.items()}})
+    engine = local_ocr_engine()
     try:
         result = engine(np.asarray(image))
     finally:

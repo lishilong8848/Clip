@@ -145,16 +145,7 @@ class ChangeNoticeHandler(BaseNoticeHandler):
             fields[CHANGE_NOTICE_FIELDS["site_images"]] = [
                 {"file_token": token} for token in payload.extra_file_tokens
             ]
-        if payload.ali_confirmation_file_tokens:
-            ali_tokens = self.merge_tokens(
-                payload.existing_ali_confirmation_file_tokens,
-                payload.ali_confirmation_file_tokens,
-            )
-            fields[CHANGE_NOTICE_FIELDS["ali_confirmation_snapshot"]] = [
-                {"file_token": token}
-                for token in ali_tokens
-            ]
-            fields[CHANGE_NOTICE_FIELDS["h_confirmation"]] = False
+        self.add_ali_confirmation(fields, payload)
 
         return fields
 
@@ -220,15 +211,7 @@ class ChangeNoticeHandler(BaseNoticeHandler):
         if progress:
             fields[CHANGE_NOTICE_FIELDS["progress"]] = progress
 
-        if payload.ali_confirmation_file_tokens:
-            ali_tokens = self.merge_tokens(
-                payload.existing_ali_confirmation_file_tokens,
-                payload.ali_confirmation_file_tokens,
-            )
-            fields[CHANGE_NOTICE_FIELDS["ali_confirmation_snapshot"]] = [
-                {"file_token": token} for token in dict.fromkeys(ali_tokens)
-            ]
-            fields[CHANGE_NOTICE_FIELDS["h_confirmation"]] = False
+        self.add_ali_confirmation(fields, payload)
 
         if is_end:
             fields[CHANGE_NOTICE_FIELDS["today_in_progress"]] = (

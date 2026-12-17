@@ -135,6 +135,7 @@ class OverhaulNoticeHandler(BaseNoticeHandler):
                 {"file_token": token} for token in payload.extra_file_tokens
             ]
 
+        self.add_ali_confirmation(fields, payload)
         return fields
 
     def build_update_fields(self, payload: NoticePayload) -> dict:
@@ -253,6 +254,7 @@ class OverhaulNoticeHandler(BaseNoticeHandler):
                 {"file_token": token} for token in extra_tokens
             ]
 
+        self.add_ali_confirmation(fields, payload)
         return fields
 
     def _normalize_status(self, status: str) -> str:

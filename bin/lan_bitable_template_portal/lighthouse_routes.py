@@ -23,6 +23,7 @@ def install_lighthouse_routes(app, controller, runtime):
     client, authority = None, None
     lock = asyncio.Lock()
     preparation = None
+    review_loop = None
     diagnostic_reporter = None
     closing = False
 
@@ -42,7 +43,8 @@ def install_lighthouse_routes(app, controller, runtime):
         return client, authority
 
     async def startup():
-        nonlocal preparation, diagnostic_reporter
+        nonlocal preparation, diagnostic_reporter, review_loop
+        review_loop = asyncio.get_running_loop()
         from openclaw_service.diagnostics import configure, DiagnosticReporter
         from openclaw_service.protocol import PROJECT
         try:
@@ -96,6 +98,42 @@ def install_lighthouse_routes(app, controller, runtime):
     install_feishu_workpartner_routes(app, controller, runtime, feishu_channel)
     app.add_event_handler('startup', startup)
     app.add_event_handler('shutdown', shutdown)
+
+    async def request_ali_review(image):
+        current, _ = await ready()
+        http = await current.http_client()
+        response = await http.post(f"http://127.0.0.1:{current.descriptor['port']}/review-ali-screenshot",
+            headers={'Authorization': 'Bearer ' + current.key}, timeout=42,
+            json={'instance': current.instance, 'lease': current.lease, 'image': image})
+        response.raise_for_status()
+        result = response.json()
+        if result.get('ok') is not True:
+            raise AssistantError("截图初审暂不可用。", 503)
+        return result['data']
+
+    def review_ali_screenshot(image):
+        # The scheduler is synchronous. Keep the resident connection on its own event loop.
+        if closing or review_loop is None or not review_loop.is_running():
+            raise AssistantError("助手服务未就绪。", 503)
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is review_loop:
+            raise AssistantError("截图初审须在后台运行。", 503)
+        coroutine = request_ali_review(image)
+        try:
+            future = asyncio.run_coroutine_threadsafe(coroutine, review_loop)
+        except RuntimeError:
+            coroutine.close()
+            raise
+        try:
+            return future.result(timeout=45)
+        except TimeoutError:
+            future.cancel()
+            raise
+
+    runtime.review_ali_screenshot = review_ali_screenshot
 
     async def recommend_notice_tags(owner, notices):
         current, _ = await ready()

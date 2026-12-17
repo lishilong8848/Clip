@@ -21,6 +21,7 @@ def install_assistant_routes(app, host):
     closing = False
     tagging_pool = None
     sharing_slot = asyncio.Semaphore(1)
+    review_slot = asyncio.Semaphore(1)
     knowledge = None
     knowledge_lock = threading.Lock()
     extensions = None
@@ -67,6 +68,14 @@ def install_assistant_routes(app, host):
             model = current.model.for_actor(owner) if owner else current.model
             return recommend(model, notices)
         return await asyncio.get_running_loop().run_in_executor(tagging_pool, work)
+
+    async def review_ali_screenshot(payload):
+        from .lighthouse_ali_review import inspect_screenshot
+        if closing:
+            raise AssistantError("助手正在关闭。", 503)
+        # The unattended task uses only the administrator's shared model.
+        async with review_slot:
+            return await asyncio.to_thread(inspect_screenshot, get_service().model, payload.get("image"))
 
     async def generate_sharing_questions(payload):
         from .lighthouse_sharing import generate
@@ -565,4 +574,5 @@ def install_assistant_routes(app, host):
         if streams is not None and getattr(streams.engine, 'bridge', None):
             streams.engine.bridge.active.clear()
     return {'startup': startup, 'shutdown': shutdown, 'disconnect': disconnect, 'get_streams': get_streams,
-            'recommend_notice_tags': recommend_notice_tags, 'generate_sharing_questions': generate_sharing_questions}
+            'recommend_notice_tags': recommend_notice_tags, 'generate_sharing_questions': generate_sharing_questions,
+            'review_ali_screenshot': review_ali_screenshot}

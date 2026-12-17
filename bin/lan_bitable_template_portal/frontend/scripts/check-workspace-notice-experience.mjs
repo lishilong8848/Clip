@@ -354,7 +354,7 @@ try{
  assert.equal(await page.getByRole('textbox',{name:'内容',exact:true}).count(),0,'accepted jobs show results, not a locked form');
  jobPhase='success';await page.getByRole('button',{name:'查询进度',exact:true}).click();await page.getByRole('status',{name:'通告办理完成',exact:true}).waitFor();
  await page.getByRole('button',{name:'返回列表',exact:true}).click();
- await goto('change');await page.getByRole('button',{name:'更多办理',exact:true}).click();await page.getByText('变更确认',{exact:true}).click();await page.getByRole('heading',{name:'E楼待确认',exact:true}).waitFor();assert.equal(await page.getByText('A楼不可混入',{exact:true}).count(),0);
+ await goto('change');await page.getByRole('button',{name:'更多办理',exact:true}).click();await page.getByText('阿里截图确认',{exact:true}).click();await page.getByRole('heading',{name:'E楼待确认',exact:true}).waitFor();assert.equal(await page.getByText('A楼不可混入',{exact:true}).count(),0);
  await page.getByRole('button',{name:'关闭',exact:true}).click();
  await page.evaluate(()=>sessionStorage.clear());prefillDelay=900;await goto();await open();await scrollSection('通告内容');await page.getByRole('textbox',{name:'内容',exact:true}).fill('用户先填的内容');
  await scrollSection('推荐填写');await page.getByRole('button',{name:'采用这组空白项',exact:true}).click();assert.equal(await page.getByRole('textbox',{name:'内容',exact:true}).inputValue(),'用户先填的内容');

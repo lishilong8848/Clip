@@ -126,7 +126,7 @@
               <dl v-if="changedFields.length"><template v-for="field in changedFields" :key="field.key"><dt>{{ field.label }}</dt><dd>{{ form.values[field.key] ?? '—' }}</dd></template></dl>
               <p v-else>没有修改已加载字段</p>
               <p v-if="form.photoRequired">现场照片 · 已有 {{ Number(form.values.site_photo_count||0) }} 张，新增 {{ photos.length }} 张</p>
-              <p v-if="form.values.work_type==='change'">阿里确认截图 · 新增 {{ aliPhotos.length }} 张</p>
+              <p v-if="supportsAliConfirmation(form.values.work_type)">阿里确认截图 · 已有 {{ form.aliCount || 0 }} 张 · 新增 {{ aliPhotos.length }} 张</p>
               <p v-if="form.sop&&action==='start'">本次工单 · {{ sop.exempt?'不使用工单':selectedSopLabel }}</p>
               <dl v-if="form.sop&&action==='start'&&!sop.exempt"><dt>操作人</dt><dd>{{ (sop.operator_record_ids??[sop.operator_record_id]).map(sopPersonName).join('、') }}</dd><dt>审核人</dt><dd>{{ sopPersonName(sop.reviewer_record_id) }}</dd></dl>
             </aside>
@@ -164,9 +164,9 @@
               <NButton v-if="sopStatus?.state==='upload_pending'" :disabled="locked" @click="retrySopUpload">重试上传工单表格</NButton>
             </div>
           </section>
-          <div v-if="form.photoRequired||form.values.work_type==='change'" class="v2-notice-photo-columns">
+          <div v-if="form.photoRequired||supportsAliConfirmation(form.values.work_type)" class="v2-notice-photo-columns">
           <section v-if="form.photoRequired" class="v2-notice-field-section" data-notice-section="photos"><h2>现场照片<span>{{ Number(form.values.site_photo_count||0) }} 张已上传</span></h2><editorUi.NoticePhotoUpload ref="siteUpload" :form="form" v-model="photos" :locked="locked" @busy="uploadBusy" @update:model-value="persistAfterUpload"><figure v-for="photo in form.photos" :key="photo.local_image_id||photo.file_token"><editorUi.NImage v-if="safePhoto(photo)" :src="safePhoto(photo)" :alt="photo.file_name||'已上传现场照片'" width="108" /><span>{{ photo.file_name || '已有现场照片' }}</span><small>已保存到通告</small></figure></editorUi.NoticePhotoUpload></section>
-          <section v-if="form.values.work_type==='change'" class="v2-notice-field-section" data-notice-section="ali"><h2>阿里确认截图</h2><editorUi.NoticePhotoUpload ref="aliUpload" :form="form" v-model="aliPhotos" :locked="locked" ali @busy="uploadBusy" @update:model-value="persistAfterUpload"><figure v-for="photo in form.aliPhotos" :key="photo.local_image_id||photo.file_token"><editorUi.NImage v-if="safePhoto(photo)" :src="safePhoto(photo)" width="108" :alt="photo.file_name||'已上传确认截图'" /><span>{{ photo.file_name || '已上传' }}</span><small>已保存到通告</small><NButton quaternary circle :disabled="locked" aria-label="删除已上传确认截图" @click="removeAliPhoto(photo)"><Trash2 :size="15" /></NButton></figure></editorUi.NoticePhotoUpload><NButton v-if="form.values.target_record_id&&aliPhotos.length" :disabled="locked" :loading="busy" @click="uploadAliNow">仅上传确认截图</NButton></section>
+          <section v-if="supportsAliConfirmation(form.values.work_type)" class="v2-notice-field-section" data-notice-section="ali"><h2>阿里确认截图</h2><p v-if="form.aliCount">已上传 {{ form.aliCount }} 张 · {{ form.aliChecked?'已确认':'待确认' }}</p><p v-else>结束前须上传完整回复，包含引用的通告和操作许可。AI 无法确认时由 H 楼复核。</p><editorUi.NoticePhotoUpload ref="aliUpload" :form="form" v-model="aliPhotos" :locked="locked" ali @busy="uploadBusy" @update:model-value="persistAfterUpload"><figure v-for="photo in form.aliPhotos" :key="photo.local_image_id||photo.file_token"><editorUi.NImage v-if="safePhoto(photo)" :src="safePhoto(photo)" width="108" :alt="photo.file_name||'已上传确认截图'" /><span>{{ photo.file_name || '已上传' }}</span><small>已保存到通告</small><NButton quaternary circle :disabled="locked" aria-label="删除已上传确认截图" @click="removeAliPhoto(photo)"><Trash2 :size="15" /></NButton></figure></editorUi.NoticePhotoUpload><NButton v-if="form.values.target_record_id&&aliPhotos.length" :disabled="locked" :loading="busy" @click="uploadAliNow">仅上传确认截图</NButton></section>
           </div>
         </editorUi.NForm>
         </div>
@@ -236,7 +236,7 @@ import { modules,NOTICE_IDS } from './modules';
 import { navigate,registerNavigationGuard } from './navigation';
 import { workspaceUrl } from './version';
 import { trackButtonRequest } from './actionMotion';
-import { parseNoticeForm,noticeCommand,noticePreview,validateNotice,needsOriginalNotice,endProgress,normalizePastedNotice,noticeDraftContext,restoreNoticeEdits,noticeCacheKey,editableNoticeTitle,fillNoticeTitle,type NoticeForm } from './noticeForm';
+import { supportsAliConfirmation,parseNoticeForm,noticeCommand,noticePreview,validateNotice,needsOriginalNotice,endProgress,normalizePastedNotice,noticeDraftContext,restoreNoticeEdits,noticeCacheKey,editableNoticeTitle,fillNoticeTitle,type NoticeForm } from './noticeForm';
 import { noticeCycleWarnings } from '../noticeCycleWarnings';
 import NoticeCandidatePicker from './NoticeCandidatePicker.vue';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
@@ -302,7 +302,7 @@ const buildingOptions=computed(()=>props.scopes.filter(s=>['110',...'ABCDEH'].in
 const sopTypes=computed(()=>types.value.filter(t=>['maintenance','polling','adjust'].includes(t.id)).map(t=>({value:t.id,label:t.label})));
 const newOptions=computed(()=>[...types.value.filter(t=>t.id!=='all'&&(kind.value==='all'||t.id===kind.value)).map(t=>({key:t.id,label:'手动填写'+t.label})),{type:'divider',key:'divider'},{key:'paste',label:'粘贴原文解析'}]);
 const mopScope=computed(()=>isMopBuilding(props.scope)?props.scope:['ALL','CAMPUS'].includes(props.scope)?mopBuildingOptions(props.scopes)[0]?.value||'':'');
-const moreOptions=computed(()=>[{key:'records',label:'本机办理记录'},{key:'undo',label:'近三天回退'},...((props.user.modules||[]).includes('sops')?[{key:'sop',label:'SOP与工单模板'}]:[]),...((props.user.role==='admin'||props.user.is_admin===true)&&types.value.some(t=>t.id==='change')?[{key:'change',label:'变更确认'}]:[]),...(mopScope.value&&(props.user.modules||[]).includes('engineer_mop')?[{key:'mop',label:'维保单办理'}]:[]),...((props.user.modules||[]).includes('notice_history')?[{key:'memory',label:'历史记忆管理'}]:[])]);
+const moreOptions=computed(()=>[{key:'records',label:'本机办理记录'},{key:'undo',label:'近三天回退'},...((props.user.modules||[]).includes('sops')?[{key:'sop',label:'SOP与工单模板'}]:[]),...((props.user.role==='admin'||props.user.is_admin===true||(props.user.category==='duty'&&props.user.home_scope==='H'))&&types.value.some(t=>supportsAliConfirmation(t.id))?[{key:'change',label:'阿里截图确认'}]:[]),...(mopScope.value&&(props.user.modules||[]).includes('engineer_mop')?[{key:'mop',label:'维保单办理'}]:[]),...((props.user.modules||[]).includes('notice_history')?[{key:'memory',label:'历史记忆管理'}]:[])]);
 const refreshOptions=computed(()=>[{key:'page',label:'刷新本页'},...types.value.filter(t=>['maintenance','change','repair'].includes(t.id)).map(t=>({key:t.id,label:t.id==='maintenance'?'同步本月维保计划':'同步'+t.label+'源表',disabled:syncing.value}))]);
 const changeOpen=ref(false),pasteOpen=ref(false),pasteText=ref(''),pasteError=ref(''),parsing=ref(false),syncing=ref(false),syncStatus=ref('');
 let pasteAbort:AbortController|undefined;
@@ -1001,7 +1001,7 @@ async function loadSops(q=''){
 }
 const safePhoto=(photo:Dict)=>/^\/api\/(?:notice-images\/[a-f0-9]{32}|change-confirmations\/[\w-]+\/screenshot\/preview(?:\?[^#]*)?)$/.test(String(photo.preview_url||''))?photo.preview_url:'';
 
-async function refreshAliPhotos(current:NoticeForm){try{const v=current.values,q=new URLSearchParams({scope:v.scope,work_type:'change',month:applied.value.month,active_item_id:v.active_item_id||v.target_record_id});const result=await requestJson('/api/workbench/lite-detail?'+q,{cache:'no-store'});if(form.value===current)current.aliPhotos=parseNoticeForm(result.fragments?.detail||'').aliPhotos;}catch{detailError.value='截图操作已完成，预览暂未刷新；其它填写已保留，请稍后重新打开核验。';}}
+async function refreshAliPhotos(current:NoticeForm){try{const v=current.values,q=new URLSearchParams({scope:v.scope,work_type:v.work_type,month:applied.value.month,active_item_id:v.active_item_id||v.target_record_id});const result=await requestJson('/api/workbench/lite-detail?'+q,{cache:'no-store'});if(form.value===current){const next=parseNoticeForm(result.fragments?.detail||'');current.aliPhotos=next.aliPhotos;current.aliCount=next.aliCount;current.aliChecked=next.aliChecked;}}catch{detailError.value='截图操作已完成，预览暂未刷新；其它填写已保留，请稍后重新打开核验。';}}
 async function uploadAliNow(){const current=form.value,photo=aliPhotos.value[0];if(!current?.values.target_record_id||!photo||locked.value)return;busy.value=true;detailError.value='';try{await requestJson('/api/change-confirmations/'+encodeURIComponent(current.values.target_record_id)+'/screenshot',{method:'POST',body:JSON.stringify({upload_id:photo.upload_id,local_image_id:photo.local_image_id||''})});aliPhotos.value=[];persist();message.success('确认截图已上传，未发送通告');await refreshAliPhotos(current);}catch(e){detailError.value=(e as Error).message+'；已保留原图片，请先核验结果。';}finally{busy.value=false;}}
 function removeAliPhoto(photo:Dict){const current=form.value;if(!current?.values.target_record_id||locked.value)return;dialog.warning({title:'删除此确认截图？',positiveText:'确认删除',negativeText:'取消',onPositiveClick:async()=>{busy.value=true;try{await requestJson('/api/change-confirmations/'+encodeURIComponent(current.values.target_record_id)+'/screenshot?'+new URLSearchParams({file_token:photo.file_token||'',local_image_id:photo.local_image_id||''}),{method:'DELETE'});await refreshAliPhotos(current);}catch(e){detailError.value=(e as Error).message;return false;}finally{busy.value=false;}}});}
 

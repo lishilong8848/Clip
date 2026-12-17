@@ -77,6 +77,7 @@ class PollingNoticeHandler(BaseNoticeHandler):
                 }
             )
 
+        self.add_ali_confirmation(fields, payload)
         return fields
 
     def build_update_fields(self, payload: NoticePayload) -> dict:
@@ -134,6 +135,7 @@ class PollingNoticeHandler(BaseNoticeHandler):
                 {"file_token": token} for token in notice_tokens
             ]
 
+        self.add_ali_confirmation(fields, payload)
         return fields
 
     def _normalize_status(self, status: str) -> str:

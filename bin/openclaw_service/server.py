@@ -364,9 +364,11 @@ def build_app(host, *, request_stop=lambda _: None):
             if not token or not token.isascii() or (action != 'bridge' and (not host.key or not hmac.compare_digest(token, host.key))):
                 raise ServiceError('助手服务认证未通过。', 403, 'unauthorized')
             body = bytearray()
+            limit = {'bridge': 256 * 1024, 'generate-sharing-questions': 8 * 1024 * 1024,
+                     'review-ali-screenshot': 3 * 1024 * 1024}.get(action, 1024 * 1024)
             async for chunk in request.stream():
                 body.extend(chunk)
-                if len(body) > (256 * 1024 if action == 'bridge' else 8 * 1024 * 1024 if action == 'generate-sharing-questions' else 1024 * 1024):
+                if len(body) > limit:
                     raise ServiceError('助手请求过大。', 413, 'request_too_large')
             payload = json.loads(body or b'{}')
             if not isinstance(payload, dict):
@@ -390,6 +392,9 @@ def build_app(host, *, request_stop=lambda _: None):
             elif action == 'recommend-notice-tags':
                 host.current_lease(payload)
                 data = await host.backend_hooks['recommend_notice_tags'](payload)
+            elif action == 'review-ali-screenshot':
+                host.current_lease(payload)
+                data = await host.backend_hooks['review_ali_screenshot'](payload)
             elif action == 'generate-sharing-questions':
                 host.current_lease(payload)
                 from .assistant.lighthouse_ai import AssistantError

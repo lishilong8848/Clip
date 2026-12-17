@@ -102,6 +102,6 @@ class NoticePhotoTests(unittest.IsolatedAsyncioTestCase):
     def test_all_six_types_expose_site_upload_and_change_also_ali(self):
         for work in VALID_STARTS:
             fields = photo_fields(0, work)
-            self.assertEqual([field["native_notice_photos"] for field in fields], ["site", "ali"] if work == "change" else ["site"])
+            self.assertEqual([field["native_notice_photos"] for field in fields], ["site", "ali"] if work in ("change", "repair", "polling", "adjust") else ["site"])
             self.assertFalse(fields[0]["required"])
             self.assertEqual(fields[0]["max_bytes"], 8 * 1024 * 1024)

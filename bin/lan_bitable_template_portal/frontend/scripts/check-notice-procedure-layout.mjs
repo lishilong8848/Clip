@@ -136,9 +136,9 @@ async function check(width){
      await page.goto(workbench('change')+'&change_confirmation=proof-demo');
      const inbox=page.locator('.change-inbox');
      await inbox.getByRole('img',{name:'现场确认.png'}).click();await page.keyboard.press('Escape');
-     await button(inbox,'确认变更').click();
-     const confirm=button(page.locator('.n-dialog'),'确认变更');await snap('change-confirm',confirm);await confirm.click();
-     await inbox.getByText('已确认',{exact:true}).first().waitFor();assert(confirmed);assert(await button(inbox,'确认变更').isDisabled());
+     await button(inbox,'确认通过').click();
+     const confirm=button(page.locator('.n-dialog'),'确认通过');await snap('change-confirm',confirm);await confirm.click();
+     await inbox.getByText('已确认',{exact:true}).first().waitFor();assert(confirmed);assert(await button(inbox,'确认通过').isDisabled());
      console.log('PASS history, exit guard, save, undo and administrator confirmation',width);
    }
    if(['all','procedure'].includes(suite)){

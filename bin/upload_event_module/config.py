@@ -1224,6 +1224,17 @@ EVENT_NOTICE_FIELDS = {
     "end_snapshot": "事件结束截图",
 }
 
+ALI_CONFIRMATION_TYPES = {
+    "change": "变更通告",
+    "repair": "设备检修",
+    "polling": "设备轮巡",
+    "adjust": "设备调整",
+}
+ALI_CONFIRMATION_FIELDS = {
+    "ali_confirmation_snapshot": "阿里确认截图",
+    "h_confirmation": "H楼确认",
+}
+
 CHANGE_NOTICE_FIELDS = {
     "status": "变更状态",
     "specialty": "专业",
@@ -1244,8 +1255,7 @@ CHANGE_NOTICE_FIELDS = {
     "building": "楼栋",
     "today_in_progress": "今日是否进行",
     "site_images": "过程现场图片",
-    "ali_confirmation_snapshot": "阿里确认截图",
-    "h_confirmation": "H楼确认",
+    **ALI_CONFIRMATION_FIELDS,
     "executor": "执行方",
 }
 
@@ -1275,6 +1285,7 @@ MAINTENANCE_NOTICE_FIELDS = {
 }
 
 OVERHAUL_NOTICE_FIELDS = {
+    **ALI_CONFIRMATION_FIELDS,
     "building": "楼栋",
     "status": "检修状态",
     "title": "名称（标题）",
@@ -1300,6 +1311,7 @@ OVERHAUL_NOTICE_FIELDS = {
 }
 
 POLLING_NOTICE_FIELDS = {
+    **ALI_CONFIRMATION_FIELDS,
     "title": "标题（名称）",
     "building": "楼栋",
     "status": "轮巡状态",
@@ -1335,6 +1347,7 @@ POWER_NOTICE_FIELDS = {
 }
 
 ADJUST_NOTICE_FIELDS = {
+    **ALI_CONFIRMATION_FIELDS,
     "work_order_required": "是否涉及重要操作",
     "work_order_operator": "操作人",
     "work_order_reviewer": "现场复核人",

@@ -55,9 +55,9 @@ export function affectsScope(scopes:string[], selected:string, authorized:readon
 const noticeTypes = new Set(['maintenance','change','repair','polling','power','adjust','event']);
 function noticeSources(type:string):SourceId[] {
   if(type==='event')return ['event_notices','events'];
-  if(type==='repair')return ['notices','repair_management'];
+  if(type==='repair')return ['notices','repair_management','ali_confirmation'];
   if(type==='maintenance')return ['notices','notice_plans','engineer_mop'];
-  if(type==='change')return ['notices','notice_plans','ali_confirmation'];
+  if(['change','polling','adjust'].includes(type))return ['notices','notice_plans','ali_confirmation'];
   return ['notices','notice_plans'];
 }
 // The editor can also resume a pending task kept in its existing, user-scoped draft.

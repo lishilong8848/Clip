@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from urllib.parse import quote
 from requests.exceptions import ConnectionError as RequestsConnectionError, Timeout as RequestsTimeout
 
-from ..config import CHANGE_NOTICE_FIELDS, SPECIALTY_FIRE, STATUS_END, config
+from ..config import ALI_CONFIRMATION_TYPES, SPECIALTY_FIRE, STATUS_END, config, get_field_config
 from ..core.notice_titles import canonical_notice_text
 from ..logger import log_error, log_info, log_warning
 from .feishu_token_manager import (
@@ -1141,9 +1141,12 @@ def update_bitable_record(
 
 
 def _change_end_confirmation_error(record_id: str, notice_type: str, fields: dict, *, locked_target=None) -> str:
-    if notice_type != "变更通告" or fields.get(CHANGE_NOTICE_FIELDS["status"]) != STATUS_END:
+    if notice_type not in ALI_CONFIRMATION_TYPES.values():
         return ""
-    field_name = CHANGE_NOTICE_FIELDS["ali_confirmation_snapshot"]
+    field_map = get_field_config(notice_type)
+    if fields.get(field_map["status"]) != STATUS_END:
+        return ""
+    field_name = field_map["ali_confirmation_snapshot"]
     images = fields.get(field_name)
     if images is None and record_id:
         # The caller may already hold the exact target's live read and its write lock.
@@ -1156,14 +1159,14 @@ def _change_end_confirmation_error(record_id: str, notice_type: str, fields: dic
             or not isinstance(record.get("fields"), dict) or not record["fields"]
             or (record.get("record_id") and record["record_id"] != record_id)
         ):
-            return "暂时无法核验目标变更通告的阿里确认截图，未发送结束，请稍后重试。"
+            return f"暂时无法核验目标{notice_type}的阿里确认截图，未发送结束，请稍后重试。"
         images = record["fields"].get(field_name)
     if isinstance(images, list) and any(
         isinstance(image, dict) and str(image.get("file_token") or "").strip()
         for image in images
     ):
         return ""
-    return "结束变更通告前必须上传至少一张阿里确认截图，现场照片不能代替。"
+    return f"结束{notice_type}前必须上传至少一张阿里确认截图，现场照片不能代替。"
 
 
 def update_bitable_record_by_payload(record_id: str, notice_type: str, payload: NoticePayload):

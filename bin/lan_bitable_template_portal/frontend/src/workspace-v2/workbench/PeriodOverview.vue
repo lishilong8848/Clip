@@ -44,7 +44,7 @@ const learningIdentity=computed(()=>JSON.stringify([props.user.open_id,props.use
 const range=computed(()=>taskPeriodRange(period.value,props.clock));
 const labels:Partial<Record<WorkItem['kind'],string>>={
   notices:'通告',events:'事件',event_notices:'事件',repair_management:'维修跟进',critical_guard:'重保',
-  panorama:'全景待办',signatures:'个人签名',ali_confirmation:'变更确认',risk_inspection:'专项排查',water:'水耗',drills:'演练',inspection:'巡检',cabinet:'上下电',learning:'画像学练',accounts:'权限审批',tool_management:'工具自检',tool_external:'工具送检',pre_shift:'班前检查',
+  panorama:'全景待办',signatures:'个人签名',ali_confirmation:'阿里截图确认',risk_inspection:'专项排查',water:'水耗',drills:'演练',inspection:'巡检',cabinet:'上下电',learning:'画像学练',accounts:'权限审批',tool_management:'工具自检',tool_external:'工具送检',pre_shift:'班前检查',
 };
 const label=(item:WorkItem)=>item.kind==='notices'?noticeTileLabel(item):labels[item.kind]||'待办';
 const scopeName=(scope:string)=>/^[A-EH]$/.test(scope)?scope+'楼':scope==='110'?'110站':['ALL','CAMPUS'].includes(scope)?'园区':scope;

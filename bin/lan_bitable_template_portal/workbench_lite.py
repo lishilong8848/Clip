@@ -782,7 +782,7 @@ def _change_confirmation_uploader(
     fresh_for_today: bool,
     existing_images: list[dict[str, Any]] | None = None,
 ) -> str:
-    if _work_type(work_type) != "change":
+    if _work_type(work_type) not in {"change", "repair", "adjust", "polling"}:
         return ""
     count = max(0, _to_int(existing_count, 0))
     upload_now = '<button class="btn primary compact-upload" id="lite-ali-confirmation-upload-now" type="button" disabled>上传</button>'
@@ -2819,11 +2819,11 @@ def render_workbench_lite(
         return detail_form
     can_manage_change_confirmations = bool(
         session.get("can_manage_change_confirmations")
-    ) and "change" in module_grants
+    ) and bool({"change", "repair", "polling", "adjust"}.intersection(module_grants))
     engineer_link = f'<a class="top-link" href="/engineer/mop?scope={_e(scope)}" aria-label="打开维护单管理">维护单</a>' if "engineer_mop" in module_grants else ""
     change_confirmation_button = (
         '<button class="top-link" id="lite-change-confirmation-open" type="button" '
-        'aria-haspopup="dialog" aria-controls="lite-change-confirmations">变更确认</button>'
+        'aria-haspopup="dialog" aria-controls="lite-change-confirmations">阿里截图确认</button>'
         if can_manage_change_confirmations
         else ""
     )
@@ -3664,9 +3664,9 @@ def render_workbench_lite(
   <div class="end-check-backdrop" id="lite-change-confirmations" hidden>
     <section class="end-check-dialog change-confirmation-dialog" role="dialog" aria-modal="true" aria-labelledby="lite-change-confirmation-title">
       <header class="end-check-head">
-        <span>变更确认</span>
+        <span>阿里截图确认</span>
         <strong id="lite-change-confirmation-title">阿里截图与H楼确认</strong>
-        <button class="end-check-close" type="button" data-dialog-dismiss="#lite-change-confirmation-close" aria-label="关闭变更确认" title="关闭">×</button>
+        <button class="end-check-close" type="button" data-dialog-dismiss="#lite-change-confirmation-close" aria-label="关闭阿里截图确认" title="关闭">×</button>
       </header>
       <div class="change-confirmation-summary">
         <button type="button" data-change-confirmation-filter="missing_screenshot"><span>待上传截图</span><b id="lite-change-missing-count">-</b></button>
@@ -8258,7 +8258,7 @@ def render_workbench_lite(
       if (!visible.length) {{
         const empty = document.createElement('div');
         empty.className = 'empty compact';
-        empty.textContent = liteChangeConfirmationFilter === 'all' ? '当前没有未结束变更' : '当前没有待处理变更';
+        empty.textContent = liteChangeConfirmationFilter === 'all' ? '当前没有通告截图任务' : '当前没有待处理通告';
         list.replaceChildren(empty);
         return;
       }}
@@ -8268,10 +8268,11 @@ def render_workbench_lite(
         row.dataset.changeConfirmationRecordId = String(item.target_record_id || '');
         const body = document.createElement('div');
         const title = document.createElement('strong');
-        title.textContent = item.title || item.target_record_id || '未命名变更';
+        title.textContent = item.title || item.target_record_id || '未命名通告';
         const meta = document.createElement('div');
         meta.className = 'change-confirmation-meta';
         for (const [text, tone] of [
+          [item.notice_type || '变更通告', ''],
           [item.building || '楼栋未识别', ''],
           [item.target_status || '进行中', ''],
           [changeConfirmationStateLabel(item.state), item.state === 'confirmed' ? 'success' : 'warn'],
@@ -8283,6 +8284,11 @@ def render_workbench_lite(
           meta.append(chip);
         }}
         body.append(title, meta);
+        if (item.ai_review?.reason) {{
+          const note = document.createElement('small');
+          note.textContent = 'AI 初审 · ' + item.ai_review.reason;
+          body.append(note);
+        }}
         const localScreenshots = Array.isArray(item.local_screenshot_items)
           ? item.local_screenshot_items.filter(entry => entry?.target_written && String(entry?.preview_url || '').startsWith('/api/notice-images/'))
           : [];
@@ -8401,7 +8407,7 @@ def render_workbench_lite(
         const response = await fetch('/api/change-confirmations', {{ credentials: 'same-origin' }});
         const data = await response.json().catch(() => ({{}}));
         if (handleLiteAuthRequired(response, data)) return;
-        if (!response.ok || data.ok === false) throw new Error(data.error || '变更确认列表加载失败');
+        if (!response.ok || data.ok === false) throw new Error(data.error || '阿里截图确认列表加载失败');
         const payload = data.data || data;
         const counts = payload.counts || {{}};
         liteChangeConfirmationItems = Array.isArray(payload.items) ? payload.items : [];
@@ -8423,12 +8429,12 @@ def render_workbench_lite(
         if (awaiting) awaiting.textContent = String(counts.awaiting_confirmation || 0);
         if (all) all.textContent = String(liteChangeConfirmationItems.length);
         renderChangeConfirmations();
-        if (payload.warning) setLiteStatus(`变更确认列表使用本地状态：${{payload.warning}}`);
+        if (payload.warning) setLiteStatus(`阿里截图确认列表使用本地状态：${{payload.warning}}`);
       }} catch (error) {{
         if (list) {{
           const failure = document.createElement('div');
           failure.className = 'change-confirmation-error';
-          failure.textContent = error && error.message ? error.message : '变更确认列表加载失败';
+          failure.textContent = error && error.message ? error.message : '阿里截图确认列表加载失败';
           list.replaceChildren(failure);
         }}
       }}
@@ -8558,12 +8564,12 @@ def render_workbench_lite(
       setButtonBusy(button, true);
       try {{
         const response = await fetch(`/api/change-confirmations/${{encodeURIComponent(recordId)}}/confirm`, {{
-          method: 'POST', credentials: 'same-origin', headers: {{ 'Content-Type': 'application/json' }}, body: '{{}}',
+          method: 'POST', credentials: 'same-origin', headers: {{ 'Content-Type': 'application/json' }}, body: JSON.stringify({{ expected_fingerprint: liteChangeConfirmationItems.find(item => item.target_record_id === recordId)?.screenshot_fingerprint }}),
         }});
         const data = await response.json().catch(() => ({{}}));
         if (handleLiteAuthRequired(response, data)) return;
         if (!response.ok || data.ok === false) throw new Error(data.error || 'H楼确认失败');
-        setLiteStatus('变更截图已确认');
+        setLiteStatus('通告截图已确认');
         await loadChangeConfirmations();
       }} catch (error) {{
         showLiteError(error && error.message ? error.message : 'H楼确认失败');
@@ -9226,10 +9232,6 @@ def render_workbench_lite(
         setLiteStatus('页面状态恢复失败，请点击刷新本页');
       }});
     }});
-    function changeActionWritesTodayYes(action, progress) {{
-      return action === 'start'
-        || (action === 'update' && String(progress || '').includes('准备工作已完成'));
-    }}
     function formPayload(form, submitter, actionOverride) {{
       const actualActionTime = ensureActualActionTime(form);
       const formValues = captureNoticeFormValues(form);
@@ -9287,8 +9289,7 @@ def render_workbench_lite(
         patch.extra_images = photos;
       }}
       if (
-        patch.work_type === 'change'
-        && (action === 'end' || changeActionWritesTodayYes(action, patch.progress))
+        ['change','repair','polling','adjust'].includes(patch.work_type)
         && aliConfirmationImages.length
       ) {{
         patch.ali_confirmation_images = aliConfirmationImages;

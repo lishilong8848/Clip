@@ -39,10 +39,10 @@ class PhotoFieldDescriptorTests(PanelTestBase):
             self.assertEqual(site["kind"], "photos")
             self.assertEqual(site["maxItems"], data.SITE_PHOTO_MAX)
 
-    def test_ali_confirmation_only_for_change(self):
+    def test_ali_confirmation_for_four_types(self):
         for work in ("maintenance", "repair", "power", "polling", "adjust"):
             keys = [f["key"] for f in data.fields_for(work, {"work_type": work}, "start")]
-            self.assertNotIn("ali_confirmation_images", keys)
+            self.assertEqual("ali_confirmation_images" in keys, work in ("repair", "polling", "adjust"))
         fields = data.fields_for("change", {"work_type": "change"}, "start")
         ali = next(f for f in fields if f["key"] == "ali_confirmation_images")
         self.assertFalse(ali["required"])
@@ -88,7 +88,7 @@ class PhotoReceiptValidationTests(PanelTestBase):
         clean = data._photo_receipt_value({**receipt(), "owner_open_id": "another-person"}, "现场照片")
         self.assertNotIn("owner_open_id", clean)
 
-    def test_ali_only_for_change(self):
+    def test_ali_for_four_types(self):
         with self.assertRaisesRegex(PortalError, "仅适用于变更"):
             data._validate_photo_arrays({"ali_confirmation_images": [receipt("u-ali")]}, "maintenance")
         body = {"ali_confirmation_images": [receipt("u-ali")]}

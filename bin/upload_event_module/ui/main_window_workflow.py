@@ -697,6 +697,16 @@ class MainWindowWorkflowMixin:
             )
         encoded_extra_images = []
         for index, item in enumerate(list(extra_images or []), start=1):
+            if isinstance(item, dict) and item.get("kind") == "ali":
+                try:
+                    ref = item if item.get("upload_id") else self._upload_qt_notice_attachment(
+                        controller, item.get("image_bytes"), "ali_confirmation.png")
+                    encoded_extra_images.append({"kind": "ali", "upload_id": ref["upload_id"]})
+                except Exception as exc:
+                    _finish(self._backend_upload_action_name(action_type), False,
+                            f"阿里确认截图暂存失败：{exc}", str(data_snapshot.get("record_id") or ""))
+                    return True
+                continue
             if isinstance(item, dict):
                 if item.get("upload_id") or item.get("file_token") or item.get("token"):
                     encoded_extra_images.append(self._qt_attachment_ref_payload(item))

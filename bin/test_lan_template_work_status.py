@@ -1859,7 +1859,7 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
             finally:
                 PortalRuntime.state_store = previous_store
 
-    def test_change_confirmation_reminds_h_every_ten_minutes_until_confirmed(self):
+    def test_change_confirmation_reminds_building_but_sends_h_card_once_per_screenshot(self):
         self.assertEqual(portal_server_module.CHANGE_CONFIRMATION_REMINDER_SECONDS, 10 * 60)
         with tempfile.TemporaryDirectory() as temp_dir:
             store = LanPortalStateStore(Path(temp_dir) / "state.sqlite3")
@@ -1955,10 +1955,10 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
                     h_messages,
                     [
                         (portal_server_module.BUILDING_OPEN_ID_MAP["H"], "2026-11-05 12:30"),
-                        (portal_server_module.BUILDING_OPEN_ID_MAP["H"], "2026-11-05 12:30"),
                     ],
                 )
                 self.assertEqual(notified["state"], "awaiting_confirmation")
+                self.assertEqual(repeated["h_notification_sent_at"], notified["h_notification_sent_at"])
                 confirmed_record = copy.deepcopy(screenshot_record)
                 confirmed_record["fields"]["H楼确认"] = True
                 with patch.object(
@@ -3368,7 +3368,7 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
         self.assertIn("data-fresh-for-today", admin_html)
         self.assertIn("freshForToday", admin_html)
         self.assertIn("method: 'DELETE'", admin_html)
-        self.assertIn("function changeActionWritesTodayYes", admin_html)
+        self.assertIn("['change','repair','polling','adjust'].includes(patch.work_type)", admin_html)
         self.assertIn("candidate.active_item_id", admin_html)
         self.assertIn("form?.dataset.detailMode === 'ongoing'", admin_html)
         self.assertIn("? 'target_table'", admin_html)

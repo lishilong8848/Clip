@@ -17,7 +17,7 @@ const errors=[],writes=[],planSearches=[];let page,user='fixture-manager',role='
 let failPlanSearch=false,monthSyncFinished=false,monthSyncStarts=0;
 const escape=v=>String(v).replaceAll('&','&amp;').replaceAll('"','&quot;').replaceAll('<','&lt;');
 const form=(kind='maintenance',ongoing=false,parsed=false)=>`<form id="lite-notice-form" data-detail-mode="${ongoing?'ongoing':'planned'}" data-action="${parsed?'start':ongoing?'update':'start'}">
-${Object.entries({scope:'A',work_type:kind,notice_type:kind==='change'?'变更通告':kind==='repair'?'设备检修':'维保通告',source_record_id:parsed?'':'plan-fixture',manual:parsed?'1':'',manual_id:parsed?'manual:lite:A:maintenance:fixture':'',active_item_id:ongoing?'active-fixture':'',target_record_id:ongoing?target:'',site_photo_count:1}).map(([k,v])=>`<input type="hidden" name="${k}" value="${escape(v)}">`).join('')}
+${Object.entries({scope:'A',work_type:kind,notice_type:kind==='change'?'变更通告':kind==='repair'?'设备检修':kind==='polling'?'设备轮巡':kind==='adjust'?'设备调整':'维保通告',source_record_id:parsed?'':'plan-fixture',manual:parsed?'1':'',manual_id:parsed?'manual:lite:A:maintenance:fixture':'',active_item_id:ongoing?'active-fixture':'',target_record_id:ongoing?target:'',site_photo_count:1}).map(([k,v])=>`<input type="hidden" name="${k}" value="${escape(v)}">`).join('')}
 <input name="building_codes" type="checkbox" checked value="A"><label><span>名称</span><input name="title" value="${parsed?'原文识别通告':'A楼测试通告'}" required></label><label><span>内容</span><textarea name="content" required>原有内容</textarea></label><label><span>进度</span><textarea name="progress" required>已检查</textarea></label><input type="hidden" name="start_time" value="2026-10-14 09:00"><input type="hidden" name="end_time" value="2026-10-14 18:30">
 ${parsed?'<section data-manual-source-binding><input type="hidden" name="manual_binding_choice" value=""></section>':''}${kind==='change'?'<div data-site-photo-panel data-existing-images="[]"></div>':''}${groupState?'<div data-polling-group-id="group-fixture"></div>':''}${(ongoing?['update','end']:['start']).map(a=>`<button name="submit_action" value="${a}">${a}</button>`).join('')}</form>`;
 const ok=(route,data)=>route.fulfill({json:{ok:true,data}});
@@ -79,6 +79,7 @@ try{
   if(url.pathname==='/api/notice-identity/bind'){assert.equal(body().target_record_id,'rec-matched');target='rec-matched';return ok(route,{active_item_id:'active-fixture',target_record_id:target});}
   if(url.pathname==='/api/workbench/repair-event-candidates')return ok(route,{records:[{repair_management_record_id:'project-fixture',event_record_id:'event-fixture',title:'关联检修事件',building:'A楼'}],total:1});
   if(url.pathname==='/api/workbench/repair-event-bind'){assert.equal(body().candidate_project_record_id,'project-fixture');assert.equal(body().event_record_id,'event-fixture');return ok(route,{active_item_id:'active-fixture'});}
+  if(url.pathname==='/api/workbench/notice-convergence-preview')return ok(route,{state:'matched'});
   if(url.pathname==='/api/change-confirmations')return ok(route,{can_confirm:canConfirm,items:[{target_record_id:'change-fixture',title:'待确认变更',building:'A楼',state:changeState,local_screenshot_items:[]}]});
   if(url.pathname==='/api/notice-attachments')return ok(route,{upload_id:'upload-fixture',local_image_id:'12345678901234567890123456789012',file_name:'确认.png'});
   if(url.pathname==='/api/change-confirmations/change-fixture/screenshot'){assert.equal(body().upload_id,'upload-fixture');changeState='awaiting_confirmation';return ok(route,{});}
@@ -262,9 +263,19 @@ try{
  console.log('notice tools: SOP CRUD passed');
  await page.locator('[data-list="ongoing"]').getByRole('button',{name:'更新',exact:true}).click();await page.getByRole('button',{name:'重新查找目标通告',exact:true}).click();await picker.getByRole('button',{name:/核验后的目标通告/}).click();await picker.waitFor({state:'hidden'});assert(!writes.some(w=>w.path==='/api/notice-identity/bind'));await page.getByRole('button',{name:'核对并保存关联',exact:true}).click();await page.getByRole('button',{name:'确认关联并重新读取',exact:true}).click();await page.getByRole('textbox',{name:'名称',exact:true}).waitFor();assert.equal(target,'rec-matched');await page.locator('.v2-notice-editor-footer').getByRole('button',{name:'关闭',exact:true}).click();
  await goto('repair');await page.locator('[data-list="ongoing"]').getByRole('button',{name:'更新',exact:true}).click();await page.getByRole('button',{name:'补充故障关联',exact:true}).click();await page.getByLabel('关联候选',{exact:true}).click();await page.locator('.n-base-select-option').filter({hasText:'关联检修事件'}).click();await page.getByRole('button',{name:'核对并保存关联',exact:true}).click();await page.getByRole('button',{name:'确认关联并重新读取',exact:true}).click();await page.getByRole('textbox',{name:'名称',exact:true}).waitFor();await page.locator('.v2-notice-editor-footer').getByRole('button',{name:'关闭',exact:true}).click();
- await goto('change');await more('变更确认');
+ for(const work of ['repair','polling','adjust','maintenance']){
+   await goto(work);
+   await page.locator('[data-list="ongoing"]').getByRole('button',{name:'更新',exact:true}).click();
+   await page.locator('[data-notice-field="progress"] textarea').waitFor();
+   const input=page.getByLabel('添加阿里确认截图',{exact:true});
+   if(work==='maintenance'){assert.equal(await input.count(),0);continue;}
+   await input.setInputFiles({name:'确认.png',mimeType:'image/png',buffer:Buffer.from('isolated')});
+   await page.locator('[data-notice-section="ali"]').getByText('本次新增 · 已就绪',{exact:true}).waitFor();
+   await page.locator('[data-notice-section="ali"]').getByLabel('移除本次图片').click();
+ }
+ await goto('change');await more('阿里截图确认');
  const readsBeforeConfirmation=listReads;
- assert(await page.getByRole('button',{name:'确认变更',exact:true}).isDisabled());await page.getByLabel('选择确认截图',{exact:true}).setInputFiles({name:'确认.png',mimeType:'image/png',buffer:Buffer.from('isolated')});await page.getByRole('button',{name:'上传截图',exact:true}).click();await page.locator('.change-proof').getByText('待确认',{exact:true}).waitFor();await page.getByRole('button',{name:'确认变更',exact:true}).click();await page.locator('.n-dialog').getByRole('button',{name:'确认变更',exact:true}).click();await page.getByText('当前没有符合条件的变更',{exact:true}).waitFor();assert.equal(changeState,'confirmed');
+ assert(await page.getByRole('button',{name:'确认通过',exact:true}).isDisabled());await page.getByLabel('选择确认截图',{exact:true}).setInputFiles({name:'确认.png',mimeType:'image/png',buffer:Buffer.from('isolated')});await page.getByRole('button',{name:'上传截图',exact:true}).click();await page.locator('.change-proof').getByText('待确认',{exact:true}).waitFor();await page.getByRole('button',{name:'确认通过',exact:true}).click();await page.locator('.n-dialog').getByRole('button',{name:'确认通过',exact:true}).click();await page.getByText('当前没有符合条件的通告',{exact:true}).waitFor();assert.equal(changeState,'confirmed');
  assert.equal(listReads,readsBeforeConfirmation,'screenshot and confirmation refresh the inbox only');
  const refreshedList=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/workbench');
  await page.getByRole('button',{name:'关闭',exact:true}).click();
@@ -272,7 +283,7 @@ try{
  assert.equal(listReads,readsBeforeConfirmation+1,'both changes cause one fresh list read on return');
  await page.evaluate(()=>sessionStorage.setItem('v2-notice-jobs:fixture-manager',JSON.stringify([{job_id:'job-fixture',title:'原任务',scope:'A',work_type:'maintenance',at:Date.now()}])));await more('本机办理记录');await page.getByText('原任务',{exact:true}).waitFor();await page.getByRole('button',{name:'重试原任务',exact:true}).click();assert(writes.some(w=>w.path==='/api/jobs/job-fixture/retry'));await page.getByRole('button',{name:'关闭',exact:true}).click();
  user='another-person';await goto();await more('本机办理记录');await page.getByText('本机暂无已确认的办理记录',{exact:true}).waitFor();assert.equal(await page.getByText('原任务',{exact:true}).count(),0);await page.getByRole('button',{name:'关闭',exact:true}).click();
- role='user';await goto('change');await page.getByRole('button',{name:'更多办理',exact:true}).click();assert.equal(await page.getByText('变更确认',{exact:true}).count(),0,'privileged confirmation entry stays restricted');await page.keyboard.press('Escape');await page.locator('[data-list="ongoing"]').getByRole('button',{name:'更新',exact:true}).click();await page.locator('[data-notice-field="progress"] textarea').fill('现场修改保持不变');
+ role='user';await goto('change');await page.getByRole('button',{name:'更多办理',exact:true}).click();assert.equal(await page.getByText('阿里截图确认',{exact:true}).count(),0,'privileged confirmation entry stays restricted');await page.keyboard.press('Escape');await page.locator('[data-list="ongoing"]').getByRole('button',{name:'更新',exact:true}).click();await page.locator('[data-notice-field="progress"] textarea').fill('现场修改保持不变');
  const changeTrigger=page.getByRole('button',{name:/^(重新查找|重新选择)目标通告$/,exact:true});
  await page.getByRole('button',{name:'更换关联',exact:true}).click();
  for(const width of [1440,390]){

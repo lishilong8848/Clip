@@ -11,6 +11,7 @@ from openclaw_service.assistant.lighthouse_notice_sop import (
     SELECTION_KEYS, selection_field, selection_payload, update_directory,
 )
 from openclaw_service.assistant.lighthouse_sources import codes
+from upload_event_module.config import ALI_CONFIRMATION_TYPES
 from upload_event_module.core.notice_titles import record_notice_buildings, validated_notice_title
 from upload_event_module.services.handlers.base import notice_field_text
 
@@ -49,8 +50,9 @@ END_PROGRESS_DEFAULT = "工作已完成，设备运行正常，请知晓！"
 
 # Optional attachment receipts carried in the panel draft. Site photos are
 # optional for every native work type; the Ali confirmation screenshot is
-# optional (max 1) and change-only. Exact arrays/counts are validated before
+# limited to one per submission for the supported work types. Exact arrays/counts are validated before
 # the native submission path runs.
+ALI_WORK_TYPES = frozenset(ALI_CONFIRMATION_TYPES)
 SITE_PHOTO_MAX = 10
 ALI_CONFIRMATION_MAX = 1
 PHOTO_FIELD_KEYS = ("extra_images", "ali_confirmation_images")
@@ -59,17 +61,15 @@ PHOTO_FIELD_KEYS = ("extra_images", "ali_confirmation_images")
 def photo_fields_for(work, action):
     """Optional photo field descriptors appended to native item fields.
 
-    The uploads remain optional (``required=False``) so start/update/end can run
-    without any attachment; the existing cumulative end-site-photo validator
-    still enforces the ending requirement. Work types without an Ali screenshot
-    never receive that descriptor.
+    A new file is optional because a previous upload also satisfies the end check.
+    The server verifies site photos and Ali evidence separately against the target.
     """
     fields = [
         {"key": "extra_images", "label": "现场照片", "required": False,
          "readonly": False, "kind": "photos", "maxItems": SITE_PHOTO_MAX,
          "options": []},
     ]
-    if str(work or "").strip() == "change":
+    if str(work or "").strip() in ALI_WORK_TYPES:
         fields.append(
             {"key": "ali_confirmation_images", "label": "阿里确认截图",
              "required": False, "readonly": False, "kind": "photos",
@@ -112,11 +112,10 @@ def _validate_photo_arrays(body, work_type):
         raise PortalError(f"阿里确认截图最多 {ALI_CONFIRMATION_MAX} 张。")
     else:
         ali = [_photo_receipt_value(item, "阿里确认截图") for item in ali]
-    if str(work_type or "").strip() == "change":
+    if str(work_type or "").strip() in ALI_WORK_TYPES:
         body["ali_confirmation_images"] = ali
     elif ali:
-        # Non-change notices never accept the change-only screenshot.
-        raise PortalError("阿里确认截图仅适用于变更通告。")
+        raise PortalError("阿里确认截图仅适用于变更、检修、设备轮巡和设备调整通告。")
     else:
         body.pop("ali_confirmation_images", None)
 
@@ -475,7 +474,7 @@ def fields_for(work, draft, action):
             result[-1]["cycle_rules"] = maintenance_cycle_rules()
         if key == "progress":
             result[-1]["default_on_end"] = END_PROGRESS_DEFAULT
-    # Optional attachment receipts (现场照片 always; 阿里确认截图 change-only).
+    # Optional attachment receipts (现场照片 always; 阿里确认截图 where supported).
     result.extend(photo_fields_for(work, action))
     return result
 

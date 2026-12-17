@@ -34585,7 +34585,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         site_photos = target_fields.get("过程现场图片")
         payload["site_photos"] = copy.deepcopy(site_photos) if isinstance(site_photos, list) else []
         payload["site_photo_count"] = len(payload["site_photos"])
-        if work_type == WORK_TYPE_CHANGE:
+        if work_type in {WORK_TYPE_CHANGE, WORK_TYPE_REPAIR, WORK_TYPE_POLLING, WORK_TYPE_ADJUST}:
             ali_screenshot = target_fields.get("阿里确认截图")
             payload["ali_confirmation_images"] = (
                 copy.deepcopy(ali_screenshot) if isinstance(ali_screenshot, list) else []
@@ -45244,11 +45244,11 @@ class MaintenancePortalService(RepairOperationsMixin):
             expanded.pop(stale_image_key, None)
         if photos:
             expanded["extra_images"] = expanded["site_photos"] = photos
-        if not (
-            payload.get("ali_confirmation_images")
-            or patch.get("ali_confirmation_images")
-        ):
-            expanded.pop("ali_confirmation_images", None)
+        # Only this submission's upload receipts may add new evidence.
+        ali = patch.get("ali_confirmation_images") or payload.get("ali_confirmation_images")
+        expanded.pop("ali_confirmation_images", None)
+        if ali:
+            expanded["ali_confirmation_images"] = copy.deepcopy(ali)
         for key in (
             "scope",
             "action",
@@ -46240,6 +46240,39 @@ class MaintenancePortalService(RepairOperationsMixin):
         )
         return prepared
 
+    def _ali_upload_receipts(self, request_payload):
+        entries = request_payload.get("ali_confirmation_images") or []
+        if not isinstance(entries, list) or len(entries) > 1:
+            raise PortalError("每次最多上传一张阿里确认截图。")
+        if not entries:
+            return []
+        entry = entries[0]
+        if not isinstance(entry, dict):
+            raise PortalError("阿里确认截图格式无效。")
+        if not request_payload.get("_web_action_request"):
+            return copy.deepcopy(entries)
+        upload_id = str(entry.get("upload_id") or "").strip()
+        local_id = str(entry.get("local_image_id") or "").strip()
+        attachment = self._state_store.get_notice_upload_attachment(upload_id) if upload_id else None
+        local = None
+        if local_id:
+            from .local_notice_images import LocalNoticeImageStore
+            local = LocalNoticeImageStore(self._state_store).get(local_id)
+            if local.get("kind") != "ali":
+                raise PortalError("请在阿里确认截图区域重新上传图片。")
+            bound = local.get("target_record_id")
+            if bound and bound != canonical_target_record_id(request_payload):
+                raise PortalError("截图已绑定其他通告。")
+        if not attachment and not local:
+            raise PortalError("阿里确认截图已过期或不存在，请重新添加。")
+        actor = str(request_payload.get("_auth_open_id") or "").strip()
+        for owner in ((attachment or {}).get("open_id"), (local or {}).get("owner_open_id")):
+            if owner and actor != owner:
+                raise PortalError("不能使用其他账号上传的阿里确认截图。")
+        # A browser can reference a staged upload, never supply a remote attachment token.
+        return [{"upload_id": upload_id, "local_image_id": local_id,
+                 "file_name": (attachment or local).get("file_name") or "ali_confirmation.png"}]
+
     def prepare_workbench_action(
         self, request_payload: dict[str, Any], *, job_id: str
     ) -> dict[str, Any]:
@@ -46271,6 +46304,8 @@ class MaintenancePortalService(RepairOperationsMixin):
             )
         else:
             prepared = self.prepare_maintenance_action(request_payload, job_id=job_id)
+        if work_type in {WORK_TYPE_REPAIR, WORK_TYPE_POLLING, WORK_TYPE_ADJUST}:
+            prepared["ali_confirmation_images"] = self._ali_upload_receipts(request_payload)
         expected_action = str(request_payload.get('action') or '').strip().lower()
         if work_type != WORK_TYPE_EVENT and expected_action in {'start', 'update', 'end'}:
             if prepared.get('action') != expected_action:
@@ -47450,50 +47485,11 @@ class MaintenancePortalService(RepairOperationsMixin):
             str(request_payload.get("progress") or "").strip()
             or (DEFAULT_PROGRESS_TEXT if action == "start" else "")
         )
-        raw_ali_confirmation_images = request_payload.get(
-            "ali_confirmation_images"
-        )
-        if not isinstance(raw_ali_confirmation_images, list):
-            raw_ali_confirmation_images = []
-        ali_confirmation_images = [
-            copy.deepcopy(item)
-            for item in raw_ali_confirmation_images[:1]
-            if isinstance(item, dict)
-        ]
         today_in_progress = change_today_in_progress_value(action, progress)
-        ali_confirmation_source = ""
+        ali_confirmation_images = self._ali_upload_receipts(request_payload)
+        ali_confirmation_source = "action" if ali_confirmation_images else ""
         ali_confirmation_fingerprint = ""
         web_today_screenshot_required = False
-        if request_payload.get("_web_action_request") and ali_confirmation_images:
-            image_entry = ali_confirmation_images[0]
-            upload_id = str(image_entry.get("upload_id") or "").strip()
-            local_image_id = str(image_entry.get("local_image_id") or "").strip()
-            attachment = (
-                self._state_store.get_notice_upload_attachment(upload_id)
-                if upload_id
-                else None
-            )
-            local_image = None
-            if local_image_id:
-                try:
-                    from .local_notice_images import LocalNoticeImageStore
-
-                    local_image = LocalNoticeImageStore(self._state_store).get(
-                        local_image_id
-                    )
-                except Exception:
-                    local_image = None
-            if not attachment and not local_image:
-                raise PortalError("阿里确认截图已过期或不存在，请重新添加。")
-            attachment_owner = str(
-                (attachment or {}).get("open_id")
-                or (local_image or {}).get("owner_open_id")
-                or ""
-            ).strip()
-            actor_open_id = str(request_payload.get("_auth_open_id") or "").strip()
-            if attachment_owner and actor_open_id and attachment_owner != actor_open_id:
-                raise PortalError("不能使用其他账号上传的阿里确认截图。")
-            ali_confirmation_source = "action"
         if action == "start":
             remembered_change_fields = {
                 "specialty": specialty,
@@ -47664,9 +47660,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             "impact": impact,
             "progress": progress,
             "today_in_progress_value": today_in_progress,
-            "ali_confirmation_images": (
-                ali_confirmation_images if today_in_progress == "是" or action == "end" else []
-            ),
+            "ali_confirmation_images": ali_confirmation_images,
             "ali_confirmation_source": ali_confirmation_source,
             "ali_confirmation_screenshot_fingerprint": (
                 ali_confirmation_fingerprint
