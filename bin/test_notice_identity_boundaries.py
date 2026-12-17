@@ -1171,6 +1171,72 @@ class NoticeIdentityBoundaryTests(unittest.TestCase):
                 "display_fields": {"过程现场图片": [{"file_token": "fixture"}]},
             }), 1)
 
+    def test_reopened_site_photo_survives_end_and_retry(self):
+        import datetime as dt
+        from lan_bitable_template_portal import local_notice_images as local
+        from lan_bitable_template_portal.dingtalk_notices import DingTalkNotices
+        from test_lan_template_work_status import _TestMaintenancePortalService
+
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(local, "get_data_file_path", return_value=str(directory / "images")))
+        service = _TestMaintenancePortalService()
+        store = service._state_store = LanPortalStateStore(directory / "isolated.sqlite3")
+        self.enterContext(mock.patch.object(PortalRuntime, "state_store", store))
+        self.enterContext(mock.patch.object(DingTalkNotices, "snapshot", return_value={}))
+        self.enterContext(mock.patch.object(service, "_remember_draft_fields"))
+        upload = self.enterContext(mock.patch("lan_bitable_template_portal.server.upload_media_to_feishu",
+                                              return_value=(True, "isolated-file-token")))
+        images = local.LocalNoticeImageStore(store)
+        at = dt.datetime(2026, 12, 16, 14).timestamp()
+        binary = dict(content=b"isolated image bytes", file_name="site.png", mime_type="image/png")
+        identity = "maintenance:manual-E"
+        with mock.patch("time.time", return_value=at):
+            local_photo = images.save(identity=identity, kind="site", owner_open_id="owner", scope="E", **binary)
+            temporary = store.put_notice_upload_attachment(open_id="owner", **binary)
+        fields = dict(scope="E", manual=True, manual_id="manual-E", work_type="maintenance",
+                      action="end", title="EA118_C01机房E楼消防排烟系统维护", building="E楼",
+                      building_codes=["E"], specialty="消防", maintenance_cycle="每月", execution_party="自维",
+                      start_time="2026-12-16T09:30", end_time="2026-12-16T18:30", location="E楼",
+                      content="隔离复测", reason="例行", impact="无", progress="工作完成")
+        command = dict(command_format="notice_command", scope="E", work_type="maintenance", action="end",
+                       target_record_id="recE", record_id="recE", active_item_id="active-E")
+        with mock.patch("time.time", return_value=at + 3*3600):
+            restored = images.list(identity, scope="E", kind="site", owner_open_id="owner")
+            self.assertNotIn("upload_id", restored[0])
+            self.assertIsNotNone(store.get_notice_upload_attachment(temporary["upload_id"]))
+            self.assertFalse(images.list(identity, scope="E", owner_open_id="other"))
+            request = service.expand_workbench_action_command(
+                {**command, "patch": {**fields, "site_photos": restored, "extra_images": []}}, scope="E",
+                ongoing_items=[{**fields, **command, "extra_images":[{"upload_id":"stale"}]}])
+            request.update(_auth_open_id="owner", _web_action_request=True, dingtalk_robot_ids=["mock"])
+            self.assertEqual(request["extra_images"][0]["local_image_id"],local_photo["local_image_id"])
+            kept_open = {**request, "extra_images":[{**local_photo, "upload_id":temporary["upload_id"]}]}
+            current = service.prepare_workbench_action(kept_open, job_id="kept-open")
+            self.assertEqual(current["extra_images"][0]["upload_id"], temporary["upload_id"])
+            ali = images.save(identity=identity, kind="ali", owner_open_id="owner", scope="E", **binary)
+            with self.assertRaisesRegex(PortalError, "现场照片与当前"):
+                service.prepare_workbench_action({**request, "extra_images":[ali]}, job_id="ali")
+            with mock.patch("time.time", return_value=at + 25*3600):
+                self.assertIsNone(store.get_notice_upload_attachment(temporary["upload_id"]))
+                recovered = service.prepare_workbench_action(kept_open, job_id="expired")
+                self.assertNotIn("upload_id", recovered["extra_images"][0])
+                self.assertEqual(recovered["extra_images"][0]["local_image_id"],local_photo["local_image_id"])
+            for change in (dict(_auth_open_id="other"), dict(scope="D"), dict(manual_id="other")):
+                with self.assertRaisesRegex(PortalError, "现场照片与当前"):
+                    service.prepare_workbench_action({**request, **change}, job_id="blocked")
+            for attempt in range(2):
+                prepared = service.prepare_workbench_action(request, job_id="end")
+                self.assertEqual(prepared["status"],"结束")
+                self.assertEqual(prepared["target_record_id"],"recE")
+                ok, error, tokens, site = PortalRuntime._upload_extra_images_for_notice(prepared, prepared["notice_type"])
+                self.assertTrue(ok,error)
+                self.assertEqual(tokens+site,["isolated-file-token"])
+            upload.assert_called_once_with(binary["content"], file_name="site.png")
+            PortalRuntime._mark_local_notice_images_target_written(prepared)
+            self.assertEqual(len(images.list_for_target("recE", kind="site",target_written=True)), 1)
+            with self.assertRaisesRegex(PortalError,"现场照片与当前"):
+                service.prepare_workbench_action({**request, "target_record_id":"recOther"},job_id="other")
+
     def test_workbench_lite_preserves_site_photo_upload_id(self) -> None:
         workbench_lite = (BIN_DIR / "lan_bitable_template_portal" / "workbench_lite.py").read_text(
             encoding="utf-8",

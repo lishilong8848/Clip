@@ -240,6 +240,9 @@ def install_repair_parts(app,controller,runtime,peer):
                     # The business result is final. The next read reconciles the projection.
                     logging.getLogger(__name__).warning('维修用量等待重新核对 %s',type(exc).__name__)
                     result['usagePending']=True
+                    if command['action']=='list':
+                        # A conditional poll would return no lines to reconcile.
+                        result['revision']=''
             return reply(200,result)
         except PermissionError:
             return reply(403,'人员、楼栋或办理权限未通过核验。请核对原申请或转交有权人员。')

@@ -3,13 +3,16 @@ type Point = {id:string;point_id?:string;configured_point_id?:string;enabled?:bo
 type Parameter = {id:string;point?:string;section?:number;read_only?:boolean;configured_target?:{template:string;sheet:string;round_cells:Record<string,string>}};
 type Device = {id:string;points?:Point[];sections?:{location?:string;form?:string}[];parameters?:Parameter[]};
 type Reading = {template:string;sheet:string;cell:string;device?:string;kind?:string;point_id?:string;parameter?:string;location?:string;form?:string;members?:Reading[]};
-export type InspectionVisibilityActive = {duty:{shift:string};round:number;batch?:{devices?:Device[];form_devices?:Device[]};reviews?:Record<string,{values?:Record<string,string>;inherited_states?:Record<string,unknown>}>;manual_sheet_cells?:{template:string;sheet:string;cell:string}[]|null;manual_sheet_cells_legacy?:boolean};
+export type InspectionVisibilityActive = {duty:{shift:string};round:number;sheet_positions?:[string,string,string[],string[]][];batch?:{devices?:Device[];form_devices?:Device[]};reviews?:Record<string,{values?:Record<string,string>;inherited_states?:Record<string,unknown>}>;manual_sheet_cells?:{template:string;sheet:string;cell:string}[]|null;manual_sheet_cells_legacy?:boolean};
 
 export const inspectionPosition=(template:string,sheet:string,cell:string)=>JSON.stringify([template,sheet.trim(),cell]);
 
 export function configuredInspectionPositions(active:InspectionVisibilityActive|undefined):Set<string>{
   const result=new Set<string>();if(!active)return result;
   const slot=active.duty.shift+active.round;
+  for(const [template,sheet,cells] of active.sheet_positions||[]){
+    for(const cell of cells)result.add(inspectionPosition(template,sheet,cell));
+  }
   // Form placeholders are visible as configured only after an explicit point binding.
   const collected=active.batch?.devices||[];
   const forms=active.batch?.form_devices||[];
@@ -34,6 +37,9 @@ export function configuredInspectionPositions(active:InspectionVisibilityActive|
 
 export function manuallyFilledInspectionPositions(active:InspectionVisibilityActive|undefined,readings:Reading[]):Set<string>{
   const result=new Set<string>();if(!active)return result;
+  for(const [template,sheet,,cells] of active.sheet_positions||[]){
+    for(const cell of cells)result.add(inspectionPosition(template,sheet,cell));
+  }
   for(const cell of active.manual_sheet_cells||[])result.add(inspectionPosition(cell.template,cell.sheet,cell.cell));
   const legacy=!Array.isArray(active.manual_sheet_cells)||active.manual_sheet_cells_legacy;
   const devices=new Map([...(active.batch?.devices||[]),...(active.batch?.form_devices||[])].map(device=>[device.id,device]));

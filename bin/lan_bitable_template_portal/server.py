@@ -8311,7 +8311,7 @@ class PortalRuntime:
         if not isinstance(payload, dict):
             return False
         images = payload.get("extra_images")
-        if not isinstance(images, list):
+        if not isinstance(images, list) or not images:
             images = payload.get("site_photos")
         if not isinstance(images, list):
             try:
@@ -8380,7 +8380,7 @@ class PortalRuntime:
         notice_type: str,
     ) -> tuple[bool, str, list[str], list[str]]:
         images = payload.get("extra_images") if isinstance(payload, dict) else []
-        if not isinstance(images, list) and isinstance(payload, dict):
+        if (not isinstance(images, list) or not images) and isinstance(payload, dict):
             images = payload.get("site_photos")
         if not isinstance(images, list):
             return True, "", [], []

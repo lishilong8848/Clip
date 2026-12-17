@@ -65,3 +65,20 @@
 /* Keep the fixed workbook anchored to the viewport throughout page transitions. */
 .v2-shell.is-inspection-immersive .v2-main>.ins-page{animation:none;transform:none}
 .ins-workbook.compact-editor-view .ins-toolbar{display:none}
+/* A guest workbook uses the viewport instead of the public form's narrow reading column. */
+.v2-shell.is-public.is-inspection-visit:not(.is-inspection-immersive) .v2-main{
+  width:100%;max-width:none;box-sizing:border-box;padding:8px 12px 0;min-width:0
+}
+.is-inspection-visit .ins-page{grid-template-columns:minmax(0,1fr);gap:6px;min-width:0}
+.is-inspection-visit .ins-hero{padding:0 4px}
+.is-inspection-visit .ins-hero>div:first-child{display:flex;align-items:baseline;flex-wrap:wrap;gap:.25rem .85rem}
+.is-inspection-visit .ins-hero h1{font-size:1.15rem}
+.is-inspection-visit .ins-workbook:not(.full-height){height:max(310px,var(--available-height));min-width:0}
+.is-inspection-visit .ins-workbook:not(.full-height) .book-scroll{flex:1 1 0;min-height:0;max-height:none;scrollbar-gutter:stable}
+.is-inspection-visit .ins-workbook:not(.full-height)>.ins-toolbar{gap:6px 12px;padding:7px 10px}
+.is-inspection-visit .ins-workbook:not(.full-height) .ins-line{gap:6px 10px}
+@media(min-width:1100px) and (pointer:fine){
+  .is-inspection-visit :is(.ins-toolbar,.ins-hero) :is(button,select){min-height:32px;padding:4px 10px;font-size:.86rem}
+  .is-inspection-visit .ins-workbook:not(.full-height) .ins-toolbar .ins-controls>.ins-line:nth-child(3){grid-area:1/3;justify-self:end}
+  .is-inspection-visit .ins-workbook:not(.full-height) .ins-toolbar .ins-bar>.ins-actions{grid-area:1/4}
+}

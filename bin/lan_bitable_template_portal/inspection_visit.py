@@ -22,6 +22,48 @@ def visit_identity(request):
     return key, 'inspection-visit:' + digest, '免登录巡检·' + digest[:6].upper()
 
 
+def sheet_positions(active):
+    """Return coordinates only. The workbook must not need raw devices or other users' reviews."""
+    from .daily_inspection_original import catalog_locations
+    slot = active['duty']['shift'] + str(active['round'])
+    positions = {}
+
+    def add(template, sheet, cell, manual=False):
+        if template and sheet and cell:
+            positions.setdefault((template, sheet.strip()), (set(), set()))[int(manual)].add(cell)
+
+    for edit in active.get('manual_sheet_cells') or ():
+        add(edit['template'], edit['sheet'], edit['cell'], True)
+    legacy = active.get('manual_sheet_cells') is None or active.get('manual_sheet_cells_legacy')
+    for group in ('devices', 'form_devices'):
+        for device in active['batch'].get(group, ()):
+            review = (active.get('reviews') or {}).get(device['id'], {})
+            manual = review.get('values' if legacy else 'inherited_states') or {}
+            points = {point['id']:point for point in device['points']}
+            for param in device['parameters']:
+                if param.get('read_only'):
+                    continue
+                target = param.get('configured_target')
+                if target:
+                    add(target['template'], target['sheet'], target['round_cells'].get(slot))
+                filled = param['id'] in manual
+                point = points.get(param.get('point'))
+                if point and not point.get('mapping_issue'):
+                    configured = point.get('enabled') is True and (group=='devices' or point.get('configured_point_id'))
+                    address = (point.get('round_cells') or {}).get(slot)
+                    if address and (configured or filled):
+                        add(point.get('template'), point.get('sheet'), address, not configured)
+                        if configured:
+                            add(point.get('template'), point.get('sheet'), point.get('shared_plate_cell'))
+                elif filled and 'section' in param:
+                    section = device['sections'][param['section']]
+                    item = catalog_locations().get((active['duty']['scope']+'楼', device['name'], device['profession'],
+                                                    section['location'], section['form'].strip(), param['name']))
+                    if item:
+                        add(item['template'], item['sheet'], item['cells'].get(slot), True)
+    return [[name, sheet, sorted(configured), sorted(manual)] for (name,sheet),(configured,manual) in positions.items()]
+
+
 def visit_state(data):
     """The sheet UI reads measurements through day-sheet. Omit raw rows and personal history."""
     data['history'] = []
@@ -33,6 +75,8 @@ def visit_state(data):
         if active.get('duty') != data.get('duty'):
             data['active'] = None
         else:
+            if 'sheet_positions' not in active:
+                active['sheet_positions'] = sheet_positions(active)
             active['batch'] = {'source_time': active['batch'].get('source_time'), 'devices': []}
             for key in ('orders', 'reviews', 'manual_sheet_cells'):
                 active.pop(key, None)

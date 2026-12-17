@@ -440,6 +440,16 @@ class AlarmAutomationTests(unittest.TestCase):
         self.send.assert_not_called()
         self.assertEqual(self.store.list_documents(NS)[0]['payload']['auto_delivery'],'发送失败')
 
+    def test_expired_while_waiting_for_admission_is_not_processed(self):
+        self.enable()
+        self.ingest()
+        payload=self.snapshot(self.row())
+        stamp=payload['sampled_at']
+        with patch.object(aa,'time',Mock(time=Mock(side_effect=[stamp,stamp+61]))):
+            with self.assertRaisesRegex(ValueError,'快照已过期'):
+                self.logic.ingest(payload,secrets.token_hex(16))
+        self.assertFalse(self.store.list_outbox_events(CHANNEL))
+
     def test_concurrent_same_snapshot(self):
         from concurrent.futures import ThreadPoolExecutor
         self.enable()

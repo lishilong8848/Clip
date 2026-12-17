@@ -29,6 +29,9 @@ const reading={template:'D.xlsx',sheet:'巡检表',cell:'F2',kind:'section',devi
 assert.equal(manuallyFilledInspectionPositions(active,[reading]).size,0);
 const saved={...active,manual_sheet_cells:[{template:'D.xlsx',sheet:'巡检表',cell:'F2'}]};
 assert(manuallyFilledInspectionPositions(saved,[reading]).has(key('F2')));
+const guest={duty:{shift:'白'},round:2,batch:{devices:[]},sheet_positions:[['模板','西区 ',['B6','C6'],['D6']]]};
+assert.deepEqual([...configuredInspectionPositions(guest)],['B6','C6'].map(cell=>inspectionPosition('模板','西区',cell)));
+assert.deepEqual([...manuallyFilledInspectionPositions(guest,[])],[inspectionPosition('模板','西区','D6')]);
 const legacy={...active,manual_sheet_cells:null,reviews:{'D:device':{values:{'s:0:目录数据':'手填'}}}};
 assert(manuallyFilledInspectionPositions(legacy,[reading]).has(key('F2')));
 assert(!manuallyFilledInspectionPositions({...active,reviews:legacy.reviews},[reading]).has(key('F2')),'new rounds do not mistake completed source values for manual edits');

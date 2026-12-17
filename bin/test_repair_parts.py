@@ -155,6 +155,20 @@ class PartsBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('ifRevision',self.calls[-1]['command'])
         self.assertEqual(result.json()['data']['items'],[])
 
+    async def test_projection_retry_needs_full_rows_without_replaying_write(self):
+        line=dict(id='row1',quantity=2,used=2,documents={'outbound':'recIssued'})
+        item=dict(self.item,name='水封',specification='A',unit='件',lines=[line])
+        self.response=lambda:dict(revision='abc',items=[item])
+        command=dict(scope='D',action='list')
+        with patch.object(self.store,'put_documents',side_effect=OSError('busy')):
+            result=(await self.client.post(self.path,json=command)).json()['data']
+        self.assertTrue(result['usagePending'])
+        self.assertFalse(result['revision'])
+        recovered=(await self.client.post(self.path,json=command)).json()['data']
+        self.assertTrue(recovered['revision'])
+        self.assertEqual(len(self.store.list_documents(parts.USAGE)),1)
+        self.assertEqual([c['command']['action'] for c in self.calls],['list','list'])
+
     async def test_only_verified_outbound_projects_to_its_saved_followup_once(self):
         ready={'id':'row1','quantity':3,'used':3,'documents':{'outbound':'recIssued'}}
         data=dict(self.item,name='水封',specification='A',unit='件',lines=[

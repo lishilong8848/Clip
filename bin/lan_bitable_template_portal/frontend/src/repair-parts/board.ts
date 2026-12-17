@@ -268,12 +268,15 @@ export function mountBoard(root: HTMLElement, config: BoardConfig, send: Send) {
         if (previous !== body) { id = mutationId(); previous = body; }
         reading?.abort();
         sent = true;
-        const {item} = await send({...draft, mutationId:id});
+        const response = await send({...draft, mutationId:id});
+        const {item} = response;
         if (lifetime.signal.aborted) return;
         if (!item || !samePart(item, draft) || (target && item.id !== target.part.id))
           throw new Error('未收到匹配的业务回执，请刷新核对');
         updateSnapshot({ ...snapshot!, revision:'', items:[item, ...snapshot!.items.filter(old => old.id !== item.id)] }, target?.op);
         receipt.textContent = label + '已提交 · ' + item.name + ' · ' + item.status;
+        if ('usagePending' in response && response.usagePending)
+          alert.textContent = '全景已受理，灯塔正在核对备件用量，请勿重复提交。';
         if (draft.action === 'act' && draft.op === 'purchase' && draft.payload.shared?.immediateOutbound)
           receipt.textContent += '。已选择立即领用，请先核对原出库结果，避免重复申请。';
         search.value = '';
@@ -313,9 +316,9 @@ export function mountBoard(root: HTMLElement, config: BoardConfig, send: Send) {
         !Array.isArray(item.lines) || item.lines.some(line => !Array.isArray(line.actions))))
         throw new Error('备件数据范围或格式异常');
       const changed = !snapshot || !!alert.textContent || JSON.stringify(snapshot) !== JSON.stringify(data);
-      alert.textContent = '';
+      alert.textContent = 'usagePending' in data && data.usagePending ? '全景已返回出库记录，灯塔正在重新核对维修用量。' : '';
       if (changed) { updateSnapshot(data); render(); }
-      nextPoll = Date.now() + 950;
+      nextPoll = Date.now() + (alert.textContent ? 5000 : 950);
     } catch (e) {
       if (request.signal.aborted) return;
       const status = (e as {status?:number})?.status;

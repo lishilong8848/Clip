@@ -42,7 +42,7 @@ try{
   const context=await browser.newContext({viewport:{width,height},serviceWorkers:'block'}),page=await context.newPage(),errors=[];
   page.on('pageerror',error=>errors.push(error.message));
   await page.route(url=>url.pathname.startsWith('/api/'),async route=>{const req=route.request(),url=new URL(req.url());let data;
-   if(url.pathname==='/api/auth/status')data={logged_in:true,user:{open_id:'fixture-cells',name:'测试人员',role:'admin',level:'L0',modules:['daily']},allowed_scopes:['D'],scope_options:[{value:'D',label:'D楼'}],default_scope:'D'};
+   if(url.pathname==='/api/auth/status')data={logged_in:true,user:{open_id:'fixture-cells',name:'测试人员',role:'admin',level:'L0',modules:['daily','daily_inspection']},allowed_scopes:['D'],scope_options:[{value:'D',label:'D楼'}],default_scope:'D'};
    else if(url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'cell-fixture'}});
    else if(url.pathname==='/api/daily-inspection'||url.pathname==='/api/daily-inspection/status')data=state();
    else if(url.pathname==='/api/daily-inspection/templates')data={scope:'D',version:'test',templates:[template]};

@@ -1,6 +1,7 @@
 """Process only the latest per-building samples. A deterministic source index survives restarts."""
 import hmac
 import re
+import threading
 import time
 from datetime import datetime
 
@@ -196,6 +197,10 @@ def pending_block_reason(store, row):
 
 
 class AlarmAutomation:
+    # Routes construct a manager per request. Queue locally before competing
+    # for the same cross-process settings lock, including simultaneous retries.
+    _ingress_gate = threading.Lock()
+
     def __init__(self, runtime):
         self.runtime = runtime
         self.events = EventNoticeDelivery(runtime)
@@ -340,10 +345,15 @@ class AlarmAutomation:
         return result
 
     def ingest(self, payload, nonce, now=None, *, admission=None):
-        now = time.time() if now is None else now
-        source,scope,stamp,rows = rules.snapshot(payload,now)
+        source,scope,stamp,rows = rules.snapshot(payload,time.time() if now is None else now)
         name = 'scope:'+scope
-        with self.events.lock('auto-settings'):
+        # A whole building snapshot shares one idle SQLite connection. Each index
+        # and outbox update still commits independently before releasing admission.
+        with self._ingress_gate, self.store.keep_wal_open(), self.events.lock('auto-settings'):
+            if now is None:
+                now = time.time()
+                if stamp < now - 60:
+                    raise ValueError('等待接入期间告警快照已过期。')
             if admission is not None and bridge_secret(self.store,admission[0])!=admission[1]:
                 raise PermissionError
             previous = self.store.get_document(AUTO,name) or {}

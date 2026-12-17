@@ -5606,19 +5606,22 @@ def render_workbench_lite(
     async function loadLocalNoticeImages(form) {{
       const identity = localNoticeImageIdentity(form);
       if (!identity) return;
+      const signature = sitePhotoSignature(form);
       const sequence = ++liteLocalImageLoadSequence;
       const response = await fetch(`/api/notice-image-drafts?identity=${{encodeURIComponent(identity)}}&scope=${{encodeURIComponent(previewValue(form,'scope')||getCurrentScope())}}`, {{ credentials:'same-origin' }});
       const data = await response.json().catch(() => ({{}}));
       if (!response.ok || data.ok === false || sequence !== liteLocalImageLoadSequence) return;
-      if (identity !== localNoticeImageIdentity(form)) return;
+      if (!form.isConnected || signature !== sitePhotoSignature(form) || identity !== localNoticeImageIdentity(form)) return;
       const items = Array.isArray(data?.data?.items) ? data.data.items : [];
-      const siteItems = items.filter(item => item.kind === 'site');
+      const targetId = previewValue(form,'target_record_id');
+      const siteItems = items.filter(item => item.kind === 'site' && (!item.target_record_id || item.target_record_id === targetId));
       const sitePending = siteItems.filter(item => !item.target_written);
       const siteWritten = siteItems.filter(item => item.target_written);
       const sitePanel = form.querySelector('[data-site-photo-panel]');
       if (sitePanel) {{
         if (siteWritten.length) liteExistingSitePhotos = mergeNoticeImageItems(liteExistingSitePhotos,siteWritten);
-        liteSitePhotos = sitePending;
+        const pendingById = new Map(liteSitePhotos.map(item => [item.local_image_id,item]));
+        liteSitePhotos = sitePending.map(item => ({{...pendingById.get(item.local_image_id), ...item}}));
         sitePanel.dataset.existingCount = String(Math.max(Number(sitePanel.dataset.existingCount || 0), liteExistingSitePhotos.length));
         updateSitePhotoUi(form);
       }}
@@ -5771,6 +5774,7 @@ def render_workbench_lite(
       const fileItems = Array.from(files || []).filter(Boolean);
       if (!fileItems.length) return;
       invalidateLocalNoticeImageLoad();
+      const signature = sitePhotoSignature(form);
       const status = document.getElementById('lite-site-photo-status');
       panel.classList.add('uploading');
       if (status) status.textContent = '现场照片上传中...';
@@ -5778,9 +5782,10 @@ def render_workbench_lite(
       try {{
         for (const file of fileItems) {{
           const item = await uploadSitePhotoFile(file, form, 'site');
+          if (!form.isConnected || signature !== sitePhotoSignature(form)) return;
           if (item) uploaded.push({{ ...item, preview_url: item.preview_url || URL.createObjectURL(file) }});
         }}
-        liteSitePhotos = liteSitePhotos.concat(uploaded);
+        liteSitePhotos = mergeNoticeImageItems(liteSitePhotos, uploaded);
         setLiteFormDirty(true);
         updateSitePhotoUi(form);
         setLiteStatus(`已添加现场照片 ${{uploaded.length}} 张`);

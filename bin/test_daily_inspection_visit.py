@@ -76,6 +76,19 @@ class InspectionVisitTests(unittest.TestCase):
         self.assertEqual(duty,{**DAY,'scope':scope})
         return self.send(client,'start',{'duty':duty,'worksheet_mode':True,'professions':['电气']},scope)['active']
 
+    def test_visit_preserves_configured_current_slot_without_exposing_devices(self):
+        from lan_bitable_template_portal.inspection_visit import visit_state
+        active = dict(duty=DAY, round=2, reviews={}, manual_sheet_cells=[dict(template='t',sheet='s',cell='E6')],
+                      batch=dict(devices=[dict(id='secret-device', parameters=[dict(id='p',point='v'),
+                          dict(id='off',point='off'), dict(id='bad',point='bad')],
+                          points=[dict(id='v', enabled=True, template='t',sheet='s ',round_cells={'白1':'B5','白2':'B6'}),
+                                  dict(id='off',enabled=False,template='t',sheet='s',round_cells={'白2':'C6'}),
+                                  dict(id='bad',enabled=True,mapping_issue='ambiguous',template='t',sheet='s',round_cells={'白2':'D6'})])]))
+        result = visit_state(dict(duty=DAY,active=active))
+        self.assertEqual(result['active']['sheet_positions'], [['t','s',['B6'],['E6']]])
+        self.assertNotIn('secret-device', str(result))
+        self.assertNotIn('reviews',result['active'])
+
     def test_anonymous_lan_to_public_and_signed_in_workbench(self):
         initial=self.start(self.lan)
         other=self.get(self.public)
@@ -90,12 +103,16 @@ class InspectionVisitTests(unittest.TestCase):
         first=form['rounds'][0]
         self.assertNotIn('sheets',first)
         self.assertNotIn('当班甲',str(first.get('extra_cells')))
+        self.assertTrue(any(str(cell.get('value','')) in {DAY['date'][:4]+'年', '日期：'+DAY['date']}
+                            for cell in first['extra_cells']))
         cell=next(c for c in first['original_cells'] if not c['read_only'] and '状态' not in c['parameter']
                   and di.default_sheet_groups('D').get(di.form_sheet_key(c['template'],c['sheet']))=='电气')
         edit={k:cell[k] for k in ('template','sheet','cell')}
         draft={'id':initial['id'],'review_version':initial['review_version'],'sheet_cells':[{**edit,'value':'123'}]}
         self.send(self.public,'draft',{**draft,'sheet_cells':[{**edit,'cell':'A1','value':'改表头'}]},status=403)
         saved=self.send(self.public,'draft',draft)['active']
+        self.assertTrue(any(template==cell['template'] and sheet==cell['sheet'].strip() and cell['cell'] in manual
+                            for template,sheet,_,manual in saved['sheet_positions']))
         self.assertEqual(saved['review_version'],self.send(self.public,'draft',draft)['active']['review_version'])
         updated=self.send(self.lan,'day-sheet',day)['rounds'][0]
         self.assertEqual(next(c['value'] for c in updated['original_cells'] if all(c[k]==v for k,v in edit.items())),'123')

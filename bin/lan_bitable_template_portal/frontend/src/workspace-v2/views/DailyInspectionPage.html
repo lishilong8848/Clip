@@ -3,7 +3,7 @@
   <header v-if="!props.immersive || !state" class="ins-head ins-hero"><div><h1>日常巡检</h1>
     <small>{{ duty ? dutyLabel(duty) : visitor ? '当班巡检表' : '巡检工作簿与历史归档' }}<template v-if="visitor"> · 免登录</template><template v-if="state"> · 已归档 {{ archivedRounds }}/{{ state.round_limit }} 轮</template></small></div>
     <div class="ins-actions"><button v-if="visitor || !props.embedded" @click="back()">{{ visitor ? '返回登录' : '返回' }}</button>
-      <button :disabled="!!busy" @click="load()">刷新状态</button></div>
+      <button :disabled="!!busy" @click="refreshInspection()">刷新状态</button></div>
   </header>
   <p v-if="!state && !error">正在读取巡检状态…</p>
   <div v-if="error || pollError || collectionStatus || state?.duty_warning || message || previewError || autoError || storageError" class="ins-panel" role="status">

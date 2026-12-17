@@ -38,10 +38,10 @@ from .daily_inspection_original import (ORIGINAL_INDEX_COLUMNS, ORIGINAL_INDEX_S
                                         original_cells, original_templates, original_views, round_rows, same_reading, template_version, cell_excluded, all_cells_excluded,
                                         cell_exemption_selection, form_sheet_key, with_cell_exemptions,
                                         refresh_archived_original, write_original_sheet, display_templates)
-from .daily_inspection_sheet_edit import apply_cells, form_extras, overlay_views, frozen_readings
+from .daily_inspection_sheet_edit import apply_cells, form_extras, overlay_views, frozen_readings, json_cell_value
 from .daily_inspection_template_art import preserve_artwork, read_artwork
 from .eop_scenario_editor import plain
-from .inspection_visit import VISIT_COOKIE, VISIT_PATH, VISIT_ROUTES, visit_identity, visit_state
+from .inspection_visit import VISIT_COOKIE, VISIT_PATH, VISIT_ROUTES, visit_identity, visit_state, sheet_positions
 from .module_access import allowed_modules, engineer_professions, profession_visible
 from .inspection_collection import InspectionCollection, minimum_source_time, FRESH_SECONDS
 from .risk_inspection import RiskError, digest
@@ -2143,21 +2143,26 @@ class DailyInspection:
         self.schema_lock = threading.Lock()
         self.report_locks = {scope: threading.Lock() for scope in SOURCES}
         self.active_reports = {scope: {} for scope in SOURCES}
+        self.visit_projections = {}
         self.day_archive_locks = {scope: threading.Lock() for scope in SOURCES}
         self.day_exports = {}
         self.export_locks = {scope: threading.Lock() for scope in SOURCES}
 
-    def active_report_content(self, active, scope):
-        key = (active['id'], active.get('review_version', 0), bool(active.get('completed')), template_version())
+    def active_report_content(self, active, scope, *, live_form=False):
+        live_form = live_form and not active.get('completed') and active.get('worksheet_mode') is True
+        key = (live_form, active['id'], active.get('review_version', 0), bool(active.get('completed')), template_version())
         with self.report_locks[scope]:
             cache = self.active_reports[scope]
             cached = cache.pop(key, None)
             if cached is not None:
                 cache[key] = cached
                 return cached
-            content = workbook(active, {scope: []}, strict_original=False, presentation=False)
-            data = archived_report_content.__wrapped__(content, scope, active['id'], active['duty']['shift'],
-                active['round'], bool(active.get('completed')), active.get('cell_exemptions'))
+            if live_form:
+                data = live_form_content(active, scope)
+            else:
+                content = workbook(active, {scope: []}, strict_original=False, presentation=False)
+                data = archived_report_content.__wrapped__(content, scope, active['id'], active['duty']['shift'],
+                    active['round'], bool(active.get('completed')), active.get('cell_exemptions'))
             cache[key] = data
             if len(cache) > 6:
                 del cache[next(iter(cache))]
@@ -2580,11 +2585,31 @@ class DailyInspection:
         rows = [row for scope in scopes for row in self.load(scope)['history']]
         return self.history_with_keys(sorted(rows, key=lambda row: row.get('completed') or 0, reverse=True)[:80], owner)
 
-    def view(self, state, owner, duty):
+    def visit_projection(self, active, scope):
+        # Revision-dependent values only. Viewing progress and draft keys are per visitor.
+        batch = active['batches'][scope]
+        key = (active['id'], active.get('review_version', 0), template_version(),
+               tuple(active.get('professions') or ()), batch.get('batch'), self.source_locked(active))
+        with self.report_locks[scope]:
+            cached = self.visit_projections.get(scope)
+            if cached and cached[0] == key:
+                return cached[1]
+            forms = omit_occupied_form_cells(batch.get('form_devices', []), [])
+            view_batch = {'devices': [display_device(d) for d in batch['devices']],
+                          'form_devices': [display_device(d) for d in forms]}
+            projection = {
+                'sheet_positions': sheet_positions({**active, 'batch': view_batch}),
+                'profession_versions': {name: profession_version(active, scope, name)
+                                        for name in active.get('professions', [])},
+            }
+            self.visit_projections[scope] = key, projection
+            return projection
+
+    def view(self, state, owner, duty, *, visit=False):
         from .daily_inspection_reminders import slot_time
         active = state.get('active')
         scope = duty['scope']
-        history = self.history_with_keys(state['history'], owner)
+        history = [] if visit else self.history_with_keys(state['history'], owner)
         number = self.next_round(state, duty)
         opens_at = slot_time(duty['date'], duty['shift'], number) if self.scheduled and number <= ROUNDS_PER_SHIFT else None
         archived = self.completed_rounds({'history': state['history']}, duty)
@@ -2595,11 +2620,13 @@ class DailyInspection:
         result['planned_sheet_groups'] = (self.store.get_document(NS, sheet_group_key(duty)) or {}).get('groups', {})
         if active:
             batch = active['batches'][scope]
-            devices = batch['devices'] if active.get('worksheet_mode') else selected_devices(active, scope)
-            selected = {device['id'] for device in devices}
-            forms = (omit_occupied_form_cells(batch.get('form_devices', []), []) if active.get('worksheet_mode')
-                     else selected_form_devices(active, scope))
-            professions = list(dict.fromkeys(device_profession(device) for device in selected_devices(active, scope)))
+            compact = visit and active.get('worksheet_mode')
+            if not compact:
+                devices = batch['devices'] if active.get('worksheet_mode') else selected_devices(active, scope)
+                selected = {device['id'] for device in devices}
+                forms = (omit_occupied_form_cells(batch.get('form_devices', []), []) if active.get('worksheet_mode')
+                         else selected_form_devices(active, scope))
+                professions = list(dict.fromkeys(device_profession(device) for device in selected_devices(active, scope)))
             result['active'] = {'id': active['id'], 'duty': active['duty'], 'round': active['round'],
                                 'started': active['started'], 'pending': 'completed' in active,
                                 'source_locked': self.source_locked(active),
@@ -2616,15 +2643,17 @@ class DailyInspection:
                                 **self.collaboration(active, owner),
                                 'profession_confirmations': active.get('profession_confirmations', {}),
                                 'confirmation_invalidations': active.get('confirmation_invalidations', {}),
-                                'profession_versions': {profession: profession_version(active, scope, profession)
+                                'profession_versions': {} if compact else {profession: profession_version(active, scope, profession)
                                     for profession in active.get('professions', [])},
-                                'orders': {view: self.order(owner, scope, view) for view in ['ALL', *professions]},
+                                'orders': {} if visit else {view: self.order(owner, scope, view) for view in ['ALL', *professions]},
                                 'batch': {'batch': batch['batch'], 'count': len(batch['rows']),
                                           'source_time': minimum_source_time(batch),
-                                          'devices': [display_device(device)
+                                          'devices': [] if compact else [display_device(device)
                                                       for device in self.ordered(batch, self.order(owner, scope))
                                                       if device['id'] in selected],
-                                          'form_devices': [display_device(device) for device in forms]}}
+                                          'form_devices': [] if compact else [display_device(device) for device in forms]}}
+            if compact:
+                result['active'].update(self.visit_projection(active, scope))
         return result
 
     def collaboration(self, active, owner, progress=None):
@@ -3369,6 +3398,22 @@ class DailyInspection:
         except Exception:
             logging.exception('%s楼巡检归档索引暂未写入缓存', scope)
 
+    def warm_shift_forms(self, scope):
+        """Prime the existing immutable workbook cache from verified local attachments only."""
+        day, shift = duty_period(dt.datetime.now(CN))
+        active = self.load(scope).get('active')
+        if (active and active.get('worksheet_mode') and not active.get('completed')
+                and (active['duty']['date'], active['duty']['shift']) == (day, shift)):
+            self.visit_projection(active, scope)
+            self.active_report_content(active, scope, live_form=True)
+        snapshot = self.day_archive_snapshot(scope, day, refresh=False)
+        for summary, attachment in snapshot.get('entries', {}).values():
+            if (summary.get('scope'), summary.get('date'), summary.get('shift')) != (scope, day, shift + '班'):
+                continue
+            content = self.download_archive(attachment, local_only=True)
+            if content and len(content) <= 2 * 1024 * 1024:
+                archived_report_content(content, scope, summary['round_id'], shift, summary['round'], True)
+
     def cache_archive_content(self, token, content):
         try:
             self.store.put_document(NS, 'archive-file:' + token, {'content': base64.b64encode(content).decode('ascii')})
@@ -3593,31 +3638,7 @@ def chiller_inspection_details(active, template, sheet):
     return '', recorded_at
 
 
-def workbook(active, orders, *, strict_original=True, presentation=True):
-    from openpyxl import Workbook
-    from openpyxl.cell import WriteOnlyCell
-    from openpyxl.styles import Font, PatternFill
-
-    book = Workbook(write_only=True)
-
-    def sheet(name, columns, rows):
-        target = book.create_sheet(name)
-        target.freeze_panes = 'A2'
-        def cell(value):
-            if isinstance(value, (dict, list)):
-                value = plain(value)
-            result = WriteOnlyCell(target, value=value)
-            if isinstance(value, str):
-                result.data_type = 's'
-            return result
-        headers = [cell(label) for label in columns]
-        for header in headers:
-            header.fill = PatternFill('solid', fgColor='174785')
-            header.font = Font(color='FFFFFF', bold=True)
-        target.append(headers)
-        for row in rows:
-            target.append([cell(value) for value in row])
-
+def _workbook_rows(active, orders):
     summary, readings, reviews = [], [], []
     for scope, batch in active['batches'].items():
         selected = {device['id'] for device in (batch['devices'] if active.get('worksheet_mode') else selected_devices(active, scope))}
@@ -3672,6 +3693,144 @@ def workbook(active, orders, *, strict_original=True, presentation=True):
     except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
         raise RiskError('巡检原表布局无法读取，本轮未归档。', 409) from error
     point_columns = ('楼栋','顺序','设备','专业','测点ID','测点名称','读数','采样时间','测点路径','模板','页签','单元格','数据完整性','备注','白班1单元格','白班2单元格','夜班1单元格','夜班2单元格')
+    return summary, readings, reviews, catalogue, point_columns
+
+
+def _render_round_forms(active, scope, templates, readings, reviews, point_columns, strict_original):
+    duty = active['duty']
+    report_sheets = [{'name':'测点读数','rows':[point_columns, *readings]},
+                     {'name':REVIEW_SHEET,'rows':[REVIEW_COLUMNS, *reviews]}]
+    humidifiers = humidifier_positions(active, scope)
+    all_entries = original_cells(report_sheets, templates, duty.get('shift'), active.get('round'))
+    entries = [entry for entry in all_entries
+               if (entry['template'], entry['sheet'], entry['cell']) not in humidifiers]
+    if not strict_original:
+        entries = [entry for entry in entries if not entry.get('conflict')]
+    views = original_views(templates, [{'shift':duty.get('shift'), 'round':active.get('round'),
+                                        'original_cells':entries}])
+    layouts = {(item['name'], sheet['name']): sheet for item in templates for sheet in item['sheets']}
+    batch = active['batches'][scope]
+    marks = {**batch.get('operating_marks', {}), **batch.get('carried_pump_pressures', {})}
+    for view in views:
+        inspector, inspected = '', None
+        if view['sheet'].strip() == CHILLER_SHEET:
+            occupied = {entry['cell'] for entry in entries
+                        if (entry['template'], entry['sheet']) == (view['template'], view['sheet'])}
+            layout = layouts[view['template'], view['sheet']]
+            operating_cells = list(unbound_operating_cells(marks, view['template'], layout, occupied))
+            # The original snapshot keeps its existing level readings. A
+            # verified supplementary value can only fill an empty cell.
+            if levels := batch.get('auxiliary_levels'):
+                level_occupied = {entry['cell'] for entry in entries
+                                  if (entry['template'], entry['sheet']) == (view['template'], view['sheet'])
+                                  and (entry['value'] not in ('', None) or entry.get('read_only'))}
+                operating_cells.extend(unbound_operating_cells(levels, view['template'], layout, level_occupied))
+            overlay_views([view], operating_cells)
+            view['filled'].update(item['cell'] for item in operating_cells)
+            inspector, stamp = chiller_inspection_details(active, view['template'], view['sheet'])
+            if stamp:
+                inspected = dt.datetime.fromtimestamp(stamp / 1000, CN)
+        header = form_header(layouts[view['template'], view['sheet']], duty,
+                             inspector=inspector, started=inspected)
+        view['filled'].update(header)
+        for address, value in header.items():
+            col, row = coordinate_from_string(address)
+            view['rows'][row - 1][column_index_from_string(col) - 1] = value
+    overrides = visible_sheet_overrides(active, layouts)
+    overlay_views(views, overrides)
+    if humidifiers:
+        manual = {(item['template'], item['sheet'], item['cell']): item['value']
+                  for item in active.get('manual_sheet_cells', []) if item.get('humidifier_state')}
+        for view in views:
+            for template, sheet_name, address in humidifiers:
+                if (template, sheet_name) != (view['template'], view['sheet']):
+                    continue
+                col, row = coordinate_from_string(address)
+                value = manual.get((template, sheet_name, address))
+                view['rows'][row - 1][column_index_from_string(col) - 1] = value or None
+                if value:
+                    view['filled'].add(address)
+                else:
+                    view['filled'].discard(address)
+    # Freeze the display projection in the original forms only. The review,
+    # sensor, source snapshot and manual values above retain their actual data.
+    stopped = hvac_form_marks(active, layouts)
+    for view in views:
+        for address in stopped.get((view['template'], view['sheet']), ()):
+            col, row = coordinate_from_string(address)
+            view['rows'][row - 1][column_index_from_string(col) - 1] = '△'
+            view['filled'].add(address)
+    filled_by_sheet = {(view['template'], view['sheet']): view['filled'] for view in views}
+    for edit in overrides:
+        filled = filled_by_sheet.get((edit['template'], edit['sheet']))
+        if filled is not None:
+            filled.add(edit['cell'])
+    return views, entries, all_entries
+
+
+def live_form_content(active, scope):
+    """Use the exporter's exact mappings and overlays without an XLSX round trip."""
+    _, readings, reviews, catalogue, point_columns = _workbook_rows(active, {scope: []})
+    templates = [t for t in catalogue if t['scope'] == scope]
+    views, _, entries = _render_round_forms(active, scope, templates, readings, reviews, point_columns, False)
+    devices = {row[2]: (row[3], row[12]) for row in reviews}
+    mapped = {(c['template'], c['sheet'], c['cell']):c for c in entries}
+    mapped_cells = {}
+    for template, sheet, cell in mapped:
+        mapped_cells.setdefault((template, sheet), set()).add(cell)
+    fixed = {(t['name'], s['name']):set(s.get('slash_cells', ())) for t in templates for s in t['sheets']}
+    extras = []
+    for view in views:
+        page = view['template'], view['sheet']
+        # A blank can be intentional, e.g. a humidifier without an operating choice.
+        for address in (view['filled'] | mapped_cells.get(page, set())) - fixed[page]:
+            col, row = coordinate_from_string(address)
+            index = column_index_from_string(col)-1
+            value = json_cell_value(view['rows'][row-1][index])
+            original = view['template_rows'][row-1][index]
+            key = (view['template'], view['sheet'], address)
+            if key in mapped:
+                mapped[key]['value'] = value
+            elif ('' if value is None else str(value)) != ('' if original is None else str(original)):
+                extras.append(dict(template=key[0], sheet=key[1], cell=address, value=value))
+    for entry in entries:
+        label, note = devices.get(entry['device'], (None, None))
+        if label:
+            entry['device_name'] = label
+        if str(entry.get('value') or '').strip() == '×' and note:
+            entry['note'] = note
+    return len(entries)+len(extras), dict(sheets=[], original_cells=entries, extra_cells=extras,
+        source_time=source_query_time(active['batches'][scope]), sheet_groups=active.get('sheet_groups', {}),
+        auto_closed=bool(active.get('auto_closed')))
+
+
+def workbook(active, orders, *, strict_original=True, presentation=True):
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.styles import Font, PatternFill
+
+    book = Workbook(write_only=True)
+
+    def sheet(name, columns, rows):
+        target = book.create_sheet(name)
+        target.freeze_panes = 'A2'
+        def cell(value):
+            if isinstance(value, (dict, list)):
+                value = plain(value)
+            result = WriteOnlyCell(target, value=value)
+            if isinstance(value, str):
+                result.data_type = 's'
+            return result
+        headers = [cell(label) for label in columns]
+        for header in headers:
+            header.fill = PatternFill('solid', fgColor='174785')
+            header.font = Font(color='FFFFFF', bold=True)
+        target.append(headers)
+        for row in rows:
+            target.append([cell(value) for value in row])
+
+    duty = active.get('duty', {})
+    summary, readings, reviews, catalogue, point_columns = _workbook_rows(active, orders)
     if strict_original:
         try:
             for scope in active['batches']:
@@ -3725,72 +3884,7 @@ def workbook(active, orders, *, strict_original=True, presentation=True):
             templates = [item for item in catalogue if item.get('scope') == scope and
                          (active.get('worksheet_mode') or not isinstance(professions, list)
                           or item.get('profession') in professions)]
-            report_sheets = [{'name':'测点读数','rows':[point_columns, *readings]},
-                             {'name':REVIEW_SHEET,'rows':[REVIEW_COLUMNS, *reviews]}]
-            humidifiers = humidifier_positions(active, scope)
-            entries = [entry for entry in original_cells(report_sheets, templates, duty.get('shift'), active.get('round'))
-                       if (entry['template'], entry['sheet'], entry['cell']) not in humidifiers]
-            if not strict_original:
-                entries = [entry for entry in entries if not entry.get('conflict')]
-            views = original_views(templates, [{'shift':duty.get('shift'), 'round':active.get('round'),
-                                                'original_cells':entries}])
-            layouts = {(item['name'], sheet['name']): sheet for item in templates for sheet in item['sheets']}
-            batch = active['batches'][scope]
-            marks = {**batch.get('operating_marks', {}), **batch.get('carried_pump_pressures', {})}
-            for view in views:
-                inspector, inspected = '', None
-                if view['sheet'].strip() == CHILLER_SHEET:
-                    occupied = {entry['cell'] for entry in entries
-                                if (entry['template'], entry['sheet']) == (view['template'], view['sheet'])}
-                    layout = layouts[view['template'], view['sheet']]
-                    operating_cells = list(unbound_operating_cells(marks, view['template'], layout, occupied))
-                    # The original snapshot keeps its existing level readings. A
-                    # verified supplementary value can only fill an empty cell.
-                    if levels := batch.get('auxiliary_levels'):
-                        level_occupied = {entry['cell'] for entry in entries
-                                          if (entry['template'], entry['sheet']) == (view['template'], view['sheet'])
-                                          and (entry['value'] not in ('', None) or entry.get('read_only'))}
-                        operating_cells.extend(unbound_operating_cells(levels, view['template'], layout, level_occupied))
-                    overlay_views([view], operating_cells)
-                    view['filled'].update(item['cell'] for item in operating_cells)
-                    inspector, stamp = chiller_inspection_details(active, view['template'], view['sheet'])
-                    if stamp:
-                        inspected = dt.datetime.fromtimestamp(stamp / 1000, CN)
-                header = form_header(layouts[view['template'], view['sheet']], duty,
-                                     inspector=inspector, started=inspected)
-                view['filled'].update(header)
-                for address, value in header.items():
-                    col, row = coordinate_from_string(address)
-                    view['rows'][row - 1][column_index_from_string(col) - 1] = value
-            overrides = visible_sheet_overrides(active, layouts)
-            overlay_views(views, overrides)
-            if humidifiers:
-                manual = {(item['template'], item['sheet'], item['cell']): item['value']
-                          for item in active.get('manual_sheet_cells', []) if item.get('humidifier_state')}
-                for view in views:
-                    for template, sheet_name, address in humidifiers:
-                        if (template, sheet_name) != (view['template'], view['sheet']):
-                            continue
-                        col, row = coordinate_from_string(address)
-                        value = manual.get((template, sheet_name, address))
-                        view['rows'][row - 1][column_index_from_string(col) - 1] = value or None
-                        if value:
-                            view['filled'].add(address)
-                        else:
-                            view['filled'].discard(address)
-            # Freeze the display projection in the original forms only. The review,
-            # sensor, source snapshot and manual values above retain their actual data.
-            stopped = hvac_form_marks(active, layouts)
-            for view in views:
-                for address in stopped.get((view['template'], view['sheet']), ()):
-                    col, row = coordinate_from_string(address)
-                    view['rows'][row - 1][column_index_from_string(col) - 1] = '△'
-                    view['filled'].add(address)
-            filled_by_sheet = {(view['template'], view['sheet']): view['filled'] for view in views}
-            for edit in overrides:
-                filled = filled_by_sheet.get((edit['template'], edit['sheet']))
-                if filled is not None:
-                    filled.add(edit['cell'])
+            views, entries, _ = _render_round_forms(active, scope, templates, readings, reviews, point_columns, strict_original)
             names = {}
             for source in views:
                 base = re.sub(r'[\\/*?:\[\]]', '_', source['name'])[:27]
@@ -3864,7 +3958,7 @@ def archived_report_content(content, scope, identity, shift, number, frozen, exe
 
 
 def inspection_report(service, scope, day, owner, actor, *, include_active=False, drafts=None, active_id=None, only_shift=None,
-                      summary_only=False, view_sheet=None, lookup=None, lookup_round=None, archive_mode=None, professions=None):
+                      summary_only=False, view_sheet=None, lookup=None, lookup_round=None, archive_mode=None, professions=None, form_only=False):
     """Read one duty date's archived sheets and, when authorized, the current snapshot."""
     try:
         day = dt.date.fromisoformat(day).isoformat()
@@ -3883,9 +3977,10 @@ def inspection_report(service, scope, day, owner, actor, *, include_active=False
         if tracked_active and (tracked_active['duty']['date'] != day
                                or only_shift and tracked_active['duty']['shift'] != only_shift):
             tracked_active = None
-        tracked_active = copy.deepcopy(tracked_active)
+        if drafts:
+            tracked_active = copy.deepcopy(tracked_active)
         active = tracked_active if include_active else None
-        order = service.order(owner, scope) if active else []
+        order = service.order(owner, scope) if active and drafts else []
     if drafts:
         if (not active or active.get('id') != active_id or active.get('duty', {}).get('date') != day
                 or 'completed' in active):
@@ -4069,7 +4164,7 @@ def inspection_report(service, scope, day, owner, actor, *, include_active=False
                        'sheet_groups': active.get('sheet_groups', {})}
             if not summary_only:
                 if not drafts:
-                    collect(summary, parsed=service.active_report_content(active, scope))
+                    collect(summary, parsed=service.active_report_content(active, scope, live_form=form_only))
                 else:
                     collect(summary, workbook(active, {scope: order}, strict_original=False, presentation=False),
                             exemptions=active.get('cell_exemptions'))
@@ -4215,6 +4310,10 @@ def install_daily_inspection(app, controller, runtime):
                 manager().retry_rollovers(scope)
             except Exception:
                 logging.exception('%s楼巡检归档重试暂未完成', scope)
+            try:
+                manager().warm_shift_forms(scope)
+            except Exception:
+                logging.exception('%s楼当班巡检本地归档暂未预读', scope)
             stopped.wait(30)
 
     def startup():
@@ -4341,7 +4440,7 @@ def install_daily_inspection(app, controller, runtime):
                     if professions is not None:
                         narrow_inspection_progress(data, allowed_inspection_sheets(scope, professions, state['active'].get('sheet_groups')))
                 else:
-                    data=await asyncio.to_thread(svc.view,state,owner,duty)
+                    data=await asyncio.to_thread(svc.view,state,owner,duty,visit=visit)
                     data.update(history_scopes=history_scopes,view_scope=scope,view_scopes=scopes if viewer else home_scopes,can_edit=not session.get('impersonation') and session.get('source')!='admin_impersonation')
                     if professions is not None:
                         narrow_inspection_state(data, scope, professions)
@@ -4443,7 +4542,7 @@ def install_daily_inspection(app, controller, runtime):
                 archive_mode = 'local' if action == 'day-export' or payload.get('archive_mode') == 'local' else 'refresh'
                 report_args = dict(
                     include_active=viewer or can_write_scope or scope in home_scopes,
-                    drafts=submitted, active_id=payload.get('active_id'), summary_only=summary_only, view_sheet=sheet_filter,
+                    drafts=submitted, active_id=payload.get('active_id'), form_only=form_only, summary_only=summary_only, view_sheet=sheet_filter,
                     lookup=lookup.strip().casefold() if lookup else None, lookup_round=lookup_round)
                 if visit:
                     report_args['only_shift'] = current_shift
@@ -4467,9 +4566,11 @@ def install_daily_inspection(app, controller, runtime):
                         if visit:
                             for field in ('url', 'id', 'actor', 'editor', 'shift_names', 'file_token', 'attachment'):
                                 item.pop(field, None)
-                            # The original second row contains named day and night rosters.
+                            # Keep date and shift fields but never expose named day/night rosters.
                             item['extra_cells'] = [cell for cell in item.get('extra_cells', [])
-                                                   if not re.fullmatch(r'[A-Z]+2', cell.get('cell', ''))]
+                                                   if not re.fullmatch(r'[A-Z]+2', cell.get('cell', ''))
+                                                   or re.fullmatch(r'\d{4}年|\d{1,2}[月日]|日期：\d{4}-\d{2}-\d{2}|[白夜]班',
+                                                                   str(cell.get('value') or ''))]
                 if action=='day-sheet' and report_professions is not None:
                     allowed = {form_sheet_key(template['name'], sheet['name']) for template in report['original_templates']
                                for sheet in template['sheets']}

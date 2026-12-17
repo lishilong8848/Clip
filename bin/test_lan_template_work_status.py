@@ -2400,7 +2400,7 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
                 manager = PortalAuthManager()
                 # Ordinary scope users must resolve to trusted HR own-floor
                 # identities with an enabled permission grant.
-                self._attach_portal_hr(manager, {
+                self._attach_current_account_hr(manager, {
                     "recAU": self._person("recAU", "a-user", "A用户", ["A"], "暖通工程师"),
                     "recBU": self._person("recBU", "b-user", "B用户", ["B"], "暖通工程师"),
                     "recCU": self._person("recCU", "c-user", "C用户", ["C"], "暖通工程师"),

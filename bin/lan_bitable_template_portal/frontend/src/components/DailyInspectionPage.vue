@@ -1,6 +1,6 @@
 <template>
   <InspectionEntry v-if="visitor && !visitScope" @select="enterBuilding" @back="back" />
-  <section v-else class="inspection-page inspection-theme" :class="{'is-inspection-immersive':immersive}" aria-label="日常巡检" data-v2-inline-feedback>
+  <section v-else class="inspection-page inspection-theme" :class="{'is-inspection-immersive':immersive,'inspection-visit':visitor}" aria-label="日常巡检" data-v2-inline-feedback>
     <header class="inspection-heading">
       <NButton v-if="visitor || !embedded || immersive" quaternary aria-label="返回" @click="back"><ArrowLeft :size="18" /></NButton>
       <div class="inspection-title"><h1>日常巡检</h1><p>{{ duty ? dutyLabel(duty) : '设备参数与测点读数' }}{{ visitor ? ' · 免登录' : '' }}</p></div>
@@ -487,6 +487,13 @@ const load = async()=>{
   if (props.visitor && !visitScope.value) return;
   if (await fetchState('load',undefined,state.value?.view_scope||visitScope.value) && !active.value) void refreshPreview();
 };
+async function refreshInspection(){
+ const previous=state.value;
+ await load();
+ if(props.visitor&&previous&&previous!==state.value&&previous.active?.id===state.value?.active?.id
+    &&previous.active?.review_version===state.value?.active?.review_version&&previous.archive_revision===state.value?.archive_revision)
+  await workbookPage.value?.reloadSheet();
+}
 function switchView(scope:string) {
   if (scope!==state.value?.view_scope) void fetchState('load',undefined,scope);
 }
@@ -543,6 +550,7 @@ onBeforeUnmount(()=>{
 </script>
 
 <style scoped>
+.inspection-page.inspection-visit{max-width:none;width:100%;box-sizing:border-box;grid-template-columns:minmax(0,1fr)}
 .inspection-page{display:grid;gap:10px;max-width:1500px;margin:auto;padding:10px 12px;min-width:0;background:var(--inspection-surface);color:var(--inspection-ink)}
 .inspection-heading,.inspection-start{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px}
 .inspection-heading{padding-bottom:8px;border-bottom:1px solid var(--inspection-line)}

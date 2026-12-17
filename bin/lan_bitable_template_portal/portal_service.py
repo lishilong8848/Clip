@@ -22294,10 +22294,10 @@ class MaintenancePortalService(RepairOperationsMixin):
             raise PortalError(f"{start_label}和{end_label}之间不能少于1小时。")
 
     @staticmethod
-    def _has_site_photo_payload(payload: dict[str, Any] | None) -> bool:
+    def _has_site_photo_payload(payload: dict[str, Any] | None, *, pending=True) -> bool:
         payload = payload if isinstance(payload, dict) else {}
         images = payload.get("extra_images")
-        if not isinstance(images, list):
+        if not isinstance(images, list) or not images:
             images = payload.get("site_photos")
         if not isinstance(images, list):
             return False
@@ -22307,6 +22307,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                     item.get("upload_id")
                     or item.get("file_token")
                     or item.get("token")
+                    or (item.get("local_image_id") if pending else "")
                     or ""
                 ).strip():
                     return True
@@ -22406,7 +22407,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                 isinstance(item, dict)
                 and matches_notice(item)
                 and (
-                    self._has_site_photo_payload(item)
+                    self._has_site_photo_payload(item, pending=False)
                     or self._site_photo_count_value(item) > 0
                 )
             ):
@@ -22425,7 +22426,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             merged_payload.setdefault("target_record_id", row.get("record_id"))
             merged_payload.setdefault("record_id", row.get("record_id"))
             if matches_notice(merged_payload) and (
-                self._has_site_photo_payload(merged_payload)
+                self._has_site_photo_payload(merged_payload, pending=False)
                 or self._site_photo_count_value(merged_payload) > 0
             ):
                 return True
@@ -22465,7 +22466,7 @@ class MaintenancePortalService(RepairOperationsMixin):
     @staticmethod
     def _site_photo_payload(request_payload: dict[str, Any]) -> list[dict[str, Any]]:
         images = request_payload.get("extra_images")
-        if not isinstance(images, list):
+        if not isinstance(images, list) or not images:
             images = request_payload.get("site_photos")
         if not isinstance(images, list):
             return []
@@ -22477,6 +22478,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                     copied.get("upload_id")
                     or copied.get("file_token")
                     or copied.get("token")
+                    or copied.get("local_image_id")
                     or ""
                 ).strip():
                     result.append(copied)
@@ -45236,10 +45238,12 @@ class MaintenancePortalService(RepairOperationsMixin):
         if base:
             expanded.update(copy.deepcopy(base))
         expanded.update(copy.deepcopy(patch))
-        explicit_site_photos = self._has_site_photo_payload(payload) or self._has_site_photo_payload(patch)
-        if not explicit_site_photos:
-            for stale_image_key in ("extra_images", "site_photos", "process_site_images"):
-                expanded.pop(stale_image_key, None)
+        # Do not let an old upload in the ongoing projection shadow a restored draft.
+        photos = self._site_photo_payload(patch) or self._site_photo_payload(payload)
+        for stale_image_key in ("extra_images", "site_photos", "process_site_images"):
+            expanded.pop(stale_image_key, None)
+        if photos:
+            expanded["extra_images"] = expanded["site_photos"] = photos
         if not (
             payload.get("ali_confirmation_images")
             or patch.get("ali_confirmation_images")
@@ -46246,6 +46250,14 @@ class MaintenancePortalService(RepairOperationsMixin):
         )
         if work_type != str(request_payload.get("work_type") or "").strip():
             request_payload = {**request_payload, "work_type": work_type}
+        if request_payload.get("_web_action_request") and work_type != WORK_TYPE_EVENT:
+            photos = self._site_photo_payload(request_payload)
+            if any(item.get("local_image_id") for item in photos):
+                from .local_notice_images import LocalNoticeImageStore
+                photos = LocalNoticeImageStore(self._state_store).resolve_site_drafts(
+                    photos, request_payload, canonical_target_record_id(request_payload)
+                )
+                request_payload = {**request_payload, "extra_images": photos, "site_photos": photos}
         if work_type == WORK_TYPE_EVENT:
             from .event_notice_web import prepare_event
             prepared = prepare_event(self,request_payload,job_id)

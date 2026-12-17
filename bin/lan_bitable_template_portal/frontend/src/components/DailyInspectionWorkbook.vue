@@ -92,7 +92,7 @@
               :tabindex="cell.editable || exemptionPicking ? 0 : undefined" :aria-label="cell.address+' '+(cell.exempt?'免填':cell.humidifier?cell.humidifier.device+' '+(cell.displayText||'选择启停'):cell.text)" :title="cell.exempt?'当前配置为免填':cell.humidifier&&!cell.humidityMode?'选择启停':undefined" @click="activateCell(cell)" @keydown.enter.prevent="activateCell(cell)">
               <select v-if="!mobileSheet && editing===cell.address && cell.stateCell && !cell.humidifier" v-model="editValue" v-focus data-native-select :aria-label="'编辑 '+cell.address" @click.stop @blur="commit(cell)" @change="completeEdit" @keydown.enter.stop @keydown.esc.stop="cancelEdit" @keydown.alt.up.stop.prevent="moveEdit(-1)" @keydown.alt.down.stop.prevent="moveEdit(1)"><option value="">{{ cell.mapped ? '待填写' : '空白' }}</option><option value="√">{{ cell.modeCell ? '√ 当前模式' : '√ 正常' }}</option><option value="×">× 异常</option><option value="△">△ 未运行</option><option v-if="cell.modeCell" value="/">/ 非当前模式</option></select>
               <input v-else-if="!mobileSheet && editing===cell.address && !cell.humidifier" v-model="editValue" v-focus :inputmode="cell.mapped ? 'decimal' : 'text'" enterkeyhint="done" @click.stop :aria-label="'编辑 '+cell.address" @blur="commit(cell)" @keydown.enter.stop.prevent="completeEdit" @keydown.esc.stop="cancelEdit" @keydown.alt.up.stop.prevent="moveEdit(-1)" @keydown.alt.down.stop.prevent="moveEdit(1)">
-              <span v-else class="cell-content" :class="{'filled-value':cell.filled}" :style="cellContentStyle(cell)"><span :style="filledTextStyle(cell)">{{ cell.displayText || '\u00a0' }}</span></span>
+              <span v-else class="cell-content" :class="{'filled-value':cell.filled}" :style="cellContentStyle(cell)"><span :style="filledTextStyle(cell)"><template v-if="!cell.filled && cell.displayText.includes('~')">{{ cell.displayText.slice(0,cell.displayText.indexOf('~')+1) }}<wbr>{{ cell.displayText.slice(cell.displayText.indexOf('~')+1) }}</template><template v-else>{{ cell.displayText || '\u00a0' }}</template></span></span>
               <svg v-if="cell.diagonal?.up || cell.diagonal?.down" class="cell-diagonal" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><line v-if="cell.diagonal.up" x1="0" y1="100" x2="100" y2="0" :stroke="cell.diagonal.color" vector-effect="non-scaling-stroke"/><line v-if="cell.diagonal.down" x1="0" y1="0" x2="100" y2="100" :stroke="cell.diagonal.color" vector-effect="non-scaling-stroke"/></svg>
             </td>
           </template></tr>
@@ -279,7 +279,7 @@ function updatePhoneScreen(){phoneScreen.value=phoneMedia.matches;void nextTick(
 const scope=ref(props.defaultScope||props.scopes[0]||'');
 const day=ref(props.defaultDate||new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',dateStyle:'short'}).format(new Date()));
 const cachedTemplates=shallowRef<Report['original_templates']>([]),layoutVersion=ref('');
-const compactZoom=12;
+const compactZoom=props.visitor&&mobileSheet.value?14:12;
 const report=shallowRef<Report>();const comparison=shallowRef<Report>();const error=ref(''),loading=ref(false),saving=ref(false),zoom=ref(compactZoom);
 const pageKey=ref(''),visited=ref(new Set<string>()),editing=ref(''),editValue=ref('');
 const editHumidity=ref<HumidityMode|''>('');
@@ -423,7 +423,13 @@ const columnCount=computed(()=>{
  for(const job of jobs.value)for(const c of job.cells)if(c.template===p.template&&c.sheet===p.name)end=Math.max(end,coords(c.cell)[1]+1);
  return end;
 });
-const scale=computed(()=>zoom.value/14);
+const sheetSpace=ref(0),autoFit=ref(true);
+const scale=computed(()=>{
+ const base=zoom.value/14;
+ if(!props.visitor||mobileSheet.value||!autoFit.value)return base;
+ const width=currentPage.value?.column_widths?.reduce((sum,px)=>sum+px,0);
+ return width?Math.min(2,Math.max(base,(sheetSpace.value-34)/width)):base;
+});
 const columnWidths=computed(()=>Array.from({length:columnCount.value},(_,i)=>currentPage.value?.column_widths ? currentPage.value.column_widths[i]*scale.value : columnWidth.value));
 const gridWidth=computed(()=>columnWidths.value.reduce((sum,width)=>sum+width,32));
 function rowHeight(index:number){return (currentPage.value?.row_heights?.[index]??32)*scale.value;}
@@ -712,7 +718,7 @@ function rememberSheet(key:string,value:Report){
  if(sheetCache.size>24)sheetCache.delete(sheetCache.keys().next().value!);
 }
 function clearSheetCache(){for(const key of sheetCache.keys())if(JSON.parse(key)[0]===context())sheetCache.delete(key);}
-let requestedArchiveRevision=props.archiveRevision;
+let requestedArchiveRevision=props.archiveRevision,shownArchiveRevision=props.archiveRevision;
 const presence=ref<Presence[]>([]);
 const syncedVisited=ref(new Set<string>());
 let progressRequest:AbortController|undefined;
@@ -759,7 +765,7 @@ async function syncProgress(){
  }
 }
 function roundMeta(r:RoundMeta):RoundMeta{return {id:r.id,round_id:r.round_id,shift:r.shift,round:r.round,version:r.version,status:r.status};}
-function context(){return JSON.stringify([scope.value,day.value,browseProfessions.value]);}
+function context(){return JSON.stringify([scope.value,day.value,browseProfessions.value,props.visitor?props.defaultShift:'']);}
 let mutation=0,inFlight:Job|undefined;
 let editor:{cell:GridCell;template:string;sheet:string;scope:string;date:string}|undefined;
 const editCell=computed(()=>editing.value?editor?.cell:undefined);
@@ -832,17 +838,20 @@ function saveAbnormal(){if(!abnormal.value||!abnormalNote.value.trim())return fa
 function cacheTemplates(templates:Report['original_templates'],version:string){cachedTemplates.value=templates;layoutVersion.value=version;if(browseProfessions.value)return;try{localStorage.setItem('inspection-layout:'+scope.value,JSON.stringify({version,templates}));}catch{/* Layout caching is optional. */}}
 function attachTemplates(value:Report){if(Array.isArray(value.original_templates)){cacheTemplates(value.original_templates,value.template_version||'');return;}if(value.template_version!==layoutVersion.value)throw new Error('巡检模板已更新，请刷新后核对。');value.original_templates=cachedTemplates.value;}
 function showTemplate(){if(!report.value?.draft_key&&cachedTemplates.value.length)report.value={scope:scope.value,date:day.value,draft_key:'',can_edit_history:false,rounds:[],original_templates:cachedTemplates.value};}
-async function loadTemplates(){if(browseProfessions.value)return;const key=context();try{const cached=JSON.parse(localStorage.getItem('inspection-layout:'+scope.value)||'null');if(cached?.version&&cached.version===props.templateVersion&&Array.isArray(cached.templates)&&cached.templates.every((t:{scope?:string})=>t.scope===scope.value)){cachedTemplates.value=cached.templates;layoutVersion.value=cached.version;showTemplate();return;}}catch{}
+async function loadTemplates(){if(browseProfessions.value)return;const key=context();try{const cached=JSON.parse(localStorage.getItem('inspection-layout:'+scope.value)||'null');if(cached?.version&&cached.version===props.templateVersion&&Array.isArray(cached.templates)&&cached.templates.length&&cached.templates.every((t:{scope?:string})=>t.scope===scope.value)){cachedTemplates.value=cached.templates;layoutVersion.value=cached.version;if(!props.visitor)showTemplate();return;}}catch{}
+ if(props.visitor)return;
  try{const data=await requestJson(inspectionApi()+'templates?scope='+scope.value+'&v='+encodeURIComponent(props.templateVersion||''),{cache:'no-store'}) as {scope:string;version:string;templates:Report['original_templates']};if(disposed||key!==context()||data.scope!==scope.value||(props.templateVersion&&data.version!==props.templateVersion)||!Array.isArray(data.templates))return;cacheTemplates(data.templates,data.version);showTemplate();await nextTick();measureHeight();}catch{/* The data response can still provide the template; its error remains visible. */}}
 async function load(force=false){
  if(disposed||dirty.value||saving.value||editing.value||abnormal.value)return;
- const selected=currentPage.value,cacheKey=sheetCacheKey(selected?.baseKey);
+ // The anonymous endpoint is already restricted to one shift. Fetch it once, including
+ // the layout on a cold visit. Never switch a populated form back to a summary.
+ const selected=props.visitor?undefined:currentPage.value,cacheKey=sheetCacheKey(selected?.baseKey);
  if(!force&&loadingKey===cacheKey&&controller&&!controller.signal.aborted)return;
  controller?.abort();const ctl=controller=new AbortController(),key=context(),stamp=mutation;
  loadingKey=cacheKey;
  requestedArchiveRevision=props.archiveRevision;
- const selection=selected ? {view_sheet:[selected.template,selected.name]} : {summary_only:true};
- const cached=sheetCache.get(cacheKey);
+ const selection=props.visitor ? {} : selected ? {view_sheet:[selected.template,selected.name]} : {summary_only:true};
+ const cached=props.visitor?undefined:sheetCache.get(cacheKey);
  const valid=()=>!disposed&&!ctl.signal.aborted&&controller===ctl&&key===context()&&stamp===mutation&&!dirty.value&&!editing.value&&!abnormal.value;
  const request=(archive_mode:'local'|'refresh')=>requestJson(inspectionApi()+'day-sheet',{method:'POST',
   body:JSON.stringify({scope:scope.value,date:day.value,drafts:{},form_only:true,template_version:layoutVersion.value,archive_mode,browse_professions:browseProfessions.value,...selection}),
@@ -851,7 +860,24 @@ async function load(force=false){
   if(!valid())return;
   if(value.scope!==scope.value||value.date!==day.value||!value.draft_key)throw new Error('巡检表返回的楼栋或日期不一致，未替换当前数据。');
   if(value.sheet_filter && JSON.stringify(value.sheet_filter)!==selected?.baseKey)throw new Error('返回的巡检工作表不一致，请刷新。');
-  attachTemplates(value);report.value=value;rememberSheet(cacheKey,value);
+  if(props.visitor){
+   const current=currentActive.value;
+   const incoming=value.rounds.find(r=>r.round_id===current?.id);
+   const previous=report.value;
+   if(value.summary_only||value.rounds.some(r=>r.shift!==props.defaultShift))
+    throw new Error('工作表与当前班次不一致，请刷新状态。');
+   if(current&&(!incoming||Number(incoming.version)<Number(current.review_version)||Number(incoming.version)<Number(previous?.rounds.find(r=>r.round_id===current.id)?.version))){
+    if(!value.archive_incomplete)throw new Error('本轮状态已变化，请刷新状态核对。');
+    error.value='本轮工作表正在核验，请稍后刷新。';
+    return;
+   }
+   const lostArchive=previous?.rounds.some(r=>r.status==='已归档'&&!value.rounds.some(next=>next.round_id===r.round_id));
+   if(lostArchive&&(value.archive_incomplete||shownArchiveRevision===requestedArchiveRevision)){
+    error.value='部分归档正在核验，已保留上次完整读数。';return;
+   }
+   shownArchiveRevision=requestedArchiveRevision;
+  }
+  attachTemplates(value);report.value=value;if(!props.visitor)rememberSheet(cacheKey,value);error.value='';
   const nextStorageKey='inspection-sheet-edits:'+value.draft_key;
   if(!browseProfessions.value&&nextStorageKey!==storageKey){
    storageUnverified=false;storageKey=nextStorageKey;
@@ -869,13 +895,13 @@ async function load(force=false){
   await nextTick();
   if(valid()){markViewed();measureHeight();restoreScroll();focusLookupTarget();}
  };
- loading.value=!cached;error.value='';
+ loading.value=!cached&&!(props.visitor&&sheetLoaded.value);error.value='';
  try{
   if(cached && (browseProfessions.value || !props.templateVersion || cached.template_version===props.templateVersion))await accept(cached);
   const local=await request('local');
   await accept(local);
   if(valid()&&(!selected||currentPage.value?.baseKey===selected.baseKey)
-      &&(force||currentActive.value?.source_locked!==true||local.archive_incomplete)){
+      &&(force||(!props.visitor&&currentActive.value?.source_locked!==true)||local.archive_incomplete)){
    const fresh=await request('refresh');
    if(valid())await accept(fresh);
   }
@@ -963,10 +989,11 @@ async function download(){
 }
 function chooseScope(value:string){
  if(value===scope.value||!props.scopes.includes(value)||props.parentBusy||storageUnverified||dirty.value||saving.value||editing.value||abnormal.value||sortOpen.value||exemptionSaving.value)return false;
+ if(props.visitor){emit('scope',value);return true;}
  scope.value=value;emit('scope',scope.value);void loadPreferences();reset();
  return true;
 }
-function changeScope(e:Event){chooseScope((e.target as HTMLSelectElement).value);}
+function changeScope(e:Event){const select=e.target as HTMLSelectElement;chooseScope(select.value);if(props.visitor)select.value=scope.value;}
 function changeDay(e:Event){if(props.visitor||props.parentBusy||storageUnverified||dirty.value||saving.value||editing.value||abnormal.value||sortOpen.value)return;day.value=(e.target as HTMLInputElement).value;reset();}
 function clearProgress(){progressRequest?.abort();progressRequest=undefined;syncedVisited.value=new Set();presence.value=[];}
 function reset(){cachedTemplates.value=[];layoutVersion.value='';settingsOpen.value=false;exemptionSheet.value=null;exemptionPicking.value=false;exemptionInput.value='';exemptionNotice.value='';sortOpen.value=false;lookupMode.value='';lookupTarget.value=undefined;reviewOpen.value=false;groupDraft.value={};sortTarget=undefined;controller?.abort();window.clearTimeout(timer);storageKey='';mutation++;scrollPositions.clear();editor=undefined;editing.value='';comparison.value=undefined;report.value=undefined;visited.value=new Set();clearProgress();pageKey.value='';selectedSlot.value='';chillerSelection.value='';void loadTemplates();void load();}
@@ -976,9 +1003,15 @@ watch([()=>props.defaultDate,()=>props.defaultShift],([date])=>{
  if(!allowNavigation()){error.value='班次已变化，未提交的填写保留在本机，请登录核对。';return;}
  day.value=date;reset();
 });
-watch(()=>currentActive.value?.id,()=>{clearProgress();restoreViewed();void nextTick(markViewed);if(!saving.value&&!dirty.value)void load();});
+watch(()=>currentActive.value?.id,(id,old)=>{
+ clearProgress();restoreViewed();void nextTick(markViewed);
+ if(saving.value||dirty.value)return;
+ if(props.visitor&&id!==old&&scope.value===props.defaultScope&&report.value?.draft_key)controller?.abort();
+ void load();
+});
 watch([()=>currentActive.value?.visited_sheets,()=>currentActive.value?.presence],restoreViewed);
-watch(()=>currentActive.value?.review_version,version=>{
+watch(()=>currentActive.value?.review_version,(version,previous)=>{
+ if(props.visitor&&(previous===undefined||version===undefined))return;
  if(!saving.value&&!dirty.value&&!editing.value&&report.value?.rounds.find(r=>r.round_id===currentActive.value?.id)?.version!==version){
   controller?.abort();
   void load();
@@ -990,7 +1023,7 @@ watch([()=>props.archiveRevision,archiveRefreshIdle],([revision,idle])=>{
  if(idle&&!storageUnverified&&revision!==requestedArchiveRevision)void load();
 });
 watch(()=>props.parentBusy,busy=>{if(!busy&&dirty.value&&!error.value)scheduleSave();});
-watch(()=>currentPage.value?.baseKey,()=>{if(currentPage.value&&!storageUnverified)void load();});
+watch(()=>currentPage.value?.baseKey,()=>{if(!props.visitor&&currentPage.value&&!storageUnverified)void load();});
 watch(dirty,value=>{if(!value&&currentPage.value&&!sheetLoaded.value&&!storageUnverified)void load();});
 const scrollElement=ref<HTMLElement>();const scrollPositions=new Map<string,{left:number;top:number}>();
 const sheetTabs=ref<HTMLElement>();
@@ -1003,12 +1036,12 @@ watch([sheetTabs,pageKey,orderedBase,rotation],()=>{
 },{flush:'post'});
 function rememberScroll(){const el=scrollElement.value;if(el)scrollPositions.set(viewKey.value,{left:el.scrollLeft,top:el.scrollTop});}
 function restoreScroll(){const el=scrollElement.value,pos=scrollPositions.get(viewKey.value);if(el){el.scrollLeft=pos?.left||0;el.scrollTop=pos?.top||0;}}
-function resizeSheet(delta:number){const el=scrollElement.value,previous=zoom.value;const next=Math.max(7,Math.min(28,previous+delta));const left=el?.scrollLeft||0,top=el?.scrollTop||0;zoom.value=next;void nextTick(()=>{if(el){el.scrollLeft=left*next/previous;el.scrollTop=top*next/previous;}});}
+function resizeSheet(delta:number){const el=scrollElement.value,previous=scale.value*14;autoFit.value=false;const next=Math.max(7,Math.min(28,previous+delta));const left=el?.scrollLeft||0,top=el?.scrollTop||0;zoom.value=next;void nextTick(()=>{if(el){el.scrollLeft=left*next/previous;el.scrollTop=top*next/previous;}});}
 let pinch:{element:HTMLElement;distance:number;zoom:number;x:number;y:number}|undefined;
 let pinchFrame=0;
 function touchPair(event:TouchEvent){if(event.touches.length!==2)return;const [a,b]=Array.from(event.touches);return {distance:Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY),x:(a.clientX+b.clientX)/2,y:(a.clientY+b.clientY)/2};}
 function localTouchPoint(el:HTMLElement,x:number,y:number){const box=el.getBoundingClientRect();if(rotation.value==='landscape')return {x:y-box.top,y:box.right-x};if(rotation.value==='portrait')return {x:box.bottom-y,y:x-box.left};return {x:x-box.left,y:y-box.top};}
-function startPinch(event:TouchEvent){const pair=touchPair(event),el=scrollElement.value;if(!pair||!el||pair.distance<8)return;if(event.cancelable)event.preventDefault();const pos=localTouchPoint(el,pair.x,pair.y);pinch={element:el,distance:pair.distance,zoom:zoom.value,x:el.scrollLeft+pos.x,y:el.scrollTop+pos.y};}
+function startPinch(event:TouchEvent){const pair=touchPair(event),el=scrollElement.value;if(!pair||!el||pair.distance<8)return;if(event.cancelable)event.preventDefault();const pos=localTouchPoint(el,pair.x,pair.y);autoFit.value=false;pinch={element:el,distance:pair.distance,zoom:zoom.value,x:el.scrollLeft+pos.x,y:el.scrollTop+pos.y};}
 function movePinch(event:TouchEvent){const pair=touchPair(event),state=pinch;if(!pair||!state)return;if(event.cancelable)event.preventDefault();cancelAnimationFrame(pinchFrame);pinchFrame=requestAnimationFrame(()=>{pinchFrame=0;if(disposed||state.element!==scrollElement.value)return;const next=Math.max(7,Math.min(28,Math.round(state.zoom*pair.distance/state.distance*100)/100)),ratio=next/state.zoom;zoom.value=next;void nextTick(()=>{if(disposed||state.element!==scrollElement.value)return;const pos=localTouchPoint(state.element,pair.x,pair.y);state.element.scrollLeft=state.x*ratio-pos.x;state.element.scrollTop=state.y*ratio-pos.y;});});}
 function endPinch(event:TouchEvent){if(event.touches.length<2)pinch=undefined;}
 function changeProfessionView(event:Event){
@@ -1027,6 +1060,14 @@ function measureHeight(){
  const height=rotation.value?window.innerWidth:visibleHeight;
  availableHeight.value=Math.max(0,height-(mobileSheet.value?0:rootElement.value.getBoundingClientRect().top)-2);
 }
+const sheetObserver=typeof ResizeObserver==='undefined'?null:new ResizeObserver(entries=>{
+ const pane=scrollElement.value;
+ if(pane&&entries.some(entry=>entry.target===pane))sheetSpace.value=pane.clientWidth;
+});
+watch(scrollElement,el=>{
+ sheetObserver?.disconnect();
+ if(props.visitor&&el){sheetSpace.value=el.clientWidth;sheetObserver?.observe(el);}
+},{flush:'post'});
 onMounted(()=>{measureHeight();phoneMedia.addEventListener('change',updatePhoneScreen);window.addEventListener('resize',measureHeight);window.addEventListener('orientationchange',measureHeight);window.screen.orientation?.addEventListener?.('change',measureHeight);window.visualViewport?.addEventListener('resize',measureHeight);});
 watch(orderedBase,()=>{if(!currentPage.value)pageKey.value=preferredPage();});
 let preferenceGeneration=0;
@@ -1162,12 +1203,12 @@ function joinProfession(profession:string){
 }
 function allowNavigation(){finishEdit();if(storageUnverified||dirty.value||saving.value||editing.value||abnormal.value||sortOpen.value){error.value='请先保存单元格修改，再离开巡检表。';return false;}return true;}
 const unregister=registerNavigationGuard(allowNavigation);
-defineExpose({allowNavigation});
+defineExpose({allowNavigation,reloadSheet:()=>load(true)});
 function unload(e:BeforeUnloadEvent){if(dirty.value||saving.value||editing.value||abnormal.value)warnBeforeUnload(e);}
 window.addEventListener('beforeunload',unload);
 const progressTimer=window.setInterval(()=>void syncProgress(),12000);
 void loadTemplates();void load();void loadPreferences();
-onBeforeUnmount(()=>{disposed=true;controller?.abort();clearProgress();window.clearInterval(progressTimer);window.clearTimeout(timer);cancelAnimationFrame(pinchFrame);pinch=undefined;persist();unregister();phoneMedia.removeEventListener('change',updatePhoneScreen);window.removeEventListener('beforeunload',unload);window.removeEventListener('resize',measureHeight);window.removeEventListener('orientationchange',measureHeight);window.screen.orientation?.removeEventListener?.('change',measureHeight);window.visualViewport?.removeEventListener('resize',measureHeight);});
+onBeforeUnmount(()=>{sheetObserver?.disconnect();disposed=true;controller?.abort();clearProgress();window.clearInterval(progressTimer);window.clearTimeout(timer);cancelAnimationFrame(pinchFrame);pinch=undefined;persist();unregister();phoneMedia.removeEventListener('change',updatePhoneScreen);window.removeEventListener('beforeunload',unload);window.removeEventListener('resize',measureHeight);window.removeEventListener('orientationchange',measureHeight);window.screen.orientation?.removeEventListener?.('change',measureHeight);window.visualViewport?.removeEventListener('resize',measureHeight);});
 
 useUsageOverlay('daily_inspection/main', 'daily_inspection/settings', () => settingsOpen.value);
 </script>
@@ -1271,6 +1312,7 @@ useUsageOverlay('daily_inspection/main', 'daily_inspection/settings', () => sett
 .book-scroll td{position:relative;line-height:normal}
 .book-scroll td>.cell-content{position:absolute;inset:0 2px;display:flex;flex-direction:column;overflow:hidden;line-height:normal}
 .cell-content>span{flex:0 0 auto;max-height:100%;overflow:hidden}
+.book-scroll td>.cell-content:not(.filled-value)>span{overflow-wrap:anywhere}
 .book-scroll td>.filled-value{align-items:center;text-align:center;letter-spacing:normal;font-weight:normal;font-style:normal}
 .filled-value>span{white-space:nowrap;max-width:none;line-height:1.2;overflow:visible}
 .book-scroll tbody .row-number{height:auto;padding:0;line-height:1}

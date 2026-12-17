@@ -3,7 +3,7 @@
   :class="{'full-height':mobileSheet,'rotate-landscape':rotation==='landscape','rotate-portrait':rotation==='portrait','compact-editor-view':mobileSheet && editing && (availableHeight<260 || rotatedWidth<300)}"
   :style="{'--available-height':availableHeight+'px','--rotated-width':rotatedWidth+'px'}">
   <div class="ins-toolbar"><header class="ins-bar ins-head">
-    <div class="ins-title"><strong :title="currentPage?.name">{{ visitor && mobileSheet ? scope+'楼 · ' : '' }}{{ currentPage?.name || '巡检工作簿' }}</strong><small v-if="!mobileSheet">{{ scope }}楼 · {{ mobilePhase || day }}</small></div>
+    <div class="ins-title"><strong :title="currentPage?.name">{{ visitor && mobileSheet ? scope+'楼 · '+(shownSlot?shownSlot+' · ':'') : '' }}{{ currentPage?.name || '巡检工作簿' }}</strong><small v-if="!mobileSheet">{{ scope }}楼 · {{ mobilePhase || day }}</small></div>
     <div class="ins-actions">
       <slot v-if="!browseProfessions" name="round-start" :current="isCurrentDate" :target="dialogRoot" :locked="actionLocked" :compact="mobileSheet"/>
       <button v-if="mobileSheet" :aria-expanded="compactMenu" @click="compactMenu=!compactMenu">{{ compactMenu?'收起操作':'轮次与选表' }}</button>
@@ -15,8 +15,8 @@
   <div v-show="!mobileSheet || compactMenu" class="ins-controls">
     <div class="ins-line">
       <label>楼栋<select data-native-select :value="scope" :disabled="actionLocked || !!lockReason || exemptionSaving" @change="changeScope"><option v-for="s in props.scopes" :key="s" :value="s">{{ s }}楼</option></select></label>
-      <span v-if="visitor">{{ day }} · {{ defaultShift }}班 · 免登录</span>
-      <label v-else>日期<input type="date" :value="day" :disabled="actionLocked || !!lockReason" @change="changeDay"/></label>
+      <span v-if="visitor && mobileSheet">{{ day }} · {{ defaultShift }}班 · 免登录</span>
+      <label v-else-if="!visitor">日期<input type="date" :value="day" :disabled="actionLocked || !!lockReason" @change="changeDay"/></label>
       <template v-if="mobileSheet"><button v-show="!visitor" @click="openSettings()" :disabled="!!abnormal || exemptionSaving">表格设置</button><button v-if="mobileSheet" @click="toggleScreenLayout()">转{{ screenLayout==='portrait'?'横':'竖' }}屏</button><button v-if="mobileSheet" @click="allowNavigation() && emit('exit')">返回</button></template>
       <slot v-if="mobileSheet" name="archive-trigger" :target="dialogRoot"/>
       <div class="ins-rounds" aria-label="巡检轮次"><button v-for="slot in roundStates" :key="slot.slot" :aria-pressed="shownSlot===slot.slot" :disabled="!!abnormal || saving" @click="selectSlot(slot.slot)">

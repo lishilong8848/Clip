@@ -215,6 +215,53 @@ class LocalNoticeImageStore:
             str(item.get("file_name") or path.name),
         )
 
+    def resolve_site_drafts(self, photos: list[dict], request: dict, target: str) -> list[dict]:
+        """A reopened draft has a durable image ID, not necessarily a temporary upload ID."""
+        owner = str(request.get("_auth_open_id") or "").strip()
+        scope = str(request.get("scope") or "").strip().upper()
+        work = str(request.get("work_type") or "").strip()
+        keys = {str(request.get(k) or "").strip() for k in
+                ("source_record_id", "manual_id", "active_item_id", "target_record_id")}
+        keys.discard("")
+        identities = keys | {f"{work}:{key}" for key in keys}
+        seen, result = set(), []
+        for photo in photos:
+            image_id = str(photo.get("local_image_id") or "").strip()
+            if not image_id:
+                result.append(photo)
+                continue
+            if image_id in seen:
+                continue
+            seen.add(image_id)
+            item = self.get(image_id)
+            bound = item.get("target_record_id")
+            identity = str(item.get("identity") or "")
+            # The assistant panel identifies an upload by run/item, and requires its original receipt.
+            upload_id = str(photo.get("upload_id") or "").strip()
+            attachment = self.state_store.get_notice_upload_attachment(upload_id) if upload_id else None
+            panel = identity.startswith("notice-panel:") and attachment and request.get("_notice_card_submission")
+            if (item.get("kind") != "site" or item.get("local_image_id") != image_id
+                    or not owner or item.get("owner_open_id") != owner
+                    or not scope or item.get("scope") != scope
+                    or (item.get("work_type") and item["work_type"] != work)
+                    or (bound and bound != target) or (item.get("target_written") and not bound)
+                    or (not bound and identity not in identities and not panel)):
+                raise PortalError("现场照片与当前账号、楼栋或通告不一致，请重新核对。")
+            if attachment and (attachment.get("open_id") != owner or
+                               hashlib.sha256(attachment["content"]).hexdigest() != item.get("sha256")):
+                raise PortalError("现场照片与暂存回执不一致，请重新选择照片。")
+            receipt = {k: item[k] for k in ("local_image_id", "file_name", "mime_type", "size")}
+            if item.get("feishu_file_token"):
+                receipt["file_token"] = item["feishu_file_token"]
+            elif attachment:
+                receipt["upload_id"] = upload_id
+            else:
+                content, _, _ = self.content(image_id)
+                if not content or hashlib.sha256(content).hexdigest() != item.get("sha256"):
+                    raise PortalError("暂存的现场照片已损坏，请重新选择照片。")
+            result.append(receipt)
+        return result
+
     def list(
         self,
         identity: str,
