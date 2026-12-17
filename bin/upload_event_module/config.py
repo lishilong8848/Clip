@@ -1229,6 +1229,7 @@ ALI_CONFIRMATION_TYPES = {
     "repair": "设备检修",
     "polling": "设备轮巡",
     "adjust": "设备调整",
+    "maintenance": "维保通告",
 }
 ALI_CONFIRMATION_FIELDS = {
     "ali_confirmation_snapshot": "阿里确认截图",
@@ -1260,6 +1261,8 @@ CHANGE_NOTICE_FIELDS = {
 }
 
 MAINTENANCE_NOTICE_FIELDS = {
+    **ALI_CONFIRMATION_FIELDS,
+    "title": "名称",
     "status": "维保状态",
     "name": "名称",
     "specialty": "专业",

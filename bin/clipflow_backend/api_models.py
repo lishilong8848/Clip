@@ -85,6 +85,7 @@ class PollingWorkOrderActivateRequest(APIModel):
 
 
 class ChangeConfirmationScreenshotRequest(APIModel):
+    work_type: str = Field(default="", max_length=32)
     upload_id: str = Field(default="", max_length=128)
     local_image_id: str = Field(default="", max_length=80)
 

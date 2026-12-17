@@ -13,6 +13,7 @@ from urllib.parse import quote, urlencode
 
 from lan_bitable_template_portal.identity_utils import is_local_record_id
 from lan_bitable_template_portal.notice_undo_time import undo_time_text
+from upload_event_module.services.ali_confirmation import requires_ali_confirmation
 from upload_event_module.building_normalizer import extract_building_codes
 from upload_event_module.core.notice_titles import (
     SCOPED_NOTICE_SITE_PATTERN, NOTICE_SITE_PREFIX, TITLE_BUILDING_PATTERN, TITLE_SCOPE_CONTINUATION,
@@ -781,13 +782,17 @@ def _change_confirmation_uploader(
     confirmed: bool,
     fresh_for_today: bool,
     existing_images: list[dict[str, Any]] | None = None,
+    required: bool = False,
 ) -> str:
-    if _work_type(work_type) not in {"change", "repair", "adjust", "polling"}:
+    work_type = _work_type(work_type)
+    if work_type not in {"maintenance", "change", "repair", "adjust", "polling"}:
         return ""
+    hidden = " hidden" if work_type == "maintenance" and not required else ""
     count = max(0, _to_int(existing_count, 0))
     upload_now = '<button class="btn primary compact-upload" id="lite-ali-confirmation-upload-now" type="button" disabled>上传</button>'
     return f"""
-        <section class="site-photo-panel ali-confirmation-panel" data-ali-confirmation-panel
+        <section class="site-photo-panel ali-confirmation-panel" data-ali-confirmation-panel{hidden}
+          data-work-type="{_e(work_type)}" data-required="{'1' if required else '0'}"
           data-target-record-id="{_e(target_record_id)}" data-existing-count="{_e(count)}"
           data-confirmed="{_e('1' if confirmed else '0')}"
           data-fresh-for-today="{_e('1' if fresh_for_today else '0')}"
@@ -2395,6 +2400,10 @@ def _detail_form(
         _to_int(source.get("ali_confirmation_screenshot_count"), 0),
         len(ali_confirmation_images),
     )
+    ali_required = bool(ongoing_item and (
+        source.get("ali_confirmation_required")
+        or requires_ali_confirmation(NOTICE_TYPE_BY_WORK_TYPE.get(work), source)
+    ))
     h_building_confirmed = bool(source.get("h_building_confirmed"))
     ali_confirmation_fresh_for_today = _truthy_display(
         source.get("ali_confirmation_fresh_for_today")
@@ -2566,7 +2575,7 @@ def _detail_form(
         {_polling_work_order_selector(work)}
         {_polling_work_order_status(source, work)}
         {_site_photo_uploader(work, site_photo_count, site_photo_images)}
-        {_change_confirmation_uploader(work, target_record_id=target_record_id, existing_count=ali_confirmation_count, confirmed=h_building_confirmed, fresh_for_today=ali_confirmation_fresh_for_today, existing_images=ali_confirmation_images)}
+        {_change_confirmation_uploader(work, target_record_id=target_record_id, existing_count=ali_confirmation_count, confirmed=h_building_confirmed, fresh_for_today=ali_confirmation_fresh_for_today, existing_images=ali_confirmation_images, required=ali_required)}
         <section class="notice-preview" aria-live="polite">
           <div class="preview-head">
             <div class="preview-heading"><span>发送预览</span><span id="lite-preview-action" class="preview-action"></span></div>
@@ -5817,9 +5826,16 @@ def render_workbench_lite(
       }}
       updateAliConfirmationUi(form);
     }}
+    function requiresAliConfirmation(form, panel) {{
+      if (!panel) return false;
+      if (panel.dataset.workType !== 'maintenance' || panel.dataset.required === '1') return true;
+      const fields = ['title', 'content', 'reason', 'impact', 'progress', 'location'];
+      const values = fields.map(key => previewValue(form, key));
+      return ['水质维护', '非计划性'].every(word => values.some(value => String(value || '').includes(word)));
+    }}
     function aliConfirmationPayload(form) {{
       const panel = form?.querySelector('[data-ali-confirmation-panel]');
-      if (!panel || !liteAliConfirmationImage || liteAliConfirmationImage.remote_uploaded) return [];
+      if (!requiresAliConfirmation(form, panel) || !liteAliConfirmationImage || liteAliConfirmationImage.remote_uploaded) return [];
       return [{{
         upload_id: String(liteAliConfirmationImage.upload_id || ''),
         local_image_id: String(liteAliConfirmationImage.local_image_id || ''),
@@ -5840,6 +5856,7 @@ def render_workbench_lite(
       const panel = form?.querySelector('[data-ali-confirmation-panel]');
       const hidden = form?.querySelector('[name="ali_confirmation_images_json"]');
       if (!panel || !hidden) return;
+      panel.hidden = !requiresAliConfirmation(form, panel);
       hidden.value = JSON.stringify(aliConfirmationPayload(form));
       const existing = Number(panel.dataset.existingCount || 0) || 0;
       const existingImages = parsePanelImages(panel);
@@ -5952,10 +5969,10 @@ def render_workbench_lite(
           if (!uploaded?.upload_id) throw new Error('阿里确认截图上传失败');
           liteAliConfirmationImage = {{ ...liteAliConfirmationImage, ...uploaded }};
         }}
-        if (!targetRecordId) {{
+        if (!targetRecordId || (panel.dataset.workType === 'maintenance' && panel.dataset.required !== '1')) {{
           liteAliConfirmationImage.staged = true;
           updateAliConfirmationUi(form);
-          showAliConfirmationResult(form, '截图已在本机暂存，发送开始通告时将一并上传。', 'success');
+          showAliConfirmationResult(form, '截图已在本机暂存，发送通告时将一并上传。', 'success');
           showLiteSuccess('阿里确认截图已暂存');
           return;
         }}
@@ -5965,7 +5982,7 @@ def render_workbench_lite(
           method: 'POST',
           credentials: 'same-origin',
           headers: {{ 'Content-Type': 'application/json' }},
-          body: JSON.stringify({{ upload_id: item.upload_id, local_image_id: item.local_image_id || '' }}),
+          body: JSON.stringify({{ upload_id: item.upload_id, local_image_id: item.local_image_id || '', work_type: panel.dataset.workType || '' }}),
         }});
         const data = await response.json().catch(() => ({{}}));
         if (handleLiteAuthRequired(response, data)) return;
@@ -6501,6 +6518,10 @@ def render_workbench_lite(
       }}
       schedulePlanMatch(targetForm);
       const title = previewValue(targetForm, 'title');
+      const aliPanel = targetForm.querySelector('[data-ali-confirmation-panel]');
+      if (aliPanel && aliPanel.hidden === requiresAliConfirmation(targetForm, aliPanel)) {{
+        updateAliConfirmationUi(targetForm);
+      }}
       const action = targetForm.dataset.action || 'start';
       const workType = targetForm.querySelector('[name="work_type"]')?.value || targetForm.dataset.workType || 'maintenance';
       if (workType === 'polling') updatePollingSelectionSummary(targetForm);

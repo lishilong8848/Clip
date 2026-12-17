@@ -22,7 +22,7 @@ from lan_bitable_template_portal.state_store import LanPortalStateStore
 from openclaw_service.assistant import lighthouse_ali_review as reviewer
 from upload_event_module.services import feishu_service, robot_webhook as robot
 from upload_event_module.config import ALI_CONFIRMATION_TYPES as TYPES, get_field_config
-from test_ali_confirmation import HANDLERS, TITLE, evidence, screenshot
+from test_ali_confirmation import HANDLERS, TITLE, case_title, evidence, screenshot
 
 
 class Runtime(server.PortalRuntime):
@@ -60,7 +60,7 @@ class DualPathTests(unittest.TestCase):
         self.bind(server, "create_bitable_record_by_payload", self.create)
         # Resolve tables and build batch_get/PUT requests with the production handlers.
         self.bind(feishu_service, "config", SimpleNamespace(
-            app_token="isolated", user_token="fixture", table_id_biangeng="change",
+            app_token="isolated", user_token="fixture", table_id_biangeng="change", table_id_weibao="maintenance",
             table_id_overhaul="repair", table_id_polling="polling", table_id_tiaozheng="adjust"))
         self.bind(feishu_service, "check_token_status", lambda:True)
         self.bind(feishu_service, "_feishu_request", self.bitable_request)
@@ -124,7 +124,7 @@ class DualPathTests(unittest.TestCase):
         self.assertEqual(kind, TYPES[self.work])
         self.assertNotIn((kind, self.rid), self.rows)
         fields = HANDLERS[self.work](kind).build_create_fields(payload)
-        self.assertEqual(fields.get(get_field_config(kind)["title"]),TITLE)
+        self.assertEqual(fields.get(get_field_config(kind)["title"]),case_title(self.work))
         self.assertEqual(fields["阿里确认截图"], [{"file_token":payload.ali_confirmation_file_tokens[0]}])
         self.assertFalse(fields["H楼确认"])
         self.assertEqual(self.media[fields["阿里确认截图"][0]["file_token"]], self.raw)
@@ -193,7 +193,7 @@ class DualPathTests(unittest.TestCase):
                 data = {"work_type":work,"notice_type":kind,"operation_id":"op-"+self.rid,
                     "record_id":"local-"+self.rid,"active_item_id":"active-"+self.rid,
                     "_is_placeholder_record":True,"buildings":["E楼"],"specialty":"电气",
-                    "text":f"【{kind}】状态：开始\n【{label}】{TITLE}\n【进度】准备完成"}
+                    "text":f"【{kind}】状态：开始\n【{label}】{case_title(work)}\n【进度】准备完成"}
                 dialog.set_data(data,action_type="upload")
                 self.assertFalse(dialog.ali_row.isHidden())
                 path = self.tmp / (self.rid+".png")
@@ -232,10 +232,10 @@ class DualPathTests(unittest.TestCase):
             for approve in (True,False):
                 self.select_case("Web",work,approve)
                 mapping = get_field_config(kind)
-                self.add_row({mapping["title"]:TITLE, mapping["status"]:"开始","楼栋":["E楼"],
+                self.add_row({mapping["title"]:case_title(work), mapping["status"]:"开始","楼栋":["E楼"],
                               "H楼确认":False, "阿里确认截图":[]})
                 Runtime._track_change_confirmation_payload({"work_type":work,"notice_type":kind,
-                    "target_record_id":self.rid, "building_codes":["E"], "title":TITLE})
+                    "target_record_id":self.rid, "building_codes":["E"], "title":case_title(work)})
         with sync_playwright() as driver:
             browser = driver.chromium.launch(headless=True)
             page = browser.new_page(service_workers="block")
@@ -282,8 +282,8 @@ class DualPathTests(unittest.TestCase):
                     + ''.join(f'<input type="hidden" name="{key}" value="{value}">' for key,value in dict(
                         scope="E",work_type=work,notice_type=TYPES[work],active_item_id=rid,target_record_id=rid).items())
                     + f'<input name="building_codes" type="checkbox" checked value="E"><label><span>名称</span>'
-                      f'<input name="title" value="{TITLE}"></label><label><span>进度</span><textarea name="progress">已检查</textarea></label>'
-                      '<section data-ali-confirmation-panel data-existing-images="[]"></section>'
+                      f'<input name="title" value="{case_title(work)}"></label><label><span>进度</span><textarea name="progress">已检查</textarea></label>'
+                      '<section data-ali-confirmation-panel data-required="1" data-existing-images="[]"></section>'
                       '<button name="submit_action" value="update">更新</button></form>')
             return ok({"fragments":{"detail":form}})
         if url.path == "/api/workbench/dingtalk-options":
@@ -357,11 +357,11 @@ class DualPathTests(unittest.TestCase):
     def test_qt_and_web_replay(self):
         self.run_qt()
         self.run_web()
-        self.assertEqual(len(self.rows),16)
-        self.assertEqual(len(set(self.checked)),16)
-        self.assertEqual(len(self.checked),16)
-        self.assertEqual(len({uuid for uuid,_ in self.posted}),8)
-        self.assertEqual(len(self.posted),8)
+        self.assertEqual(len(self.rows),20)
+        self.assertEqual(len(set(self.checked)),20)
+        self.assertEqual(len(self.checked),20)
+        self.assertEqual(len({uuid for uuid,_ in self.posted}),10)
+        self.assertEqual(len(self.posted),10)
         robot.send_interactive_to_chat_id.assert_not_called()
         robot.send_text_to_chat_id.assert_not_called()
-        print("Qt 8 + Web 8 | AI 8 | H 8 | checkbox writes 16 | group sends 0")
+        print("Qt 10 + Web 10 | AI 10 | H 10 | checkbox writes 20 | group sends 0")

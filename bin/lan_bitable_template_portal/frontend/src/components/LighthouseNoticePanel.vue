@@ -87,6 +87,7 @@
 </template>
 
 <script setup lang="ts">
+import { requiresAliConfirmation } from '../workspace-v2/noticeForm';
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { AlertCircle, Building2, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Clock3, ImagePlus, ListChecks, Loader2, Pencil, RefreshCw, RotateCcw, Save, Search, Send, Upload, X } from 'lucide-vue-next';
 import { ApiError, requestBinaryJson, requestJson, type Dict } from '../api/client';
@@ -186,7 +187,11 @@ async function loadSops(item: Dict, query = ''): Promise<void> {
   } catch (e) { if (!disposed && run.value?.id === identity && sopDirectories[item.key] === entry) entry.error = e instanceof Error ? e.message : '工单目录读取失败，请重试'; }
   finally { entry.loading = false; }
 }
-function photoFields(item: Dict): Dict[] { return (item.fields || []).filter((field: Dict) => field.kind === 'photos'); }
+function photoFields(item: Dict): Dict[] {
+  const ali = requiresAliConfirmation({ values:item.draft || {}, aliRequired:item.ali_confirmation_required===true });
+  return (item.fields || []).filter((field: Dict) => field.kind === 'photos'
+    && (field.key !== 'ali_confirmation_images' || ali));
+}
 function photoErrorKey(item: Dict, field: Dict): string { return item.key + ':' + field.key; }
 function showPhotoError(item: Dict, field: Dict, message: string): void { photoErrors[photoErrorKey(item, field)] = message; }
 function clearPhotoError(item: Dict, field: Dict): void { delete photoErrors[photoErrorKey(item, field)]; }

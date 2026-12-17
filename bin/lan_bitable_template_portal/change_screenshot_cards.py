@@ -52,7 +52,7 @@ def render(task, token, link, done=False, *, image_keys=()):
     from upload_event_module.core.notice_titles import canonical_notice_title, record_notice_buildings
     text=lambda s:{'tag':'plain_text','content':s}
     start = format_start_time(task.get('started_at'))
-    label = {"change": "变更", "repair": "检修", "polling": "设备轮巡", "adjust": "设备调整"}.get(task.get("work_type"), "变更")
+    label = {"maintenance": "维保", "change": "变更", "repair": "检修", "polling": "设备轮巡", "adjust": "设备调整"}.get(task.get("work_type"), "变更")
     details = '\n'.join((
         label + '名称：' + (canonical_notice_title(plain(task.get('title')), record_notice_buildings(task) or ()) or '未记录'),
         '楼栋：' + (plain(task.get('building')) or '未记录'),

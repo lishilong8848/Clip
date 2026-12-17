@@ -118,6 +118,7 @@ class MaintenanceNoticeHandler(BaseNoticeHandler):
                 {"file_token": token} for token in payload.extra_file_tokens
             ]
 
+        self.add_ali_confirmation(fields, payload)
         return fields
 
     def build_update_fields(self, payload: NoticePayload) -> dict:
@@ -201,6 +202,7 @@ class MaintenanceNoticeHandler(BaseNoticeHandler):
                 {"file_token": token} for token in extra_tokens
             ]
 
+        self.add_ali_confirmation(fields, payload)
         return fields
 
     def _extract_section(self, text: str, label: str) -> str:

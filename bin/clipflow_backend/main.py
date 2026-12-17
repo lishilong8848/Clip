@@ -7623,6 +7623,7 @@ class FastAPIPortalController:
                     record_id,
                     upload_id=str(payload.get("upload_id") or ""),
                     local_image_id=str(payload.get("local_image_id") or ""),
+                    work_type=str(payload.get("work_type") or ""),
                     actor_open_id=open_id,
                     actor_name=str(user.get("name") or user.get("en_name") or ""),
                     allowed_scopes=PortalRuntime.auth_manager.session_scopes(session),

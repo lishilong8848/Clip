@@ -69,7 +69,7 @@ class EndPhotoGateTests(unittest.TestCase):
         """When the local projection has no photo but the real target has
         site_images, the real (non-mock) backend re-reads the target and
         performs exactly one bitable write."""
-        prepared = self._prepare_end()
+        prepared = {**self._prepare_end(), "paired_target_role": "maintenance_mirror"}
         target = prepared["target_record_id"]
         with (
             # The real backend path (real_write_allowed) is what performs the
@@ -111,7 +111,10 @@ class EndPhotoGateTests(unittest.TestCase):
                 "query_record_by_id",
                 return_value=(
                     True,
-                    {"fields": {SITE_PHOTO_FIELD: [{"file_token": "site-tok-1"}]}},
+                    {"fields": {
+                        "名称": "EA118_C01机房E楼水质维护（非计划性）",
+                        SITE_PHOTO_FIELD: [{"file_token": "site-tok-1"}],
+                    }},
                 ),
             ) as query_record,
             patch.object(
@@ -131,6 +134,7 @@ class EndPhotoGateTests(unittest.TestCase):
 
         self.assertTrue(ok, message)
         self.assertEqual(record_id, "rec-mirror-main")
+        self.assertTrue(update.call_args.args[2]._clipflow_maintenance_mirror)
         query_record.assert_called_once_with(target, MAINTENANCE_NOTICE_TYPE)
         # The remote-photo path performs exactly one real bitable update.
         update.assert_called_once()

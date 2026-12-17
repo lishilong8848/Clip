@@ -150,7 +150,7 @@ def _migrate_legacy_notice_photos(doc):
     """
     if not isinstance(doc, dict) or str(doc.get("state") or "") not in ("edit", "failed"):
         return
-    from .notice_panel_data import photo_fields_for
+    from .notice_panel_data import ALI_WORK_TYPES, photo_fields_for
     for item in doc.get("items") or []:
         if not isinstance(item, dict):
             continue
@@ -170,7 +170,7 @@ def _migrate_legacy_notice_photos(doc):
         if not isinstance(draft, dict):
             continue
         draft.setdefault("extra_images", [])
-        if work_type in {"change", "repair", "polling", "adjust"}:
+        if work_type in ALI_WORK_TYPES:
             draft.setdefault("ali_confirmation_images", [])
             if not isinstance(draft["ali_confirmation_images"], list):
                 draft["ali_confirmation_images"] = []

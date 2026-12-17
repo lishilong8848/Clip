@@ -13,6 +13,7 @@ from upload_event_module.config import ALI_CONFIRMATION_TYPES
 
 RULE_VERSION = 2
 _HEADERS = {
+    "maintenance": ("维保通告", "维护通告"),
     "change": ("变更通告", "设备变更"),
     "repair": ("检修通告", "设备检修"),
     "adjust": ("设备调整", "设备调整通告"),

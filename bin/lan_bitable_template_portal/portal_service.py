@@ -34,6 +34,7 @@ from typing import Any, Callable
 from urllib.parse import quote, urlencode, urlparse
 import xml.etree.ElementTree as ET
 
+from upload_event_module.services.ali_confirmation import requires_ali_confirmation
 from upload_event_module.config import (
     EVENT_NOTICE_FIELDS,
     MAINTENANCE_NOTICE_FIELDS,
@@ -34585,8 +34586,13 @@ class MaintenancePortalService(RepairOperationsMixin):
         site_photos = target_fields.get("过程现场图片")
         payload["site_photos"] = copy.deepcopy(site_photos) if isinstance(site_photos, list) else []
         payload["site_photo_count"] = len(payload["site_photos"])
-        if work_type in {WORK_TYPE_CHANGE, WORK_TYPE_REPAIR, WORK_TYPE_POLLING, WORK_TYPE_ADJUST}:
-            ali_screenshot = target_fields.get("阿里确认截图")
+        ali_fields = target_fields
+        if notice_type == NOTICE_TYPE_MAINTENANCE:
+            ali_fields = {**target_fields, **(target_record.get("raw_fields") or {})}
+        if requires_ali_confirmation(notice_type, ali_fields):
+            if notice_type == NOTICE_TYPE_MAINTENANCE:
+                payload["ali_confirmation_required"] = True
+            ali_screenshot = ali_fields.get("阿里确认截图")
             payload["ali_confirmation_images"] = (
                 copy.deepcopy(ali_screenshot) if isinstance(ali_screenshot, list) else []
             )
@@ -34595,13 +34601,17 @@ class MaintenancePortalService(RepairOperationsMixin):
                 if isinstance(ali_screenshot, list)
                 else 1 if ali_screenshot else 0
             )
-            h_confirmation = target_fields.get("H楼确认")
+            h_confirmation = ali_fields.get("H楼确认")
             payload["h_building_confirmed"] = (
                 h_confirmation
                 if isinstance(h_confirmation, bool)
                 else str(h_confirmation or "").strip().lower()
                 in {"1", "true", "yes", "是", "已确认"}
             )
+        elif notice_type == NOTICE_TYPE_MAINTENANCE:
+            for key in ("ali_confirmation_required", "ali_confirmation_images",
+                        "ali_confirmation_screenshot_count", "h_building_confirmed"):
+                payload.pop(key, None)
         if lifecycle.get("started_at"):
             payload["started_at"] = lifecycle["started_at"]
         building_codes = self._building_codes_from_value(
@@ -46304,7 +46314,8 @@ class MaintenancePortalService(RepairOperationsMixin):
             )
         else:
             prepared = self.prepare_maintenance_action(request_payload, job_id=job_id)
-        if work_type in {WORK_TYPE_REPAIR, WORK_TYPE_POLLING, WORK_TYPE_ADJUST}:
+        if (work_type in {WORK_TYPE_REPAIR, WORK_TYPE_POLLING, WORK_TYPE_ADJUST}
+                or (work_type == WORK_TYPE_MAINTENANCE and request_payload.get("ali_confirmation_images"))):
             prepared["ali_confirmation_images"] = self._ali_upload_receipts(request_payload)
         expected_action = str(request_payload.get('action') or '').strip().lower()
         if work_type != WORK_TYPE_EVENT and expected_action in {'start', 'update', 'end'}:

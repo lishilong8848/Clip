@@ -15,20 +15,28 @@ from lan_bitable_template_portal import server
 from lan_bitable_template_portal.portal_service import MaintenancePortalService
 from lan_bitable_template_portal.state_store import LanPortalStateStore
 from upload_event_module.config import ALI_CONFIRMATION_TYPES, get_field_config
+from upload_event_module.services import feishu_service
+from upload_event_module.services.ali_confirmation import requires_ali_confirmation
 from upload_event_module.services.feishu_service import _change_end_confirmation_error
 from upload_event_module.services.handlers.base import NoticePayload
 from upload_event_module.services.handlers.change_notice import ChangeNoticeHandler
+from upload_event_module.services.handlers.maintenance_notice import MaintenanceNoticeHandler
 from upload_event_module.services.handlers.device_adjust_notice import AdjustNoticeHandler
 from upload_event_module.services.handlers.overhaul_notice import OverhaulNoticeHandler
 from upload_event_module.services.handlers.polling_notice import PollingNoticeHandler
 
 HANDLERS = dict(change=ChangeNoticeHandler, repair=OverhaulNoticeHandler,
-                adjust=AdjustNoticeHandler, polling=PollingNoticeHandler)
+                adjust=AdjustNoticeHandler, polling=PollingNoticeHandler, maintenance=MaintenanceNoticeHandler)
 TITLE = "EA118_C01机房E楼2#风机切换（第三阶段）"
-HEADER = dict(change="变更通告", repair="检修通告", polling="设备轮巡", adjust="设备调整")
+HEADER = dict(maintenance="维保通告", change="变更通告", repair="检修通告", polling="设备轮巡", adjust="设备调整")
 
 
-def evidence(work="change", title=TITLE, reply="可以操作"):
+def case_title(work):
+    return "EA118_C01机房E楼水质维护（非计划性）" if work == "maintenance" else TITLE
+
+
+def evidence(work="change", title=None, reply="可以操作"):
+    title = case_title(work) if title is None else title
     return {"decision": "approve", "header": HEADER[work], "building": "E楼", "status": "开始",
             "title": title, "reply": reply}
 
@@ -71,14 +79,14 @@ class Review(unittest.TestCase):
         rid = "recFixture" + work + suffix
         mapping = get_field_config(kind)
         now = dt.datetime.now(dt.timezone.utc)
-        fields = {mapping["title"]: TITLE, mapping["status"]: "结束" if ended else "开始",
+        fields = {mapping["title"]: case_title(work), mapping["status"]: "结束" if ended else "开始",
                   mapping.get("actual_start") or mapping["start_time"]: int(now.timestamp() * 1000) - 100000,
                   "楼栋": ["E楼"], "阿里确认截图": [{"file_token": token}], "H楼确认": False,
                   "重要操作H楼确认": True}
         if ended:
             fields[mapping.get("actual_end") or mapping["end_time"]] = int(now.timestamp() * 1000)
         self.rows[rid, kind] = {"fields": fields, "record_id": rid}
-        payload = dict(target_record_id=rid, work_type=work, title=TITLE, building_codes=["E"],
+        payload = dict(target_record_id=rid, work_type=work, title=case_title(work), building_codes=["E"],
                        notice_type=kind, ali_confirmation_file_tokens=[token], operation_id=rid)
         task = self.runtime._track_change_confirmation_payload(payload)
         if ended:
@@ -196,7 +204,7 @@ class Review(unittest.TestCase):
         for work, kind in ALI_CONFIRMATION_TYPES.items():
             with self.subTest(work=work):
                 handler = HANDLERS[work](kind)
-                payload = NoticePayload(text=f"【{HEADER[work]}】状态：开始\n【名称】{TITLE}\n【进度】准备完成",
+                payload = NoticePayload(text=f"【{HEADER[work]}】状态：开始\n【名称】{case_title(work)}\n【进度】准备完成",
                     buildings=["E楼"], specialty="电气", ali_confirmation_file_tokens=["new"])
                 fields = handler.build_create_fields(payload)
                 self.assertEqual(fields["阿里确认截图"], [{"file_token":"new"}])
@@ -206,10 +214,50 @@ class Review(unittest.TestCase):
                 self.assertEqual(handler.build_update_fields(payload)["阿里确认截图"],
                                  [{"file_token":"old"}, {"file_token":"new"}])
                 mapping = get_field_config(kind)
-                end = {mapping["status"]: "结束", "过程现场图片": [{"file_token": "site"}]}
+                end = {mapping["status"]: "结束", mapping["title"]: case_title(work),
+                       "过程现场图片": [{"file_token": "site"}]}
                 self.assertIn("阿里确认截图", _change_end_confirmation_error("", kind, end))
                 self.assertFalse(_change_end_confirmation_error("", kind, {**end, "阿里确认截图": [{"file_token":"ok"}]}))
         self.assertFalse(_change_end_confirmation_error("", "维保通告", {}))
+
+    def test_maintenance_options_and_short_followups_use_the_same_record(self):
+        kind = ALI_CONFIRMATION_TYPES["maintenance"]
+        split_fields = {"名称": [{"text": "E楼水质"}, {"text": "维护"}], "原因": "非计划性"}
+        for fields in ({}, {"title": "水质维护"}, {"title": "非计划性检修"}, {"audit_log": "水质维护 非计划性"}):
+            self.assertFalse(requires_ali_confirmation(kind, fields))
+        self.assertTrue(requires_ali_confirmation(kind, split_fields))
+        self.assertFalse(requires_ali_confirmation(
+            kind, {"title": "非计划性"}, previous_fields={"名称": "水质维护"}
+        ))
+        self.assertTrue(requires_ali_confirmation(
+            kind, {"progress": "已处理完毕"}, previous_fields=split_fields
+        ))
+        self.assertTrue(requires_ali_confirmation(
+            kind, {"title": "水质维护", "reason": ""}, previous_fields={"原因": "非计划性"}
+        ))
+        fields = {"维保状态": "结束", "进度": "已处理完毕", "过程现场图片": [{"file_token": "site"}]}
+        target = {"record_id": "recWater", "fields": split_fields}
+        with patch.object(feishu_service, "query_record_by_id", side_effect=AssertionError("reuse locked target")):
+            self.assertIn("必须上传", _change_end_confirmation_error("recWater", kind, fields, locked_target=target))
+            target["fields"]["阿里确认截图"] = [{"file_token": "ali"}]
+            self.assertFalse(_change_end_confirmation_error("recWater", kind, fields, locked_target=target))
+        self.assertFalse(_change_end_confirmation_error("", kind, fields))
+
+    def test_ordinary_maintenance_never_accepts_an_ali_attachment(self):
+        kind = ALI_CONFIRMATION_TYPES["maintenance"]
+        row = {"record_id": "recOrdinary", "fields": {"名称": "E楼水质维护", "维保状态": "开始", "楼栋": ["E楼"]}}
+        self.rows["recOrdinary", kind] = row
+        self.assertEqual(self.runtime._track_change_confirmation_payload({
+            "work_type": "maintenance", "notice_type": kind, "target_record_id": "recOrdinary",
+            "title": row["fields"]["名称"], "ali_confirmation_file_tokens": ["forged"],
+        }), {})
+        with self.assertRaisesRegex(server.PortalConflictError, "非计划性"):
+            self.runtime.upload_change_confirmation_screenshot(
+                "recOrdinary", upload_id="forged", work_type="maintenance",
+                actor_open_id="e", actor_name="隔离用户", allowed_scopes=["E"], privileged=False,
+            )
+        self.write.assert_not_called()
+        self.send.assert_not_called()
 
     def test_qt_proof_and_site_and_notice_uploads_stay_separate(self):
         from upload_event_module.ui.main_window_workflow import MainWindowWorkflowMixin
@@ -244,7 +292,7 @@ class Review(unittest.TestCase):
             with self.subTest(work=work):
                 row = {"notice_type": kind, "work_type": work, "active_item_id": "active-"+work,
                        "record_id": "local-"+work, "buildings": ["E楼"], "specialty": "电气",
-                       "text": f"【{HEADER[work]}】状态：开始\n【名称】{TITLE}\n【进度】准备完成",
+                       "text": f"【{HEADER[work]}】状态：开始\n【名称】{case_title(work)}\n【进度】准备完成",
                        "operation_id": work+"-fixture-op", "_is_placeholder_record": True}
                 dialog.set_data(row, action_type="upload")
                 self.assertFalse(dialog.ali_row.isHidden())
@@ -259,7 +307,7 @@ class Review(unittest.TestCase):
                 result = self.runtime.execute_local_notice_upload(command)
                 self.assertTrue(result.get("ok"), result)
                 payload = created.call_args.args[1]
-                if work in ("repair", "change"):
+                if work in ("repair", "change", "maintenance"):
                     self.assertEqual(payload.file_tokens, ["notice"])
                     self.assertEqual(payload.extra_file_tokens, ["site"])
                 else:
@@ -269,6 +317,11 @@ class Review(unittest.TestCase):
                 self.assertEqual(payload.ali_confirmation_file_tokens, ["proof"])
                 self.assertEqual(self.runtime.state_store.get_document(server.CHANGE_CONFIRMATION_NAMESPACE,
                     result["real_record_id"])["work_type"], work)
+        for title in ("水质维护", "非计划性常规维护"):
+            dialog.set_data({"notice_type": "维保通告", "text": f"【维保通告】状态：开始\n【名称】{title}"},
+                            action_type="upload")
+            self.assertTrue(dialog.ali_row.isHidden())
+            self.assertEqual(dialog._submission_images(), [])
         dialog.set_data({"notice_type":"事件通告", "text":"【事件通告】状态：开始"}, action_type="upload")
         self.assertTrue(dialog.ali_row.isHidden())
         self.assertEqual(dialog._submission_images(), [])

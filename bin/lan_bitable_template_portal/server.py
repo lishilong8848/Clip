@@ -78,6 +78,11 @@ from .state_store import LanPortalStateStore
 from .polling_work_orders import POLLING_WORK_ORDER_NAMESPACE, PollingSopCloudStore, PollingWorkOrderService
 from .polling_work_order_relay import probe_polling_relay_health
 from .local_notice_images import LocalNoticeImageStore
+from upload_event_module.services.ali_confirmation import (
+    MAINTENANCE_ALI_SCOPE_ERROR,
+    ali_confirmation_end_error,
+    requires_ali_confirmation,
+)
 from upload_event_module.config import (
     CHANGE_NOTICE_FIELDS,
     ALI_CONFIRMATION_TYPES,
@@ -1171,6 +1176,23 @@ class PortalRuntime:
         return task
 
     @classmethod
+    def _notice_ali_confirmation(
+        cls, notice_type, action, prepared, has_screenshot, previous_fields=None, *,
+        maintenance_mirror=False,
+    ):
+        if maintenance_mirror:
+            return False, MAINTENANCE_ALI_SCOPE_ERROR if has_screenshot else ""
+        required = requires_ali_confirmation(notice_type, prepared, previous_fields=previous_fields)
+        if notice_type == NOTICE_TYPE_MAINTENANCE and has_screenshot and not required:
+            return required, MAINTENANCE_ALI_SCOPE_ERROR
+        if (required and action == "end" and not has_screenshot
+                and not cls._change_confirmation_attachment_tokens(
+                    (previous_fields or {}).get(ALI_CONFIRMATION_FIELDS["ali_confirmation_snapshot"])
+                )):
+            return required, ali_confirmation_end_error(notice_type)
+        return required, ""
+
+    @classmethod
     def _track_change_confirmation_payload(cls, payload: dict) -> dict:
         payload = payload if isinstance(payload, dict) else {}
         work_type = str(payload.get("work_type") or "").strip()
@@ -1184,6 +1206,10 @@ class PortalRuntime:
             target_record_id,
         ) or {}
         _, notice_type = _ali_kind(cls, target_record_id, existing, work_type)
+        if (notice_type == NOTICE_TYPE_MAINTENANCE and not existing
+                and not payload.get("ali_confirmation_required")
+                and not requires_ali_confirmation(notice_type, payload)):
+            return {}
         mapping = get_field_config(notice_type)
         projected_items = (
             payload.get("ali_confirmation_images")
@@ -1364,6 +1390,14 @@ class PortalRuntime:
             raise PortalError("以下通告的截图任务未刷新：" + "、".join(failed))
 
     @classmethod
+    def _maintenance_ali_mirror(cls, target_record_id, fields):
+        return cls.service._truthy_flag(fields.get("涉及变更")) or cls.service._is_paired_maintenance_identity(
+            cls.state_store.resolve_notice_identity(
+                work_type=WORK_TYPE_MAINTENANCE, target_record_id=target_record_id,
+            )
+        )
+
+    @classmethod
     def _seed_ali_tasks_for_type(cls, work_type, notice_type):
         records = cls.service._target_records_for_notice_type(
             notice_type,
@@ -1379,8 +1413,12 @@ class PortalRuntime:
                 notice_type=notice_type,
                 target_record=record,
             )
-            if not lifecycle.get('active') or lifecycle.get('finished'):
+            if not lifecycle.get("active") or lifecycle.get("finished"):
                 continue
+            if notice_type == NOTICE_TYPE_MAINTENANCE:
+                fields = cls._change_confirmation_fields(record)
+                if not requires_ali_confirmation(notice_type, fields) or cls._maintenance_ali_mirror(target_record_id, fields):
+                    continue
             existing = cls.state_store.get_document(
                 CHANGE_CONFIRMATION_NAMESPACE,
                 target_record_id,
@@ -1545,6 +1583,15 @@ class PortalRuntime:
                 task["last_error"] = str(result or "目标通告读取失败")
                 task["updated_at"] = now
                 return cls._put_change_confirmation_task(task)
+            fields = cls._change_confirmation_fields(result)
+            if notice_type == NOTICE_TYPE_MAINTENANCE and (
+                not requires_ali_confirmation(notice_type, fields)
+                or cls._maintenance_ali_mirror(target_record_id, fields)
+            ):
+                return cls._put_change_confirmation_task({
+                    **task, "state": "stopped", "stopped_at": now,
+                    "updated_at": now, "stop_reason": "screenshot_not_required",
+                })
             previous = task
             task = cls._change_confirmation_task_from_record(
                 target_record_id,
@@ -2247,9 +2294,9 @@ class PortalRuntime:
     def _query_active_change_confirmation_record(
         cls,
         target_record_id: str,
-        *, allow_recently_ended: bool = False,
+        *, allow_recently_ended: bool = False, work_type: str = "",
     ) -> tuple[dict, dict]:
-        work_type, notice_type = _ali_kind(cls, target_record_id)
+        work_type, notice_type = _ali_kind(cls, target_record_id, work_type=work_type)
         ok, result = query_record_by_id(target_record_id, notice_type)
         if not ok:
             if cls._remote_record_not_found(result):
@@ -2257,7 +2304,14 @@ class PortalRuntime:
                 raise PortalNotFoundError("通告目标记录不存在。")
             raise PortalExternalError(f"读取通告目标记录失败：{result}")
         record = result if isinstance(result, dict) else {}
+        if record.get("record_id") and record["record_id"] != target_record_id:
+            raise PortalConflictError("截图任务与目标记录不一致，请重新核对。")
         fields = cls._change_confirmation_fields(record)
+        if notice_type == NOTICE_TYPE_MAINTENANCE:
+            if not requires_ali_confirmation(notice_type, fields):
+                raise PortalConflictError(MAINTENANCE_ALI_SCOPE_ERROR)
+            if cls._maintenance_ali_mirror(target_record_id, fields):
+                raise PortalConflictError("变更同步的维保记录请在原通告上传并确认截图。")
         lifecycle = cls.service._target_record_lifecycle(
             work_type=work_type,
             notice_type=notice_type,
@@ -2363,6 +2417,7 @@ class PortalRuntime:
         *,
         upload_id: str,
         local_image_id: str = "",
+        work_type: str = "",
         actor_open_id: str,
         actor_name: str,
         allowed_scopes: list[str] | tuple[str, ...] | None,
@@ -2375,7 +2430,8 @@ class PortalRuntime:
             raise PortalError("缺少有效的通告目标记录ID。")
         if not upload_id and not local_image_id:
             raise PortalError("请选择要上传的阿里确认截图。")
-        work_type, notice_type = _ali_kind(cls, target_record_id)
+        query_options = {"work_type": work_type} if work_type else {}
+        work_type, notice_type = _ali_kind(cls, target_record_id, work_type=work_type)
         lock_key, lock_owner, lock_error = cls._acquire_event_operation_lock(
             {"work_type": work_type, "notice_type": notice_type, "target_record_id": target_record_id},
             action_type="change_confirmation_upload",
@@ -2385,7 +2441,7 @@ class PortalRuntime:
             raise PortalConflictError(lock_error)
         task: dict = {}
         try:
-            record, fields = cls._query_active_change_confirmation_record(target_record_id)
+            record, fields = cls._query_active_change_confirmation_record(target_record_id, **query_options)
             building_codes = cls._authorize_change_confirmation_record(
                 fields,
                 allowed_scopes=allowed_scopes,
@@ -9546,6 +9602,11 @@ class PortalRuntime:
             return
         action, notice_type = prepared['action'], prepared['notice_type']
         if action == 'start':
+            _, error = cls._notice_ali_confirmation(
+                notice_type, action, prepared, bool(prepared.get("ali_confirmation_images"))
+            )
+            if error:
+                raise PortalError(error)
             cls._existing_target_for_prepared_start(prepared, notice_type)
             return
         record_id = str(prepared.get('target_record_id') or prepared.get('record_id') or '')
@@ -9577,10 +9638,11 @@ class PortalRuntime:
                     work_type=prepared['work_type'], fields=fields)
                 if error:
                     raise PortalError(error)
-        if (action == 'end' and notice_type in ALI_CONFIRMATION_TYPES.values()
-                and not prepared.get('ali_confirmation_images')
-                and not cls._change_confirmation_attachment_tokens(fields.get(ALI_CONFIRMATION_FIELDS['ali_confirmation_snapshot']))):
-            raise PortalError(f'结束{notice_type}前必须上传至少一张阿里确认截图，现场照片不能代替。')
+        _, error = cls._notice_ali_confirmation(
+            notice_type, action, prepared, bool(prepared.get("ali_confirmation_images")), fields
+        )
+        if error:
+            raise PortalError(error)
 
     @classmethod
     def _stage_message_first_notice(cls, job_id, prepared, operation, *, archive_record=None, start_verified=False):
@@ -12153,7 +12215,9 @@ class PortalRuntime:
                     restored_record_id,
                     notice_type,
                 )
-                if ok_change:
+                if ok_change and requires_ali_confirmation(
+                    notice_type, cls._change_confirmation_fields(restored_change)
+                ):
                     existing_task = cls.state_store.get_document(
                         CHANGE_CONFIRMATION_NAMESPACE,
                         restored_record_id,
@@ -12845,9 +12909,22 @@ class PortalRuntime:
             NOTICE_TYPE_POLLING,
             NOTICE_TYPE_ADJUST,
         }
+        # Only the server-generated archive copy carries this role.
+        maintenance_mirror = (
+            notice_type == NOTICE_TYPE_MAINTENANCE
+            and prepared.get("paired_target_role") == "maintenance_mirror"
+        )
         work_order_fields = cls._work_order_field_config(prepared)
         work_order_label = cls._work_order_label(prepared)
         if action == "start":
+            ali_required, ali_error = cls._notice_ali_confirmation(
+                notice_type, action, prepared, bool(prepared.get("ali_confirmation_images")),
+                maintenance_mirror=maintenance_mirror,
+            )
+            if ali_error:
+                return False, ali_error, ""
+            if notice_type == NOTICE_TYPE_MAINTENANCE:
+                prepared["ali_confirmation_required"] = ali_required
             replacement = str(prepared.get("replacement_create_operation_id") or "")
             verified_records = {}
             if prepared.get("_remote_operation_id"):
@@ -13318,14 +13395,14 @@ class PortalRuntime:
             )
             if end_error:
                 return False, end_error, record_id
-        if (
-            action == "end" and notice_type in ALI_CONFIRMATION_TYPES.values()
-            and not prepared.get("ali_confirmation_images")
-            and not cls._change_confirmation_attachment_tokens(
-                fields.get(ALI_CONFIRMATION_FIELDS["ali_confirmation_snapshot"])
-            )
-        ):
-            return False, f"结束{notice_type}前必须上传至少一张阿里确认截图，现场照片不能代替。", record_id
+        ali_required, ali_error = cls._notice_ali_confirmation(
+            notice_type, action, prepared, bool(prepared.get("ali_confirmation_images")), fields,
+            maintenance_mirror=maintenance_mirror,
+        )
+        if ali_error:
+            return False, ali_error, record_id
+        if notice_type == NOTICE_TYPE_MAINTENANCE:
+            prepared["ali_confirmation_required"] = ali_required
         if (
             prepared.get("web_today_screenshot_required")
             and prepared.get("ali_confirmation_source") == "standalone"
@@ -13369,7 +13446,7 @@ class PortalRuntime:
         if (
             not ali_ok
             and "已过期或不存在" in str(ali_error or "")
-            and notice_type in ALI_CONFIRMATION_TYPES.values()
+            and ali_required
             and cls._change_confirmation_attachment_count(
                 fields.get(ALI_CONFIRMATION_FIELDS["ali_confirmation_snapshot"])
             )
@@ -13400,12 +13477,14 @@ class PortalRuntime:
             existing_extra_file_tokens=existing_extra_tokens,
             existing_response_time=existing_response_time if action == "update" else "",
         )
+        if maintenance_mirror:
+            payload._clipflow_maintenance_mirror = True
         remote_operation_id = str(prepared.get("_remote_operation_id") or "")
         cls._stage_notice_robot_delivery(remote_operation_id, notice_type, payload)
         cls._check_current_notice_actor()
         if check_target_lock is not None:
             payload._clipflow_write_guard = check_target_lock
-            if notice_type in ALI_CONFIRMATION_TYPES.values() and action == 'end' and not ali_tokens:
+            if action == "end" and not ali_tokens and (ali_required or notice_type == NOTICE_TYPE_MAINTENANCE):
                 payload._clipflow_locked_target = query_result
                 payload._clipflow_locked_target_until = target_read_at + .5
         ok, result = update_bitable_record_by_payload(record_id, notice_type, payload)
@@ -14079,6 +14158,8 @@ class PortalRuntime:
         if work_type in ALI_CONFIRMATION_TYPES and target_record_id:
             try:
                 task_payload = dict(event_payload)
+                if prepared.get("ali_confirmation_required"):
+                    task_payload["ali_confirmation_required"] = True
                 if "ali_confirmation_file_tokens" in prepared:
                     task_payload["ali_confirmation_file_tokens"] = list(
                         prepared.get("ali_confirmation_file_tokens") or []
@@ -14455,6 +14536,7 @@ class PortalRuntime:
                         }
                 if action_type != "upload":
                     prequery_result = query_result if isinstance(query_result, dict) else {}
+        qt_target_read_at = time.monotonic()
         if notice_type == "事件通告" and action_type in {"update", "end", "upload_replace"}:
             fields = (prequery_result or {}).get("fields")
             if not isinstance(fields, dict):
@@ -14574,6 +14656,17 @@ class PortalRuntime:
                     or not ali_entries[0].get("upload_id")):
                 raise PortalError("阿里确认截图类型或数量不正确。")
             extra_images = [entry for entry in extra_images if entry not in ali_entries]
+        if notice_type == NOTICE_TYPE_MAINTENANCE:
+            ali_required, ali_error = cls._notice_ali_confirmation(
+                notice_type, action_type, data, bool(ali_entries),
+                cls._change_confirmation_fields(prequery_result),
+            )
+            data["ali_confirmation_required"] = ali_required
+            if ali_error:
+                return {
+                    "ok": False, "name": "阿里确认截图", "message": ali_error,
+                    "record_id": target_record_id or record_id, "real_record_id": "",
+                }
         if (
             action_type == "end"
             and cls._end_site_photo_required(notice_type)
@@ -14707,6 +14800,9 @@ class PortalRuntime:
 
         notice_payload = cls._prepared_to_notice_payload(data)
         notice_payload._clipflow_write_guard = cls._check_request_notice_locks
+        if notice_type == NOTICE_TYPE_MAINTENANCE and prequery_result:
+            notice_payload._clipflow_locked_target = prequery_result
+            notice_payload._clipflow_locked_target_until = qt_target_read_at + .5
         notice_payload.file_tokens = file_tokens or None
         notice_payload.extra_file_tokens = extra_file_tokens or None
         if ali_entries:

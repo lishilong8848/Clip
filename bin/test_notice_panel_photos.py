@@ -39,10 +39,10 @@ class PhotoFieldDescriptorTests(PanelTestBase):
             self.assertEqual(site["kind"], "photos")
             self.assertEqual(site["maxItems"], data.SITE_PHOTO_MAX)
 
-    def test_ali_confirmation_for_four_types(self):
+    def test_ali_confirmation_descriptor_for_supported_types(self):
         for work in ("maintenance", "repair", "power", "polling", "adjust"):
             keys = [f["key"] for f in data.fields_for(work, {"work_type": work}, "start")]
-            self.assertEqual("ali_confirmation_images" in keys, work in ("repair", "polling", "adjust"))
+            self.assertEqual("ali_confirmation_images" in keys, work in ("maintenance", "repair", "polling", "adjust"))
         fields = data.fields_for("change", {"work_type": "change"}, "start")
         ali = next(f for f in fields if f["key"] == "ali_confirmation_images")
         self.assertFalse(ali["required"])
@@ -56,7 +56,7 @@ class PhotoReceiptValidationTests(PanelTestBase):
         body = {"work_type": "maintenance"}
         data._validate_photo_arrays(body, "maintenance")
         self.assertEqual(body["extra_images"], [])
-        self.assertNotIn("ali_confirmation_images", body)
+        self.assertEqual(body["ali_confirmation_images"], [])
 
     def test_invalid_photo_array_rejected(self):
         for work in ("maintenance", "change"):
@@ -88,12 +88,13 @@ class PhotoReceiptValidationTests(PanelTestBase):
         clean = data._photo_receipt_value({**receipt(), "owner_open_id": "another-person"}, "现场照片")
         self.assertNotIn("owner_open_id", clean)
 
-    def test_ali_for_four_types(self):
-        with self.assertRaisesRegex(PortalError, "仅适用于变更"):
-            data._validate_photo_arrays({"ali_confirmation_images": [receipt("u-ali")]}, "maintenance")
-        body = {"ali_confirmation_images": [receipt("u-ali")]}
-        data._validate_photo_arrays(body, "change")
-        self.assertEqual(body["ali_confirmation_images"][0]["upload_id"], "u-ali")
+    def test_ali_receipts_validate_for_change_and_conditional_maintenance(self):
+        with self.assertRaisesRegex(PortalError, "不支持上传"):
+            data._validate_photo_arrays({"ali_confirmation_images": [receipt("u-ali")]}, "power")
+        for work in ("change", "maintenance"):
+            body = {"ali_confirmation_images": [receipt("u-ali")]}
+            data._validate_photo_arrays(body, work)
+            self.assertEqual(body["ali_confirmation_images"][0]["upload_id"], "u-ali")
 
     def test_ali_count_bounded(self):
         body = {"ali_confirmation_images": [receipt("u-1"), receipt("u-2")]}
@@ -122,9 +123,10 @@ class PhotoMigrationTests(PanelTestBase):
         item = doc["items"][0]
         keys = [f["key"] for f in item["fields"]]
         self.assertIn("extra_images", keys)
-        self.assertNotIn("ali_confirmation_images", keys)
+        self.assertIn("ali_confirmation_images", keys)
         self.assertEqual(item["draft"]["extra_images"], [])
-        self.assertNotIn("ali_confirmation_images", item["draft"])
+        self.assertEqual(item["draft"]["ali_confirmation_images"], [])
+        self.assertFalse(data.requires_ali_confirmation("维保通告", item["draft"]))
         # Original fields are preserved.
         self.assertIn("content", keys)
 

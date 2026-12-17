@@ -12,6 +12,12 @@ from urllib.parse import quote
 from requests.exceptions import ConnectionError as RequestsConnectionError, Timeout as RequestsTimeout
 
 from ..config import ALI_CONFIRMATION_TYPES, SPECIALTY_FIRE, STATUS_END, config, get_field_config
+from ..core.parser import NOTICE_TYPE_WEIBAO
+from .ali_confirmation import (
+    MAINTENANCE_ALI_SCOPE_ERROR,
+    ali_confirmation_end_error,
+    requires_ali_confirmation,
+)
 from ..core.notice_titles import canonical_notice_text
 from ..logger import log_error, log_info, log_warning
 from .feishu_token_manager import (
@@ -1144,13 +1150,18 @@ def _change_end_confirmation_error(record_id: str, notice_type: str, fields: dic
     if notice_type not in ALI_CONFIRMATION_TYPES.values():
         return ""
     field_map = get_field_config(notice_type)
-    if fields.get(field_map["status"]) != STATUS_END:
-        return ""
+    ending = fields.get(field_map["status"]) == STATUS_END
     field_name = field_map["ali_confirmation_snapshot"]
     images = fields.get(field_name)
-    if images is None and record_id:
-        # The caller may already hold the exact target's live read and its write lock.
-        if isinstance(locked_target, dict) and locked_target.get('record_id') == record_id:
+    maintenance = notice_type == NOTICE_TYPE_WEIBAO
+    if not (ending or (maintenance and images)):
+        return ""
+
+    previous = {}
+    if record_id and ((ending and images is None) or
+                      (maintenance and not requires_ali_confirmation(notice_type, fields))):
+        # Reuse the caller's authoritative target read while it holds the write lock.
+        if isinstance(locked_target, dict) and locked_target.get("record_id") == record_id:
             ok, record = True, locked_target
         else:
             ok, record = query_record_by_id(record_id, notice_type)
@@ -1159,14 +1170,20 @@ def _change_end_confirmation_error(record_id: str, notice_type: str, fields: dic
             or not isinstance(record.get("fields"), dict) or not record["fields"]
             or (record.get("record_id") and record["record_id"] != record_id)
         ):
-            return f"暂时无法核验目标{notice_type}的阿里确认截图，未发送结束，请稍后重试。"
-        images = record["fields"].get(field_name)
-    if isinstance(images, list) and any(
-        isinstance(image, dict) and str(image.get("file_token") or "").strip()
-        for image in images
+            return f"暂时无法核验目标{notice_type}的阿里确认截图，未办理本次通告，请稍后重试。"
+        previous = record["fields"]
+        if images is None:
+            images = previous.get(field_name)
+    if not requires_ali_confirmation(notice_type, fields, previous_fields=previous):
+        return MAINTENANCE_ALI_SCOPE_ERROR if fields.get(field_name) else ""
+    if not ending or (
+        isinstance(images, list) and any(
+            isinstance(image, dict) and str(image.get("file_token") or "").strip()
+            for image in images
+        )
     ):
         return ""
-    return f"结束{notice_type}前必须上传至少一张阿里确认截图，现场照片不能代替。"
+    return ali_confirmation_end_error(notice_type)
 
 
 def update_bitable_record_by_payload(record_id: str, notice_type: str, payload: NoticePayload):
@@ -1190,9 +1207,10 @@ def update_bitable_record_by_payload(record_id: str, notice_type: str, payload: 
     fields = _filter_missing_optional_fields(notice_type, handler.build_update_fields(payload))
     locked_target = (getattr(payload, '_clipflow_locked_target', None)
                      if time.monotonic() <= getattr(payload, '_clipflow_locked_target_until', 0) else None)
-    confirmation_error = _change_end_confirmation_error(record_id, notice_type, fields, locked_target=locked_target)
-    if confirmation_error:
-        return False, confirmation_error
+    if not (notice_type == NOTICE_TYPE_WEIBAO and getattr(payload, "_clipflow_maintenance_mirror", False)):
+        confirmation_error = _change_end_confirmation_error(record_id, notice_type, fields, locked_target=locked_target)
+        if confirmation_error:
+            return False, confirmation_error
     setattr(payload, "_clipflow_written_fields", dict(fields or {}))
     if _info_logging_enabled():
         log_info(f"Updating record({notice_type}) {record_id} with fields: {fields}")
