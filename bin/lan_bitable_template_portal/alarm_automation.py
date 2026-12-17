@@ -1,5 +1,6 @@
 """Process only the latest per-building samples. A deterministic source index survives restarts."""
 import hmac
+import json
 import re
 import threading
 import time
@@ -173,6 +174,10 @@ def rule_version(cfg, rule, scope):
     return rules.digest(cfg['enabled'],rule,tpl,cfg['routes'].get(scope),cfg.get('activation',{}).get(rule['id']))
 
 
+def approved_delivery(rule, template, routes):
+    return rules.digest(rule, template, {scope:routes.get(scope) for scope in rule['scopes']})
+
+
 def review_key(actor,rule,template):
     # The operator may switch from trial to live. Changing the match or message needs a new preview.
     return 'review:'+rules.digest(actor,{**rule,'mode':'trial'},template)
@@ -206,6 +211,20 @@ class AlarmAutomation:
         self.events = EventNoticeDelivery(runtime)
         self.store = self.events.store
 
+    def set_enabled(self, payload, actor):
+        if type(payload.get('enabled')) is not bool or type(payload.get('revision')) is not int:
+            raise ValueError('开关值或版本无效。')
+        before = config(self.store)
+        if payload['revision'] != before['revision']:
+            raise PortalError('配置已被其他管理员修改，请刷新。')
+        if before['enabled'] == payload['enabled']:
+            return self.status()
+        return self.settings({
+            'enabled':payload['enabled'], 'revision':before['revision'],
+            'routes':before['routes'], 'rules':before['rules'], 'templates':before['templates'],
+            'confirm_auto':payload.get('confirm_auto'),
+        }, actor)
+
     def settings(self, payload, actor):
         if not isinstance(payload,dict) or type(payload.get('enabled')) is not bool:
             raise ValueError('开关值无效。')
@@ -236,17 +255,29 @@ class AlarmAutomation:
             cfg = dict(revision=version, enabled=payload['enabled'], routes=routes,rules=items,templates=templates,
                        updated_by=actor,updated_at=time.time(),activation={},
                        was_active=bool(active or before.get('was_active') or before.get('activation')))
+            previous_templates = {t['id']:t for t in before['templates']}
+            previous_approvals = dict(before.get('approved_delivery',{}))
+            for old in before['rules']:
+                if old['id'] in before.get('activation',{}) and old['template_id'] in previous_templates:
+                    previous_approvals[old['id']] = approved_delivery(
+                        old,previous_templates[old['template_id']],before['routes'])
+            cfg['approved_delivery'] = {
+                r['id']:previous_approvals[r['id']] for r in items
+                if previous_approvals.get(r['id']) == approved_delivery(r,by_id[r['template_id']],routes)
+            }
             for r in active:
                 old = next((v for v in before['rules'] if v['id']==r['id']), None)
-                changed = not before['enabled'] or old!=r or any(
+                changed = not before['enabled'] or r['id'] not in before.get('activation',{}) or old!=r or any(
                     before['routes'].get(s)!=routes.get(s) for s in r['scopes'])
                 changed |= next((t for t in templates if t['id']==r['template_id']),None) not in before['templates']
                 if changed and payload.get('confirm_auto') is not True:
                     raise ValueError('请明确确认本次自动发送规则及投递群。')
                 template = next(t for t in templates if t['id']==r['template_id'])
-                if changed and not self.store.get_document(AUTO,review_key(actor,r,template)):
+                if (changed and r['id'] not in cfg['approved_delivery']
+                        and not self.store.get_document(AUTO,review_key(actor,r,template))):
                     raise ValueError(f'请先为“{r["name"]}”选择告警样本，模拟命中并核对首报，再开启自动发送。')
                 cfg['activation'][r['id']] = version if changed else before['activation'][r['id']]
+                cfg['approved_delivery'][r['id']] = approved_delivery(r,template,routes)
                 for scope in r['scopes']:
                     selected = routes.get(scope)
                     if not selected:
@@ -345,23 +376,27 @@ class AlarmAutomation:
         return result
 
     def ingest(self, payload, nonce, now=None, *, admission=None):
-        source,scope,stamp,rows = rules.snapshot(payload,time.time() if now is None else now)
-        name = 'scope:'+scope
+        received_at = time.time() if now is None else now
         # A whole building snapshot shares one idle SQLite connection. Each index
         # and outbox update still commits independently before releasing admission.
         with self._ingress_gate, self.store.keep_wal_open(), self.events.lock('auto-settings'):
-            if now is None:
-                now = time.time()
-                if stamp < now - 60:
-                    raise ValueError('等待接入期间告警快照已过期。')
             if admission is not None and bridge_secret(self.store,admission[0])!=admission[1]:
                 raise PermissionError
+            cfg = config(self.store)
+            if not cfg['enabled']:
+                return {'paused':True,'duplicate':False,'created':0}
+            if isinstance(payload,bytes):
+                payload = json.loads(payload)
+            source,scope,stamp,rows = rules.snapshot(payload,received_at)
+            now = time.time() if now is None else now
+            if stamp < now - 60:
+                raise ValueError('等待接入期间告警快照已过期。')
+            name = 'scope:'+scope
             previous = self.store.get_document(AUTO,name) or {}
             if previous and previous['source']!=source:
                 raise PortalError('该楼栋已绑定其他采集源。')
             if previous.get('sampled_at',0) >= stamp or nonce in previous.get('nonces',[]):
                 return {'duplicate':True,'created':0}
-            cfg = config(self.store)
             revisions = {r['id']:rule_version(cfg,r,scope) for r in cfg['rules'] if scope in r['scopes']}
             state = dict(source=source,scope=scope,sampled_at=stamp,rows=[],versions=revisions,
                          nonces=[nonce,*previous.get('nonces',[])[:63]],history=previous.get('history',[]))

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { RefreshCw, Plus, ToggleLeft, ToggleRight } from 'lucide-vue-next';
 import { ApiError, requestJson } from '../api/client';
 import { registerNavigationGuard } from '../navigation';
@@ -275,14 +275,41 @@ function describe(item: AlarmRule) {
   return (item.name || '未命名规则')+' · '+(item.scopes.map(s => building(s)+' → '+routeNames(s)).join('，') || '未选楼栋');
 }
 function toggleMaster() {
-  const cfg = draft.value!;
-  if (cfg.enabled) { cfg.enabled = false; return; }
+  const current = status.value;
+  if (!current || writing.value || loading.value) return;
+  if (current.enabled) { void saveMaster(false); return; }
   if (!signed.value) return;
-  const automatic = cfg.rules.filter(item => item.mode === 'auto');
-  ask('开启自动通报总开关？', '保存后，已设为自动的规则将生效。'+policy, '确认开启', () => {
-    cfg.enabled = true;
-    for (const item of automatic) approved.set(item.id,autoSignature(cfg,item));
-  }, automatic.length ? automatic.map(describe) : ['暂无自动规则，需逐条启用。']);
+  const automatic = current.rules.filter(item => item.mode === 'auto');
+  ask('开启自动通报总开关？', '确认后开始接收外网端告警，首次只记录基线。'+policy
+    +(dirty.value ? '本次按已保存的规则启用，当前编辑仍保留。' : ''),
+    '确认开启', () => void saveMaster(true), automatic.length
+      ? automatic.map(item => item.name+' · '+item.scopes.map(building).join('、'))
+      : ['暂无自动规则，可以先接收告警样本，并逐条启用规则。']);
+}
+async function saveMaster(enabled: boolean) {
+  const before = status.value;
+  if (!before || writing.value || loading.value || before.enabled === enabled || signal.aborted) return;
+  const edits = dirty.value ? draft.value : undefined;
+  error.value = success.value = '';
+  saving.value = true;
+  try {
+    const data = await requestJson('/api/alarm-auto/switch', {
+      method: 'POST', signal, timeoutMs: 25000,
+      body: JSON.stringify({ revision: before.revision, enabled, confirm_auto: enabled }),
+    }) as AlarmStatus;
+    if (signal.aborted) return;
+    if (data.enabled !== enabled) throw new Error('总开关状态未确认，请刷新后核对。');
+    adopt(data, true);
+    if (edits) {
+      const sameSettings = edits.revision === before.revision && data.revision === before.revision + 1;
+      draft.value = { ...edits, revision: sameSettings ? data.revision : edits.revision, enabled: data.enabled };
+      filterByScope(scopeFilter.value);
+    }
+    await nextTick();
+    if (!signal.aborted) success.value = enabled ? '已开启告警接收与识别' : '总开关已关闭';
+  } catch (cause) {
+    if (!signal.aborted) error.value = failure(cause);
+  } finally { saving.value = false; }
 }
 function setMode(value: AlarmRule['mode']) {
   const item = rule.value!;
@@ -419,18 +446,18 @@ onBeforeUnmount(() => {
   <section class="alarm-auto" aria-label="告警自动通报" data-v2-inline-feedback>
     <header class="aa-row aa-top">
       <template v-if="status && draft">
-        <button type="button" role="switch" aria-label="自动通报总开关" :aria-checked="draft.enabled" :disabled="writing || (!draft.enabled && !signed)" @click="toggleMaster">
-          <ToggleRight v-if="draft.enabled" :size="20" /><ToggleLeft v-else :size="20" />
-          总开关 · {{ draft.enabled ? '开启' : '关闭' }}
+        <button type="button" role="switch" aria-label="自动通报总开关" :aria-checked="status.enabled" :disabled="loading || writing || (!status.enabled && !signed)" @click="toggleMaster">
+          <ToggleRight v-if="status.enabled" :size="20" /><ToggleLeft v-else :size="20" />
+          总开关 · {{ status.enabled ? '开启' : '关闭' }}
         </button>
         <small v-if="signed">签名已就绪</small>
         <small v-else class="aa-alert">签名未就绪，禁止自动发送</small>
         <small v-if="pairing?.mode==='manual'">沿用原配置，无需配对</small>
         <small v-else-if="pairing?.mode==='invalid'" class="aa-alert">接入配置异常，请核对外网端配置</small>
-        <small>当前{{ status.enabled ? '已开启' : '已关闭' }} · 版本 {{ status.revision }}</small>
+        <small>{{ status.enabled ? '正在接收外网端告警' : '已停止接收和识别外网端告警' }}</small>
       </template>
       <span class="aa-spacer"></span>
-      <small v-if="dirty">有未保存的修改</small><span v-else-if="success" role="status">{{ success }}</span>
+      <small v-if="dirty">有未保存的修改</small><span v-if="success" role="status">{{ success }}</span>
       <button type="button" :disabled="loading || writing" @click="refresh"><RefreshCw :size="15" />{{ loading ? '读取中…' : '刷新' }}</button>
       <button v-if="draft" type="button" class="aa-primary" :disabled="!dirty || stale || loading || writing" @click="checkSave">{{ saving ? '保存中…' : '保存设置' }}</button>
     </header>
@@ -440,14 +467,20 @@ onBeforeUnmount(() => {
           <div><b>{{ status.bridge_ready ? '已配对' : '原配对已失效' }}</b> <code>{{ pairing.paired.fingerprint }}</code> <small>{{ pairing.paired.address }}</small></div>
           <button type="button" :disabled="pairDisabled || revokeBlocked" @click="confirmDevice('revoke',pairing.paired)">撤销配对</button>
         </div>
-        <small v-if="revokeBlocked">如需撤销，请先关闭自动通报总开关并保存。</small>
+        <small v-if="revokeBlocked">如需撤销，请先关闭自动通报总开关。</small>
         <small v-else-if="!status.bridge_ready" class="aa-alert">请核对灯塔的运行账号和设备。确认更换后，撤销原配对再重新接入。</small>
       </template>
       <template v-else>
         <div class="aa-row"><b>首次接入</b><small>更新或重启后自动接续，已有配置无需重复确认。</small></div>
-        <p>请管理员对照外网端系统日志中的设备识别码，确认一致后点击「确认设备」。</p>
-        <small v-if="revokeBlocked">接入前请关闭自动通报总开关并保存。</small>
-        <small v-if="!pairing.pending?.length">等待外网端发起配对…</small>
+        <p>请管理员核对外网端系统日志中的设备识别码，确认设备后再开启总开关。</p>
+        <small v-if="revokeBlocked">接入前请关闭自动通报总开关。</small>
+        <div v-if="!pairing.pending?.length" class="aa-device">
+          <div><b>等待外网端发起配对</b><small>暂未收到申请。请核对外网端系统日志、转发开关和灯塔局域网地址。</small></div>
+          <div class="aa-row">
+            <button type="button" :disabled="loading || writing" @click="load()">刷新申请</button>
+            <button type="button" class="aa-primary" disabled>确认设备</button>
+          </div>
+        </div>
         <div v-for="device in pairing.pending" :key="device.fingerprint" class="aa-device" role="group" :aria-label="'设备 '+device.fingerprint">
           <div><code>{{ device.fingerprint }}</code> <small>{{ device.address }}</small></div>
           <button type="button" class="aa-primary" :disabled="pairDisabled || revokeBlocked" @click="confirmDevice('approve',device)">确认设备</button>
@@ -464,6 +497,7 @@ onBeforeUnmount(() => {
     <p v-if="stale" class="aa-alert" role="alert">其他管理员已更新配置。修改仍保留在本页，请核对后刷新再编辑。</p>
     <fieldset v-if="draft && status" :disabled="writing" class="aa-content">
       <small>{{ policy }}</small>
+      <p v-if="!status.enabled && tab==='live'" class="aa-hint">接收已暂停，列表保留停用前的告警样本。</p>
       <nav class="aa-tabs" aria-label="告警自动通报页面">
         <button v-for="(label,key) in tabs" :key="key" type="button" :aria-pressed="tab===key" @click="tab=key">{{ label }}</button>
       </nav>

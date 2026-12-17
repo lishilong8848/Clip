@@ -95,7 +95,7 @@ async function run(v2, browser) {
         if(path.startsWith('/api/alarm-auto/'))unexpected.push(path);
         return ok({items:[],records:[],stats:{},scope_options:scopes,scope:'B',total:0});
       }
-      if(req.method()!=='POST'||!['/api/alarm-auto/pair','/api/alarm-auto/preview','/api/alarm-auto/replay','/api/alarm-auto/settings','/api/workbench-events/retry','/api/workbench-events/send'].includes(path)){
+      if(req.method()!=='POST'||!['/api/alarm-auto/pair','/api/alarm-auto/preview','/api/alarm-auto/replay','/api/alarm-auto/settings','/api/alarm-auto/switch','/api/workbench-events/retry','/api/workbench-events/send'].includes(path)){
         unexpected.push(req.method()+' '+path);return route.abort();
       }
       const payload=req.postDataJSON();
@@ -113,6 +113,11 @@ async function run(v2, browser) {
       if(path==='/api/alarm-auto/preview')return ok({matched:true,reason:'命中样本',text:'模拟文本 <script>离线</script>'});
       if(path==='/api/alarm-auto/replay')return ok({revision:status.revision,rows:Array.from({length:13},(_,i)=>
         ({...sample('B',i),scope:'B',matched:i!==0,reason:i===0?'命中排除词':i===1?'同优先级规则冲突':''}))});
+      if(path==='/api/alarm-auto/switch'){
+        assert.equal(payload.revision,status.revision);
+        status={...status,enabled:payload.enabled,revision:status.revision+1};
+        return ok(status);
+      }
       if(path==='/api/alarm-auto/settings'){
         if(reject)return fail('版本不匹配');
         const {confirm_auto,...cfg}=payload;
@@ -124,7 +129,7 @@ async function run(v2, browser) {
       return ok(original);
     });
     const admin='/admin/settings?tab=alarm-auto';
-    const go=path=>page.goto(address(path),{waitUntil:'domcontentloaded'});
+    const go=path=>page.goto(address(path),{waitUntil:'commit',timeout:45000});
     const section=page.locator('.alarm-auto');
     const click=name=>button(section,name).click();
     const confirm=name=>button(page.getByRole('dialog'),name).click();
@@ -203,9 +208,19 @@ async function run(v2, browser) {
     await click('自动');await page.getByRole('dialog').getByText(/请先模拟命中并核对首报/).waitFor();await confirm('取消');
     assert.equal(await button(section,'试运行').getAttribute('aria-pressed'),'true');
     await click('自动');await confirm('确认设为自动');
-    await master.click();await page.getByRole('dialog').getByText(/B楼 → 乙组/).waitFor();await confirm('确认开启');
+    await master.click();await page.getByRole('dialog').getByText(/当前编辑仍保留/).waitFor();await confirm('确认开启');
+    await section.getByText('已开启告警接收与识别').waitFor();
+    assert.equal(writes.at(-1).path,'/api/alarm-auto/switch');
+    assert.equal(await master.getAttribute('aria-checked'),'true');
     assert.equal(pending().length,1);
-    await click('保存设置');await section.getByText('设置已保存').waitFor();
+    assert.equal(await button(section,'自动').getAttribute('aria-pressed'),'true');
+    await master.click();
+    await section.getByText('已停止接收和识别外网端告警',{exact:true}).last().waitFor();
+    assert.equal(await master.getAttribute('aria-checked'),'false');
+    assert.equal(pending().length,1);
+    await master.click();await confirm('确认开启');
+    await section.getByText('已开启告警接收与识别').waitFor();
+    await click('保存设置');await confirm('确认并保存');await section.getByText('设置已保存').waitFor();
     assert.equal(pending()[1].payload.enabled,true);assert.equal(pending()[1].payload.confirm_auto,true);
     assert.equal(pending()[1].payload.rules[0].mode,'auto');
     assert(await recovery('仅已恢复').isDisabled());assert(await recovery('全部').isDisabled());
@@ -309,6 +324,8 @@ async function run(v2, browser) {
     assert(await master.isDisabled());assert.equal(await panel.count(),0);
     status.pairing={mode:'auto'};
     await click('刷新');await panel.getByText(/等待外网端/).waitFor();
+    assert(await button(panel,'确认设备').isDisabled());
+    assert(await button(panel,'刷新申请').isEnabled());
     status.pairing.pending=[...devices,{fingerprint:'malformed',address:'fixture-invalid'}];
     await click('刷新');await panel.getByText(devices[1].fingerprint).waitFor();
     await panel.getByText(/外网端系统日志/).waitFor();
@@ -358,10 +375,9 @@ async function run(v2, browser) {
     Object.assign(status,{enabled:true,bridge_ready:true,pairing:{mode:'auto',paired:devices[0]}});
     await click('刷新');await confirm('放弃修改并刷新');await revoke.waitFor();
     assert(await revoke.isDisabled());
-    await master.click();assert(await revoke.isDisabled(),'draft switch off is insufficient');
-    await click('保存设置');await section.getByText('设置已保存').waitFor();
+    await master.click();await section.getByText('总开关已关闭',{exact:true}).waitFor();
     assert(await revoke.isEnabled());assert.equal(pairWrites().length,3);
-    assert(!('pairing' in pending().at(-1).payload));
+    assert.deepEqual(Object.keys(writes.at(-1).payload).sort(),['confirm_auto','enabled','revision']);
     Object.assign(status,{enabled:false,bridge_ready:false,pairing:{mode:'auto',paired:devices[0],host_changed:true}});
     await click('刷新');await panel.getByText('原配对已失效').waitFor();
     assert(await master.isDisabled());assert(await revoke.isEnabled());

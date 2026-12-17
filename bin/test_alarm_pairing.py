@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from lan_bitable_template_portal import alarm_pairing as pairing
 from lan_bitable_template_portal.alarm_device import Device, LEGACY_ENV, fingerprint, pairing_mac
-from lan_bitable_template_portal.alarm_automation import AlarmAutomation, AUTO
+from lan_bitable_template_portal.alarm_automation import AlarmAutomation, AUTO, config
 from lan_bitable_template_portal.alarm_auto_routes import install_alarm_auto
 from lan_bitable_template_portal.state_store import LanPortalStateStore
 
@@ -45,11 +45,12 @@ class PairTests(unittest.TestCase):
     def get_public(self):
         return self.client.get('/api/alarm-auto/peer').json()['data']['public']
 
-    def request(self,key,relay=None):
+    def request(self,key,relay=None,flow=None):
         stamp,nonce=str(int(time.time())),secrets.token_hex(16)
         return self.client.get('/api/alarm-auto/peer',headers={
             'X-Alarm-Device':(relay or self.relay).public,'X-Alarm-Time':stamp,'X-Alarm-Nonce':nonce,
-            'X-Alarm-Proof':pairing_mac(key,nonce,stamp,'request')})
+            'X-Alarm-Proof':pairing_mac(key,nonce,stamp,'request'),
+            **({'X-Alarm-Flow':flow} if flow else {})})
 
     def decide(self,action='approve',origin='http://testserver'):
         return self.client.post('/api/alarm-auto/pair',json=dict(action=action,fingerprint=self.code),
@@ -78,7 +79,11 @@ class PairTests(unittest.TestCase):
             self.assertNotIn(value,json.dumps(summary))
         self.assertTrue(self.decide().json()['data']['bridge_ready'])
         self.assertEqual(self.decide().status_code,400)
-        self.assertTrue(self.request(key).json()['data']['ready'])
+        self.assertFalse(self.request(key).json()['data']['ready'])
+        self.assertEqual(self.request(key,flow='1').json()['data'],{'ready':False,'paused':True})
+        self.assertTrue(self.post(key).json()['data']['paused'])
+        self.store.put_document(AUTO,'settings',{**config(self.store),'enabled':True})
+        self.assertTrue(self.request(key,flow='1').json()['data']['ready'])
         self.assertEqual(self.post(key).status_code,200)
         self.assertEqual(self.post(self.relay.derive(host,'pull',client=True)).status_code,403)
         with TestClient(self.app,client=('10.0.0.19',8111)) as other:

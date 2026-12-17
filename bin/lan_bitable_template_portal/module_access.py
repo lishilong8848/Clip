@@ -138,6 +138,7 @@ PREFIXES = (
     ("/api/admin/alarm-scan/status", "alarm_scan_status"),
     ("/api/alarm-auto/status", "alarm_scan_status"),
     ("/api/alarm-auto/settings", "alarm_scan_status"),
+    ("/api/alarm-auto/switch", "alarm_scan_status"),
     ("/api/alarm-auto/preview", "alarm_scan_status"),
     ("/api/alarm-auto/replay", "alarm_scan_status"),
     ("/api/alarm-auto/firsts", "alarm_scan_status"),

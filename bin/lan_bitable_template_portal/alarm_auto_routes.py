@@ -56,7 +56,7 @@ def install_alarm_auto(app, controller, runtime):
             key=await asyncio.to_thread(bridge_secret,runtime.state_store,address)
             body=await read_limited(request,128*1024)
             nonce=verify_bridge(request.headers,body,time.time(),key)
-            data=await asyncio.to_thread(AlarmAutomation(runtime).ingest,json.loads(body),nonce,admission=(address,key))
+            data=await asyncio.to_thread(AlarmAutomation(runtime).ingest,body,nonce,admission=(address,key))
             response=respond(data)
             response.headers['X-Alarm-Signature']=hmac.digest(key,('INGEST\n'+nonce+'\n').encode()+response.body,'sha256').hex()
             if data['created']:
@@ -96,6 +96,8 @@ def install_alarm_auto(app, controller, runtime):
                 return respond('配置格式错误。',400)
             if request.url.path.endswith('/pair'):
                 result=await asyncio.to_thread(decide,manager,body,session['user']['open_id'])
+            elif request.url.path.endswith('/switch'):
+                result=await asyncio.to_thread(manager.set_enabled,body,session['user']['open_id'])
             elif request.url.path.endswith('/preview'):
                 result=await asyncio.to_thread(manager.preview,body,session['user']['open_id'])
             elif request.url.path.endswith('/replay'):
@@ -113,5 +115,5 @@ def install_alarm_auto(app, controller, runtime):
             logging.getLogger(__name__).warning('告警配置核验失败 %s',type(exc).__name__)
             return respond('暂时无法核验告警配置，请稍后重试。',503)
 
-    for action in ('status','preview','settings','pair','replay','firsts'):
+    for action in ('status','preview','settings','switch','pair','replay','firsts'):
         app.add_api_route('/api/alarm-auto/'+action,admin,methods=['GET' if action in ('status','firsts') else 'POST'])

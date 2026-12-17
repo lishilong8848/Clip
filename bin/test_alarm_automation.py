@@ -79,13 +79,19 @@ class AlarmAutomationTests(unittest.TestCase):
     def ingest(self,*rows):
         return self.logic.ingest(self.snapshot(*rows),secrets.token_hex(16))['created']
 
+    def observe(self):
+        current=aa.config(self.store)
+        if not current['enabled']:
+            self.logic.set_enabled(dict(revision=current['revision'],enabled=True),'user')
+
     def enable(self,cfg=None):
         cfg=cfg or self.settings
+        self.observe()
         self.ingest(self.row('sample'))
         sample=self.logic.status()['samples'][0]['rows'][0]
         for rule in cfg['rules']:
             self.logic.preview(dict(rule=rule,template=cfg['templates'][0],key=sample['key']),'user')
-        self.logic.settings(cfg,'user')
+        self.logic.settings(dict(cfg,revision=aa.config(self.store)['revision']),'user')
 
     def auto(self):
         self.enable()
@@ -126,6 +132,7 @@ class AlarmAutomationTests(unittest.TestCase):
         self.assertFalse(self.store.list_documents(aa.AUTO))
 
     def test_replay_is_read_only_and_deduplicates_recent_observations(self):
+        self.observe()
         self.ingest(self.row('1'),self.row('2',content='温度高 演练'),self.row('3',is_recover=1))
         self.ingest(self.row('1'),self.row('4',content='温度正常'))
         before=self.store.list_documents(aa.AUTO)
@@ -136,7 +143,7 @@ class AlarmAutomationTests(unittest.TestCase):
         self.assertEqual({r['reason'] for r in rows},{'','命中排除词','恢复状态不符','告警内容不符'})
         self.assertEqual(self.store.list_documents(aa.AUTO),before)
         with self.assertRaisesRegex(ValueError,'先为'):
-            self.logic.settings(self.settings,'user')
+            self.logic.settings(dict(self.settings,revision=aa.config(self.store)['revision']),'user')
         self.assertFalse(self.store.list_documents(NS))
         self.send.assert_not_called()
         self.create.assert_not_called()
@@ -195,7 +202,7 @@ class AlarmAutomationTests(unittest.TestCase):
         self.assertEqual(len(self.store.list_documents(NS)),1)
 
     def test_trial_only_and_rule_activation(self):
-        trial=dict(self.settings,enabled=False)
+        trial=dict(self.settings,rules=[dict(self.rule,mode='trial')])
         self.logic.settings(trial,'user')
         self.assertEqual(self.ingest(self.row()),0)
         sample=self.logic.status()['samples'][0]['rows'][0]
@@ -505,6 +512,35 @@ class AlarmAutomationTests(unittest.TestCase):
         self.assertEqual(self.send.call_count,1)
         self.assertEqual(self.create.call_count,1)
 
+    def test_switch_stops_parsing_and_uses_new_baseline_in_each_scope(self):
+        with patch.object(rules,'snapshot',side_effect=AssertionError('paused must not parse')):
+            self.assertTrue(self.logic.ingest(b'not json',secrets.token_hex(16))['paused'])
+        self.assertFalse(self.store.list_documents(aa.AUTO))
+        self.enable()
+        self.ingest(self.row('original-baseline'))
+        seen=self.store.get_document(aa.AUTO,'scope:B')
+        current=aa.config(self.store)
+        app=FastAPI()
+        controller=SimpleNamespace(_require_admin_response=lambda req:(None,{'user':{'open_id':'other-admin'}}))
+        install_alarm_auto(app,controller,self.runtime)
+        with TestClient(app) as client:
+            path='/api/alarm-auto/switch'
+            origin={'Origin':'http://testserver'}
+            body=dict(revision=current['revision'],enabled=False,rules=[])
+            self.assertEqual(client.post(path,json=body).status_code,403)
+            closed=client.post(path,json=body,headers=origin).json()['data']
+            self.assertFalse(closed['enabled'])
+            self.assertEqual(closed['rules'],current['rules'])
+            self.assertEqual(client.post(path,json=body,headers=origin).status_code,409)
+            self.assertEqual(self.ingest(self.row('while-paused')),0)
+            self.assertEqual(self.store.get_document(aa.AUTO,'scope:B'),seen)
+            resumed=client.post(path,json=dict(revision=closed['revision'],enabled=True,confirm_auto=True),
+                                headers=origin).json()['data']
+        self.assertTrue(resumed['enabled'])
+        self.assertEqual(self.ingest(self.row('while-paused')),0)
+        self.assertEqual(self.ingest(self.row('only-after-resume')),1)
+        self.assertEqual(len(self.store.list_documents(NS)),1)
+
     def test_machine_ingress_validates_signature_and_admin_checks(self):
         from starlette.responses import JSONResponse
         app=FastAPI()
@@ -519,6 +555,9 @@ class AlarmAutomationTests(unittest.TestCase):
             self.assertEqual(client.get('/api/alarm-auto/status').status_code,403)
             self.assertEqual(client.post(path,content=body+b' ',headers=headers).status_code,403)
             self.assertEqual(client.post(path,content=body,headers={**headers,'Origin':'https://cross.test'}).status_code,403)
+            self.assertTrue(client.post(path,content=body,headers=headers).json()['data']['paused'])
+            self.assertIsNone(self.store.get_document(aa.AUTO,'scope:B'))
+            self.observe()
             self.assertEqual(client.post(path,content=body,headers=headers).status_code,200)
             self.assertTrue(client.post(path,content=body,headers=headers).json()['data']['duplicate'])
 

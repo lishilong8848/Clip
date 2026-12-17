@@ -89,6 +89,10 @@ def hello(manager, address, headers):
                 raise PermissionError
             row=dict(device=public,address=address,seen=now,stamp=int(stamp))
             manager.store.put_document(AREA,PENDING,{'items':[row,*remaining]})
+        paused = ready and not (manager.store.get_document(AREA,'settings') or {}).get('enabled')
+    if paused and headers.get('x-alarm-flow') == '1':
+        return {'ready':False,'paused':True},pairing_mac(key,nonce,stamp,'paused')
+    ready = ready and not paused
     return {'ready':ready},pairing_mac(key,nonce,stamp,'ready' if ready else 'pending')
 
 
