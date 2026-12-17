@@ -68,15 +68,15 @@ export function noticeTitleIssue(values:Dict):string {
 // Capability only: which work types may carry Ali screenshots and expose the Ali More entry.
 export const supportsAliConfirmation = (type:string)=>['change','repair','polling','adjust','maintenance'].includes(type);
 const aliMaintenancePhrases=['水质维护','非计划性'];
-// The old four always qualify; maintenance only with both exact phrases in its published text
-// (possibly split across fields), or the server's authoritative marker for the ongoing target only.
+// A published target can retain its requirement on abbreviated follow-ups.
 export function requiresAliConfirmation(form:Pick<NoticeForm,'values'|'aliRequired'>):boolean {
   const type=String(form.values.work_type||'');
   if(!supportsAliConfirmation(type))return false;
   if(type!=='maintenance')return true;
-  const published=aliMaintenancePhrases.map(phrase=>['title','content','reason','progress','impact','location']
-    .map(key=>String(form.values[key]??'')).join('\n').includes(phrase));
-  return form.aliRequired===true||published.every(Boolean);
+  if(form.aliRequired===true)return true;
+  const content=String(form.values.content??'');
+  const text=['title','content','reason','progress','impact','location'].map(key=>String(form.values[key]??'')).join('\n');
+  return content.includes('水质循环')&&aliMaintenancePhrases.every(phrase=>text.includes(phrase));
 }
 const patchKeys = new Set(`dingtalk_robot_ids manual manual_id scope source_month action work_type notice_type operation_id manual_binding_choice manual_binding_required active_item_id source_record_id target_record_id record_id repair_management_record_id source_work_type converted_from_work_type converted_to_work_type sync_maintenance_target paired_maintenance_target_record_id paired_maintenance_original_title paired_maintenance_actual_start_time building buildings building_code building_codes title name specialty maintenance_cycle execution_party level start_time end_time actual_action_time response_time location content reason impact progress repair_device repair_fault fault_type repair_mode discovery symptom solution spare_parts fault_time expected_time cabinet quantity device status site_photo_count site_photos extra_images ali_confirmation_images polling_work_order_exempt polling_sop_id polling_sop_version polling_run_count polling_runs polling_operator_record_id polling_operator_record_ids polling_reviewer_record_id mop_status zhihang_record_id lan_zhihang_record_id zhihang_involved`.split(' '));
 

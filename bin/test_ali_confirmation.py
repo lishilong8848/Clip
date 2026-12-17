@@ -28,6 +28,7 @@ from upload_event_module.services.handlers.polling_notice import PollingNoticeHa
 HANDLERS = dict(change=ChangeNoticeHandler, repair=OverhaulNoticeHandler,
                 adjust=AdjustNoticeHandler, polling=PollingNoticeHandler, maintenance=MaintenanceNoticeHandler)
 TITLE = "EA118_C01机房E楼2#风机切换（第三阶段）"
+WATER_CYCLE_CONTENT = "检查水质循环运行情况"
 HEADER = dict(maintenance="维保通告", change="变更通告", repair="检修通告", polling="设备轮巡", adjust="设备调整")
 
 
@@ -83,11 +84,15 @@ class Review(unittest.TestCase):
                   mapping.get("actual_start") or mapping["start_time"]: int(now.timestamp() * 1000) - 100000,
                   "楼栋": ["E楼"], "阿里确认截图": [{"file_token": token}], "H楼确认": False,
                   "重要操作H楼确认": True}
+        if work == "maintenance":
+            fields["内容"] = WATER_CYCLE_CONTENT
         if ended:
             fields[mapping.get("actual_end") or mapping["end_time"]] = int(now.timestamp() * 1000)
         self.rows[rid, kind] = {"fields": fields, "record_id": rid}
         payload = dict(target_record_id=rid, work_type=work, title=case_title(work), building_codes=["E"],
                        notice_type=kind, ali_confirmation_file_tokens=[token], operation_id=rid)
+        if work == "maintenance":
+            payload["content"] = WATER_CYCLE_CONTENT
         task = self.runtime._track_change_confirmation_payload(payload)
         if ended:
             self.runtime._enqueue_active_delete_for_ended_notice(payload)
@@ -204,8 +209,11 @@ class Review(unittest.TestCase):
         for work, kind in ALI_CONFIRMATION_TYPES.items():
             with self.subTest(work=work):
                 handler = HANDLERS[work](kind)
-                payload = NoticePayload(text=f"【{HEADER[work]}】状态：开始\n【名称】{case_title(work)}\n【进度】准备完成",
-                    buildings=["E楼"], specialty="电气", ali_confirmation_file_tokens=["new"])
+                text = f"【{HEADER[work]}】状态：开始\n【名称】{case_title(work)}\n【进度】准备完成"
+                if work == "maintenance":
+                    text += f"\n【内容】{WATER_CYCLE_CONTENT}"
+                payload = NoticePayload(text=text, buildings=["E楼"], specialty="电气",
+                                        ali_confirmation_file_tokens=["new"])
                 fields = handler.build_create_fields(payload)
                 self.assertEqual(fields["阿里确认截图"], [{"file_token":"new"}])
                 self.assertFalse(fields["H楼确认"])
@@ -216,16 +224,31 @@ class Review(unittest.TestCase):
                 mapping = get_field_config(kind)
                 end = {mapping["status"]: "结束", mapping["title"]: case_title(work),
                        "过程现场图片": [{"file_token": "site"}]}
+                if work == "maintenance":
+                    self.assertFalse(_change_end_confirmation_error("", kind, end))
+                    end["内容"] = WATER_CYCLE_CONTENT
                 self.assertIn("阿里确认截图", _change_end_confirmation_error("", kind, end))
                 self.assertFalse(_change_end_confirmation_error("", kind, {**end, "阿里确认截图": [{"file_token":"ok"}]}))
         self.assertFalse(_change_end_confirmation_error("", "维保通告", {}))
 
     def test_maintenance_options_and_short_followups_use_the_same_record(self):
         kind = ALI_CONFIRMATION_TYPES["maintenance"]
-        split_fields = {"名称": [{"text": "E楼水质"}, {"text": "维护"}], "原因": "非计划性"}
-        for fields in ({}, {"title": "水质维护"}, {"title": "非计划性检修"}, {"audit_log": "水质维护 非计划性"}):
-            self.assertFalse(requires_ali_confirmation(kind, fields))
+        original_pair = {"名称": [{"text": "E楼水质"}, {"text": "维护"}], "原因": "非计划性"}
+        split_fields = {**original_pair, "内容": [{"text": "检查水质"}, {"text": "循环运行情况"}]}
+        for fields in (
+            {},
+            original_pair,
+            {**original_pair, "原因": "非计划性水质循环"},
+            {**split_fields, "名称": "保养"},
+            {**split_fields, "原因": "计划内"},
+            {"text": "【名称】水质维护（非计划性）\n【进度】水质循环"},
+        ):
+            with self.subTest(fields=fields):
+                self.assertFalse(requires_ali_confirmation(kind, fields))
         self.assertTrue(requires_ali_confirmation(kind, split_fields))
+        self.assertTrue(requires_ali_confirmation(
+            kind, {"text": f"【名称】水质维护（非计划性）\n【内容】{WATER_CYCLE_CONTENT}"}
+        ))
         self.assertFalse(requires_ali_confirmation(
             kind, {"title": "非计划性"}, previous_fields={"名称": "水质维护"}
         ))
@@ -233,7 +256,7 @@ class Review(unittest.TestCase):
             kind, {"progress": "已处理完毕"}, previous_fields=split_fields
         ))
         self.assertTrue(requires_ali_confirmation(
-            kind, {"title": "水质维护", "reason": ""}, previous_fields={"原因": "非计划性"}
+            kind, {"title": "水质维护", "reason": ""}, previous_fields={"原因": "非计划性", "内容": WATER_CYCLE_CONTENT}
         ))
         fields = {"维保状态": "结束", "进度": "已处理完毕", "过程现场图片": [{"file_token": "site"}]}
         target = {"record_id": "recWater", "fields": split_fields}
@@ -294,6 +317,8 @@ class Review(unittest.TestCase):
                        "record_id": "local-"+work, "buildings": ["E楼"], "specialty": "电气",
                        "text": f"【{HEADER[work]}】状态：开始\n【名称】{case_title(work)}\n【进度】准备完成",
                        "operation_id": work+"-fixture-op", "_is_placeholder_record": True}
+                if work == "maintenance":
+                    row["text"] += f"\n【内容】{WATER_CYCLE_CONTENT}"
                 dialog.set_data(row, action_type="upload")
                 self.assertFalse(dialog.ali_row.isHidden())
                 self.assertFalse(dialog.ali_image)
@@ -322,6 +347,11 @@ class Review(unittest.TestCase):
                             action_type="upload")
             self.assertTrue(dialog.ali_row.isHidden())
             self.assertEqual(dialog._submission_images(), [])
+        dialog.set_data({
+            "notice_type": "维保通告", "target_record_id": "recOldRule", "ali_confirmation_required": True,
+            "text": f"【名称】{case_title('maintenance')}\n【原因】水质循环\n【内容】检查设备",
+        }, action_type="update")
+        self.assertTrue(dialog.ali_row.isHidden())
         dialog.set_data({"notice_type":"事件通告", "text":"【事件通告】状态：开始"}, action_type="upload")
         self.assertTrue(dialog.ali_row.isHidden())
         self.assertEqual(dialog._submission_images(), [])

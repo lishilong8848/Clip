@@ -353,6 +353,7 @@ class NoticePanel:
     # ---- public payloads ------------------------------------------------
     def public_items(self, doc):
         from .notice_panel_data import _normalize_item_notice_sop
+        from upload_event_module.services.ali_confirmation import published_maintenance_requires_ali_confirmation
         from upload_event_module.services.notice_cycle_warnings import maintenance_cycle_rules
         from .module_access import professional_record_visible
         allowed = self._owner_modules(doc)
@@ -397,6 +398,9 @@ class NoticePanel:
                 "phase": item.get("phase", ""),
                 "result": item.get("result", ""),
                 "convergence_confirmation_required": bool(item.get('convergence_confirmation')),
+                "ali_confirmation_required": (
+                    work_type == "maintenance" and published_maintenance_requires_ali_confirmation(item)
+                ),
             })
         return result
 

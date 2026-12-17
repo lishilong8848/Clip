@@ -64,9 +64,9 @@ class LegacyNoticeStartTests(unittest.TestCase):
             data = {"robots": [], "selected_robot_ids": []}
         return route.fulfill(json={"ok": True, "data": data})
 
-    def open(self, *, scope="C", payload=None, manual=True, **options):
+    def open(self, *, scope="C", payload=None, manual=True, work_type="change", **options):
         self.html = render_workbench_lite(payload=payload or {}, session={"role": "building"},
-            scope=scope, work_type="change", manual=manual, month="11月", **options)
+            scope=scope, work_type=work_type, manual=manual, month="11月", **options)
         self.page.goto("http://lite.test/workbench-lite?scope=" + scope)
 
     def queries(self, path):
@@ -177,6 +177,24 @@ class LegacyNoticeStartTests(unittest.TestCase):
         expect(self.form.locator('[name="source_record_id"]')).to_have_value("recPlan")
         expect(self.choice).to_be_hidden()
         self.assertEqual(self.queries("/api/personal-calendar"), [])
+
+    def test_maintenance_ali_panel_updates_only_for_water_cycle_in_content(self):
+        ongoing = {
+            "work_type": "maintenance", "target_record_id": "recWater", "record_id": "recWater",
+            "active_item_id": "active-water", "building_codes": ["C"], "status": "更新",
+            "title": "EA118_C01机房C楼水质维护（非计划性）", "content": "现场检查",
+            "reason": "水质循环", "ali_confirmation_required": True,
+        }
+        self.open(payload={"ongoing": [ongoing]}, manual=False, work_type="maintenance",
+                  active_item_id=ongoing["active_item_id"])
+        panel = self.form.locator("[data-ali-confirmation-panel]")
+        content = self.form.locator('[name="content"]')
+        expect(panel).to_have_attribute("data-required", "0")
+        expect(panel).to_be_hidden()
+        content.fill("检查水质循环运行情况")
+        expect(panel).to_be_visible()
+        content.fill("现场检查")
+        expect(panel).to_be_hidden()
 
     def test_existing_task_restores_draft_and_original_update_end_actions(self):
         self.draft = {"exists": True, "draft": {"fields": {"title": "EA118_C01机房C楼恢复的修改"}, "client_revision": 2, "version": 1}}

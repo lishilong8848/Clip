@@ -22,7 +22,7 @@ from lan_bitable_template_portal.state_store import LanPortalStateStore
 from openclaw_service.assistant import lighthouse_ali_review as reviewer
 from upload_event_module.services import feishu_service, robot_webhook as robot
 from upload_event_module.config import ALI_CONFIRMATION_TYPES as TYPES, get_field_config
-from test_ali_confirmation import HANDLERS, TITLE, case_title, evidence, screenshot
+from test_ali_confirmation import HANDLERS, TITLE, WATER_CYCLE_CONTENT, case_title, evidence, screenshot
 
 
 class Runtime(server.PortalRuntime):
@@ -194,6 +194,8 @@ class DualPathTests(unittest.TestCase):
                     "record_id":"local-"+self.rid,"active_item_id":"active-"+self.rid,
                     "_is_placeholder_record":True,"buildings":["E楼"],"specialty":"电气",
                     "text":f"【{kind}】状态：开始\n【{label}】{case_title(work)}\n【进度】准备完成"}
+                if work == "maintenance":
+                    data["text"] += f"\n【内容】{WATER_CYCLE_CONTENT}"
                 dialog.set_data(data,action_type="upload")
                 self.assertFalse(dialog.ali_row.isHidden())
                 path = self.tmp / (self.rid+".png")
@@ -232,10 +234,11 @@ class DualPathTests(unittest.TestCase):
             for approve in (True,False):
                 self.select_case("Web",work,approve)
                 mapping = get_field_config(kind)
+                content = WATER_CYCLE_CONTENT if work == "maintenance" else ""
                 self.add_row({mapping["title"]:case_title(work), mapping["status"]:"开始","楼栋":["E楼"],
-                              "H楼确认":False, "阿里确认截图":[]})
+                              "H楼确认":False, "阿里确认截图":[], **({"内容": content} if content else {})})
                 Runtime._track_change_confirmation_payload({"work_type":work,"notice_type":kind,
-                    "target_record_id":self.rid, "building_codes":["E"], "title":case_title(work)})
+                    "target_record_id":self.rid, "building_codes":["E"], "title":case_title(work), "content":content})
         with sync_playwright() as driver:
             browser = driver.chromium.launch(headless=True)
             page = browser.new_page(service_workers="block")
@@ -278,12 +281,14 @@ class DualPathTests(unittest.TestCase):
         if url.path == "/api/workbench/lite-detail":
             rid = parse_qs(url.query)["active_item_id"][0]
             work = parse_qs(url.query)["work_type"][0]
+            content = (f'<label><span>内容</span><textarea name="content">{WATER_CYCLE_CONTENT}</textarea></label>'
+                       if work == "maintenance" else "")
             form = (f'<form id="lite-notice-form" data-detail-mode="ongoing" data-action="update">'
                     + ''.join(f'<input type="hidden" name="{key}" value="{value}">' for key,value in dict(
                         scope="E",work_type=work,notice_type=TYPES[work],active_item_id=rid,target_record_id=rid).items())
                     + f'<input name="building_codes" type="checkbox" checked value="E"><label><span>名称</span>'
                       f'<input name="title" value="{case_title(work)}"></label><label><span>进度</span><textarea name="progress">已检查</textarea></label>'
-                      '<section data-ali-confirmation-panel data-required="1" data-existing-images="[]"></section>'
+                      + content + '<section data-ali-confirmation-panel data-required="1" data-existing-images="[]"></section>'
                       '<button name="submit_action" value="update">更新</button></form>')
             return ok({"fragments":{"detail":form}})
         if url.path == "/api/workbench/dingtalk-options":

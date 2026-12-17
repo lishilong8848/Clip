@@ -11,7 +11,11 @@ from openclaw_service.assistant.lighthouse_notice_sop import (
     SELECTION_KEYS, selection_field, selection_payload, update_directory,
 )
 from openclaw_service.assistant.lighthouse_sources import codes
-from upload_event_module.services.ali_confirmation import requires_ali_confirmation
+from upload_event_module.services.ali_confirmation import (
+    MAINTENANCE_ALI_RULE_VERSION,
+    published_maintenance_requires_ali_confirmation,
+    requires_ali_confirmation,
+)
 from upload_event_module.config import ALI_CONFIRMATION_TYPES
 from upload_event_module.core.notice_titles import record_notice_buildings, validated_notice_title
 from upload_event_module.services.handlers.base import notice_field_text
@@ -587,10 +591,10 @@ def ongoing_item(service, scope, work, active):
     if work != "adjust":
         draft["progress"] = ""
     return {"title": draft["title"], "action": "update", "draft": draft,
-            "ali_confirmation_required": work == "maintenance" and (
-                bool(active.get("ali_confirmation_required"))
-                or requires_ali_confirmation(ALI_CONFIRMATION_TYPES[work], active)
+            "ali_confirmation_required": (
+                work == "maintenance" and published_maintenance_requires_ali_confirmation(active)
             ),
+            "ali_confirmation_rule_version": MAINTENANCE_ALI_RULE_VERSION,
             "version": fingerprint({k: active.get(k) for k in ("text", "target_record_id", "source_record_id", "status", "progress", "start_time", "end_time")})}
 
 
@@ -602,7 +606,8 @@ def submission(service, item, runtime=None):
             body["title"] = validated_notice_title(notice_field_text(body.get("title")), record_notice_buildings(body) or ())
         except ValueError as exc:
             raise PortalError(str(exc)) from exc
-    if (body.get("work_type") == "maintenance" and not item.get("ali_confirmation_required")
+    if (body.get("work_type") == "maintenance"
+            and not published_maintenance_requires_ali_confirmation(item)
             and not requires_ali_confirmation(ALI_CONFIRMATION_TYPES["maintenance"], body)):
         body.pop("ali_confirmation_images", None)
     # Validate/bind optional attachment receipt arrays before the native checks.

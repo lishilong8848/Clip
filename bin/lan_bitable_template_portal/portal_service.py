@@ -34,7 +34,10 @@ from typing import Any, Callable
 from urllib.parse import quote, urlencode, urlparse
 import xml.etree.ElementTree as ET
 
-from upload_event_module.services.ali_confirmation import requires_ali_confirmation
+from upload_event_module.services.ali_confirmation import (
+    MAINTENANCE_ALI_RULE_VERSION,
+    requires_ali_confirmation,
+)
 from upload_event_module.config import (
     EVENT_NOTICE_FIELDS,
     MAINTENANCE_NOTICE_FIELDS,
@@ -34792,6 +34795,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         if requires_ali_confirmation(notice_type, ali_fields):
             if notice_type == NOTICE_TYPE_MAINTENANCE:
                 payload["ali_confirmation_required"] = True
+                payload["ali_confirmation_rule_version"] = MAINTENANCE_ALI_RULE_VERSION
             ali_screenshot = ali_fields.get("阿里确认截图")
             payload["ali_confirmation_images"] = (
                 copy.deepcopy(ali_screenshot) if isinstance(ali_screenshot, list) else []
@@ -34809,8 +34813,8 @@ class MaintenancePortalService(RepairOperationsMixin):
                 in {"1", "true", "yes", "是", "已确认"}
             )
         elif notice_type == NOTICE_TYPE_MAINTENANCE:
-            for key in ("ali_confirmation_required", "ali_confirmation_images",
-                        "ali_confirmation_screenshot_count", "h_building_confirmed"):
+            for key in ("ali_confirmation_required", "ali_confirmation_rule_version",
+                        "ali_confirmation_images", "ali_confirmation_screenshot_count", "h_building_confirmed"):
                 payload.pop(key, None)
         if lifecycle.get("started_at"):
             payload["started_at"] = lifecycle["started_at"]

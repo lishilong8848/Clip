@@ -13,7 +13,10 @@ from urllib.parse import quote, urlencode
 
 from lan_bitable_template_portal.identity_utils import is_local_record_id
 from lan_bitable_template_portal.notice_undo_time import undo_time_text
-from upload_event_module.services.ali_confirmation import requires_ali_confirmation
+from upload_event_module.services.ali_confirmation import (
+    published_maintenance_requires_ali_confirmation,
+    requires_ali_confirmation,
+)
 from upload_event_module.building_normalizer import extract_building_codes
 from upload_event_module.core.notice_titles import (
     SCOPED_NOTICE_SITE_PATTERN, NOTICE_SITE_PREFIX, TITLE_BUILDING_PATTERN, TITLE_SCOPE_CONTINUATION,
@@ -2401,8 +2404,8 @@ def _detail_form(
         len(ali_confirmation_images),
     )
     ali_required = bool(ongoing_item and (
-        source.get("ali_confirmation_required")
-        or requires_ali_confirmation(NOTICE_TYPE_BY_WORK_TYPE.get(work), source)
+        published_maintenance_requires_ali_confirmation(source) if work == "maintenance"
+        else requires_ali_confirmation(NOTICE_TYPE_BY_WORK_TYPE.get(work), source)
     ))
     h_building_confirmed = bool(source.get("h_building_confirmed"))
     ali_confirmation_fresh_for_today = _truthy_display(
@@ -5831,7 +5834,8 @@ def render_workbench_lite(
       if (panel.dataset.workType !== 'maintenance' || panel.dataset.required === '1') return true;
       const fields = ['title', 'content', 'reason', 'impact', 'progress', 'location'];
       const values = fields.map(key => previewValue(form, key));
-      return ['水质维护', '非计划性'].every(word => values.some(value => String(value || '').includes(word)));
+      return String(previewValue(form, 'content') || '').includes('水质循环')
+        && ['水质维护', '非计划性'].every(word => values.some(value => String(value || '').includes(word)));
     }}
     function aliConfirmationPayload(form) {{
       const panel = form?.querySelector('[data-ali-confirmation-panel]');

@@ -7,7 +7,8 @@ from ..core.parser import NOTICE_TYPE_WEIBAO
 from .handlers.base import notice_field_text
 
 
-MAINTENANCE_ALI_SCOPE_ERROR = "维保通告同时包含「水质维护」和「非计划性」时，才需上传阿里确认截图。"
+MAINTENANCE_ALI_SCOPE_ERROR = "维保通告同时包含「水质维护」和「非计划性」，且「内容」包含「水质循环」时，才需上传阿里确认截图。"
+MAINTENANCE_ALI_RULE_VERSION = 2
 _MAINTENANCE_TEXT_FIELDS = {
     "title": "名称",
     "content": "内容",
@@ -49,9 +50,19 @@ def requires_ali_confirmation(notice_type, fields=None, *, previous_fields=None)
 
     def matches(values):
         text = "\n".join(values.values())
-        return "水质维护" in text and "非计划性" in text
+        return ("水质维护" in text and "非计划性" in text
+                and "水质循环" in values.get("content", ""))
 
     return matches(previous) or matches(current)
+
+
+def published_maintenance_requires_ali_confirmation(fields):
+    # A partial follow-up can use a ruling from the original target. Ignore cached
+    # flags that were computed before the content field was checked.
+    return (
+        fields.get("ali_confirmation_required") is True
+        and fields.get("ali_confirmation_rule_version") == MAINTENANCE_ALI_RULE_VERSION
+    ) or requires_ali_confirmation(NOTICE_TYPE_WEIBAO, fields)
 
 
 def ali_confirmation_end_error(notice_type):

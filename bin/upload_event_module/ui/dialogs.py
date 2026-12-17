@@ -126,7 +126,10 @@ from ..building_normalizer import (
 
 )
 
-from ..services.ali_confirmation import requires_ali_confirmation
+from ..services.ali_confirmation import (
+    published_maintenance_requires_ali_confirmation,
+    requires_ali_confirmation,
+)
 from ..config import (
 
     STATUS_VALUES,
@@ -6299,11 +6302,9 @@ class ScreenshotConfirmDialog(QDialog):
 
     def _requires_ali_screenshot(self):
         data = self.data_dict or {}
-        return requires_ali_confirmation(self.notice_type, data) or (
-            self.notice_type == "维保通告"
-            and bool(data.get("target_record_id"))
-            and data.get("ali_confirmation_required") is True
-        )
+        if self.notice_type == "维保通告" and data.get("target_record_id"):
+            return published_maintenance_requires_ali_confirmation(data)
+        return requires_ali_confirmation(self.notice_type, data)
 
     def _submission_images(self):
         items = list(self.extra_images)
