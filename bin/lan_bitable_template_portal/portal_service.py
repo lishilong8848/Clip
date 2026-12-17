@@ -1157,6 +1157,7 @@ STATE_NS_HIDDEN_ONGOING = "notice_hidden_ongoing"
 STATE_NS_ACTION_JOB = "notice_action_job"
 STATE_NS_NOTICE_SOURCE_START = "notice_source_start_write"
 STATE_NS_NOTICE_SOURCE_END = "notice_source_end_write"
+STATE_NS_CHANGE_PLAN_DELETE_TIMES = "change_plan_delete_times"
 ACTION_JOB_MAX_RETAINED = 120
 ACTION_JOB_SUCCESS_RETENTION_SECONDS = 30 * 60
 ACTION_JOB_FAILED_RETENTION_SECONDS = 14 * 24 * 60 * 60
@@ -22947,20 +22948,37 @@ class MaintenancePortalService(RepairOperationsMixin):
             return False
         return any(token in status for token in ("已完成", "已结束", "正常结束", "延期结束", "延迟结束", "闭环"))
 
-    def notice_source_period_snapshot(self, payload: dict, *, use_local: bool = False) -> dict:
+    def notice_source_period_snapshot(
+        self, payload: dict, *, use_local: bool = False, source_fields: dict | None = None,
+    ) -> dict:
         source_id = canonical_source_record_id(payload)
         kind = str(payload.get('source_work_type') or payload.get('converted_from_work_type') or payload.get('work_type') or '')
-        fields = {}
+        fields = source_fields or {}
         if use_local and source_id:
             records = self._records if kind == WORK_TYPE_MAINTENANCE else self._change_records if kind == WORK_TYPE_CHANGE else []
             row = next((item for item in records if item.get('record_id') == source_id), {})
-            fields = row.get('display_fields') or {}
-        return {'source_record_id': source_id, 'source_work_type': kind,
-                'plan_month': re.sub(r'\s+', '', self._repair_management_plain_text(payload.get('plan_month') or fields.get('计划维护月份'))),
-                'maintenance_cycle': self._normalize_memory_cycle(payload.get('maintenance_cycle') or fields.get('维护周期'))}
+            fields = {**(row.get('display_fields') or {}), **(row.get('raw_fields') or {})}
+        snapshot = {'source_record_id': source_id, 'source_work_type': kind,
+                    'plan_month': re.sub(r'\s+', '', self._repair_management_plain_text(payload.get('plan_month') or fields.get('计划维护月份'))),
+                    'maintenance_cycle': self._normalize_memory_cycle(payload.get('maintenance_cycle') or fields.get('维护周期'))}
+        if kind == WORK_TYPE_CHANGE and fields:
+            for key, names in (
+                ('change_plan_start', ('计划开始日期（阿里）', '变更开始日期（阿里）', '计划开始时间', '计划开始')),
+                ('change_plan_end', ('计划结束日期（阿里）', '变更结束日期（阿里）', '计划结束时间', '计划结束')),
+                ('change_delay_start', ('计划延迟开始日期',)),
+                ('change_delay_end', ('计划延迟结束日期',)),
+            ):
+                value = next((fields[name] for name in names if fields.get(name)), None)
+                snapshot[key] = self._repair_management_datetime_ms(value)
+        return snapshot
 
     def notice_source_uses_actual_start(self, payload: dict[str, Any]) -> bool:
         kind = payload.get('source_work_type') or payload.get('converted_from_work_type') or payload.get('work_type')
+        if kind == WORK_TYPE_CHANGE:
+            return (
+                payload.get('source_app_token') or CHANGE_SOURCE_APP_TOKEN,
+                payload.get('source_table_id') or CHANGE_SOURCE_TABLE_ID,
+            ) == (CHANGE_SOURCE_APP_TOKEN, CHANGE_SOURCE_TABLE_ID)
         return kind == WORK_TYPE_MAINTENANCE and (
             payload.get('source_app_token') or getattr(self, 'app_token', ''),
             payload.get('source_table_id') or getattr(self, 'table_id', ''),
@@ -22990,10 +23008,17 @@ class MaintenancePortalService(RepairOperationsMixin):
             # 检修源表结束仍由维修单原有流程控制，通告结束不改其源字段。
             return False
         uses_actual_start = self.notice_source_uses_actual_start(payload)
+        change_times = source_work_type == WORK_TYPE_CHANGE and uses_actual_start and (
+            start_only or bool(payload.get('_source_recovery_id'))
+        )
         if start_only and not uses_actual_start:
             return False
-        started_at_ms = self._repair_management_datetime_ms(payload.get('_target_actual_start_ms')) if uses_actual_start else None
-        if start_only and started_at_ms is None:
+        started_at_ms = (
+            self._repair_management_datetime_ms(payload.get('_target_actual_start_ms'))
+            if uses_actual_start and (source_work_type == WORK_TYPE_MAINTENANCE or change_times)
+            else None
+        )
+        if (start_only or (change_times and not read_only)) and started_at_ms is None:
             raise NoticeSourcePending('目标通告的实际开始时间尚未读回，等待核验。')
         ended_at_ms = self._repair_management_datetime_ms(payload.get("ended_at"))
         if not start_only and ended_at_ms is None:
@@ -23053,7 +23078,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                 or not current_fields
             ):
                 raise PortalError("源记录未完整读取，保留同步任务等待重试。")
-            if not start_only and not self._repair_management_plain_text(current_fields.get(status_field)).strip():
+            if not start_only and not change_times and not self._repair_management_plain_text(current_fields.get(status_field)).strip():
                 raise PortalError("源记录状态未取得，保留同步任务等待重试。")
             return current_fields
 
@@ -23093,18 +23118,19 @@ class MaintenancePortalService(RepairOperationsMixin):
             if start_only:
                 raise NoticeSourceSuperseded('源记录已关联其他目标通告，原任务不再回写实际开始时间。')
             raise PortalError("源记录关联的目标通告已变化，未使用旧任务回写，请核验关联。")
-        if start_only and not current_target:
+        if (start_only or (change_times and not read_only)) and not current_target and not guard.get('mock_external'):
             raise NoticeSourcePending('目标通告与源表的关联尚未确认，等待核验。')
-        if start_only and current_fields.get('楼栋') and payload.get('scope') and not self._scope_matches_building(
-            payload['scope'], self._repair_management_plain_text(current_fields['楼栋'])
+        building = self._repair_management_plain_text(current_fields.get('变更楼栋') or current_fields.get('楼栋'))
+        if (start_only or change_times) and building and payload.get('scope') and not self._scope_matches_building(
+            payload['scope'], building
         ):
-            raise NoticeSourceSuperseded('源记录楼栋已变化，原任务没有覆盖实际开始时间。')
+            raise NoticeSourceSuperseded('源记录楼栋已变化，原任务没有覆盖实际时间。')
         expected_period = payload.get('_source_period')
         if not isinstance(expected_period, dict):
             expected_period = self.notice_source_period_snapshot(payload)
-        current_period = self.notice_source_period_snapshot({
-            'source_record_id': source_record_id, 'work_type': source_work_type,
-            'plan_month': current_fields.get('计划维护月份'), 'maintenance_cycle': current_fields.get('维护周期')})
+        current_period = self.notice_source_period_snapshot(
+            {'source_record_id': source_record_id, 'work_type': source_work_type}, source_fields=current_fields,
+        )
         if expected_period.get('source_record_id') != source_record_id or expected_period.get('source_work_type') != source_work_type:
             raise NoticeSourcePending('原源表周期快照与当前事项不对应，未回写，请核验原任务。')
         for key, label in (('plan_month', '计划月份'), ('maintenance_cycle', '维护周期')):
@@ -23113,10 +23139,13 @@ class MaintenancePortalService(RepairOperationsMixin):
                 raise NoticeSourceSuperseded(f'源表{label}已变化，旧任务未回写新周期，请核验原任务。')
             if bool(expected) != bool(current):
                 raise NoticeSourcePending(f'缺少可核验的原{label}快照或当前字段，未根据日期推算，源表暂未回写。')
+        if any(key.startswith('change_') and expected != current_period.get(key)
+               for key, expected in expected_period.items()):
+            raise NoticeSourceSuperseded('变更计划的计划时间已变化，未回写原通告的实际时间。')
         start_value = current_fields.get('实际开始时间')
         current_start = self._repair_management_datetime_ms(start_value)
         has_current_start = bool(self._repair_management_plain_text(start_value).strip())
-        if start_only and has_current_start and current_start != started_at_ms:
+        if (start_only or (change_times and started_at_ms is not None)) and has_current_start and current_start != started_at_ms:
             raise NoticeSourceSuperseded('源表已有不同的实际开始时间，请核对原通告。')
         if start_only:
             current_end = self._repair_management_datetime_ms(current_fields.get('实际结束时间'))
@@ -23124,7 +23153,9 @@ class MaintenancePortalService(RepairOperationsMixin):
                 raise NoticeSourceSuperseded('目标实际开始时间晚于源表已有实际结束时间，请核对原通告。')
         elif started_at_ms is not None and ended_at_ms < started_at_ms:
             raise NoticeSourcePending('目标通告实际开始时间晚于结束时间，请核对后再同步。')
-        verify_start = start_only or (started_at_ms is not None and not read_only and not has_current_start)
+        verify_start = start_only or (
+            started_at_ms is not None and (change_times or (not read_only and not has_current_start))
+        )
         # Formula/lookup statuses must never be written. Unknown metadata is
         # read-only as well; an actual writable status uses its existing option.
         meta_by_name = getattr(self, '_field_meta_by_name' if source_work_type == WORK_TYPE_MAINTENANCE else '_change_field_meta_by_name', {})
@@ -23132,7 +23163,8 @@ class MaintenancePortalService(RepairOperationsMixin):
         default_table = self.table_id if source_work_type == WORK_TYPE_MAINTENANCE else CHANGE_SOURCE_TABLE_ID
         if (app_token, table_id) != (default_app, default_table) or (
             not guard.get('mock_external') and (status_field not in meta_by_name
-            or verify_start and '实际开始时间' not in meta_by_name)
+            or verify_start and '实际开始时间' not in meta_by_name
+            or change_times and not start_only and '实际结束时间' not in meta_by_name)
         ):
             metas, meta_by_name = self._load_table_fields(app_token=app_token, table_id=table_id)
             if (app_token, table_id) == (default_app, default_table):
@@ -23141,7 +23173,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                     setattr(self, prefix + '_list', metas)
                     setattr(self, prefix + '_by_name', meta_by_name)
         status_meta = meta_by_name.get(status_field)
-        if not start_only and not status_meta and not guard.get('mock_external'):
+        if not start_only and not change_times and not status_meta and not guard.get('mock_external'):
             raise NoticeSourcePending('源表状态字段元信息缺失，后台将重新读取字段定义后重试，未猜测写入。')
         writable_status = bool(status_meta and not self._field_meta_is_readonly(status_meta))
         expected_status = '已结束' if source_work_type == WORK_TYPE_MAINTENANCE else CHANGE_PROGRESS_ENDED
@@ -23163,6 +23195,11 @@ class MaintenancePortalService(RepairOperationsMixin):
         current_end = self._repair_management_datetime_ms(current_fields.get('实际结束时间'))
         same_end = current_end == ended_at_ms
         end_meta = meta_by_name.get('实际结束时间')
+        if change_times and not start_only and not same_end and not read_only and not guard.get('mock_external'):
+            if not end_meta or end_meta.field_type != 5 or self._field_meta_is_readonly(end_meta):
+                raise NoticeSourcePending('变更计划的实际结束时间尚未确认为可写日期字段。')
+            if self._repair_management_plain_text(current_fields.get('实际结束时间')).strip():
+                raise NoticeSourceSuperseded('变更计划已有不同的实际结束时间，请核对原通告。')
         if same_end or (end_meta and self._field_meta_is_readonly(end_meta)):
             remote_fields.pop('实际结束时间', None)
         if not start_only and writable_status and not status_ended(current_fields):
@@ -23182,28 +23219,32 @@ class MaintenancePortalService(RepairOperationsMixin):
             raise NoticeSourcePending("源表结束信息仍未同步，后台继续核验。")
         if before_write is not None:
             before_write()
-        if '实际开始时间' in remote_fields and linked_target() != current_target:
+        if ('实际开始时间' in remote_fields or change_times and remote_fields) and linked_target() != current_target:
             raise NoticeSourceSuperseded('源记录关联在同步期间变化，原任务未回写实际时间。')
         if not guard.get("mock_external") and remote_fields:
-            if not start_only:
-                kind = str(payload.get('work_type') or source_work_type)
-                key = f'{kind}:{target_record_id}:{source_record_id}'
+            kind = str(payload.get('work_type') or source_work_type)
+            key = f'{kind}:{target_record_id}:{source_record_id}'
+            end_fields = {name: value for name, value in remote_fields.items()
+                          if not change_times or name != '实际开始时间'}
+            if not start_only and end_fields:
                 previous = self._state_store.get_document(STATE_NS_NOTICE_SOURCE_END, key) or {}
-                if previous.get('ended_at_ms') != ended_at_ms or previous.get('period') != current_period:
+                write_id = payload.get('_source_recovery_id') or payload.get('operation_id')
+                if (previous.get('ended_at_ms') != ended_at_ms or previous.get('period') != current_period
+                        or write_id and previous.get('write_id') != write_id):
                     previous = {}
                 self._state_store.put_document(STATE_NS_NOTICE_SOURCE_END, key, {
+                    'write_id': write_id,
                     'ended_at_ms': ended_at_ms, 'period': current_period,
                     'written_at': previous.get('written_at') or time.time(),
                     'app_token': app_token, 'table_id': table_id,
-                    'building': self._repair_management_plain_text(current_fields.get('变更楼栋') or current_fields.get('楼栋')),
-                    'before': {**{name: current_fields.get(name) for name in remote_fields}, **(previous.get('before') or {})},
-                    'after': {**(previous.get('after') or {}), **remote_fields},
+                    'building': building,
+                    'before': {**{name: current_fields.get(name) for name in end_fields}, **(previous.get('before') or {})},
+                    'after': {**(previous.get('after') or {}), **end_fields},
                 })
             if '实际开始时间' in remote_fields:
-                kind = str(payload.get('work_type') or source_work_type)
-                self._state_store.put_document(STATE_NS_NOTICE_SOURCE_START, f'{kind}:{target_record_id}:{source_record_id}', {
+                self._state_store.put_document(STATE_NS_NOTICE_SOURCE_START, key, {
                     'started_at_ms': started_at_ms, 'period': current_period,
-                    'building': self._repair_management_plain_text(current_fields.get('楼栋')),
+                    'building': building,
                 })
             self._patch_record_fields(
                 app_token=app_token,
@@ -23257,19 +23298,176 @@ class MaintenancePortalService(RepairOperationsMixin):
             raise NoticeSourcePending(reason)
         return True
 
+    @contextmanager
+    def _change_plan_time_lock(self, source_id: str):
+        key = f"change:plan-time:{source_id}"
+        acquired, owner = self._state_store.acquire_notice_operation_lock(key, action="change_plan_time_sync")
+        if not acquired:
+            raise NoticeSourcePending('这条变更计划正在同步实际时间，请重试原操作。')
+        try:
+            yield
+        finally:
+            self._state_store.release_notice_operation_lock(key, owner)
+
+    def reconcile_deleted_change_plan_times(
+        self, source_id: str, target_id: str, *, checkpoint_key: str, restored_target_id: str = "",
+    ) -> str:
+        """Apply or reverse only the dates written by this exact change notice."""
+        if not source_id or not target_id or source_id == target_id or not checkpoint_key:
+            return ''
+        with self._change_plan_time_lock(source_id):
+            return self._reconcile_deleted_change_plan_times(
+                source_id, target_id, checkpoint_key=checkpoint_key, restored_target_id=restored_target_id,
+            )
+
+    def _reconcile_deleted_change_plan_times(
+        self, source_id: str, target_id: str, *, checkpoint_key: str, restored_target_id: str,
+    ) -> str:
+        doc = self._state_store.get_document(STATE_NS_CHANGE_PLAN_DELETE_TIMES, checkpoint_key) or {}
+        if doc and (doc.get('source_id'), doc.get('target_id')) != (source_id, target_id):
+            raise PortalConflictError('变更计划时间回退凭据与原通告不一致。')
+        if not restored_target_id and doc.get('state') in {'deleted', 'restored'}:
+            return ''
+        if restored_target_id and (not doc or doc.get('restored_to') == restored_target_id):
+            return ''
+
+        key = f'{WORK_TYPE_CHANGE}:{target_id}:{source_id}'
+        receipts = {
+            name: self._state_store.get_document(namespace, key) or {}
+            for name, namespace in (
+                ('实际开始时间', STATE_NS_NOTICE_SOURCE_START), ('实际结束时间', STATE_NS_NOTICE_SOURCE_END)
+            )
+        }
+        if not doc and not any(
+            item.get('period', {}).get('source_work_type') == WORK_TYPE_CHANGE for item in receipts.values()
+        ):
+            return ''
+
+        def linked_target():
+            return canonical_target_record_id(self._state_store.resolve_notice_identity(
+                work_type=WORK_TYPE_CHANGE, source_record_id=source_id,
+            ) or {})
+
+        def read_fields():
+            response = self._request_json(f'records/{source_id}', app_token=CHANGE_SOURCE_APP_TOKEN,
+                                          table_id=CHANGE_SOURCE_TABLE_ID)
+            row = (response.get('data') or {}).get('record') or {}
+            if row.get('record_id') != source_id or not isinstance(row.get('fields'), dict) or not row['fields']:
+                raise NoticeSourcePending('原变更计划尚未准确读回，请重试原操作。')
+            return row['fields']
+
+        allowed_targets = {'', target_id}
+        if restored_target_id:
+            allowed_targets.add(restored_target_id)
+        if linked_target() not in allowed_targets:
+            return '原变更计划已关联其他通告，已保留计划的实际时间。'
+        current = read_fields()
+        building = self._repair_management_plain_text(current.get('变更楼栋') or current.get('楼栋'))
+        period = self.notice_source_period_snapshot(
+            {'source_record_id': source_id, 'work_type': WORK_TYPE_CHANGE}, source_fields=current,
+        )
+
+        def same_plan(receipt):
+            return (receipt.get('building') == building
+                    and all(period.get(name) == value for name, value in receipt.get('period', {}).items()))
+
+        def equals(name, expected):
+            value = current.get(name)
+            if expected is None:
+                return not self._repair_management_plain_text(value).strip()
+            return self._repair_management_datetime_ms(value) == expected
+
+        if not doc:
+            before, after = {}, {}
+            for name, receipt in receipts.items():
+                source_period = receipt.get('period') or {}
+                if source_period.get('source_work_type') != WORK_TYPE_CHANGE:
+                    continue
+                if name == '实际开始时间':
+                    written, original = receipt.get('started_at_ms'), None
+                else:
+                    if (receipt.get('app_token'), receipt.get('table_id')) != (CHANGE_SOURCE_APP_TOKEN, CHANGE_SOURCE_TABLE_ID):
+                        continue
+                    written = (receipt.get('after') or {}).get(name)
+                    previous_value = (receipt.get('before') or {}).get(name)
+                    original = self._repair_management_datetime_ms(previous_value)
+                    if original is None and self._repair_management_plain_text(previous_value).strip():
+                        return f"原变更计划的「{name}」原值无法确认，已保留计划现值。"
+                if written is None or equals(name, original):
+                    continue
+                if not same_plan(receipt) or not equals(name, written):
+                    return '原变更计划的楼栋、计划时段或实际时间已变化，已保留计划现值。'
+                before[name], after[name] = written, original
+            if not before:
+                return ''
+            doc = {'source_id': source_id, 'target_id': target_id, 'period': period,
+                   'building': building, 'before': before, 'after': after, 'state': 'pending'}
+            # Save the original values before the first write, including cases where
+            # Feishu accepts the write but the reply or read-back is lost.
+            self._state_store.put_document(STATE_NS_CHANGE_PLAN_DELETE_TIMES, checkpoint_key, doc)
+
+        if not same_plan(doc) or (restored_target_id and doc.get('restored_to') not in ('', None, restored_target_id)):
+            return '原变更计划的楼栋、计划时段或关联已变化，已保留计划现值。'
+        previous, desired = (doc['after'], doc['before']) if restored_target_id else (doc['before'], doc['after'])
+        patch = {}
+        for name, value in desired.items():
+            if equals(name, value):
+                continue
+            if not equals(name, previous[name]):
+                return f'原变更计划的「{name}」已另行修改，已保留计划现值。'
+            patch[name] = value
+        if patch:
+            if linked_target() not in allowed_targets:
+                return '原变更计划的关联已变化，已保留计划现值。'
+            self._patch_record_fields(app_token=CHANGE_SOURCE_APP_TOKEN, table_id=CHANGE_SOURCE_TABLE_ID,
+                                      record_id=source_id, fields=patch)
+            current = read_fields()
+            if any(not equals(name, value) for name, value in patch.items()):
+                raise NoticeSourcePending('变更计划的实际时间尚未准确读回，请重试原操作。')
+
+        local_fields = {name: self._format_source_datetime(current.get(name)) for name in desired}
+        for name in ('变更进度', '开始/结束状态打标'):
+            if name in current:
+                local_fields[name] = self._repair_management_plain_text(current[name])
+        with self._refresh_lock:
+            for row in self._change_records:
+                if row.get('record_id') == source_id:
+                    row.setdefault('display_fields', {}).update(local_fields)
+                    break
+            self._state_store.patch_active_source_record_fields(
+                source_record_id=source_id, work_type=WORK_TYPE_CHANGE, fields=local_fields,
+            )
+        self._touch_state_cache_version()
+        if restored_target_id:
+            new_key = f'{WORK_TYPE_CHANGE}:{restored_target_id}:{source_id}'
+            if '实际开始时间' in desired:
+                self._state_store.put_document(STATE_NS_NOTICE_SOURCE_START, new_key, receipts['实际开始时间'])
+            if '实际结束时间' in desired:
+                self._state_store.put_document(STATE_NS_NOTICE_SOURCE_END, new_key, receipts['实际结束时间'])
+        self._state_store.put_document(STATE_NS_CHANGE_PLAN_DELETE_TIMES, checkpoint_key, {
+            **doc, 'state': 'restored' if restored_target_id else 'deleted', 'restored_to': restored_target_id,
+        })
+        return ''
+
     def undo_notice_source_start(self, undo: dict[str, Any]) -> str:
         kind = str(undo.get('work_type') or '')
         target_id = canonical_target_record_id(undo)
         identity = self._state_store.resolve_notice_identity(work_type=kind, target_record_id=target_id) or {}
         source_id = canonical_source_record_id(identity)
-        if not source_id or canonical_target_record_id(identity) != target_id:
+        if kind == WORK_TYPE_CHANGE and not identity:
+            source_id = canonical_source_record_id(undo)
+        if not source_id or (identity and canonical_target_record_id(identity) != target_id):
             return ''
         other = self._state_store.resolve_notice_identity(work_type=kind, source_record_id=source_id) or {}
         if canonical_target_record_id(other) not in ('', target_id):
             return '原维保计划已关联其他通告，请核对源表。'
         key = f'{kind}:{target_id}:{source_id}'
         receipt = self._state_store.get_document(STATE_NS_NOTICE_SOURCE_START, key) or {}
-        if not receipt:
+        if kind == WORK_TYPE_CHANGE and receipt.get('period', {}).get('source_work_type') != WORK_TYPE_MAINTENANCE:
+            return self.reconcile_deleted_change_plan_times(
+                source_id, target_id, checkpoint_key=f"start-undo:{undo.get('undo_id') or key}",
+            )
+        if not receipt or not identity:
             return ''
 
         def read_fields():
@@ -32709,10 +32907,11 @@ class MaintenancePortalService(RepairOperationsMixin):
             current_fields = read_fields()
             binding = self._state_store.resolve_notice_identity(work_type=work_type, source_record_id=source_id) or {}
             building = self._repair_management_plain_text(current_fields.get('变更楼栋') or current_fields.get('楼栋'))
-            period = self.notice_source_period_snapshot({'source_record_id': source_id, 'work_type': kind,
-                'plan_month': current_fields.get('计划维护月份'), 'maintenance_cycle': current_fields.get('维护周期')})
+            period = self.notice_source_period_snapshot(
+                {'source_record_id': source_id, 'work_type': kind}, source_fields=current_fields,
+            )
             if (canonical_target_record_id(binding) not in ('', target_id) or building != receipt['building']
-                    or period != receipt['period'] or (building and not self._scope_matches_building(undo.get('scope') or 'ALL', building))):
+                    or any(period.get(key) != value for key, value in receipt['period'].items()) or (building and not self._scope_matches_building(undo.get('scope') or 'ALL', building))):
                 return {**skip, "reason": "source_changed", "warnings": ["原计划的楼栋、周期或关联已变化，已保留源表。"]}
             source_fields = {}
             for name, after in receipt['after'].items():
@@ -33817,8 +34016,9 @@ class MaintenancePortalService(RepairOperationsMixin):
         fields = target_record.get('raw_fields')
         if not isinstance(fields, dict):
             fields = target_record.get('display_fields') or {}
-        name = get_field_config(notice_type).get('actual_start') or '实际开始时间'
-        return self._repair_management_datetime_ms(fields.get(name))
+        config = get_field_config(notice_type)
+        name = config.get('start_time') if notice_type == NOTICE_TYPE_CHANGE else config.get('actual_start')
+        return self._repair_management_datetime_ms(fields.get(name or '实际开始时间'))
 
     def _source_snapshot_active_payload(
         self,
@@ -35306,8 +35506,8 @@ class MaintenancePortalService(RepairOperationsMixin):
             "_source_period": self.notice_source_period_snapshot({
                 "source_record_id": source_record_id,
                 "source_work_type": (self._record_source_work_type(source_record) if source_record else work_type),
-                "plan_month": ((source_record or {}).get("display_fields") or {}).get("计划维护月份"),
-                "maintenance_cycle": ((source_record or {}).get("display_fields") or {}).get("维护周期"),
+            }, source_fields={
+                **(source_record.get("display_fields") or {}), **(source_record.get("raw_fields") or {}),
             }) if source_record else {},
             "target_found": bool(target_record),
             "target_building_codes": target_building_codes,

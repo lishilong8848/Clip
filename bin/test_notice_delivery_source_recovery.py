@@ -18,6 +18,10 @@ from lan_bitable_template_portal.feishu_delivery import PublicFeishuSender
 from lan_bitable_template_portal.state_store import LanPortalStateStore
 
 
+def date_field(name):
+    return portal.FieldMeta('date-field', name, 'DateTime', 5, False, {}, [], False)
+
+
 def field(name, *, formula=False, options=()):
     return portal.FieldMeta('field-test', name, 'Formula' if formula else 'SingleSelect',
                             20 if formula else 3, False, {}, list(options), formula)
@@ -120,6 +124,155 @@ class NoticeDeliverySourceRecoveryTests(unittest.TestCase):
             self.service._field_meta_by_name[name] = portal.FieldMeta('date-field', name, 'DateTime', 5, False, {}, [], False)
         started = self.service._repair_management_datetime_ms('2026-10-19 09:32:47.123')
         return {**payload, 'notice_type': '维保通告', 'scope': 'A', 'operation_id': 'original-operation'}, remote, started
+
+    def change_actual_times_source(self):
+        payload, remote, row = self.source(formula=True, work_type='change')
+        remote.pop('实际开始时间')
+        remote.update({
+            '变更楼栋': ['A楼'], '计划开始日期（阿里）': '2026-10-19 09:45',
+            '计划结束日期（阿里）': '2026-10-19 20:00', '开始/结束状态打标': '未开始',
+        })
+        row['display_fields'] = copy.deepcopy(remote)
+        for name in ('实际开始时间', '实际结束时间'):
+            self.service._change_field_meta_by_name[name] = date_field(name)
+        self.service._change_field_meta_by_name['开始/结束状态打标'] = field('开始/结束状态打标', formula=True)
+        payload.update(notice_type='变更通告', scope='A',
+                       _source_period=self.service.notice_source_period_snapshot(payload, use_local=True))
+        self.store.upsert_notice_identity({**payload, 'status': '开始'}, origin='test')
+        started = self.service._repair_management_datetime_ms('2026-10-19 09:31:47.123')
+        ended = self.service._repair_management_datetime_ms('2026-10-19 18:24:16.456')
+
+        def write(**kwargs):
+            self.assertEqual(kwargs['record_id'], 'rec-source')
+            self.assertEqual((kwargs['app_token'], kwargs['table_id']),
+                             (portal.CHANGE_SOURCE_APP_TOKEN, portal.CHANGE_SOURCE_TABLE_ID))
+            self.assertTrue(set(kwargs['fields']) <= {'实际开始时间', '实际结束时间'})
+            remote.update(kwargs['fields'])
+            remote['开始/结束状态打标'] = '正常结束' if remote.get('实际结束时间') else '未结束'
+
+        self.service._patch_record_fields.side_effect = write
+        return payload, remote, started, ended
+
+    def test_change_start_and_end_queue_actual_times_without_changing_the_plan_window(self):
+        payload, remote, started, ended = self.change_actual_times_source()
+        target = {'变更状态': '开始', '变更开始时间': {'type': 5, 'value': [started]}}
+        with (patch.object(server, 'query_record_by_id', return_value=(True, {'record_id': 'rec-target', 'fields': target})),
+              patch.object(self.runtime, 'enqueue_notice_alert_tags'), patch.object(self.runtime, '_enqueue_qt_power_notice')):
+            for _ in range(2):
+                self.runtime._enqueue_qt_notice_followups(payload, {}, 'qt-start', 'rec-target', 'start')
+            self.runtime.process_source_end_sync()
+            self.assertEqual(remote['实际开始时间'], started)
+            self.assertNotIn('实际结束时间', remote)
+            target.update({'变更状态': '结束', '变更结束时间': ended})
+            for _ in range(2):
+                self.runtime._queue_source_end_sync({**payload, 'operation_id': 'web-end'}, 'rec-target', '变更通告')
+            self.runtime.process_source_end_sync()
+            self.runtime.process_source_end_sync()
+        self.assertEqual(remote['实际结束时间'], ended)
+        self.assertEqual(remote['计划开始日期（阿里）'], '2026-10-19 09:45')
+        self.assertEqual(remote['计划结束日期（阿里）'], '2026-10-19 20:00')
+        self.assertEqual([item.kwargs['fields'] for item in self.service._patch_record_fields.call_args_list],
+                         [{'实际开始时间': started}, {'实际结束时间': ended}])
+
+    def test_legacy_qt_end_resolves_change_plan_by_target_id_before_writing(self):
+        from upload_event_module.services.handlers import get_notice_handler
+
+        _, plan, started, ended = self.change_actual_times_source()
+        config = server.get_field_config('变更通告')
+        stored = {config['status']: '开始', config['start_time']: started,
+                  '阿里确认截图': [{'file_token': 'proof'}], '过程现场图片': [{'file_token': 'site'}]}
+        response_time = dt.datetime.fromtimestamp(ended / 1000).strftime('%Y-%m-%d %H:%M:%S')
+        request = {'action_type': 'end', 'operation_id': 'legacy-qt-change-end', 'response_time': response_time,
+                   'robot_group_choice': 'skip', 'data_dict': {
+                       'record_id': 'rec-target', 'target_record_id': 'rec-target',
+                       'notice_type': '变更通告', 'buildings': ['A楼'],
+                       'text': ('【变更通告】状态：结束\n【名称】EA118_C01机房A楼测试变更\n'
+                                '【时间】2026-10-19 09:31~2026-10-19 20:00\n【进度】完成')}}
+
+        def update(record_id, notice_type, notice):
+            intent, = self.store.list_documents('notice_source_recovery')
+            self.assertEqual(intent['payload']['state'], 'awaiting_target')
+            self.assertEqual(intent['payload']['payload']['source_record_id'], 'rec-source')
+            self.assertEqual(record_id, 'rec-target')
+            fields = get_notice_handler(notice_type).build_update_fields(notice)
+            stored.update(fields)
+            notice._clipflow_written_fields = fields
+            return True, record_id
+
+        with (patch.object(self.runtime, '_has_cumulative_site_photo_for_notice', return_value=True),
+              patch.object(self.runtime, '_create_backend_undo_checkpoint', return_value=''),
+              patch.object(server, 'query_record_by_id', side_effect=lambda *args: (True, {
+                  'record_id': 'rec-target', 'fields': copy.deepcopy(stored)})),
+              patch.object(server, 'update_bitable_record_by_payload', side_effect=update) as write):
+            result = self.runtime.execute_local_notice_upload(request)
+            self.assertTrue(result['ok'], result)
+            self.runtime.process_source_end_sync()
+            write.assert_called_once()
+        self.assertEqual(plan['实际开始时间'], stored['变更开始时间'])
+        self.assertEqual(plan['实际结束时间'], stored['变更结束时间'])
+
+    def test_change_end_can_fill_both_and_undo_only_the_end(self):
+        payload, remote, started, ended = self.change_actual_times_source()
+        self.service._load_table_fields = Mock(return_value=([], self.service._change_field_meta_by_name))
+        undo = {**payload, 'action_type': 'end', 'created_at': time.time() - 1, 'undo_id': 'end-undo',
+                'source_remote': {'work_type': 'change', 'record_id': 'rec-source', 'track_end_write': True},
+                'target_written_fields': {'变更结束时间': ended}}
+        self.assertTrue(self.service.sync_notice_source_ended_fields({
+            **payload, '_source_recovery_id': 'verified-end', '_target_actual_start_ms': started, 'ended_at': ended,
+        }))
+        self.assertEqual(self.service._patch_record_fields.call_args.kwargs['fields'],
+                         {'实际开始时间': started, '实际结束时间': ended})
+        self.assertTrue(self.service.restore_notice_undo_related_remote(undo)['restored'])
+        self.assertIsNone(remote['实际结束时间'])
+        self.assertEqual(remote['实际开始时间'], started)
+        self.store.mark_notice_identity_deleted(work_type='change', source_record_id='rec-source', target_record_id='rec-target')
+        self.assertEqual(self.service.undo_notice_source_start({**payload, 'undo_id': 'start-undo'}), '')
+        self.assertIsNone(remote['实际开始时间'])
+
+    def test_change_delete_and_restore_dates_around_a_lost_reply(self):
+        payload, remote, started, ended = self.change_actual_times_source()
+        self.assertTrue(self.service.sync_notice_source_ended_fields({
+            **payload, '_source_recovery_id': 'verified-end', '_target_actual_start_ms': started, 'ended_at': ended,
+        }))
+        write = self.service._patch_record_fields.side_effect
+
+        def applied_then_disconnected(**kwargs):
+            write(**kwargs)
+            raise OSError('lost write reply')
+
+        self.service._patch_record_fields.side_effect = applied_then_disconnected
+        with self.assertRaisesRegex(OSError, 'lost write reply'):
+            self.service.reconcile_deleted_change_plan_times('rec-source', 'rec-target', checkpoint_key='deleted')
+        self.assertIsNone(remote['实际开始时间'])
+        self.assertIsNone(remote['实际结束时间'])
+        self.service._patch_record_fields.side_effect = write
+        self.assertEqual(self.service.reconcile_deleted_change_plan_times('rec-source', 'rec-target', checkpoint_key='deleted'), '')
+        self.assertEqual(self.service._patch_record_fields.call_count, 2)
+        for _ in range(2):
+            self.assertEqual(self.service.reconcile_deleted_change_plan_times(
+                'rec-source', 'rec-target', checkpoint_key='deleted', restored_target_id='rec-recreated',
+            ), '')
+        self.assertEqual(self.service._patch_record_fields.call_count, 3)
+        self.assertEqual((remote['实际开始时间'], remote['实际结束时间']), (started, ended))
+        self.assertTrue(self.store.get_document(portal.STATE_NS_NOTICE_SOURCE_START, 'change:rec-recreated:rec-source'))
+        self.assertTrue(self.store.get_document(portal.STATE_NS_NOTICE_SOURCE_END, 'change:rec-recreated:rec-source'))
+
+    def test_change_dates_leave_manual_edit_and_new_plan_period_alone(self):
+        payload, remote, started, ended = self.change_actual_times_source()
+        intent = {**payload, '_source_recovery_id': 'verified-end', '_target_actual_start_ms': started, 'ended_at': ended}
+        remote['计划延迟结束日期'] = '2026-10-20 20:00'
+        with self.assertRaisesRegex(portal.NoticeSourceSuperseded, '计划时间'):
+            self.service.sync_notice_source_ended_fields(intent)
+        self.service._patch_record_fields.assert_not_called()
+        remote.pop('计划延迟结束日期')
+        self.assertTrue(self.service.sync_notice_source_ended_fields(intent))
+        remote['实际结束时间'] = ended + 120000
+        self.assertIn('已保留', self.service.reconcile_deleted_change_plan_times(
+            'rec-source', 'rec-target', checkpoint_key='deleted-with-conflict',
+        ))
+        self.assertEqual(remote['实际结束时间'], ended + 120000)
+        self.assertEqual(remote['实际开始时间'], started)
+        self.service._patch_record_fields.assert_called_once()
 
     def test_end_undo_restores_only_its_own_source_fields_and_waits_for_readback(self):
         payload, remote, started = self.maintenance_actual_times_source()
@@ -726,7 +879,8 @@ class NoticeDeliverySourceRecoveryTests(unittest.TestCase):
         self.service._change_field_meta_by_name = {}
         self.service._load_table_fields = Mock(side_effect=OSError('fields offline'))
         self.runtime._queue_source_end_sync(payload, 'rec-target', '变更通告')
-        end_fields = {'变更状态': '结束', '变更结束时间': payload['ended_at']}
+        self.store.upsert_notice_identity({**payload, 'status': '结束'}, origin='test')
+        end_fields = {'变更状态': '结束', '变更开始时间': remote['实际开始时间'], '变更结束时间': payload['ended_at']}
         with patch.object(server, 'query_record_by_id', return_value=(True, {'fields': end_fields})), \
                 patch.object(server, 'update_bitable_record_by_payload') as target_write, \
                 patch.object(portal, 'send_text_to_open_ids') as sender:
@@ -742,7 +896,8 @@ class NoticeDeliverySourceRecoveryTests(unittest.TestCase):
             restarted._request_json = self.service._request_json
             restarted._patch_record_fields = self.service._patch_record_fields
             restarted._load_table_fields = Mock(return_value=([], {
-                '变更进度': field('变更进度', options=['进行中', '已结束'])}))
+                '变更进度': field('变更进度', options=['进行中', '已结束']),
+                '实际开始时间': date_field('实际开始时间'), '实际结束时间': date_field('实际结束时间')}))
             self.runtime.service = restarted
             self.set_due('notice_source_finalize')
             self.runtime.process_source_end_sync()

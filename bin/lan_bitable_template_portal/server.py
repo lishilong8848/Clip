@@ -3638,7 +3638,7 @@ class PortalRuntime:
             'scope', 'active_item_id', 'end_time', 'ended_at', '_auth_open_id', '_topic_delegation_id') if key in payload}
         period = payload.get('_source_period')
         if not isinstance(period, dict):
-            period = cls.service.notice_source_period_snapshot(payload)
+            period = cls.service.notice_source_period_snapshot(payload, use_local=start_only and work_type == WORK_TYPE_CHANGE)
         saved.update(source_record_id=source_id, target_record_id=record_id, notice_type=notice_type,
                      _source_period=copy.deepcopy(period),
                      _source_recovery_id=recovery_id, _source_job_id=job_id, idempotency_key=recovery_id)
@@ -3910,19 +3910,23 @@ class PortalRuntime:
                 work_type=str(payload.get("work_type") or ""), notice_type=notice_type,
                 target_record={"record_id": target_id, "display_fields": fields},
             )
-            if start_only:
-                if not (lifecycle.get('active') or lifecycle.get('finished')):
-                    raise NoticeSourcePending('目标通告的发送状态尚未读回，等待核验。')
-                return cls.service.sync_notice_source_ended_fields({**payload,
-                    '_target_actual_start_ms': cls.service._target_record_actual_started_ms(
-                        notice_type=notice_type, target_record={'raw_fields': fields})},
-                    start_only=True, before_write=check_lock)
-            if not lifecycle.get("finished"):
-                return False
-            return cls.service.sync_notice_source_ended_fields(
-                cls._source_end_payload(payload, fields, notice_type),
-                before_write=check_lock,
-            )
+            source_id = canonical_source_record_id(payload)
+            source_kind = payload.get('source_work_type') or payload.get('converted_from_work_type') or payload.get('work_type')
+            source_lock = cls.service._change_plan_time_lock(source_id) if source_id and source_kind == WORK_TYPE_CHANGE else nullcontext()
+            with source_lock:
+                if start_only:
+                    if not (lifecycle.get('active') or lifecycle.get('finished')):
+                        raise NoticeSourcePending('目标通告的发送状态尚未读回，等待核验。')
+                    return cls.service.sync_notice_source_ended_fields({**payload,
+                        '_target_actual_start_ms': cls.service._target_record_actual_started_ms(
+                            notice_type=notice_type, target_record={'raw_fields': fields})},
+                        start_only=True, before_write=check_lock)
+                if not lifecycle.get("finished"):
+                    return False
+                return cls.service.sync_notice_source_ended_fields(
+                    cls._source_end_payload(payload, fields, notice_type),
+                    before_write=check_lock,
+                )
         finally:
             cls._release_event_operation_lock(key, owner)
 
@@ -12129,6 +12133,15 @@ class PortalRuntime:
                         related_remote_result['warnings'].append(warning)
                         remote_message += '；' + warning
 
+        if action_type == 'delete' and work_type == WORK_TYPE_CHANGE and not guard['mock_external']:
+            warning = cls.service.reconcile_deleted_change_plan_times(
+                canonical_source_record_id(undo), canonical_target_record_id(undo),
+                checkpoint_key=undo_id, restored_target_id=restored_record_id,
+            )
+            if warning:
+                related_remote_result['warnings'].append(warning)
+                remote_message += '；' + warning
+
         if (is_repair_end or has_source_end_snapshot) and not remote_done:
             if guard["mock_external"]:
                 related_remote_result = {
@@ -12140,10 +12153,15 @@ class PortalRuntime:
             elif not guard["real_write_allowed"]:
                 raise PortalError(str(guard["reason"] or "真实外部写入未确认。"))
             else:
-                related_remote_result = cls.service.restore_notice_undo_related_remote(
-                    {**undo, "scope": repair_scope} if is_repair_end else undo,
-                    target_record_id=restored_record_id,
-                )
+                source_remote = undo.get("source_remote") or {}
+                source_id = source_remote.get("record_id")
+                source_lock = (cls.service._change_plan_time_lock(source_id)
+                               if source_id and source_remote.get("work_type") == WORK_TYPE_CHANGE else nullcontext())
+                with source_lock:
+                    related_remote_result = cls.service.restore_notice_undo_related_remote(
+                        {**undo, "scope": repair_scope} if is_repair_end else undo,
+                        target_record_id=restored_record_id,
+                    )
                 no_repair_source = (
                     is_repair_end and related_remote_result.get("reason") == "no_source_at_end"
                     and not cls.service._repair_undo_source_id(undo)
@@ -14321,6 +14339,8 @@ class PortalRuntime:
         notice_type = str(data.get("notice_type") or "").strip()
         if not notice_type:
             raise PortalError("Qt 上传请求缺少 notice_type。")
+        if notice_type == NOTICE_TYPE_CHANGE:
+            data["work_type"] = WORK_TYPE_CHANGE
         from upload_event_module.services.notice_cycle_warnings import maintenance_cycle_error
         cycle_error = maintenance_cycle_error(notice_type, data.get('maintenance_cycle'), data.get('text'))
         if cycle_error:
@@ -14537,6 +14557,17 @@ class PortalRuntime:
                 if action_type != "upload":
                     prequery_result = query_result if isinstance(query_result, dict) else {}
         qt_target_read_at = time.monotonic()
+        if notice_type == NOTICE_TYPE_CHANGE and target_record_id and action_type in {"update", "end", "upload_replace"}:
+            identity = cls.state_store.resolve_notice_identity(
+                work_type=WORK_TYPE_CHANGE, target_record_id=target_record_id,
+            ) or {}
+            if canonical_target_record_id(identity) == target_record_id and canonical_source_record_id(identity):
+                source_record_id = canonical_source_record_id(identity)
+                data["source_record_id"] = source_record_id
+                stored = identity.get("payload") or {}
+                for name in ("source_work_type", "converted_from_work_type", "source_app_token", "source_table_id"):
+                    if name in stored:
+                        data[name] = stored[name]
         if notice_type == "事件通告" and action_type in {"update", "end", "upload_replace"}:
             fields = (prequery_result or {}).get("fields")
             if not isinstance(fields, dict):
@@ -16184,7 +16215,12 @@ class PortalRuntime:
         checkpoint_id: str,
     ) -> dict:
         cleanup_result: dict[str, Any] = {}
+        source_warning = ""
         try:
+            if work_type == WORK_TYPE_CHANGE and source_record_id and not external_real_write_guard()['mock_external']:
+                source_warning = cls.service.reconcile_deleted_change_plan_times(
+                    source_record_id, target_record_id, checkpoint_key=checkpoint_id or operation_id,
+                )
             cleanup_result = cls.service.discard_deleted_ongoing_state(
                 {
                     "active_item_id": active_item_id,
@@ -16238,10 +16274,10 @@ class PortalRuntime:
             cls._cancel_waiting_notice(deleted_payload)
             cls.action_queue_event.set()
         except Exception as exc:
-            message = (
-                "目标多维记录已删除，但本地显示清理失败；"
-                f"请再次点击删除完成本地清理：{exc}"
-            )
+            if work_type == WORK_TYPE_CHANGE and source_record_id:
+                message = f"目标多维记录已删除，关联计划时间或本地状态仍待核对。请重试原删除操作。{exc}"
+            else:
+                message = f"目标多维记录已删除，但本地显示清理失败；请再次点击删除完成本地清理：{exc}"
             cls._mark_notice_remote_operation(
                 operation_id,
                 status="remote_written",
@@ -16272,7 +16308,7 @@ class PortalRuntime:
             result={
                 "undo_id": checkpoint_id,
                 "remote_deleted": True,
-                "message": "",
+                "message": source_warning,
                 "local_cleanup_completed": True,
                 "qt_event_id": qt_event_id,
                 **cleanup_result,
@@ -16287,7 +16323,7 @@ class PortalRuntime:
             )
         return {
             "ok": True,
-            "message": "",
+            "message": source_warning,
             "operation_id": operation_id,
             "record_id": target_record_id,
             "active_item_id": active_item_id,

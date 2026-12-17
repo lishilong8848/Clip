@@ -1170,7 +1170,8 @@ def _change_end_confirmation_error(record_id: str, notice_type: str, fields: dic
             or not isinstance(record.get("fields"), dict) or not record["fields"]
             or (record.get("record_id") and record["record_id"] != record_id)
         ):
-            return f"暂时无法核验目标{notice_type}的阿里确认截图，未办理本次通告，请稍后重试。"
+            action = "未发送结束" if ending else "未办理本次通告"
+            return f"暂时无法核验目标{notice_type}的阿里确认截图，{action}，请稍后重试。"
         previous = record["fields"]
         if images is None:
             images = previous.get(field_name)
