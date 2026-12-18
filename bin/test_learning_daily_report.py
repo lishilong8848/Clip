@@ -401,8 +401,79 @@ class DailyReportTests(unittest.TestCase):
                 card = daily.render_card(report, 'https://portal.invalid')
                 self.assertEqual(card['header']['template'], 'orange')
                 content = json.dumps(card, ensure_ascii=False)
-                self.assertEqual(content.count('全部已完成'), 2)
+                self.assertEqual(content.count('全部已完成'), 1)
+                self.assertIn('已完成 0 人', content)
                 self.assertTrue('资料 / 名单待核对' in content or '发送失败 / 未送达' in content)
+
+    def test_december_17_rollover_reconciles_actual_duties_and_keeps_answers(self):
+        from lan_bitable_template_portal import learning_reminders as reminders, learning_shift_storage as shifts
+        day, next_day = '2026-12-17', '2026-12-18'
+        self.clock = dt.datetime.fromisoformat(next_day + 'T09:10:00+08:00')
+        self.roster = []
+        self.service._dated_roster = True
+        with patch(__name__ + '.DATE', day):
+            self.put('publication', {'id': self.service._publication_key(day), 'date': day,
+                'created_at': day + 'T13:00:00+08:00', 'reserve_ids': ['reserve-' + scope for scope in core.SCOPES]})
+            for scope in core.SCOPES:
+                self.put('reserve', {'id': 'reserve-' + scope, 'date': day, 'scope': scope,
+                                    'questions': [self.question(n + 50) for n in range(15)]})
+            white, night, interns = [f'w{i}' for i in range(12)], [f'n{i}' for i in range(12)], [f'i{i}' for i in range(7)]
+            peers = [f'x{i}' for i in range(12)]
+            for pid in white + night + interns:
+                shift = '夜' if pid in night else '白'
+                scope = 'D' if pid in interns[:2] else core.SCOPES[int(pid[1:]) % len(core.SCOPES)]
+                self.member(pid, shift, scope=scope, paper=pid not in interns[:2] + night[-2:])
+                if pid in interns:
+                    self.roster[-1].update(duty_kind='长白', group='长白', position='运维实习生')
+                    self.directory[pid].update(account_nature='无账号' if pid in interns[:2] else '非VNET', position='运维实习生')
+                if paper := self.service._get('paper', 'paper:' + pid):
+                    self.put('paper', {**paper, 'questions': [self.question(n) for n in range(15)]})
+                    count = 5 if pid in night[-4:-2] else 15
+                    self.clock = dt.datetime.fromisoformat((next_day + 'T04:00:00+08:00') if shift == '夜' else day + 'T16:30:00+08:00')
+                    self.answer(pid, count=count)
+                if pid in interns[:2]:
+                    self.notice(pid, status='expired', delivery=[{'open_id': 'ou_' + pid, 'ok': False,
+                        'failure_kind': 'bot_unavailable'}])
+            actual = copy.deepcopy(self.roster)
+            original_answers = {r['id']: r for r in self.service._all('record')}
+            # Eleven actual white workers were also attached to yesterday's night:
+            # twelve next-day workers were attached to yesterday's white roster.
+            for pid in white[:11]:
+                duty = next(p for p in actual if p['person_id'] == pid)
+                self.roster.append({**duty, 'shift': '夜'})
+                self.notice(pid, '夜', sent_at=next_day + 'T00:00:01+08:00')
+            for pid in peers:
+                self.member(pid, '白', scope=core.SCOPES[int(pid[1:]) % len(core.SCOPES)], paper=False)
+                self.notice(pid, '白', sent_at=next_day + 'T00:00:12+08:00')
+            self.save_roster()
+            false_owner = (day, '夜', white[0])
+            self.put('local', {'id': 'shift_cloud:' + shifts.key(false_owner), 'fingerprint': 'old'})
+            self.clock = dt.datetime.fromisoformat(next_day + 'T09:10:00+08:00')
+            self.service._shift_roster_reader = Mock(side_effect=lambda requested: {
+                'source_date': requested, 'source_observed_at': self.clock.timestamp(), 'dated_source': True,
+                'people': copy.deepcopy(actual if requested == day else []), 'issues': []})
+            self.service._completion_enabled = True
+            completion.refresh(self.service, self.clock)
+            report = self.report()
+            self.assertEqual(len(report['completed']), 25)
+            self.assertEqual({r['person_id'] for r in report['unfinished']}, set(night[-4:]))
+            self.assertEqual({r['person_id'] for r in report['failed']}, set(interns[:2]))
+            self.assertEqual(report['unverified'], [])
+            self.assertEqual({r['id']: r for r in self.service._all('record')}, original_answers)
+            self.assertEqual(len(reminders.roster_snapshot(self.service, day, current=self.clock)['people']), 31)
+            state = shifts.Snapshot(shifts.snapshot(self.service), include_legacy=True)
+            groups, _ = state.groups()
+            removed = state.summary(false_owner, groups[false_owner])
+            self.assertEqual((removed['status'], removed['assigned'], removed['answered']), ('未安排', 0, 0))
+            self.assertEqual(state.summary((day, '白', white[0]), groups[(day, '白', white[0])])['answered'], 15)
+            self.assertTrue(self.service._get('local', 'shift_summary_pending:' + shifts.key(false_owner)))
+            self.run_due(self.clock)
+            card = json.dumps(self.send_mock.call_args.args[0], ensure_ascii=False)
+            self.assertNotIn('全部已完成', card)
+            self.assertNotIn('示例x0', card)
+            self.run_due(self.clock + dt.timedelta(minutes=5))
+            self.send_mock.assert_called_once()
+            self.assertEqual({r['id']: r for r in self.service._all('record')}, original_answers)
 
     def test_failure_rechecks_completed_and_never_retries_early(self):
         self.send_mock.side_effect = self.reject

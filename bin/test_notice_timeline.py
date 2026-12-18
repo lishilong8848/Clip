@@ -345,6 +345,31 @@ class TimelineTests(unittest.TestCase):
             self.page.save(self.session, request)
         self.assertEqual(self.runtime.writes, [])
 
+    def test_granted_view_opens_even_without_business_grants_and_impersonation_is_read_only(self):
+        self.profile.update(level='L3', category='supervisor', modules=[VIEW, EDIT, 'event'])
+        acting = {**self.session, 'impersonation': {'id': 'fixture'}}
+        detail = self.page.detail(self.session, work_type='event', record_id='recEvent')
+        self.assertTrue(detail['editable'])
+        self.assertEqual([row['record_id'] for row in self.page.list(acting, scope='A')['items']], ['recEvent'])
+        detail = self.page.detail(acting, work_type='event', record_id='recEvent')
+        self.assertFalse(detail['editable'])
+        self.assertFalse(any(field['editable'] for group in detail['groups'] for field in group['fields']))
+        with self.assertRaisesRegex(AssistantError, '更正权限'):
+            self.page.save(acting, {})
+        with self.assertRaisesRegex(AssistantError, '楼栋'):
+            self.page.list(acting, scope='B')
+        self.profile['modules'] = [VIEW, EDIT]
+        data = self.page.list(self.session)
+        self.assertEqual(data['items'], [])
+        self.assertEqual([option['value'] for option in data['types']], ['all'])
+        self.assertTrue(data['warnings'])
+        with self.assertRaisesRegex(AssistantError, '该类型'):
+            self.page.detail(self.session, work_type='event', record_id='recEvent')
+        self.profile['modules'] = ['event']
+        with self.assertRaisesRegex(AssistantError, '台账权限'):
+            self.page.list(acting)
+        self.assertEqual(self.runtime.writes, [])
+
     def test_long_notice_detail_uses_all_confirmed_receipt_times_for_exact_target(self):
         self.profile['modules'].append('maintenance')
         start = stamp(9) // 1000

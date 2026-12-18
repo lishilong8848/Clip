@@ -90,7 +90,7 @@ def repeated_reminders(service, current):
     from .learning_completion import daily_progress
     from .learning_onboarding import daily_eligibility, directory_for_learning
     from .learning_personal import candidates
-    from .learning_schedule import windows
+    from .learning_schedule import publish_at, windows
 
     contexts, unavailable = {}, set()
     if not service._restored or not service.settings()['timeout_reminder_enabled']:
@@ -113,9 +113,7 @@ def repeated_reminders(service, current):
         published = published.astimezone(core.TZ) if published.tzinfo else published.replace(tzinfo=core.TZ)
         for shift, clock in times.items():
             beginning, end = windows(day, shift)
-            start = dt.datetime.combine(date, dt.time.fromisoformat(clock), core.TZ)
-            if shift == '夜' and start < beginning:
-                start += dt.timedelta(days=1)
+            start = publish_at(day, shift, clock)
             start = max(start, beginning, published)
             period = int((current - start).total_seconds() // 7200)
             near_deadline = end - NEAR_DEADLINE <= current < end
@@ -142,9 +140,19 @@ def repeated_reminders(service, current):
                         continue
                     papers = [p for p in service._documents('paper', person_id=person['id'], start=day, end=day, conn=conn)
                               if p.get('mode') != 'practice']
-                    paper = next((p for p in papers if p['scope'] == duty['scope']), None)
+                    if getattr(service, '_dated_roster', False):
+                        paper = next((p for p in papers if p['id'] == task.get('task_id')), None)
+                        if not paper and task.get('source') != 'roster':
+                            continue
+                        initial = service._get('notification', f"shift:{day}:{shift}:{duty['open_id']}", conn) or {}
+                        if initial.get('status') == 'pending' and (initial.get('error') or initial.get('delivery')):
+                            # Keep retries on the original notification identity.
+                            continue
+                    else:
+                        paper = next((p for p in papers if p['scope'] == duty['scope']), None)
                     record = service._get('record', paper['id'], conn) or {} if paper else {}
-                    if papers and (not paper or paper.get('deleted_at') or not paper.get('questions') or service._completed(paper, record)):
+                    if (paper and (paper.get('deleted_at') or not paper.get('questions') or service._completed(paper, record))
+                            or papers and not paper and not getattr(service, '_dated_roster', False)):
                         continue
                     if not paper:
                         recent = {r[0] for r in conn.execute('SELECT family_id FROM learning_usage WHERE person_id=? AND day BETWEEN ? AND ?',
@@ -178,8 +186,11 @@ def repeated_reminders(service, current):
                         if not old or not (old.get('status') == 'sent' or old.get('sent_to')):
                             continue
                         if old.get('sent_at'):
-                            sent = dt.datetime.fromisoformat(old['sent_at'])
-                            sent = sent.astimezone(core.TZ) if sent.tzinfo else sent.replace(tzinfo=core.TZ)
+                            try:
+                                sent = dt.datetime.fromisoformat(old['sent_at'])
+                                sent = sent.astimezone(core.TZ) if sent.tzinfo else sent.replace(tzinfo=core.TZ)
+                            except (TypeError, ValueError):
+                                continue
                         elif old.get('due_at'):
                             sent = dt.datetime.fromtimestamp(old['due_at'] - 300, core.TZ)
                         else:

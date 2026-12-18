@@ -32,14 +32,18 @@ def snapshot(service):
 
 
 class Snapshot:
-    def __init__(self, documents, *, include_legacy=False):
+    def __init__(self, documents, *, include_legacy=False, entry_directory=None):
         self.documents = documents
         self.include_legacy = include_legacy
+        self.entry_directory = entry_directory
         self.people = {k: v['payload'] for (kind, k), v in documents.items() if kind == 'person'}
         self.owners = defaultdict(set)
+        self.aliases = defaultdict(set)
         for pid, person in self.people.items():
             for oid in person.get('login_ids') or []:
                 self.owners[oid].add(pid)
+            for alias in person.get('aliases') or []:
+                self.aliases[alias].add(pid)
         self._resolved = {}
         self.dependencies = defaultdict(set)
         self._duties = {}
@@ -70,7 +74,8 @@ class Snapshot:
         if roster.get('date') != date:
             return []
         values = [d for d in roster.get('people', []) if isinstance(d, dict) and d.get('shift') in SHIFTS
-                  and (d.get('person_id') == pid or self.owners.get(d.get('open_id')) == {pid})]
+                  and (d.get('person_id') == pid or self.owners.get(d.get('open_id')) == {pid}
+                       or roster.get('dated_source') and d.get('record_id') and self.aliases.get('directory:' + d['record_id']) == {pid})]
         self._duties[pid, date] = values
         return values
 
@@ -190,7 +195,7 @@ class Snapshot:
             view = SimpleNamespace(_get=self.get)
             view.settings = lambda: core.LearningService.settings(view)
             self._daily_projections[date] = {row['person_id']: row for row in
-                completion.project(view, date, current=current, data=data)}
+                completion.project(view, date, current=current, data=data, entry_directory=self.entry_directory)}
         return self._daily_projections[date]
 
     def groups(self):
@@ -217,6 +222,16 @@ class Snapshot:
                         owner = (value['date'], task['shift'], value['person_id'])
                         groups.setdefault(owner, [])
                         self.dependencies[owner].add((kind, value['id']))
+        # A corrected roster can remove a previous shift entirely. Its existing
+        # summary still needs to be reconciled under the original business key.
+        prefix = 'shift_summary_pending:班次人员:'
+        for kind, identity in self.documents:
+            if kind == 'local' and identity.startswith(prefix) and self.get(kind, identity).get('pending'):
+                parts = identity[len(prefix):].split(':', 2)
+                if len(parts) == 3 and parts[1] in SHIFTS:
+                    owner = tuple(parts)
+                    if self.get('local', 'shift_cloud:' + key(owner)):
+                        groups.setdefault(owner, [])
         # Later reviews belong to the shift when performed; the original answer snapshot stays intact.
         for (kind, identity), row in self.documents.items():
             if kind != 'record' or self.legacy(kind, identity):
@@ -279,6 +294,14 @@ class Snapshot:
                         and not any(t['scope'] == task['scope'] and t['shift'] == shift for t in tasks)):
                     tasks.append(copy.deepcopy(task))
                     scopes.add(task['scope'])
+        roster = self.get('local', 'shift_roster:' + date)
+        dated = roster.get('date') == date and roster.get('dated_source') is True
+        if dated and shift in SHIFTS:
+            # Raw paper/notification owners stay frozen; only the displayed daily
+            # assignment is derived from the verified roster.
+            tasks = [copy.deepcopy(task) for task in self.daily_projection(date, current).get(pid, {}).get('tasks', [])
+                     if task['source'] in {'roster', 'paper'} and task['shift'] == shift]
+            scopes.update(task['scope'] for task in tasks)
         # Sharing answers can be committed before the background daily projection.
         # Build their state from the actual attempt rather than uploading a stale task.
         for task in completion._sharing_tasks(self._sharing_data, pid, date, current):
@@ -309,13 +332,13 @@ class Snapshot:
             scopes.update(d.get('scope', '') for d in self.duties(pid, date) if d['shift'] == shift)
         states = {t['status'] for t in tasks}
         status = next((s for s in ('待核对', '逾期', '答题中', '待答', '未到时') if s in states),
-                      '已完成' if tasks else '未开始' if any(p[0] == 'notification' for p, _ in members) else '未安排')
+                      '已完成' if tasks else '未开始' if not dated and any(p[0] == 'notification' for p, _ in members) else '未安排')
         if shift == '未归班':
             status = '待核对'
         totals = {field: sum(t.get(field) or 0 for t in tasks) for field in
                   ('assigned', 'answered', 'correct', 'objective_answered', 'answer_viewed', 'answer_view_unknown')}
         deliveries = {task['delivery_status'] for task in tasks if task.get('delivery_status')}
-        if not deliveries:
+        if not deliveries and not dated:
             deliveries = {completion._delivery(row['payload']) for pair, row in members if pair[0] == 'notification'}
         return {'date': date, 'shift': shift, 'person_id': pid, 'name': person.get('name', ''),
                 'scopes': sorted(scopes - {''}), 'status': status, 'tasks': tasks, **totals,
@@ -484,11 +507,13 @@ def history_fields(state, kind, identity, directory):
 
 def sync(service, rows, limit):
     personnel_only = getattr(service.cloud, 'personnel_only_storage', False) is True
-    state = Snapshot(snapshot(service), include_legacy=personnel_only)
-    groups, errors = state.groups()
     directory, valid, app_id = current_directory(service)
     if not valid:
         directory = {}
+    from .learning_onboarding import directory_for_learning
+    state = Snapshot(snapshot(service), include_legacy=personnel_only,
+                     entry_directory=directory if valid else directory_for_learning(service))
+    groups, errors = state.groups()
     handled, failures = set(), []
     due = {(r[0], r[1]) for r in rows}
     pending = set()

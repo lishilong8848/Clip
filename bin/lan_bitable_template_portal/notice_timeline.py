@@ -62,8 +62,6 @@ class NoticeTimeline(NoticeHistory):
             if work not in types:
                 raise AssistantError('当前账号没有该类型的查看权限。', 403)
             types = [work]
-        if not types:
-            raise AssistantError('当前账号没有可查看的业务类型。', 403)
         return str(user['open_id']), types, {scope for scope in SCOPES if self.auth.scope_allowed(session, scope)}
 
     def _write_access(self, session):
@@ -251,6 +249,8 @@ class NoticeTimeline(NoticeHistory):
         except ValueError:
             raise AssistantError('请选择有效的日期范围。') from None
         rows, warnings, options = [], [], set()
+        if not kinds:
+            warnings.append('当前账号尚未获授具体业务类型的查看权限。')
         role = self._profile_professions(session)
         page, page_size = max(1, page), min(50, max(1, page_size))
         snapshots = {}

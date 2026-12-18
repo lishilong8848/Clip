@@ -172,7 +172,7 @@ def normalize_question(raw):
 
 
 class LearningService:
-    def __init__(self, root=None, cloud=None, send_message=None, get_portal_url=None, get_people=None, get_login_people=None, get_shift_roster=None):
+    def __init__(self, root=None, cloud=None, send_message=None, get_portal_url=None, get_people=None, get_login_people=None, get_shift_roster=None, dated_roster=False):
         if root is None:
             from upload_event_module.utils import get_data_file_path
             root = Path(get_data_file_path("learning"))
@@ -183,6 +183,8 @@ class LearningService:
         self._cloud = cloud
         self._sender = send_message
         self._shift_roster_reader = get_shift_roster
+        self._dated_roster = dated_roster
+        self._roster_lock = threading.RLock()
         self._notification_lock = threading.Lock()
         self._sync_lock = threading.RLock()
         self._sync_active = False
@@ -204,8 +206,10 @@ class LearningService:
         self._last_tick = 0.0
         if self.db.exists():
             with closing(sqlite3.connect(self.db)) as source:
-                if source.execute('PRAGMA user_version').fetchone()[0] < 4:
-                    name = 'learning-before-personal.sqlite3' if source.execute('PRAGMA user_version').fetchone()[0] < 2 else 'learning-before-weekly.sqlite3'
+                version = source.execute('PRAGMA user_version').fetchone()[0]
+                if version < 5:
+                    name = ('learning-before-personal.sqlite3' if version < 2 else
+                            'learning-before-weekly.sqlite3' if version < 4 else 'learning-before-dated-shifts.sqlite3')
                     backup = self.root / 'backups' / name
                     backup.parent.mkdir(exist_ok=True)
                     if not backup.exists():
@@ -248,12 +252,18 @@ class LearningService:
             if conn.execute('PRAGMA user_version').fetchone()[0] < 3:
                 conn.execute('DROP INDEX IF EXISTS learning_paper_identity')
                 conn.execute('PRAGMA user_version=3')
-            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS learning_paper_identity ON documents(person_id,day) WHERE kind='paper' AND person_id<>'' AND COALESCE(json_extract(payload,'$.mode'),'daily')<>'practice'")
-            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS learning_reserve_claim ON documents(person_id,day) WHERE kind='reserve' AND person_id<>''")
             if conn.execute('PRAGMA user_version').fetchone()[0] < 4:
                 for paper in self._all('paper', conn):
                     self._index_paper(paper, conn)
                 conn.execute('PRAGMA user_version=4')
+            if conn.execute('PRAGMA user_version').fetchone()[0] < 5:
+                conn.execute('SAVEPOINT dated_shift_schema')
+                conn.execute('DROP INDEX IF EXISTS learning_paper_identity')
+                conn.execute('DROP INDEX IF EXISTS learning_reserve_claim')
+                conn.execute("CREATE UNIQUE INDEX learning_paper_identity ON documents(person_id,day,COALESCE(json_extract(payload,'$.shift'),'')) WHERE kind='paper' AND person_id<>'' AND COALESCE(json_extract(payload,'$.mode'),'daily')<>'practice'")
+                conn.execute("CREATE UNIQUE INDEX learning_reserve_claim ON documents(person_id,day,COALESCE(json_extract(payload,'$.shift'),'')) WHERE kind='reserve' AND person_id<>''")
+                conn.execute('PRAGMA user_version=5')
+                conn.execute('RELEASE dated_shift_schema')
             conn.commit()
 
     def _connect(self):
@@ -487,9 +497,11 @@ class LearningService:
                     and (self._get('local', 'personnel_table_v1') or {}).get('prepared')):
                 self.restore()
             # Existing local papers remain usable while unrelated cloud maintenance retries.
-            if self._restored and self.settings()['enabled'] and self._get('publication', self._publication_key(current.date().isoformat())):
-                self.send_notifications(current)
-            self._tick(current)
+            if self._restored and self.settings()['enabled'] and any(
+                    self._get('publication', self._publication_key(day.isoformat()))
+                    for day in (current.date(), current.date() - dt.timedelta(days=1))):
+                self.send_notifications(now() if live_tick else current, live=live_tick)
+            self._tick(current, live=live_tick)
         finally:
             if self._restored:
                 from .learning_engagement import send_due
@@ -501,7 +513,7 @@ class LearningService:
                         except Exception:
                             logging.getLogger(__name__).exception('学练质疑卡片处理失败')
 
-    def _tick(self, current=None):
+    def _tick(self, current=None, *, live=False):
         current = current or now()
         settings = self.settings()
         manual_mode = bool(self._get("local", "manual_publish")) or bool((self._get('local', 'self_practice_sync') or {}).get('enabled'))
@@ -561,9 +573,20 @@ class LearningService:
                     self._completion_error = '每日完成后台汇总暂未更新，原数据已保留，5分钟后重试；题单同步和消息发送继续。'
                     logging.getLogger(__name__).warning('每日完成后台汇总失败，未中断同步与发布', exc_info=True)
             self.sync_pending(limit=40)
+            if live:
+                current = now()
             day = current.date().isoformat()
             if not self.settings()["enabled"] and not manual_mode:
                 return
+            if self._dated_roster and settings['enabled']:
+                from .learning_schedule import publish_at, windows
+                previous = current.date() - dt.timedelta(days=1)
+                prior_day = previous.isoformat()
+                if (publish_at(prior_day, '夜', settings['night_publish_time']) <= current < windows(prior_day, '夜')[1]
+                        and not self._get('publication', self._publication_key(prior_day))):
+                    if not live or now() < windows(prior_day, '夜')[1]:
+                        self.publish(previous)
+                        self.sync_pending(limit=40)
             due = (settings["enabled"] and current.strftime("%H:%M") >= min(settings["publish_time"], settings["night_publish_time"])
                    or self._manual_publish_pending(day))
             if due and not self._get("publication", self._publication_key(day)):
@@ -571,10 +594,11 @@ class LearningService:
                     self.refresh()
                 if not self.settings()["enabled"] and not manual_mode:
                     return
-                self.publish(current.date())
-                self.sync_pending(limit=40)
+                if not live or now().date().isoformat() == day:
+                    self.publish(current.date())
+                    self.sync_pending(limit=40)
             if settings["enabled"] and self.settings()["enabled"]:
-                self.send_notifications(current)
+                self.send_notifications(now() if live else current, live=live)
             if getattr(self.cloud, 'shift_storage_enabled', False) is True:
                 try:
                     if getattr(self.cloud, 'personnel_only_storage', False) is True:
@@ -875,20 +899,33 @@ class LearningService:
         q = next((q for q in (paper or {}).get("questions", []) if q["id"] == notification.get("question_id")), None)
         return q is not None and notification.get("target_fingerprint") == digest([LearningService._question_content(q), bool(q.get("invalid")), q.get("correction")])
 
-    def send_notifications(self, current):
+    def send_notifications(self, current, *, live=False):
         with self._notification_lock:
-            self._send_notifications(current.astimezone(TZ) if current.tzinfo else current.replace(tzinfo=TZ))
+            self._send_notifications(current.astimezone(TZ) if current.tzinfo else current.replace(tzinfo=TZ), live=live)
 
-    def _send_notifications(self, current):
+    def _send_notifications(self, current, *, live=False):
         from .learning_reminders import enqueue_shift_reminders, reminder_card, shift_times, notification_jobs, APP_ACCESS_URL
         from .learning_completion import daily_progress
         from .learning_onboarding import daily_eligibility, directory_for_learning
+        from .learning_schedule import publish_at, windows
         settings = self.settings()
         if not settings['enabled']:
             return
-        assignments = enqueue_shift_reminders(self, current)
         date = current.date().isoformat()
+        previous = (current.date() - dt.timedelta(days=1)).isoformat()
+        assignments = {date: enqueue_shift_reminders(self, current, date)}
+        if (current < windows(previous, '夜')[1]
+                and self._get('publication', self._publication_key(previous))):
+            assignments[previous] = enqueue_shift_reminders(self, current, previous)
         entry_directory = directory_for_learning(self)
+        completed_duties = {}
+        if self._dated_roster:
+            logins = {p['id']: p.get('login_ids', []) for p in self._all('person')}
+            for duty_date, roster in assignments.items():
+                if roster is not None:
+                    progress = daily_progress(self, duty_date, current)
+                    completed_duties[duty_date] = {(shift, oid) for (pid, _, shift), task in progress.items()
+                        if task['status'] == '已完成' for oid in logins.get(pid, [])}
 
         def requires_reminder(paper, conn=None):
             person = self._get('person', paper.get('person_id', ''), conn) or paper.get('person') or {}
@@ -902,37 +939,54 @@ class LearningService:
                     record = self._get("record", paper["id"], conn) or {}
                     if paper["date"] == date and paper.get('mode') != 'practice' and not paper.get("deleted_at") and paper.get("notify", True) and paper["questions"] and paper['id'] not in completed_papers and not self._completed(paper, record) and not self._get("notification", key, conn) and requires_reminder(paper, conn):
                         self._put("notification", key, {"id": key, "kind": "reminder", "personal_mode": True, "scope": paper["scope"], "date": date, "status": "pending"}, conn)
+        portal_link = None
         for notification in notification_jobs(self, current, assignments):
             if notification.get("status") != "pending" or notification.get("retry_at", 0) > time.time():
                 continue
             current_settings = self.settings()
             if not current_settings["enabled"]:
                 break
+            checked = now() if live else current
+            duty_date = notification.get('date')
+            duty_shift = notification.get('shift')
+            shift_job = notification['kind'] in {'shift', 'app_access'} and duty_shift in {'白', '夜'}
+            if shift_job:
+                try:
+                    _, duty_end = windows(duty_date, duty_shift)
+                except (TypeError, ValueError):
+                    shift_job = False
+            roster = assignments.get(duty_date)
             paper = self._get("paper", notification.get("paper_id", ""))
             if paper and paper.get("deleted_at"):
                 notification["status"] = "cancelled"
             elif notification["kind"] == "reminder" and not current_settings["reminder_enabled"]:
                 notification["status"] = "cancelled"
-            elif notification.get("date") != date:
+            elif notification['kind'] in {'shift', 'app_access'} and not shift_job:
+                notification['status'] = 'skipped_roster'
+            elif shift_job and checked >= duty_end:
                 notification["status"] = "expired"
-            elif notification['kind'] == 'shift' and notification.get('expires_at', float('inf')) <= current.timestamp():
-                notification['status'] = 'expired'
-            elif notification['kind'] == 'shift' and assignments is None:
+            elif not shift_job and notification.get("date") != checked.date().isoformat():
+                notification["status"] = "expired"
+            elif shift_job and roster is None:
                 continue
             elif notification['kind'] == 'shift' and daily_eligibility(
                     {'open_id': notification.get('open_id')}, notification['date'], entry_directory)[0] == 'exempt':
                 notification['status'] = 'skipped_onboarding'
             elif notification['kind'] == 'app_access' and any(
-                    daily_eligibility({'open_id': (self._get('notification', member) or {}).get('open_id')},
-                                      date, entry_directory)[0] == 'exempt'
+                    (duty_shift, (job := self._get('notification', member) or {}).get('open_id')) not in roster
+                    or job.get('status') != 'pending'
+                    or (duty_shift, job.get('open_id')) in completed_duties.get(duty_date, set())
+                    or daily_eligibility({'open_id': job.get('open_id')}, duty_date, entry_directory)[0] == 'exempt'
                     for member in notification.get('members', ())):
-                notification['status'] = 'skipped_onboarding'
-            elif notification['kind'] == 'shift' and (notification.get('shift'), notification.get('open_id')) not in assignments:
                 notification['status'] = 'skipped_roster'
+            elif notification['kind'] == 'shift' and (duty_shift, notification.get('open_id')) not in roster:
+                notification['status'] = 'skipped_roster'
+            elif notification['kind'] == 'shift' and (duty_shift, notification.get('open_id')) in completed_duties.get(duty_date, set()):
+                notification['status'] = 'skipped_completed'
             elif notification["kind"] == "correction" and not self._correction_matches(notification, paper):
                 notification["status"] = "superseded"
             else:
-                if notification['kind'] == 'shift' and current.strftime('%H:%M') < shift_times(current_settings).get(notification.get('shift'), '23:59'):
+                if shift_job and not publish_at(duty_date, duty_shift, shift_times(current_settings)[duty_shift]) <= checked < duty_end:
                     continue
                 if notification['kind'] not in {'shift', 'app_access'} and ((paper and paper["_dirty"]) or (self._get("publication", self._publication_key(date)) or {}).get("_dirty")):
                     continue
@@ -943,7 +997,15 @@ class LearningService:
                 if notification["kind"] == "reminder" and not outstanding:
                     notification["status"] = "skipped_completed"
                 else:
-                    link = APP_ACCESS_URL if notification['kind'] == 'app_access' else self.portal_url()
+                    access_only = notification['kind'] == 'app_access' and not notification.get('fallback')
+                    if access_only:
+                        link = APP_ACCESS_URL
+                    elif shift_job:
+                        link = self.portal_url()
+                    else:
+                        if portal_link is None:
+                            portal_link = self.portal_url()
+                        link = portal_link
                     if not link:
                         self._last_error = "程序暂未识别到可访问的门户地址，学习提醒保留待发送，请检查程序的网络与访问地址设置"
                         continue
@@ -954,18 +1016,16 @@ class LearningService:
                         message += "，请使用本人账号登录答题，每人15题。"
                     elif outstanding:
                         message += f"，已领取的{len(outstanding)}份个人题单待完成。"
-                    if notification['kind'] == 'shift':
+                    if notification['kind'] == 'shift' or notification.get('fallback'):
                         from urllib.parse import urlencode
-                        from .learning_schedule import windows
-                        end = windows(notification['date'], notification['shift'])[1]
-                        message += '\n答题截止：' + end.strftime('%Y-%m-%d %H:%M') + '（北京时间）。'
+                        message += '\n答题截止：' + duty_end.strftime('%Y-%m-%d %H:%M') + '（北京时间）。'
                         url = link + '/learning?' + urlencode({'view': 'practice', 'date': notification['date'], 'shift': notification['shift']})
                     elif notification['kind'] == 'app_access':
                         url = link
                     else:
                         url = f"{link}/learning?scope={notification['scope']}"
                     card = (reminder_card(message, url, button='申请使用小塔飞书应用')
-                            if notification['kind'] == 'app_access' else reminder_card(message, url))
+                            if access_only else reminder_card(message, url))
                     try:
                         result = self._send(notification.get('open_id') or notification['scope'], card, notification['id'])
                     except Exception:
@@ -975,7 +1035,13 @@ class LearningService:
                         notification['delivery'] = result[2]
                     notification["status"] = "sent" if ok else "pending"
                     if ok:
-                        notification['sent_at'] = stamp()
+                        accepted = next((d.get('accepted_at') for d in notification.get('delivery', [])
+                                         if isinstance(d, dict) and d.get('ok') is True and d.get('accepted_at')), None)
+                        try:
+                            sent = dt.datetime.fromtimestamp(float(accepted), TZ)
+                        except (TypeError, ValueError, OSError, OverflowError):
+                            sent = checked
+                        notification['sent_at'] = sent.isoformat(timespec='seconds')
                     notification["error"] = "" if ok else str(result[1] if isinstance(result, tuple) else "消息发送失败")
                     notification["retry_at"] = time.time() + 300
                     logging.getLogger(__name__).log(logging.INFO if ok else logging.ERROR,
@@ -1190,6 +1256,7 @@ class LearningService:
         result = {k: paper[k] for k in ("id", "date", "scope", "shortage", "created_at")}
         result.update(person_id=paper.get("person_id", ""), person=paper.get("person"), legacy=not bool(paper.get("person_id")))
         result['mode'] = paper.get('mode', 'daily')
+        result['shift'] = paper.get('shift', '')
         result['started_at'] = paper.get('started_at', '')
         result.update({"version": record.get("version", 0), "status": "completed" if self._completed(paper, record) else "pending", "completed_at": record.get("completed_at", ""),
                        "sync_pending": bool(paper.get("_dirty") or record.get("_dirty")), "questions": []})
@@ -1327,7 +1394,16 @@ class LearningService:
             record["version"] += 1
             if self._completed(paper, record) and not record.get("completed_at"):
                 record["completed_at"] = stamp()
-                record["late"] = now().date().isoformat() > paper["date"]
+                if paper.get('mode') != 'practice':
+                    from .learning_schedule import windows, paper_shift, person_duties
+                    shift = paper.get('shift')
+                    roster = self._get('local', 'shift_roster:' + paper['date'], conn) or {}
+                    if roster.get('dated_source'):
+                        shift = paper_shift(paper, person_duties(roster, self._get('person', paper.get('person_id', ''), conn))) or shift
+                    record["late"] = (now() >= windows(paper['date'], shift)[1] if shift in {'白', '夜'}
+                                      else now().date().isoformat() > paper["date"])
+                else:
+                    record["late"] = now().date().isoformat() > paper["date"]
             self._put("record", paper["id"], record, conn)
             if paper.get('mode') == 'practice':
                 self._put('local', 'self_practice_sync', {'enabled': True}, conn, False)
@@ -1351,9 +1427,12 @@ class LearningService:
         if query.get("today") == "1":
             query = {**query, "date": now().date().isoformat()}
             if person_id and query.get('mode', 'daily') == 'daily':
-                from .learning_schedule import active_night_date
-                night_date = active_night_date(self, self._get('person', person_id), now())
-                if night_date:
+                from .learning_schedule import active_night_date, current_daily_duty
+                learner = self._get('person', person_id)
+                duty = current_daily_duty(self, learner, now()) if self._dated_roster and person_id == self._self_person(actor) else None
+                if duty:
+                    query.update(date=duty['date'], shift=duty['shift'])
+                elif night_date := active_night_date(self, learner, now()):
                     query['date'] = night_date
         query = self._date_filters(query)
         papers = [p for p in self._documents("paper", scope=scope, person_id=person_id,
@@ -1363,6 +1442,22 @@ class LearningService:
             if mode not in {'daily', 'practice'}:
                 raise LearningError('学练类型无效。')
             papers = [p for p in papers if p.get('mode', 'daily') == mode]
+        requested_shift = query.get('shift')
+        if requested_shift:
+            if requested_shift not in {'白', '夜'}:
+                raise LearningError('班次无效。')
+            from .learning_schedule import paper_shift, person_duties
+            def matches_shift(paper):
+                roster = self._get('local', 'shift_roster:' + paper['date']) or {}
+                if roster.get('dated_source'):
+                    learner = self._get('person', paper.get('person_id', ''))
+                    return paper_shift(paper, person_duties(roster, learner)) == requested_shift
+                return not paper.get('shift') or paper['shift'] == requested_shift
+            papers = [p for p in papers if matches_shift(p)]
+            if self._dated_roster:
+                explicit = {(p.get('person_id'), p['date'], p['scope']) for p in papers if p.get('shift') == requested_shift}
+                papers = [p for p in papers if p.get('shift') == requested_shift
+                          or (p.get('person_id'), p['date'], p['scope']) not in explicit]
         papers.sort(key=lambda p: (p["date"], p["scope"], p.get('created_at', ''), p['id']), reverse=True)
         result = self._page(papers, query)
         from .learning_onboarding import daily_eligibility, directory_for_learning
@@ -1377,7 +1472,8 @@ class LearningService:
             return exemption_cache[key]
 
         result["items"] = [self.public_paper(p, actor) | ({'daily_exempt': True}
-            if p.get('person_id') and p.get('mode') != 'practice' and exempt(p) else {}) for p in result["items"]]
+            if p.get('person_id') and p.get('mode') != 'practice' and exempt(p) else {})
+            | ({'shift': requested_shift} if requested_shift else {}) for p in result["items"]]
         if query.get("today") == "1":
             result["today"] = query["date"]
             result["personal_mode"] = True

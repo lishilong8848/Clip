@@ -150,7 +150,7 @@
               <CheckCircle2 v-if="shiftStatus(shift.key).state === 'success'" :size="18" />
               <AlertCircle v-else-if="['partial','unverified'].includes(shiftStatus(shift.key).state)" :size="18" />
               <span class="shift-result-label">{{ shiftStatus(shift.key).label || '发送结果尚未就绪' }}</span>
-              <time>{{ boot.delivery_status?.date || boot.today }}</time>
+              <time>{{ shiftStatus(shift.key).date || boot.delivery_status?.date || boot.today }}</time>
               <span v-if="shiftStatus(shift.key).expected">已发送 {{ shiftStatus(shift.key).sent }} / {{ shiftStatus(shift.key).expected }} 人</span>
               <span v-if="shiftStatus(shift.key).exempt">首月免做 {{ shiftStatus(shift.key).exempt }} 人</span>
             </div>
@@ -965,10 +965,10 @@ function query(extra: Dict = {}): string {
   return new URLSearchParams(Object.entries({ scope: scope.value, person_id: learner.value?.id, page: pageNumber.value, page_size: 20, ...extra }).filter(([, v]) => v !== "" && v !== undefined).map(([k, v]) => [k, String(v)])).toString();
 }
 function todayPaperQuery(duty: Dict | null, extra: Dict = {}): string {
-  return query({ mode: studyMode.value, ...(duty ? { date: duty.date, scope: duty.scope } : { today: 1 }), ...extra });
+  return query({ mode: studyMode.value, ...(duty ? { date: duty.date, scope: duty.scope, shift: duty.shift } : { today: 1 }), ...extra });
 }
 function todayPaper(data: Dict, duty: Dict | null): Dict | null {
-  return data.items?.find((item: Dict) => !duty || (item.date === duty.date && item.scope === duty.scope)) || null;
+  return data.items?.find((item: Dict) => !duty || (item.date === duty.date && item.scope === duty.scope && (!item.shift || item.shift === duty.shift))) || null;
 }
 async function loadView(): Promise<void> {
   if (tab.value === 'pending') { ++epoch; readRequest?.abort(); loading.value = false; await loadPendingQuestions(); return; }

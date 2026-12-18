@@ -58,7 +58,7 @@ export function navigationModules(permitted: string[], toolManagement = permitte
   }).concat(permitted.includes('sops')?[{id:'sops',label:'SOP 步骤编辑',group:'运行管理',path:'/?view=sops',icon:'task'}]:[]);
 }
 // Keep the same restrictions on the menu, direct links and embedded business pages.
-const impersonationPages = new Set(['daily','water','work_handover','notices','plan_convergence','repair_management',
+const impersonationPages = new Set(['daily','water','work_handover','notices','notice_timeline','plan_convergence','repair_management',
   'engineer_mop','sops','event','drills','risk_inspection','tool_management','inventory_stocktake','critical_guard','cabinet','learning','links','life_guide','pre_shift']);
 
 type PageUser = {role?:string;level?:string;modules?:string[];impersonation?:unknown;tool_management_enabled?:boolean;can_manage_accounts?:boolean};

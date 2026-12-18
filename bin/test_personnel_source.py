@@ -23,6 +23,44 @@ def row(rid, name='人员甲', number='10001', oid='ou_one', **fields):
 
 
 class PersonnelSourceTests(unittest.TestCase):
+    def test_learning_reads_actual_dated_schedule_instead_of_today_formula(self):
+        day = '2026-12-17'
+        milliseconds = int(dt.datetime.fromisoformat(day + 'T00:00:00+08:00').timestamp() * 1000)
+        service = Mock()
+        service._auth_headers.return_value = {}
+        service._request_payload.return_value = {'code': 0, 'data': {'has_more': False, 'items': [
+            {'record_id': 'recWhite', 'fields': {'排班日期': milliseconds, '班次': '白',
+                '机楼': 'D楼', '值班人员（实际）': '白班替班、实习甲'}},
+            {'record_id': 'recNight', 'fields': {'排班日期': milliseconds, '班次': '夜',
+                '机楼': 'D楼', '值班人员（实际）': '夜班人员'}},
+            {'record_id': 'recLong', 'fields': {'排班日期': milliseconds, '班次': '长白',
+                '机楼': 'D楼', '值班人员（实际）': '实习甲、实习乙、工程师'}},
+        ]}}
+        def staff(rid, name, group, position, current_shift, nature='VNET'):
+            return row(rid, name=name, oid='ou_' + rid, 班组=group, 岗位=position, 班次=current_shift,
+                       **{'机楼/专业': ['D楼'], '账号性质': nature})
+        service._request_json.return_value = {'code': 0, 'data': {'has_more': False, 'items': [
+            staff('r1', '白班替班', 'B班', '值班员', '夜'),
+            staff('r2', '夜班人员', 'C班', '值班员', '休'),
+            staff('r3', '实习甲', '长白', '运维实习生', '白', '无账号'),
+            staff('r4', '实习乙', '长白', '运维实习生', '白', '无账号'),
+            staff('r5', '工程师', '长白', '电气工程师', '长白'),
+            staff('r6', '次日值班人员', 'A班', '值班员', '白'),
+        ]}}
+        roster = source.dated_learning_roster(service, day)
+        self.assertEqual({(p['name'], p['shift']) for p in roster['people']},
+                         {('白班替班', '白'), ('夜班人员', '夜'), ('实习甲', '白'), ('实习乙', '白')})
+        self.assertEqual(sum(p['duty_kind'] == '长白' for p in roster['people']), 2)
+        self.assertEqual(roster['date'], day)
+        call = service._request_payload.call_args
+        self.assertIn(source.SCHEDULE_TABLE_ID, call.args[1])
+        self.assertEqual(call.kwargs['json_payload']['filter']['conditions'][0]['value'],
+                         ['ExactDate', str(milliseconds)])
+        self.assertNotIn('班次', service._request_json.call_args.kwargs['params']['field_names'])
+        service._request_payload.return_value['data']['items'][0]['fields']['排班日期'] += 86400000
+        with self.assertRaisesRegex(ValueError, '其他日期'):
+            source.dated_learning_roster(service, day)
+
     def test_lookup_option_ids_are_resolved_from_metadata_not_hardcoded(self):
         service = Mock()
         source_fields = [{'field_name': '班次', 'property': {'filter_info': {'target_table': 'tblSchedule'}, 'target_field': 'fldShift'}},

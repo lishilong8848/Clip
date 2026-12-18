@@ -10,6 +10,7 @@ from pathlib import Path
 
 APP_TOKEN = 'F9lDbA5XKaLmyasoARRcZFpKnZd'
 TABLE_ID = 'tblOu75UtJTDNHIM'
+SCHEDULE_TABLE_ID = 'tblAmSeM7l0TLoo6'
 URL = f'https://vnet.feishu.cn/base/{APP_TOKEN}?table={TABLE_ID}'
 EXTERNAL_APP_TOKEN = 'HU38bc1vnamMK9sCeOgclUvXnFc'
 EXTERNAL_TABLE_ID = 'tblC77nllNrprHBY'
@@ -68,7 +69,7 @@ def shift_kind(fields):
 
 def _resolve_options(service, rows, base, table):
     from .portal_service import MaintenancePortalService
-    names = {name for row in rows for name in ('班组', '班次', '机楼/专业', '体系岗位', '岗位', '账号性质')
+    names = {name for row in rows for name in ('班组', '班次', '机楼', '机楼/专业', '体系岗位', '岗位', '账号性质')
              if any(re.fullmatch(r'opt[A-Za-z0-9]+', value) for value in values(row['fields'].get(name)))}
     if not names:
         return
@@ -91,7 +92,7 @@ def _resolve_options(service, rows, base, table):
                 row['fields'][name] = [options.get(value, value) for value in raw]
 
 
-def read_records(service, *, base=APP_TOKEN, table=TABLE_ID, fields=ROSTER_FIELDS):
+def read_records(service, *, base=APP_TOKEN, table=TABLE_ID, fields=ROSTER_FIELDS, schedule_day=None):
     from upload_event_module.config import config
     app_id = config.app_id
     rows, seen, cursor = [], set(), ''
@@ -100,7 +101,16 @@ def read_records(service, *, base=APP_TOKEN, table=TABLE_ID, fields=ROSTER_FIELD
                   **({'page_token': cursor} if cursor else {})}
         if config.app_id != app_id:
             raise ValueError('Qt飞书应用已变化，请重新读取人员资料。')
-        reply = service._request_json('records', app_token=base, table_id=table, params=params)
+        if schedule_day is None:
+            reply = service._request_json('records', app_token=base, table_id=table, params=params)
+        else:
+            params.pop('field_names')
+            midnight = dt.datetime.combine(dt.date.fromisoformat(schedule_day), dt.time.min, TZ)
+            reply = service._request_payload('POST',
+                f'https://open.feishu.cn/open-apis/bitable/v1/apps/{base}/tables/{table}/records/search',
+                context='实际排班', headers=service._auth_headers(), params=params,
+                json_payload={'field_names': list(fields), 'filter': {'conjunction': 'and', 'conditions': [
+                    {'field_name': '排班日期', 'operator': 'is', 'value': ['ExactDate', str(int(midnight.timestamp() * 1000))]}]}})
         data = reply.get('data') or {}
         if reply.get('code') != 0 or not isinstance(data.get('items'), list) or type(data.get('has_more')) is not bool:
             raise ValueError('员工信息池读取未完成（code=' + str(reply.get('code')) + '）。')
@@ -120,6 +130,68 @@ def read_records(service, *, base=APP_TOKEN, table=TABLE_ID, fields=ROSTER_FIELD
             break
         cursor = next_cursor
     raise ValueError('员工信息池分页未读取完成。')
+
+
+def dated_learning_roster(service, day):
+    """Join the actual staff of an explicit schedule date to their personnel identities."""
+    from collections import defaultdict
+    from .portal_service import MaintenancePortalService
+    from upload_event_module.config import config
+    app_id = config.app_id
+    day = dt.date.fromisoformat(day).isoformat()
+    rows = read_records(service, table=SCHEDULE_TABLE_ID, schedule_day=day,
+                        fields=['排班日期', '机楼', '班次', '值班人员（实际）'])
+    if not rows:
+        raise ValueError('所选日期没有实际排班记录。')
+    staff = defaultdict(list)
+    for row in read_records(service, fields=[f for f in ROSTER_FIELDS if f != '班次']):
+        fields = row['fields']
+        if MaintenancePortalService._signature_person_inactive(fields.get('离职/异动情况')):
+            continue
+        name = text(fields.get('姓名')) or text(fields.get('员工姓名'))
+        scopes = MaintenancePortalService._building_codes_from_value(fields.get('机楼/专业'))
+        employee = fields.get('员工姓名')
+        if isinstance(employee, dict) and 'value' in employee:
+            employee = employee['value']
+        user = MaintenancePortalService._signature_user_info(employee)
+        for scope in scopes:
+            staff[scope, name].append({'record_id': row['record_id'], 'name': name, 'scope': scope,
+                'open_id': user.get('open_id', ''), 'employee_linked': bool(employee),
+                'position': text(fields.get('岗位')), 'system_position': text(fields.get('体系岗位')),
+                'group': text(fields.get('班组')), 'account_nature': text(fields.get('账号性质'))})
+    people, issues = {}, []
+    for row in rows:
+        fields = row['fields']
+        try:
+            actual_day = dt.datetime.fromtimestamp(float(text(fields.get('排班日期'))) / 1000, TZ).date().isoformat()
+        except (ValueError, TypeError, OSError, OverflowError):
+            raise ValueError('实际排班日期无法核验。') from None
+        if actual_day != day:
+            raise ValueError('实际排班返回了其他日期。')
+        scopes = MaintenancePortalService._building_codes_from_value(fields.get('机楼'))
+        kind = text(fields.get('班次'))
+        shift = {'白': '白', '夜': '夜', '长白': '白', '白班': '白', '夜班': '夜'}.get(kind)
+        if len(scopes) != 1 or not shift:
+            raise ValueError('实际排班楼栋或班次无法核验。')
+        scope = scopes[0]
+        if scope not in tuple('ABCDEH'):
+            continue
+        for name in set(re.split(r'[、，,；;\s/]+', text(fields.get('值班人员（实际）')))) - {''}:
+            candidates = staff[scope, name]
+            if len(candidates) != 1:
+                issues.append({'name': name, 'scope': scope, 'shift': shift, 'duty_kind': shift,
+                               'reason': '实际排班人员未唯一匹配本楼人员信息。'})
+                continue
+            person = candidates[0]
+            duty_kind = '长白' if kind == '长白' or (shift == '白' and person['group'] == '长白') else shift
+            if duty_kind == '长白' and person['position'] != '运维实习生':
+                continue
+            people[scope, shift, person['record_id']] = {**person, 'shift': shift, 'duty_kind': duty_kind}
+    if config.app_id != app_id:
+        raise ValueError('Qt飞书应用已变化，请重新读取实际排班。')
+    return {'date': day, 'source': SCHEDULE_TABLE_ID, 'observed_at': time.time(),
+            'people': [people[key] for key in sorted(people)],
+            'issues': sorted(issues, key=lambda issue: (issue['scope'], issue['shift'], issue['name']))}
 
 
 def daily_roster(service, day, *, force=False):

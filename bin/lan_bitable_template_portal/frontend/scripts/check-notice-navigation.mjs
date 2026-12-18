@@ -33,6 +33,9 @@ const accounts = {
     'learning', 'knowledge', 'documents', 'inventory_stocktake'], entries: noticeKeys, workType: 'all' },
   maintenance: { grants: ['maintenance'], entries: ['notices'], workType: 'maintenance' },
   timeline: { grants: ['notice_timeline'], entries: ['notice_timeline'] },
+  supervisorFeishu: { grants: ['maintenance','notice_timeline','notice_time_edit'], entries: noticeKeys, workType:'maintenance', login:'feishu' },
+  supervisorPassword: { grants: ['maintenance','notice_timeline','notice_time_edit'], entries: noticeKeys, workType:'maintenance', login:'password' },
+  supervisorActing: { grants: ['maintenance','notice_timeline','notice_time_edit'], entries: noticeKeys, workType:'maintenance', login:'impersonation' },
   event: { grants: ['event'], entries: ['notices'], workType: 'event' },
   restricted: { grants: ['water', 'risk_inspection'], entries: [] },
   knowledgeOnly: { grants: ['knowledge'], entries: [] },
@@ -55,11 +58,15 @@ const server = await preview({
       if (pathname !== '/usage/events') requests.push({ id, pathname, method: req.method });
       const read = req.method === 'GET' || pathname === '/usage/events';
       const full = id === 'full';
+      const account = accounts[id];
       const scopes = [{ value: 'D', label: 'D楼' }];
       const data = pathname === '/auth/status' ? { logged_in: true, scope_options: scopes, default_scope: 'D',
         user: { open_id: 'ou_nav_' + id, name: '导航验收', role: full ? 'admin' : 'building',
-          level: full ? 'L0' : 'L4', category: full ? 'manager' : 'operator', modules: accounts[id].grants,
+          level: full ? 'L0' : account.login ? 'L3' : 'L4', category: full ? 'manager' : account.login ? 'supervisor' : 'operator', modules: account.grants,
+          login_method:account.login, ...(account.login==='impersonation'?{impersonation:{id:'nav-fixture',active:true,operator_name:'测试管理员',target_name:'导航验收',expires_at:Math.floor(Date.now()/1000)+1200}}:{}),
           home_scope: 'D', scope_rules: ['D'] } }
+        : pathname === '/notice-timeline' ? {items:[],total:0,page:1,page_size:20,warnings:[],scope_options:scopes,
+          types:[{value:'all',label:'全部类型'}],profession_options:[]}
         : { scope: 'D', scope_options: scopes, items: [], records: [], ongoing: [], source_snapshot_ready: true,
           records_pagination: { total: 0 }, ongoing_pagination: { total: 0 }, total: 0, warnings: [] };
       res.writeHead(read ? 200 : 405, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -97,6 +104,7 @@ if (process.argv.includes('--preview')) {
     const location = page.getByRole('navigation', { name: '当前位置' });
     await location.getByText('运行值守', { exact: true }).waitFor();
     await location.getByText(key === 'notices' ? '通告办理' : '通告时间台账', { exact: true }).waitFor();
+    if (key==='notice_timeline') await page.getByText('暂无符合条件的记录', { exact: true }).waitFor();
   }
   try {
     for (const [id, account] of Object.entries(accounts)) {
@@ -120,6 +128,7 @@ if (process.argv.includes('--preview')) {
           account.entries.includes('notices'));
         for (const key of otherKeys) assert.equal(await navEntry(nav, key).count(), 0);
         const operations = nav.locator('[data-group="operations"]');
+        assert.equal(await navEntry(nav, 'notice_timeline').isEnabled(), account.entries.includes('notice_timeline'), id+' timeline navigation');
         if (id === 'full') {
           for (const [name, expected] of Object.entries(branches)) {
             const panel=nav.locator('#nav-panel-'+name);
@@ -232,10 +241,23 @@ if (process.argv.includes('--preview')) {
           }
           assert(!requests.some(row => row.id === id && ['/workbench', '/workbench-events', '/notice-timeline'].includes(row.pathname)), 'denied links do not start notice reads');
         }
+        if(account.login){
+          const functions=page.getByRole('navigation',{name:'手机导航'}).getByRole('button',{name:'功能',exact:true});
+          const old=account.grants;
+          account.grants=old.filter(key=>key!=='notice_timeline'&&key!=='notice_time_edit');
+          await functions.click();
+          await navEntry(directory,'notice_timeline').waitFor({state:'visible'});
+          await page.waitForFunction(()=>document.querySelector('main [data-nav-entry="notice_timeline"]')?.disabled===true);
+          account.grants=old;
+          await functions.click();
+          await page.waitForFunction(()=>document.querySelector('main [data-nav-entry="notice_timeline"]')?.disabled===false);
+          await navEntry(directory,'notice_timeline').click();
+          await checkDestination(page,'notice_timeline');
+        }
         assert.deepEqual(errors, [], id + ' has no page exceptions');
       } finally { await context.close(); }
     }
     assert(requests.every(row => row.method === 'GET'), 'no business writes');
-    console.log('PASS: navigation and breadcrumbs, merged library, and nested inventory for eight permission profiles.');
+    console.log('PASS: navigation and breadcrumbs, merged library, nested inventory, supervisor login and live grants.');
   } finally { await browser.close(); await server.close(); }
 }

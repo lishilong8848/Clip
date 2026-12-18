@@ -1,4 +1,5 @@
 """Local-only shift publication/delivery summary; the caller controls admin access."""
+import datetime as dt
 import re
 from collections import Counter, defaultdict
 from contextlib import closing
@@ -7,6 +8,7 @@ from . import learning as core
 from .learning_reminders import ROSTER_VERSION, resolve_roster, shift_times, suppress_long_day_backfill
 from .learning_onboarding import daily_eligibility
 from .learning_shift_storage import current_directory
+from .learning_schedule import publish_at, windows
 
 
 LABELS = {'success': '发布及发送成功', 'partial': '部分未完成', 'pending': '待发送',
@@ -72,7 +74,11 @@ def _delivery(notices, open_id, app_id):
         return 'unverified', '缺少当前应用有效回执，发送结果待核验'
     status = notice.get('status')
     if status == 'expired':
+        if any(str(item.get('code')) == '230013' or item.get('failure_kind') == 'bot_unavailable' for item in receipts):
+            return 'failed', '本班通知未送达，飞书应用对该人员不可用'
         return 'failed', '通知已过期'
+    if status == 'skipped_completed':
+        return 'not_required', '本人已完成，无需提醒'
     if status == 'cancelled':
         return 'failed', '通知已取消'
     if status in {'skipped_roster', 'skipped_role'}:
@@ -92,17 +98,35 @@ def _delivery(notices, open_id, app_id):
     return 'unverified', '通知状态待核对'
 
 
-def _shift(shift, publish_time, current, enabled, snapshot, publication, directory, ready, app_id, notices):
+def confirmed_in_window(notice, open_id, app_id, day, shift):
+    receipts = [item for item in notice.get('delivery', []) if isinstance(item, dict)
+                and item.get('ok') is True and item.get('open_id') == open_id
+                and item.get('sender_app_id') == app_id and item.get('accepted_at')
+                and re.fullmatch(r'om_[A-Za-z0-9]+', str(item.get('message_id') or ''))]
+    try:
+        sent = (dt.datetime.fromtimestamp(float(receipts[0]['accepted_at']), core.TZ) if receipts else
+                dt.datetime.fromisoformat(notice.get('sent_at', '')))
+        if not sent.tzinfo:
+            sent = sent.replace(tzinfo=core.TZ)
+        start, end = windows(day, shift)
+        return start <= sent < end
+    except (ValueError, TypeError, OSError, OverflowError):
+        return False
+
+
+def _shift(shift, publish_time, current, enabled, snapshot, publication, directory, ready, app_id, notices, day, dated=False):
     people, roster_reason = _people(snapshot, shift)
-    result = {'shift': shift, 'publish_time': publish_time, 'expected': len(people),
+    result = {'shift': shift, 'date': day, 'publish_time': publish_time, 'expected': len(people),
               'sent': 0, 'failed': 0, 'pending': len(people), 'issues': [], 'exempt': 0, 'entry_date_issues': []}
     if not enabled:
         return _state(result, 'disabled')
-    if current.strftime('%H:%M') < publish_time:
+    if current < publish_at(day, shift, publish_time):
         return _state(result, 'not_due')
     result['issues'].extend(_issue(issue, 'unverified', issue.get('reason') or '排班资料待核对')
                             for issue in snapshot.get('issues', [])
                             if issue.get('duty_kind') not in ('白', '夜') or issue['duty_kind'] == shift)
+    if dated and not snapshot.get('dated_source'):
+        roster_reason = '指定日期的实际排班尚未核验'
     if roster_reason or not people or not ready:
         reason = roster_reason or ('本班没有排班人员' if not people else '当前应用人员目录未就绪')
         result['issues'].extend(_issue(person, 'unverified', reason) for person in people or ([] if result['issues'] else [{}]))
@@ -121,24 +145,30 @@ def _shift(shift, publish_time, current, enabled, snapshot, publication, directo
         if not open_id or counts[open_id] != 1:
             status, reason = 'unverified', '排班人员未唯一匹配当前应用身份'
         else:
-            eligibility, _ = daily_eligibility(matched, current.date().isoformat(), directory)
+            eligibility, _ = daily_eligibility(matched, day, directory)
             if eligibility == 'exempt':
                 result['exempt'] += 1
                 result['expected'] -= 1
                 continue
             if eligibility == 'unknown':
                 result['entry_date_issues'].append(_issue(person, 'unknown', '入职日期待核对'))
-            status, reason = _delivery(notices.get((shift, open_id), []), open_id, app_id)
+            jobs = notices.get((shift, open_id), [])
+            status, reason = _delivery(jobs, open_id, app_id)
+            if dated and status == 'sent' and not confirmed_in_window(jobs[0], open_id, app_id, day, shift):
+                status, reason = 'unverified', '题单发送时间未在对应当班时段内核验'
         if status == 'sent':
             result['sent'] += 1
+        elif status == 'not_required':
+            result['expected'] -= 1
+            result['completed_before_send'] = result.get('completed_before_send', 0) + 1
         else:
             if status == 'failed':
                 result['failed'] += 1
             result['issues'].append(_issue(person, status, reason))
     result['pending'] = result['expected'] - result['sent'] - result['failed']
-    if not result['expected'] and result['exempt'] and not result['issues']:
-        return _state(result, 'exempt')
-    published = bool(publication and publication.get('date') == current.date().isoformat()
+    if not result['expected'] and (result['exempt'] or result.get('completed_before_send')) and not result['issues']:
+        return _state(result, 'exempt', '本班人员已完成或免做，无需提醒' if result.get('completed_before_send') else None)
+    published = bool(publication and publication.get('date') == day
                      and publication.get('_dirty') is False)
     if not published:
         reason = '发布记录尚未生成' if not publication else '发布记录尚未确认同步完成'
@@ -159,23 +189,31 @@ def report(service, current=None):
     date = current.date().isoformat()
     settings = service.settings()
     times = shift_times(settings)
+    dated = getattr(service, '_dated_roster', False)
+    previous = (current.date() - dt.timedelta(days=1)).isoformat()
+    duty_dates = {'白': date, '夜': previous if dated and current < windows(previous, '夜')[1] else date}
+    sources = {}
     with closing(service._connect()) as conn:
         conn.execute('BEGIN')
-        snapshot = service._get('local', 'shift_roster:' + date, conn) or {}
-        if snapshot.get('date') != date:
-            snapshot = service._get('local', 'shift_roster', conn) or {}
-        if snapshot.get('date') != date:
-            snapshot = {}
-        publication = service._get('publication', service._publication_key(date), conn)
-        notifications = service._documents('notification', start=date, end=date, conn=conn)
-    notices = defaultdict(list)
-    for item in notifications:
-        if item.get('kind') == 'shift' and item.get('date') == date:
-            notices[item.get('shift'), item.get('open_id')].append(item)
+        for day in set(duty_dates.values()):
+            snapshot = service._get('local', 'shift_roster:' + day, conn) or {}
+            if snapshot.get('date') != day:
+                snapshot = service._get('local', 'shift_roster', conn) or {}
+            if snapshot.get('date') != day:
+                snapshot = {}
+            publication = service._get('publication', service._publication_key(day), conn)
+            notices = defaultdict(list)
+            for item in service._documents('notification', start=day, end=day, conn=conn):
+                if item.get('kind') == 'shift' and item.get('date') == day:
+                    notices[item.get('shift'), item.get('open_id')].append(item)
+            sources[day] = snapshot, publication, notices
     enabled = settings.get('enabled') is True
     directory, ready, app_id = ({}, False, '')
-    if enabled and current.strftime('%H:%M') >= min(times.values()):
+    if enabled and any(current >= publish_at(day, shift, times[shift]) for shift, day in duty_dates.items()):
         directory, ready, app_id = current_directory(service)
-    return {'date': date, 'shifts': [
-        _shift(shift, times[shift], current, enabled, snapshot, publication,
-               directory, ready and bool(app_id), app_id, notices) for shift in ('白', '夜')]}
+    shifts = []
+    for shift, day in duty_dates.items():
+        snapshot, publication, notices = sources[day]
+        shifts.append(_shift(shift, times[shift], current, enabled, snapshot, publication,
+                             directory, ready and bool(app_id), app_id, notices, day, dated))
+    return {'date': date, 'shifts': shifts}

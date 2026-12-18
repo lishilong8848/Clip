@@ -86,6 +86,18 @@ class DeliveryStatusTests(unittest.TestCase):
         self.assertEqual([v['publish_time'] for v in result['shifts']], ['13:00', '20:00'])
         self.assertEqual(result['shifts'][0]['issues'], [])
 
+    def test_dated_night_status_after_midnight_uses_receipt_and_previous_duty_date(self):
+        self.service._dated_roster = True
+        snapshot = self.service._get('local', 'shift_roster:' + DATE)
+        self.put('local', 'shift_roster:' + DATE, {**snapshot, 'dated_source': True})
+        next_day = (NOW.date() + dt.timedelta(days=1)).isoformat()
+        self.notice(shift='夜', sent_at=next_day + 'T10:00:00+08:00', receipts=[
+            {'open_id': 'ou_one', 'ok': True, 'sender_app_id': 'cli_test', 'message_id': 'om_test',
+             'accepted_at': dt.datetime.fromisoformat(DATE + 'T20:00:00+08:00').timestamp()}])
+        report = self.read(dt.datetime.fromisoformat(next_day + 'T01:00:00+08:00'))
+        self.assertEqual((report['shifts'][0]['date'], report['shifts'][0]['state']), (next_day, 'not_due'))
+        self.assertEqual((report['shifts'][1]['date'], report['shifts'][1]['state']), (DATE, 'success'))
+
     def test_empty_employee_link_needs_no_delivery_and_rebound_uses_current_receipt(self):
         self.roster([{'record_id':'one','name':'甲','scope':'A','shift':'白','open_id':'ou_old'},
                      {'record_id':'two','name':'乙','scope':'B','shift':'白','open_id':'ou_two','employee_linked':False}])
@@ -260,7 +272,7 @@ class DeliveryStatusTests(unittest.TestCase):
         result = self.read()
         self.assertEqual(set(result), {'date', 'shifts'})
         for shift in result['shifts']:
-            self.assertEqual(set(shift), {'shift', 'publish_time', 'state', 'label', 'expected', 'sent', 'failed', 'pending', 'issues',
+            self.assertEqual(set(shift), {'shift', 'date', 'publish_time', 'state', 'label', 'expected', 'sent', 'failed', 'pending', 'issues',
                                           'exempt', 'entry_date_issues'})
             for key in ('expected', 'sent', 'failed', 'pending'):
                 self.assertIs(type(shift[key]), int)

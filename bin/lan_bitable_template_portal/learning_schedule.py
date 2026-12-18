@@ -9,20 +9,67 @@ def windows(day, shift):
     return start, end.replace(hour=9) if shift == '夜' else end
 
 
+def publish_at(day, shift, clock):
+    start, _ = windows(day, shift)
+    moment = dt.datetime.combine(dt.date.fromisoformat(day), dt.time.fromisoformat(clock), start.tzinfo)
+    if shift == '夜' and moment < start:
+        moment += dt.timedelta(days=1)
+    return max(start, moment)
+
+
+def paper_shift(paper, duties):
+    """Recover a legacy daily paper's shift only when it matches one actual duty."""
+    shifts = {d['shift'] for d in duties if d['scope'] == paper.get('scope')}
+    if paper.get('shift') in shifts:
+        return paper['shift']
+    if not paper.get('shift') and not paper.get('created_at') and len(shifts) == 1:
+        return next(iter(shifts))
+    try:
+        created = dt.datetime.fromisoformat(paper.get('created_at', ''))
+    except (ValueError, TypeError):
+        return ''
+    matches = []
+    for shift in shifts:
+        start, end = windows(paper['date'], shift)
+        moment = created if created.tzinfo else created.replace(tzinfo=start.tzinfo)
+        if start <= moment < end:
+            matches.append(shift)
+    return matches[0] if len(matches) == 1 else ''
+
+
+def person_duties(snapshot, person):
+    if not person:
+        return []
+    logins = set(person.get('login_ids') or [])
+    aliases = set(person.get('aliases') or [])
+    return [d for d in snapshot.get('people', []) if d.get('shift') in {'白', '夜'}
+            and d.get('scope') in person.get('scopes', [])
+            and (d.get('person_id') == person['id'] or d.get('open_id') in logins
+                 or 'directory:' + str(d.get('record_id') or '') in aliases)]
+
+
 def current_daily_duty(service, person, current):
     from .learning_reminders import shift_learners
 
     if not person or not service._shift_roster_reader:
         return None
     today = current.date()
-    for day, shift in ((today, '夜'), (today, '白'), (today - dt.timedelta(days=1), '夜')):
+    active = []
+    for day, shift in ((today - dt.timedelta(days=1), '夜'), (today, '白'), (today, '夜')):
         date = day.isoformat()
         start, end = windows(date, shift)
         if start <= current < end:
             for duty, learner in shift_learners(service, date, shift, current=current) or []:
                 if learner['id'] == person['id']:
-                    return {'date': date, 'shift': shift, 'scope': duty['scope'], 'end_at': end.isoformat()}
-    return None
+                    active.append({'date': date, 'shift': shift, 'scope': duty['scope'], 'end_at': end.isoformat()})
+    if len(active) > 1 and getattr(service, '_dated_roster', False):
+        from .learning_completion import daily_progress
+        for duty in active:
+            task = daily_progress(service, duty['date'], current).get((person['id'], duty['scope'], duty['shift']), {})
+            if task.get('status') != '已完成':
+                return duty
+        return active[-1]
+    return active[0] if active else None
 
 
 def active_night_date(service, person, current):
@@ -32,15 +79,14 @@ def active_night_date(service, person, current):
         return None
     pid = person['id']
     paper = service._get('paper', 'personal:' + day + ':' + pid) or {}
-    if paper.get('person_id') == pid and paper.get('shift') == '夜' and not paper.get('deleted_at'):
+    if (not getattr(service, '_dated_roster', False) and paper.get('person_id') == pid
+            and paper.get('shift') == '夜' and not paper.get('deleted_at')):
         return day
     from .learning_completion import _snapshot
     snapshot = _snapshot(service, day)
     if not snapshot:
         return None
-    logins, scopes = set(person.get('login_ids') or []), set(person.get('scopes') or [])
-    for duty in snapshot['people']:
-        if (duty.get('shift') == '夜' and duty.get('scope') in scopes
-                and (duty.get('person_id') == pid or duty.get('open_id') in logins)):
-            return day
-    return None
+    if getattr(service, '_dated_roster', False) and not snapshot.get('dated_source'):
+        return None
+    full = service._get('person', pid) or person
+    return day if any(d['shift'] == '夜' for d in person_duties(snapshot, full)) else None

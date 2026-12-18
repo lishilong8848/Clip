@@ -884,10 +884,32 @@ def claim(service, actor, payload):
         learner = person(service, self_person['id'], scope=scope, active=True, conn=conn)
         identity = 'personal:' + date + ':' + learner['id']
         existing = service._get('paper', identity, conn)
+        if shift and getattr(service, '_dated_roster', False):
+            from .learning_schedule import paper_shift, person_duties
+            snapshot = service._get('local', 'shift_roster:' + date, conn) or {}
+            if not snapshot.get('dated_source'):
+                raise LearningError('实际排班尚未核验，请稍后重试。', 503)
+            duties = person_duties(snapshot, service._get('person', learner['id'], conn))
+            if not any(d['scope'] == scope and d['shift'] == shift for d in duties):
+                raise LearningError('实际排班已变化，请重新打开当班学练。', 409)
+            papers = [p for p in service._documents('paper', person_id=learner['id'], start=date, end=date, conn=conn)
+                      if p.get('scope') == scope and p.get('mode') != 'practice']
+            matches = [p for p in papers if paper_shift(p, duties) == shift]
+            matches = [p for p in matches if p.get('shift') == shift] or matches
+            if len(matches) > 1:
+                raise LearningError('该排班日的题单归属重复，请管理员核对。', 409)
+            if matches:
+                existing = matches[0]
+            else:
+                if any(not paper_shift(p, duties) and not p.get('deleted_at') for p in papers):
+                    raise LearningError('历史题单班次待核对，已保留原题单及答题记录。', 409)
+                if existing:
+                    identity += ':' + shift
+                existing = service._get('paper', identity, conn)
         if existing:
             if existing.get('deleted_at'):
                 raise LearningError('该人员今日题单已由管理员删除，今日不重复分配。', 409)
-            return service.public_paper(existing, actor)
+            return service.public_paper(existing, actor) | ({'shift': shift} if shift else {})
         publication = service._get('publication', service._publication_key(date), conn)
         if not publication:
             raise LearningError('今日题单尚未发布。', 409)
@@ -910,7 +932,8 @@ def claim(service, actor, payload):
         if shift:
             paper['shift'] = shift
         service._put('paper', identity, paper, conn)
-        service._put('reserve', reserve['id'], {**reserve, 'person_id': learner['id'], 'paper_id': identity}, conn)
+        service._put('reserve', reserve['id'], {**reserve, 'person_id': learner['id'], 'paper_id': identity,
+                                               **({'shift': shift} if shift else {})}, conn)
     return service.public_paper(paper, actor)
 
 
@@ -1192,7 +1215,7 @@ def profile(service, actor, query, *, summary_only=False):
     today_papers = [p for p in all_papers if p.get('date') == today and p.get('mode') != 'practice'
                     and daily_eligibility(learners.get(p['person_id']) or {}, today, entry_directory)[0] != 'exempt']
     today_summary = summarize(today_rows, today_papers, practice_rows=today_practices)
-    if today_tasks:
+    if today_tasks or getattr(service, '_dated_roster', False):
         assigned = sum(t.get('assigned') or 0 for t in today_tasks.values())
         answered = sum(t['answered'] for t in today_tasks.values())
         by_person = defaultdict(list)
@@ -1205,7 +1228,7 @@ def profile(service, actor, query, *, summary_only=False):
             received_people=len(by_person), not_started_people=sum(not any(t['answered'] or t.get('started') for t in tasks)
                                                                  for tasks in by_person.values()))
         today_summary['has_uncertain_tasks'] = any(t['status'] == '待核对' for t in today_tasks.values())
-        if identity and all(t['date'] != today for t in today_tasks.values()):
+        if identity and today_tasks and all(t['date'] != today for t in today_tasks.values()):
             today_summary['task_label'] = '昨夜夜班学练'
     today_summary['learning_activity_people'] = sum(bool(p['activity_answered'] or p['review_count'] or p['sharing_answered']) for p in today_people.values())
     return {'person': learner, 'summary': summary, 'today_summary': today_summary,

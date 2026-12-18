@@ -653,11 +653,16 @@ class AdminImpersonationTests(_TempDirTestCase, unittest.IsolatedAsyncioTestCase
 
     def test_workbench_data_allowlist_permissions_are_read_only(self):
         for path in ('/api/personal-calendar', '/api/personal-calendar/weather',
-                     '/api/daily-inspection/status', '/api/workbench-events'):
+                     '/api/daily-inspection/status', '/api/workbench-events',
+                     '/api/notice-timeline/detail', '/api/notice-timeline/attachment'):
             with self.subTest(path=path):
                 self.assertTrue(imp.request_allowed(path, 'GET'))
                 self.assertFalse(imp.request_allowed(path, 'POST'))
                 self.assertFalse(imp.request_allowed(path + '/other', 'GET'))
+        self.assertTrue(imp.request_allowed('/api/notice-timeline', 'GET'))
+        for path in ('/api/notice-timeline/save', '/api/notice-timeline/operations/fixture/retry',
+                     '/api/notice-timeline/operations/fixture/abandon'):
+            self.assertFalse(imp.request_allowed(path, 'POST'))
 
     async def test_authorized_learning_history_is_readable_but_answers_cannot_be_submitted(self):
         self.configure('a', modules=['maintenance', 'repair_management', 'learning'])

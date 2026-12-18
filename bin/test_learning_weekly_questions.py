@@ -87,19 +87,21 @@ class WeeklyQuestionTests(unittest.TestCase):
         group['questions'][0]['stem'] = 'GLOBAL-QUESTION'
         group['question_buildings']['A'][0]['stem'] = 'ONLY-A-QUESTION'
         group['question_buildings']['B'][0]['stem'] = 'ONLY-B-QUESTION'
-        ticket = {'id': 'fixture', 'token': 'fixture', 'report': group}
-        overview = json.dumps(render(ticket, 'http://fixture'), ensure_ascii=False)
-        self.assertIn('GLOBAL-QUESTION', overview)
-        a_view = json.dumps(render(ticket, 'http://fixture', scope='A'), ensure_ascii=False)
-        self.assertIn('ONLY-A-QUESTION', a_view)
-        self.assertNotIn('ONLY-B-QUESTION', a_view)
-        self.assertNotIn('GLOBAL-QUESTION', a_view)
-        self.assertIn('个人画像', a_view)
-        portrait = json.dumps(render(ticket, 'http://fixture', scope='A', person_id=group['buildings']['A'][0]['person_id']), ensure_ascii=False)
-        self.assertNotIn('ONLY-A-QUESTION', portrait)
-        private = copy.deepcopy(ticket)
-        private['report']['scope'] = 'A'
-        self.assertNotIn('ONLY-A-QUESTION', json.dumps(render(private, 'http://fixture'), ensure_ascii=False))
+        issued = (CURRENT + dt.timedelta(days=7)).timestamp()
+        ticket = {'id': 'fixture', 'token': 'fixture', 'report': group, 'created_at': issued}
+        with patch('lan_bitable_template_portal.feishu_card_lifetime.time.time', return_value=issued + 60):
+            overview = json.dumps(render(ticket, 'http://fixture'), ensure_ascii=False)
+            self.assertIn('GLOBAL-QUESTION', overview)
+            a_view = json.dumps(render(ticket, 'http://fixture', scope='A'), ensure_ascii=False)
+            self.assertIn('ONLY-A-QUESTION', a_view)
+            self.assertNotIn('ONLY-B-QUESTION', a_view)
+            self.assertNotIn('GLOBAL-QUESTION', a_view)
+            self.assertIn('个人画像', a_view)
+            portrait = json.dumps(render(ticket, 'http://fixture', scope='A', person_id=group['buildings']['A'][0]['person_id']), ensure_ascii=False)
+            self.assertNotIn('ONLY-A-QUESTION', portrait)
+            private = copy.deepcopy(ticket)
+            private['report']['scope'] = 'A'
+            self.assertNotIn('ONLY-A-QUESTION', json.dumps(render(private, 'http://fixture'), ensure_ascii=False))
 
     def test_old_queued_report_backfills_once_and_truncates_large_question(self):
         self.submit('a', False)

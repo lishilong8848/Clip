@@ -59,8 +59,21 @@ def render_card(report, portal_url, *, compact=False):
                          else f'<font color="red">{name}（{progress}）</font>')
                 names.append(label)
             lines.append(f'{html.escape(scope)}楼：' + '、'.join(names))
+        completed = sum(row.get('shift') == shift for row in report.get('completed', []))
+        failed = sum(row.get('shift') == shift for row in report.get('failed', []))
+        unverified = sum(row.get('shift') in (shift, '', None) for row in report.get('unverified', []))
         if not groups:
-            lines.append('<font color="green">全部已完成</font>')
+            if completed and not failed and not unverified:
+                lines.append('<font color="green">全部已完成</font>')
+            elif completed or failed or unverified:
+                parts = [f'已完成 {completed} 人']
+                if failed:
+                    parts.append(f'未确认送达 {failed} 人')
+                if unverified:
+                    parts.append(f'待核对 {unverified} 项')
+                lines.append(' · '.join(parts))
+            else:
+                lines.append('无当班学练任务')
         elements.append({'tag': 'div', 'text': {'tag': 'lark_md', 'content': '\n'.join(lines)}})
     for key, title in (('failed', '发送失败 / 未送达'), ('unverified', '资料 / 名单待核对')):
         rows = report.get(key, [])
@@ -115,19 +128,21 @@ def _question_summary(service, conn):
 
 def collect(service, date, current, conn, directory, app_id):
     """Read one SQLite snapshot; only verified daily assignments may become red."""
-    from .learning_delivery_status import _delivery
+    from .learning_delivery_status import _delivery, confirmed_in_window
     from .learning_engagement import recipients
     from .learning_shift_storage import person_open_id
-    from .learning_schedule import windows
+    from .learning_schedule import paper_shift, windows
     from .learning_reminders import excluded_long_day
     from .learning_onboarding import daily_eligibility
-    from .personnel_source import observed_on_day, signature_aliases
+    from .personnel_source import signature_aliases
+    from .learning_reminders import snapshot_date_verified
 
     result = {'date': date, 'as_of': current.isoformat(timespec='seconds'),
               'completed': [], 'unfinished': [], 'failed': [], 'unverified': [], **_question_summary(service, conn)}
     view = SimpleNamespace(_get=lambda kind, key: service._get(kind, key, conn), settings=service.settings)
     roster = completion._snapshot(view, date)
-    if roster is None or not observed_on_day(roster.get('observed_at'),date):
+    if (roster is None or not snapshot_date_verified(roster, date)
+            or getattr(service, '_dated_roster', False) and not roster.get('dated_source')):
         result['roster_unavailable'] = True
         result['unverified'].append({'reason': '昨日排班快照缺失或采集日期待核对，不能用今天的排班判断昨日未完成。'})
         return result
@@ -204,11 +219,17 @@ def collect(service, date, current, conn, directory, app_id):
             reason = '本班尚未到截止时间，未计入未完成。'
         elif papers and all(p.get('deleted_at') for p in papers):
             continue
-        elif not publication_ok or published_at >= end:
-            reason = '题单未确认在本班截止前发布，不能判定个人未完成。'
+        elif roster.get('dated_source') and not tasks and any(
+                p.get('deleted_at') and paper_shift(p, [d for d in duties.values() if d['person_id'] == pid]) == shift
+                for p in papers):
+            continue
         elif len(tasks) != 1:
             reason = '每日题单与本班归属不唯一，未计入未完成。'
-        elif tasks[0]['source'] == 'roster' and papers:
+        elif tasks[0]['status'] == '已完成' and roster.get('dated_source'):
+            pass
+        elif not publication_ok or published_at >= end:
+            reason = '题单未确认在本班截止前发布，不能判定个人未完成。'
+        elif tasks[0]['source'] == 'roster' and papers and not roster.get('dated_source'):
             reason = '已有题单属于另一班或班次不明，未重复计算跨班完成情况。'
         elif tasks[0]['status'] == '未安排':
             continue
@@ -217,7 +238,7 @@ def collect(service, date, current, conn, directory, app_id):
         elif tasks[0]['status'] not in {'待答', '答题中', '逾期', '已完成'} or dt.datetime.fromisoformat(tasks[0]['start_at']) >= end:
             reason = '本班题单尚未到时或截止后才生成，未计入未完成。'
         saved = service._get(completion.KIND, completion.key(date, pid), conn) or {}
-        if not reason and completion.valid(saved):
+        if not reason and tasks[0]['status'] != '已完成' and completion.valid(saved):
             for old in saved['tasks']:
                 if old['source'] == 'paper' and old['scope'] == scope and old['shift'] == shift and (
                         not any(p['id'] == old['task_id'] for p in papers)
@@ -244,14 +265,25 @@ def collect(service, date, current, conn, directory, app_id):
         notices = [n for n in data['notification'] if n.get('kind') == 'shift'
                    and n.get('shift') == shift and n.get('open_id') == duty['open_id']]
         status, reason = _delivery(notices, duty['open_id'], app_id)
-        if status == 'sent':
-            try:
-                sent=dt.datetime.fromisoformat(notices[0].get('sent_at',''))
-                sent=sent.astimezone(core.TZ) if sent.tzinfo else sent.replace(tzinfo=core.TZ)
-                if not windows(date,shift)[0] <= sent < end:raise ValueError()
-            except (ValueError,TypeError):
-                status,reason='unverified','题单发送时间不在该班时段或缺失，不能判定昨日未完成。'
+        if status == 'sent' and not confirmed_in_window(notices[0], duty['open_id'], app_id, date, shift):
+            status, reason = 'unverified', '题单发送时间不在该班时段或缺失，不能判定昨日未完成。'
+        if roster.get('dated_source') and task['source'] == 'paper' and task['answered'] and status != 'sent':
+            record = service._get('record', task['task_id'], conn) or {}
+            for entry in record.get('entries', {}).values():
+                try:
+                    submitted = dt.datetime.fromisoformat((entry.get('attempt') or {}).get('submitted_at', ''))
+                    if not submitted.tzinfo:
+                        submitted = submitted.replace(tzinfo=core.TZ)
+                    if not entry.get('needs_review') and windows(date, shift)[0] <= submitted < end:
+                        # An actual in-shift answer confirms participation even without a message receipt.
+                        status = 'sent'
+                        break
+                except (ValueError, TypeError):
+                    continue
         if status != 'sent':
+            if any(n.get('kind') == 'app_access' and n.get('status') == 'sent' and
+                   any(notice['id'] in n.get('members', []) for notice in notices) for n in data['notification']):
+                reason += '（已提醒本楼值班人员协助通知）'
             result['failed' if status in {'failed', 'pending'} else 'unverified'].append({**row, 'reason': reason})
         else:
             task = tasks[0]
@@ -337,6 +369,9 @@ def send_due(service, current):
     try:
         url = service.portal_url()
         directory, ready, app_id = current_directory(service)
+        if getattr(service, '_dated_roster', False):
+            from .learning_reminders import roster_snapshot
+            roster_snapshot(service, date, current=current)
         checked = core.now()
         checked = checked.astimezone(core.TZ) if checked.tzinfo else checked.replace(tzinfo=core.TZ)
         if checked.date() != current.date() or checked < due:

@@ -68,6 +68,12 @@ assert.deepEqual(missingReadGrants(['notice_time_edit','notice_timeline']),[]);
 assert.deepEqual(entriesFor(['tool_management']),[]);
 assert.deepEqual(entriesFor(['tool_management'],{tool_management_enabled:true}),['tool_management']);
 assert.deepEqual(entriesFor(['inventory_stocktake_read','knowledge','accounts','handover'],{impersonation:{}}),['inventory_stocktake']);
+assert.deepEqual(entriesFor(['notice_timeline','notice_time_edit'],{level:'L3',impersonation:{}}),['notice_timeline']);
+assert.deepEqual(entriesFor(['notice_time_edit'],{level:'L3',impersonation:{}}),[]);
+for(const item of modules.filter(item=>!['accounts','notice_history','assistant'].includes(item.id))){
+  const entries=entriesFor([item.permission||item.id],{level:'L3',tool_management_enabled:true});
+  assert.deepEqual(entries,[item.id==='maintenance'||['change','repair','polling','adjust','power'].includes(item.id)?'notices':item.id],`supervisor granted entry: ${item.id}`);
+}
 assert.equal(moduleForRoute(logical('/workbench-lite')),'all');
 assert.equal(moduleForRoute(logical('/document-library')),'documents');
 assert.equal(modulePermission('documents'),'documents');

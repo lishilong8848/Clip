@@ -174,6 +174,9 @@ class GroupDigest:
         yesterday = current.date() - dt.timedelta(days=1)
         daily_enabled = service._restored and settings['enabled']
         directory, ready, learning_app = current_directory(service) if daily_enabled else ({}, False, '')
+        if daily_enabled and getattr(service, '_dated_roster', False):
+            from .learning_reminders import roster_snapshot
+            roster_snapshot(service, yesterday.isoformat(), current=current)
         with closing(service._connect()) as conn:
             conn.execute('BEGIN')
             if daily_enabled:

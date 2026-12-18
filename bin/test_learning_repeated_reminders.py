@@ -475,6 +475,67 @@ class RepeatedReminderTests(unittest.TestCase):
         self.assertEqual(len(self.sender.calls), 1)
         self.assertIn('expired', [j['status'] for j in self.service._all('engagement')])
 
+    def test_dated_double_duty_claim_is_per_shift_and_night_completion_not_late(self):
+        self.service._dated_roster = True
+        self.roster.append({**self.roster[0], 'shift': '夜'})
+        self.reader.side_effect = lambda day: {
+            'source_date': day, 'dated_source': True,
+            'source_observed_at': self.at(1, day=11).timestamp(),
+            'people': copy.deepcopy(self.roster) if day == DAY else [], 'issues': []}
+        actor = {'id': 'personnel_r1', 'person_id': 'canonical', 'can_answer': True,
+                 'shared_account': False, 'scope': '', 'is_admin': False}
+        payload = {'person_id': 'canonical', 'scope': 'A', 'date': DAY}
+        with self.service.transaction() as conn:
+            for number in range(2, 20):
+                question = self.question(number)
+                self.service._put('question', question['id'], question, conn, False)
+        with patch.object(learning, 'now', return_value=self.at(13)):
+            white = self.service.dispatch('paper.claim', {**payload, 'shift': '白'}, actor, {})
+            self.assertEqual(self.service.dispatch('paper.claim', {**payload, 'shift': '白'}, actor, {})['id'], white['id'])
+            raw_white = self.service._get('paper', white['id'])
+            for question in raw_white['questions']:
+                self.service.dispatch('paper.answer', {'id': white['id'], 'person_id': 'canonical',
+                    'question_id': question['id'], 'option_ids': question['correct_option_ids'],
+                    'operation_id': 'before-upgrade-' + question['id'],
+                    'version': (self.service._get('record', white['id']) or {}).get('version', 0)}, actor, {})
+            old_record = self.service._get('record', white['id'])
+        with self.service.transaction() as conn:
+            conn.execute('DROP INDEX learning_paper_identity')
+            conn.execute('DROP INDEX learning_reserve_claim')
+            conn.execute("CREATE UNIQUE INDEX learning_paper_identity ON documents(person_id,day) WHERE kind='paper' AND person_id<>'' AND COALESCE(json_extract(payload,'$.mode'),'daily')<>'practice'")
+            conn.execute("CREATE UNIQUE INDEX learning_reserve_claim ON documents(person_id,day) WHERE kind='reserve' AND person_id<>''")
+            conn.execute('PRAGMA user_version=4')
+        self.service = learning.LearningService(self.root, self.cloud, self.sender,
+            get_login_people=lambda: self.hr, get_shift_roster=self.reader,
+            dated_roster=True, get_portal_url=lambda: 'http://portal.test:18766')
+        self.service._restored = True
+        self.assertEqual(self.service._get('record', white['id']), old_record)
+        self.assertTrue((self.root / 'backups' / 'learning-before-dated-shifts.sqlite3').exists())
+        with patch.object(learning, 'now', return_value=self.at(20)):
+            night = self.service.dispatch('paper.claim', {**payload, 'shift': '夜'}, actor, {})
+            self.assertNotEqual(night['id'], white['id'])
+        with patch.object(learning, 'now', return_value=self.at(1, day=11)):
+            copied = self.service.dispatch('paper.claim', {**payload, 'shift': '夜'}, actor, {})
+            self.assertEqual(copied['id'], night['id'])
+            listed = self.service.list_papers(actor, {'date': DAY, 'mode': 'daily', 'shift': '夜'})
+            self.assertEqual([p['id'] for p in listed['items']], [night['id']])
+            self.assertEqual(self.service.bootstrap('A', actor)['daily_duty']['date'], DAY)
+            raw = self.service._get('paper', night['id'])
+            self.assertTrue(raw['questions'])
+            for question in raw['questions']:
+                self.service.dispatch('paper.answer', {'id': night['id'], 'person_id': 'canonical',
+                    'question_id': question['id'], 'option_ids': question['correct_option_ids'],
+                    'operation_id': 'after-midnight-' + question['id'],
+                    'version': (self.service._get('record', night['id']) or {}).get('version', 0)}, actor, {})
+            self.assertFalse(self.service._get('record', night['id'])['late'])
+            self.service.send_notifications(self.at(1, day=11))
+            self.assertEqual(self.service._get('notification', 'shift:' + DAY + ':夜:ou_person')['status'], 'skipped_completed')
+            self.assertFalse(self.sender.calls)
+        self.assertEqual(len([p for p in self.service._all('paper') if p.get('mode') != 'practice']), 2)
+        self.assertEqual(self.service._get('paper', white['id'])['shift'], '白')
+        self.assertEqual(self.service._get('paper', night['id'])['shift'], '夜')
+        self.assertEqual(self.service._get('record', white['id']), old_record)
+
     def test_unclaimed_night_link_claims_and_reopens_roster_day_after_midnight(self):
         self.roster[0]['shift'] = '夜'
         current = self.at(0, day=11)

@@ -78,6 +78,7 @@ class ShiftReminderTests(TestCase):
             'account_nature':'非VNET','login_ids':['ou_other']}
         self.reader.return_value.append({'name':'另一楼人员','scope':'H','shift':'白','open_id':'ou_other'})
         self.sender.side_effect=lambda recipient,*args:(False,'rejected',[{'open_id':recipient,'ok':False,'code':230013}]) if recipient.startswith('ou_') else (True,'',[])
+        self.run_at(13)
         self.run_at(20)
         jobs=[job for job in self.service._all('notification') if job.get('kind')=='app_access']
         self.assertEqual({(job['scope'],job['shift']) for job in jobs},{('A','白'),('A','夜'),('H','白')})
@@ -100,8 +101,7 @@ class ShiftReminderTests(TestCase):
                 return False,'rejected',[{'open_id':recipient,'ok':False,'code':230013}]
             return True,'ok',[]
         self.sender.side_effect=send
-        with patch.object(learning.time,'time',return_value=1000):self.run_at(20)
-        self.assertIn('ou_night',[call.args[0] for call in self.sender.call_args_list])
+        with patch.object(learning.time,'time',return_value=1000):self.run_at(13)
         forwards=[call for call in self.sender.call_args_list if call.args[0]=='A']
         self.assertEqual(len(forwards),1)
         card=forwards[0].args[1]
@@ -110,7 +110,8 @@ class ShiftReminderTests(TestCase):
         self.assertEqual(card['elements'][-1]['actions'][0]['url'],reminders.APP_ACCESS_URL)
         self.service=self.make_service()
         self.sender.side_effect=lambda *args:(True,'ok',[])
-        with patch.object(learning.time,'time',return_value=1301):self.run_at(20)
+        with patch.object(learning.time,'time',return_value=1301):self.run_at(13)
+        with patch.object(learning.time,'time',return_value=30000):self.run_at(20)
         self.assertEqual(sum(call.args[0]=='A' for call in self.sender.call_args_list),1)
         self.assertEqual(sum(call.args[0]=='ou_night' for call in self.sender.call_args_list),1)
         self.assertEqual(self.service._get('notification','shift:2026-10-10:白:ou_external')['status'],'sent')
@@ -288,12 +289,14 @@ class ShiftReminderTests(TestCase):
         self.assertFalse(self.service._get('notification', f'shift:{day}:白:ou_engineer'))
 
     def test_failure_preserves_other_recipient_and_retries_same_identity(self):
+        self.people['people']['other'] = {'name': '同班人员', 'scopes': ['A'], 'selectable': True, 'login_ids': ['ou_other']}
+        self.reader.return_value.append({'open_id': 'ou_other', 'name': '同班人员', 'scope': 'A', 'shift': '白'})
         self.sender.side_effect = [OSError('offline'), (True, '', []), (True, '', [])]
         with patch.object(learning.time, 'time', return_value=1000):
-            self.run_at(20)
+            self.run_at(13)
         self.assertEqual(self.sender.call_count, 2)
         with patch.object(learning.time, 'time', return_value=1301):
-            self.run_at(20)
+            self.run_at(13)
         self.assertEqual(self.sender.call_args_list[0].args[2], self.sender.call_args_list[2].args[2])
         self.assertEqual(self.reader.call_count, 2)  # after five minutes refresh the same day's roster
 
@@ -310,6 +313,69 @@ class ShiftReminderTests(TestCase):
         with patch.object(learning.time,'time',return_value=1301): self.run_at(18)
         self.assertEqual(self.sender.call_count,1)
         self.assertEqual(self.service._get('notification','shift:2026-10-10:白:ou_external')['status'],'expired')
+
+    def test_december_17_no_account_fallback_and_previous_night_retries_keep_identity(self):
+        day, next_day = '2026-12-17', '2026-12-18'
+        self.service._dated_roster = True
+        interns = [{'name': 'D楼实习' + suffix, 'scope': 'D', 'shift': '白', 'group': '长白',
+                    'duty_kind': '长白', 'position': '运维实习生', 'open_id': 'ou_' + rid, 'record_id': rid}
+                   for suffix, rid in [('甲', 'intern1'), ('乙', 'intern2')]]
+        for person in interns:
+            self.people['people'][person['record_id']] = {
+                'name': person['name'], 'scopes': ['D'], 'selectable': True, 'position': '运维实习生',
+                'account_nature': '无账号', 'login_ids': [person['open_id']]}
+        self.reader.side_effect = lambda requested: {'source_date': requested,
+            'source_observed_at': dt.datetime.fromisoformat(next_day + 'T00:10:00+08:00').timestamp(),
+            'dated_source': True, 'issues': [], 'people': interns + [
+                {'name': '夜班人员', 'scope': 'A', 'shift': '夜', 'open_id': 'ou_night'}] if requested == day else [
+                {'name': '外部人员', 'scope': 'A', 'shift': '白', 'open_id': 'ou_external'}]}
+        with self.service.transaction() as conn:
+            for date in (day, next_day):
+                self.service._put('publication', self.service._publication_key(date), {'date': date}, conn, False)
+        recovered = set()
+        def send(recipient, card, identity):
+            if recipient in {'ou_intern1', 'ou_intern2', 'ou_night'} and recipient not in recovered:
+                return False, '暂未送达', [{'open_id': recipient, 'ok': False,
+                    'failure_kind': 'bot_unavailable' if recipient != 'ou_night' else 'not_sent'}]
+            return True, '', []
+        self.sender.side_effect = send
+        def run(date, clock, wall):
+            with patch.object(learning.time, 'time', return_value=wall):
+                self.service.send_notifications(dt.datetime.fromisoformat(date + 'T' + clock + '+08:00'))
+        run(day, '13:00:00', 1000)
+        run(day, '13:01:00', 1060)
+        forwards = [c for c in self.sender.call_args_list if c.args[0] == 'D']
+        self.assertEqual(len(forwards), 1)
+        card = forwards[0].args[1]
+        for person in interns:
+            self.assertIn(person['name'], card['elements'][0]['text']['content'])
+        self.assertIn('本人姓名登录', card['elements'][0]['text']['content'])
+        self.service = self.make_service()
+        self.service._dated_roster = True
+        recovered.add('ou_intern1')
+        run(day, '13:06:00', 1360)
+        self.assertEqual(len([c for c in self.sender.call_args_list if c.args[0] == 'D']), 1)
+        self.assertEqual(self.service._get('notification', f'shift:{day}:白:ou_intern1')['status'], 'sent')
+        self.assertEqual(len({c.args[2] for c in self.sender.call_args_list if c.args[0] == 'ou_intern1'}), 1)
+        run(day, '18:00:00', 19000)
+        self.assertEqual(self.service._get('notification', f'shift:{day}:白:ou_intern2')['status'], 'expired')
+        run(day, '20:00:00', 26000)
+        night_key = f'shift:{day}:夜:ou_night'
+        self.assertEqual(self.service._get('notification', night_key)['status'], 'pending')
+        self.service = self.make_service()
+        self.service._dated_roster = True
+        recovered.add('ou_night')
+        run(next_day, '00:10:00', 41000)
+        run(next_day, '08:59:00', 73000)
+        run(next_day, '09:00:00', 73100)
+        night_sends = [c for c in self.sender.call_args_list if c.args[0] == 'ou_night']
+        self.assertEqual(len(night_sends), 2)
+        self.assertEqual({c.args[2] for c in night_sends}, {night_key})
+        self.assertEqual(self.service._get('notification', night_key)['status'], 'sent')
+        self.assertIn('date=2026-12-17', night_sends[-1].args[1]['elements'][-1]['actions'][0]['url'])
+        self.assertFalse(any(c.args[0] == 'ou_external' for c in self.sender.call_args_list))
+        run(next_day, '13:00:00', 90000)
+        self.assertEqual(sum(c.args[0] == 'ou_external' for c in self.sender.call_args_list), 1)
 
     def test_delivery_receipt_is_persisted_and_survives_restart(self):
         receipt = {'open_id': 'ou_external', 'ok': True, 'sender_app_id': 'cli_fixture',
@@ -437,10 +503,11 @@ class ShiftReminderTests(TestCase):
     def test_missing_local_role_directory_defers_until_recovered(self):
         saved = self.people
         self.people = {}
-        self.run_at(20)
+        self.run_at(13)
         self.reader.assert_not_called()
         self.sender.assert_not_called()
         self.people = saved
+        self.run_at(13)
         self.run_at(20)
         self.assertEqual(self.sender.call_count, 2)
 

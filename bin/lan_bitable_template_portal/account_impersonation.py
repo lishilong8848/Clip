@@ -33,6 +33,7 @@ READ_ROUTES = re.compile(r'/api/(?:' + '|'.join((
     r'repair-management/(?:event-candidates|event-prefill|repair-candidates|cmdb-candidates|ledger-candidates|cmdb-cache/status|people|followups|followup-bind-candidates|overview|status|records(?:/[^/]+)?|health|failures|integrity|stream|changes|sync-status)',
     r'polling-sops(?:/[^/]+/attachments/[^/]+)?',
     r'notice-image-drafts|notice-images/[^/]+|notice-alert-tags|notice-undo/available|notice-memory',
+    r'notice-timeline(?:/detail|/attachment)?',
     r'change-confirmations(?:/[^/]+/screenshot/preview)?',
     r'pre-shift-checks(?:/recipients|/history|/files/[^/]+)?',
     r'learning/(?:bootstrap|papers(?:/[^/]+)?|people|history|attempts|review|profile|issues|questions(?:/[^/]+)?|attachments/[^/]+|export|sharing(?:/[^/]+)?)',

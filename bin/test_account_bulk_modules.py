@@ -63,6 +63,27 @@ class AccountBulkModuleTests(_TempDirTestCase):
                     self.assertNotIn('notice_time_edit', defaults)
                     self.assertNotIn('dingtalk_sync', defaults)
 
+    def test_existing_supervisor_login_grants_match_account_directory_after_bulk_update(self):
+        from lan_bitable_template_portal.module_access import allowed_modules
+        oid = 'ou_bulkAS'
+        sessions = [{'user': {'open_id': oid}, 'source': source}
+                    for source in ('feishu', 'personnel_password')]
+        original = self.item('AS')['modules']
+        self.assertNotIn('notice_timeline', original)
+        change = self.change('AS', ['notice_timeline', 'notice_time_edit'])
+        change['add_modules'] = change.pop('modules')
+        self.assertEqual(self.manager.update({'changes': [change]}, self.actor), {'changed': 1})
+        for session in sessions:
+            user = self.h.auth.public_user(session)
+            self.assertEqual(user['level'], 'L3')
+            self.assertEqual(user['modules'], self.item('AS')['modules'])
+            self.assertEqual(set(user['modules']), allowed_modules(self.h.auth, session))
+            self.assertTrue({'notice_timeline', 'notice_time_edit'} <= set(user['modules']))
+        self.manager.update({'changes': [self.change('AS', original)]}, self.actor)
+        for session in sessions:
+            self.assertEqual(self.h.auth.public_user(session)['modules'], original)
+            self.assertEqual(allowed_modules(self.h.auth, session), set(original))
+
     def test_add_remove_preserves_other_modules_and_account_data_with_one_save(self):
         # Distinct existing grants must survive module-only edits.
         self.manager.update({"changes": [self.change("B", ["learning", "knowledge"])]}, self.actor)

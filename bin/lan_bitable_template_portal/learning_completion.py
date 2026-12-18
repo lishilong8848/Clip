@@ -7,13 +7,14 @@ from collections import Counter, defaultdict
 from contextlib import closing
 
 from . import learning as core
-from .learning_schedule import windows
+from .learning_schedule import paper_shift, publish_at, windows
 
 KIND = 'daily_progress'
 VERSION = 1
-RULE_VERSION = 2
+RULE_VERSION = 3
 COUNTS = ('answered', 'correct', 'objective_answered', 'answer_viewed', 'answer_view_unknown')
 STATES = ('未安排', '未到时', '待答', '答题中', '已完成', '逾期', '待核对')
+ROLLOVER_INCIDENT = '2026-12-17'
 DISPLAY_FIELDS = {'日期': 5, '人员标识': 1, '姓名': 1, '楼栋': 1, '班次': 1, '完成状态': 1,
                   '应答题数': 2, '已答题数': 2, '正确题数': 2, '首次客观正确率': 2,
                   '看答案后数': 2, '主动练习量': 2, '复习次数': 2, '更新时间': 5}
@@ -55,11 +56,13 @@ def request_recompute(service, dates):
 
 
 def _snapshot(service, date):
-    from .learning_reminders import ROSTER_VERSION
-    from .personnel_source import observed_on_day
+    from .learning_reminders import ROSTER_VERSION, snapshot_date_verified
     value = service._get('local', 'shift_roster:' + date) or service._get('local', 'shift_roster') or {}
+    if (getattr(service, '_dated_roster', False) and not value.get('dated_source') and
+            (date == ROLLOVER_INCIDENT or date >= (core.now().date() - dt.timedelta(days=1)).isoformat())):
+        return None
     return value if (value.get('date') == date and value.get('version') == ROSTER_VERSION
-        and isinstance(value.get('people'), list) and (not value.get('observed_at') or observed_on_day(value['observed_at'],date))) else None
+        and isinstance(value.get('people'), list) and (not value.get('observed_at') or snapshot_date_verified(value, date))) else None
 
 
 def _status(task, current):
@@ -88,7 +91,9 @@ def _status(task, current):
 def _delivery(value):
     if value.get('status') == 'sent' or value.get('sent_at'):
         return '已发送'
-    if value.get('error') or value.get('last_error') or value.get('status') == 'failed':
+    if value.get('status') == 'skipped_completed':
+        return '无需发送'
+    if value.get('error') or value.get('last_error') or value.get('status') in {'failed', 'expired'}:
         return '发送失败'
     return '待发送' if value else '未记录'
 
@@ -254,7 +259,7 @@ def project(service, date, *, current=None, data=None, scope='', entry_directory
     data = data or _data(service)
     if entry_directory is None:
         entry_directory = directory_for_learning(service)
-    by_person, sharing_by_person = defaultdict(list), defaultdict(list)
+    by_person, sharing_by_person, deleted_by_person = defaultdict(list), defaultdict(list), defaultdict(list)
     for attempt in data['sharing_attempt']:
         if attempt.get('deleted_at'):
             continue
@@ -266,6 +271,9 @@ def project(service, date, *, current=None, data=None, scope='', entry_directory
     saved = {item['person_id']: item for item in data[KIND] if item.get('date') == date and valid(item)}
     people = {p['id']: p for p in data['person'] if p.get('active') or p['id'] in saved}
     papers = [p for p in data['paper'] if p.get('person_id') and not p.get('deleted_at')]
+    for paper in data['paper']:
+        if paper.get('deleted_at') and paper.get('date') == date and paper.get('mode') != 'practice':
+            deleted_by_person[paper.get('person_id')].append(paper)
     for paper in papers:
         by_person[paper['person_id']].append(paper)
         if paper.get('date') == date and paper.get('person'):
@@ -282,11 +290,15 @@ def project(service, date, *, current=None, data=None, scope='', entry_directory
                                     'scopes': [scope_value] if scope_value in core.SCOPES else []})
     for pid, value in saved.items():
         people.setdefault(pid, value['person'])
-    owners = defaultdict(set)
+    owners, aliases = defaultdict(set), defaultdict(set)
     for pid, person in people.items():
         for oid in person.get('login_ids') or []:
             owners[oid].add(pid)
+        for alias in person.get('aliases') or []:
+            aliases[alias].add(pid)
     roster = _snapshot(service, date)
+    actual_roster_missing = (getattr(service, '_dated_roster', False) and not roster
+                             and (date == ROLLOVER_INCIDENT or date >= (current.date() - dt.timedelta(days=1)).isoformat()))
     roster_read_failed = not roster and any(
         (service._get('local', name) or {}).get('date') == date
         for name in ('shift_roster_retry:' + date, 'shift_roster_retry'))
@@ -298,6 +310,8 @@ def project(service, date, *, current=None, data=None, scope='', entry_directory
                 continue
             pid = duty.get('person_id')
             candidates = {pid} if pid in people else owners.get(duty.get('open_id'), set())
+            if pid not in people and roster.get('dated_source') and duty.get('record_id'):
+                candidates = aliases.get('directory:' + duty['record_id']) or candidates
             if len(candidates) != 1 or duty.get('shift') not in {'白', '夜'}:
                 uncertain_scopes.add(duty.get('scope'))
                 continue
@@ -318,11 +332,18 @@ def project(service, date, *, current=None, data=None, scope='', entry_directory
             daily_eligibility(duty, date, entry_directory)[0] == 'exempt' for duty in duties)
         if exempt:
             duties = []
-        daily = [p for p in person_papers if p.get('date') == date and p.get('mode') != 'practice'
+        daily = [p for p in person_papers if not actual_roster_missing and p.get('date') == date and p.get('mode') != 'practice'
                  and not exempt and (not scope or p.get('scope') == scope)]
         shifts = {duty['shift'] for duty in duties}
+        dated = bool(roster and roster.get('dated_source'))
+        explicit = {(p.get('scope'), p.get('shift')) for p in daily + deleted_by_person[pid]
+                    if p.get('shift') in shifts}
         for paper in daily:
-            shift = paper.get('shift') or (next(iter(shifts)) if len(shifts) == 1 else '')
+            shift = paper_shift(paper, duties) if dated else paper.get('shift') or (next(iter(shifts)) if len(shifts) == 1 else '')
+            if dated and not shift:
+                continue
+            if dated and paper.get('shift') != shift and (paper.get('scope'), shift) in explicit:
+                continue
             notice = next((n for n in notifications if
                            (n.get('paper_id') == paper['id'] or n.get('open_id') in (person.get('login_ids') or []) and n.get('shift') == shift)), {})
             task = _paper_task(paper, records.get(paper['id'], {}), date, shift, current, notice)
@@ -334,11 +355,11 @@ def project(service, date, *, current=None, data=None, scope='', entry_directory
         for duty in duties:
             if any(task['shift'] == duty['shift'] and task['scope'] == duty['scope'] for task in tasks):
                 continue
+            if dated and any(p.get('scope') == duty['scope'] and paper_shift(p, duties) == duty['shift']
+                             for p in deleted_by_person[pid]):
+                continue
             start, due = windows(date, duty['shift'])
-            clock = dt.time.fromisoformat(shift_times(service.settings())[duty['shift']])
-            published = dt.datetime.combine(dt.date.fromisoformat(date), clock, core.TZ)
-            if duty['shift'] == '夜' and published < start:
-                published += dt.timedelta(days=1)
+            published = publish_at(date, duty['shift'], shift_times(service.settings())[duty['shift']])
             task = {'task_id': 'roster:' + date + ':' + duty['scope'] + ':' + duty['shift'] + ':' + pid, 'source': 'roster',
                     'shift': duty['shift'], 'scope': duty['scope'], 'start_at': max(start, published).isoformat(),
                     'due_at': due.isoformat(), 'assigned': sum(core.QUOTAS.values()), 'answered': 0,
@@ -348,7 +369,7 @@ def project(service, date, *, current=None, data=None, scope='', entry_directory
             task['status'] = _status(task, current)
             tasks.append(task)
         # A restored frozen plan remains evidence when the local roster cache is absent.
-        if not roster and not exempt:
+        if not roster and not actual_roster_missing and not exempt:
             known = {task['task_id'] for task in tasks}
             for task in old.get('tasks', []):
                 if (task.get('source') == 'roster' and (not scope or task.get('scope') == scope)
@@ -380,7 +401,7 @@ def project(service, date, *, current=None, data=None, scope='', entry_directory
                         activity['practice_attempts'] += 1
                     if index:
                         activity['review_count'] += 1
-        complete_roster = bool(roster or old.get('roster_verified')) and not roster_read_failed
+        complete_roster = bool(roster or old.get('roster_verified')) and not roster_read_failed and not actual_roster_missing
         scopes = set(person.get('scopes') or []) | {t['scope'] for t in tasks if t.get('scope')}
         if scope and scope not in scopes:
             continue
@@ -437,7 +458,8 @@ def refresh(service, current=None):
     current = current.astimezone(core.TZ) if current.tzinfo else current.replace(tzinfo=core.TZ)
     dates = {current.date().isoformat(), (current.date() - dt.timedelta(days=1)).isoformat()}
     # Existing verified paper dates can be backfilled; absent historical rosters stay unknown.
-    if (service._get('local', 'completion_initialized') or {}).get('rules_version') != RULE_VERSION:
+    previous_rules = (service._get('local', 'completion_initialized') or {}).get('rules_version')
+    if previous_rules != RULE_VERSION and (previous_rules != 2 or not getattr(service, '_dated_roster', False)):
         dates.update(p['date'] for p in service._all('paper') if p.get('date') and p.get('person_id'))
         dates.update(b.get('business_date') or date_of(b.get('published_at')) for b in service._all('sharing_batch') if b.get('status') in {'published', 'closed'})
         for record in service._all('record'):
@@ -449,12 +471,29 @@ def refresh(service, current=None):
     dates = {value for value in dates if isinstance(value, str) and value and date_of(value + 'T00:00:00') == value}
     if getattr(service, '_shift_roster_reader', None):
         from .learning_reminders import roster_snapshot
+        if getattr(service, '_dated_roster', False):
+            # The recorded 17 December rollover incident must also be repaired
+            # when a host installs the update after the next daily report.
+            incident = ROLLOVER_INCIDENT
+            old = service._get('local', 'shift_roster:' + incident) or {}
+            retry = service._get('local', 'shift_roster_retry:' + incident) or {}
+            incident_exists = old or retry or (previous_rules != RULE_VERSION and
+                (service._documents('paper', start=incident, end=incident)
+                 or service._documents('notification', start=incident, end=incident)))
+            if incident_exists and not old.get('dated_source') and incident <= current.date().isoformat():
+                dates.add(incident)
         for date in sorted(dates):
-            if date >= (current.date() - dt.timedelta(days=1)).isoformat():
+            if date >= (current.date() - dt.timedelta(days=1)).isoformat() or (
+                    getattr(service, '_dated_roster', False) and date == ROLLOVER_INCIDENT
+                    and not (service._get('local', 'shift_roster:' + date) or {}).get('dated_source')):
                 roster_snapshot(service, date, current=current)
     data = _data(service)
     for date in sorted(dates):
         if date > current.date().isoformat():
+            continue
+        if (getattr(service, '_dated_roster', False)
+                and (date == ROLLOVER_INCIDENT or date >= (current.date() - dt.timedelta(days=1)).isoformat())
+                and not (service._get('local', 'shift_roster:' + date) or {}).get('dated_source')):
             continue
         for value in project(service, date, current=current, data=data):
             if date < current.date().isoformat() and not (value['tasks'] or value['practice_attempts'] or value['review_count'] or value['roster_verified']):
