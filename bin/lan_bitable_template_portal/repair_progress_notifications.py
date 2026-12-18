@@ -84,13 +84,18 @@ def _format_time(value: Any) -> str:
             parsed = datetime.fromtimestamp(seconds, BEIJING)
         else:
             if len(text) < 16:
-                return ''
+                raise ValueError('日期时间格式不完整')
             parsed = datetime.fromisoformat(text.replace('/', '-'))
             if parsed.tzinfo is not None:
                 parsed = parsed.astimezone(BEIJING)
         return parsed.strftime('%Y-%m-%d %H:%M')
     except (ValueError, OverflowError, OSError):
-        return ''
+        # Feishu lookup fields also return dates without padded components.
+        if not text:
+            return ''
+        from .portal_service import MaintenancePortalService
+        parsed = MaintenancePortalService._parse_notice_datetime(text)
+        return parsed.strftime('%Y-%m-%d %H:%M') if parsed else ''
 
 
 def notice_card(record: Mapping[str, Any], label: str, url: str) -> dict[str, Any]:
@@ -98,7 +103,7 @@ def notice_card(record: Mapping[str, Any], label: str, url: str) -> dict[str, An
     return _card(NOTICE_TITLE, [
         f'楼栋：**{label}**',
         f'检修名称：**{_repair_name(record)}**',
-        f'维修开始时间：{_format_time(record.get("repair_start_time"))}',
+        f'维修开始时间：{_format_time(record.get("repair_start_time")) or "待补充"}',
         *([f'故障发生时间：{fault}'] if fault else []),
     ], url)
 
@@ -109,7 +114,7 @@ def reminder_card(records: list[Mapping[str, Any]], code: str, base_url: str) ->
         card['elements'].append({
             'tag': 'div',
             'text': {'tag': 'lark_md', 'content':
-                     f'**{_repair_name(record)}**\n维修开始时间：{_format_time(record.get("repair_start_time"))}'},
+                     f'**{_repair_name(record)}**\n维修开始时间：{_format_time(record.get("repair_start_time")) or "待补充"}'},
             'extra': {'tag': 'button', 'type': 'default',
                       'text': {'tag': 'plain_text', 'content': '去灯塔跟进'},
                       'url': detail_url(base_url, code, str(record['record_id']), followup=True)},
@@ -133,11 +138,11 @@ def _send_card(send: Callable[..., Any], card: dict, chat_id: str, message_uuid:
     return bool(ok), str(message or '')
 
 
-def _send_notice(code, record, chat_id, base_url, send):
+def _notice_job(code, record, chat_id, base_url, cycle):
     record_id = str(record['record_id'])
-    message_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f'repair-progress:{record_id}:{code}:notice:'))
-    return _send_card(send, notice_card(record, building_label(code), detail_url(base_url, code, record_id)),
-                      chat_id, message_uuid)
+    message_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f'repair-progress:{record_id}:{code}:notice:{cycle or ""}'))
+    return {'card': notice_card(record, building_label(code), detail_url(base_url, code, record_id)),
+            'chat_id': chat_id, 'message_uuid': message_uuid}
 
 
 def _legacy_reminder_days(store):
@@ -243,9 +248,10 @@ def _reconcile_absent(store, seen: set[str], now: float, complete: bool) -> None
         payload = document.get('payload')
         state = payload if isinstance(payload, dict) else {}
         if complete and str(state.get('workflow') or '') == IN_PROGRESS:
-            state.update({'workflow': '', 'notice': {}})
+            state.update({'workflow': '', 'notice': {}, 'pending_notices': {}, 'fail': {},
+                          'notice_cycle': int(state.get('notice_cycle') or 0) + 1})
             _save(store, key, state)
-        elif now - float(state.get('seen_at') or 0) > PRUNE_SECONDS:
+        elif complete and now - float(state.get('seen_at') or 0) > PRUNE_SECONDS:
             store.delete_document(NAMESPACE, key)
 
 
@@ -292,7 +298,8 @@ def process(store, *, records: Iterable[Mapping[str, Any]], base_url: str,
         if workflow != IN_PROGRESS:
             if previous == IN_PROGRESS:
                 # Keep the legacy reminder receipt for upgrade-day deduplication.
-                state['notice'] = {}
+                state.update({'notice': {}, 'pending_notices': {}, 'fail': {},
+                              'notice_cycle': int(state.get('notice_cycle') or 0) + 1})
             state['workflow'] = workflow
             state['codes'] = list(codes)
             _save(store, key, state)
@@ -300,31 +307,49 @@ def process(store, *, records: Iterable[Mapping[str, Any]], base_url: str,
         notice = state.get('notice') if isinstance(state.get('notice'), dict) else {}
         reminder = state.get('reminder') if isinstance(state.get('reminder'), dict) else {}
         fail = state.get('fail') if isinstance(state.get('fail'), dict) else {}
-        if not _repair_name(record) or not _format_time(record.get('repair_start_time')):
-            state.update({'workflow': workflow, 'codes': list(codes)})
+        pending = state.get('pending_notices') if isinstance(state.get('pending_notices'), dict) else {}
+        valid_name = bool(_repair_name(record))
+        state.update({'workflow': workflow, 'notice': notice, 'reminder': reminder,
+                      'codes': list(codes), 'fail': fail, 'pending_notices': pending})
+        if not valid_name and not pending:
             _save(store, key, state)
             continue
         for code in codes:
+            if valid_name and code not in reminder:
+                reminder[code] = {'count': 0, 'at': notice.get(code) or fail.get(code) or now}
             backoff_elapsed = now - float(fail.get(code) or 0) >= RETRY_BACKOFF_SECONDS
             # Absence from `notice` covers three cases at once: a fresh transition, a failed
             # earlier attempt (retry with the same uuid), and a building added by reassignment.
-            if code not in notice and backoff_elapsed:
-                ok, message = (_send_notice(code, record, chat_ids[code], base_url, send) if base_url
-                               else (False, '未配置可供手机访问的灯塔地址'))
+            if code not in notice and backoff_elapsed and (valid_name or code in pending):
+                job = pending.get(code)
+                if job is None and base_url:
+                    job = pending[code] = _notice_job(code, record, chat_ids[code], base_url,
+                                                      state.get('notice_cycle'))
+                if job is None:
+                    ok, message = False, '未配置可供手机访问的灯塔地址'
+                elif job['chat_id'] != chat_ids[code]:
+                    ok, message = False, '原投递目标已变化，保留原任务待核对'
+                else:
+                    # Persist the exact payload before posting. The shared sender requires
+                    # the same contents as well as the same UUID when recovering a receipt.
+                    fail[code] = now
+                    _save(store, key, state)
+                    ok, message = _send_card(send, job['card'], job['chat_id'], job['message_uuid'])
                 if ok:
                     notice[code] = now
                     fail.pop(code, None)
+                    pending.pop(code, None)
                     result['noticed'] += 1
                 else:
                     if base_url:
                         fail[code] = now
                     result['errors'].append(f'{record_id} {building_label(code)} {NOTICE_TITLE}：{message}')
+            if not valid_name:
+                continue
             by_building.setdefault(code, []).append(record)
             entry = reminder.get(code) if isinstance(reminder.get(code), dict) else {}
-            if code in notice and now - max(float(notice[code]), float(entry.get('at') or 0)) >= REMINDER_INTERVAL_SECONDS:
+            if now - max(float(notice.get(code) or 0), float(entry.get('at') or 0)) >= REMINDER_INTERVAL_SECONDS:
                 due.add(code)
-        state.update({'workflow': workflow, 'notice': notice, 'reminder': reminder,
-                      'codes': list(codes), 'fail': fail})
         _save(store, key, state)
     if bootstrap and complete:
         # An incomplete first scan must not seal the baseline: records it never saw would
@@ -367,7 +392,12 @@ def run(store, service, *, now: float | None = None) -> dict[str, Any]:
         base_url = service._critical_guard_public_base_url() or ''
     except Exception:
         base_url = ''
-    return process(store, records=records, base_url=base_url,
+    result = process(store, records=records, base_url=base_url,
                    send=lambda card, chat_id, message_uuid: send_interactive_to_chat_id(
                        card, chat_id, message_uuid=message_uuid),
                    chat_ids=BUILDING_CHAT_ID_MAP, now=now, complete=complete)
+    if not complete:
+        result['errors'].append('维修中清单未完整读取，本轮未按缺席判断结束，也未发送每日汇总')
+    result['complete'] = complete
+    result['base_url_ready'] = bool(base_url)
+    return result

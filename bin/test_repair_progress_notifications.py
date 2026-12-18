@@ -7,7 +7,7 @@ from unittest.mock import patch
 from upload_event_module.services import robot_webhook
 
 from lan_bitable_template_portal import repair_progress_notifications as module
-from lan_bitable_template_portal.portal_service import BUILDING_CHAT_ID_MAP
+from lan_bitable_template_portal.portal_service import BUILDING_CHAT_ID_MAP, MaintenancePortalService
 from lan_bitable_template_portal.repair_progress_notifications import (
     NOTICE_TITLE, REMINDER_INTERVAL_SECONDS, REMINDER_TITLE, RETRY_BACKOFF_SECONDS, process,
 )
@@ -242,7 +242,7 @@ class RepairProgressNotificationTests(unittest.TestCase):
         self.assertEqual(self.scan(rows, due + REMINDER_INTERVAL_SECONDS)['reminded'], 0)
         self.assertEqual(self.scan(rows, due + 2 * REMINDER_INTERVAL_SECONDS)['reminded'], 1)
 
-    def test_waits_for_real_name_and_time_then_formats_epoch_milliseconds(self):
+    def test_waits_for_real_name_but_missing_start_does_not_stop_notifications(self):
         self.scan([], 1000.0)
         row = dict(record(title='未命名维修项目'), repair_start_time='1794552360000')
         self.assertEqual(self.scan([row], 2000.0)['noticed'], 0)
@@ -250,24 +250,37 @@ class RepairProgressNotificationTests(unittest.TestCase):
         self.assertEqual(self.scan([row], 2500.0)['noticed'], 0)
         row.update(repair_title='冷却泵检修', repair_start_time='待填写')
         row.pop('notification_title')
-        self.assertEqual(self.scan([row], 3000.0)['noticed'], 0)
+        self.assertEqual(self.scan([row], 3000.0)['noticed'], 1)
+        self.assertIn('维修开始时间：待补充', self.body(self.sends[0]['card']))
         row.update(repair_start_time='1794552360000')
         result = self.scan([row], 3000.0 + REMINDER_INTERVAL_SECONDS)
-        self.assertEqual((result['noticed'], result['reminded']), (1, 0))
-        body = self.body(self.sends[0]['card'])
-        self.assertIn('检修名称：**冷却泵检修**', body)
+        self.assertEqual((result['noticed'], result['reminded']), (0, 1))
+        body = self.sends[1]['card']['elements'][1]['text']['content']
+        self.assertIn('**冷却泵检修**', body)
         self.assertIn('维修开始时间：2026-11-13 14:46', body)
         self.assertNotIn('1794552360000', body)
+
+    def test_existing_in_progress_with_missing_start_is_in_daily_digest(self):
+        rows = [dict(record(codes=('C',)), repair_start_time='')]
+        chats = {'C': 'oc_c'}
+        for now in (1000.0, 1000.0 + REMINDER_INTERVAL_SECONDS):
+            process(self.store, records=rows, base_url=BASE, send=self.send,
+                    chat_ids=chats, now=now)
+        self.assertEqual([item['chat_id'] for item in self.sends], ['oc_c'])
+        self.assertIn('维修开始时间：待补充', self.sends[0]['card']['elements'][1]['text']['content'])
+        self.assertEqual(module._format_time('2026/12/7 9:03'), '2026-12-07 09:03')
 
     def test_completed_then_reopened_re_arms_the_notice(self):
         self.scan([record(workflow='未开始')], 1000.0)
         self.scan([record()], 2000.0)
+        previous_uuid = self.sends[0]['uuid']
         self.sends.clear()
         self.scan([record(workflow='维修完成')], 3000.0)
         self.assertEqual(self.sends, [])
         self.scan([record()], 4000.0)
         self.assertEqual([self.header(item['card']) for item in self.sends], [NOTICE_TITLE],
                          '重新进入维修中应再次通知')
+        self.assertNotEqual(previous_uuid, self.sends[0]['uuid'])
 
     def test_failed_send_is_retried_with_the_same_uuid_after_backoff(self):
         def failing(card, chat_id, message_uuid):
@@ -297,6 +310,43 @@ class RepairProgressNotificationTests(unittest.TestCase):
         self.assertTrue(result['errors'])
         self.scan([record()], 2100.0)
         self.assertEqual(len(self.sends), 1, '地址恢复后补发')
+
+    def test_first_notice_retry_keeps_original_card_and_target_after_restart(self):
+        attempts = []
+        self.scan([], 1000.0)
+        row = dict(record(codes=('D', 'E')), repair_start_time='')
+
+        def send(card, chat_id, message_uuid):
+            attempts.append((card, chat_id, message_uuid))
+            return chat_id == 'oc_e' or len(attempts) > 2, '模拟回执丢失'
+
+        self.send = send
+        self.assertEqual(self.scan([row], 2000.0)['noticed'], 1)
+        self.store = LanPortalStateStore(self.store.db_path)
+        updated = dict(row, repair_title='修改后的检修', repair_start_time='2026-12-18 09:30')
+        result = self.scan([updated], 2000.0 + RETRY_BACKOFF_SECONDS)
+        self.assertEqual(result['noticed'], 1)
+        self.assertEqual(attempts[0], attempts[2])
+        self.scan([updated], 2001.0 + RETRY_BACKOFF_SECONDS)
+        self.assertEqual(len(attempts), 3)
+
+    def test_daily_digest_still_sends_when_first_notice_never_confirms(self):
+        self.scan([], 1000.0)
+        row = dict(record(), repair_start_time='')
+        sent = self.send
+
+        def send(card, chat_id, message_uuid):
+            if self.header(card) == NOTICE_TITLE:
+                return False, '首报回执无法确认'
+            return sent(card, chat_id, message_uuid)
+
+        self.send = send
+        self.scan([row], 2000.0)
+        self.scan([row], 2000.0 + REMINDER_INTERVAL_SECONDS - 1)
+        self.assertFalse(self.sends)
+        self.assertEqual(self.scan([row], 2000.0 + REMINDER_INTERVAL_SECONDS)['reminded'], 1)
+        self.scan([row], 2001.0 + REMINDER_INTERVAL_SECONDS)
+        self.assertEqual([self.header(item['card']) for item in self.sends], [REMINDER_TITLE])
 
     def test_record_absent_from_a_complete_scan_re_arms_the_notice(self):
         self.scan([record(workflow='未开始')], 1000.0)
@@ -371,6 +421,36 @@ class RepairProgressNotificationTests(unittest.TestCase):
                          '应走真实楼栋群映射')
         self.assertTrue(all(BASE + '/repair-management?scope=D&record_id=' in item['card']
                             ['elements'][1]['actions'][0]['url'] for item in self.sends))
+
+    def test_real_repair_status_projection_notifies_c_building_without_followup(self):
+        service = object.__new__(MaintenancePortalService)
+        projects = []
+        service._load_repair_management_status_sources = lambda **kwargs: (projects, [])
+        service._critical_guard_public_base_url = lambda: BASE
+
+        def project(rid, workflow, start=''):
+            fields = {'流程': workflow, '维修名称': f'C楼冷却泵{rid}检修',
+                      '所属数据中心/楼栋-使用': '南通C楼', '维修开始时间': start}
+            return {'record_id': rid, 'display_fields': fields, 'raw_fields': dict(fields)}
+
+        def fake_send(card, chat_id, message_uuid=''):
+            return self.send(card, chat_id, message_uuid)
+
+        with patch.object(robot_webhook, 'send_interactive_to_chat_id', fake_send):
+            module.run(self.store, service, now=1000.0)
+            projects.extend([project('recC1', '维修中'),
+                             project('recC2', '维修中', '2026-12-18 09:30'),
+                             project('recC3', '未开始'), project('recC4', '维修完成')])
+            status = service.get_repair_management_status(scope='C', state='in_progress')
+            self.assertEqual({row['record_id'] for row in status['records']}, {'recC1', 'recC2'})
+            result = module.run(self.store, service, now=2000.0)
+            self.assertTrue(result['complete'])
+            self.assertEqual(result['noticed'], 2)
+            self.assertEqual(module.run(self.store, service, now=2001.0)['noticed'], 0)
+            self.assertEqual(module.run(self.store, service, now=2000.0 + REMINDER_INTERVAL_SECONDS)['reminded'], 1)
+        self.assertEqual([item['chat_id'] for item in self.sends], [BUILDING_CHAT_ID_MAP['C']] * 3)
+        self.assertTrue(any('维修开始时间：待补充' in self.body(item['card']) for item in self.sends[:2]))
+        self.assertIn('维修中 2 项', self.body(self.sends[-1]['card']))
 
 
 if __name__ == '__main__':

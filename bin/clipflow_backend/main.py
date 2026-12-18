@@ -13909,7 +13909,13 @@ class FastAPIPortalController:
             return
         from lan_bitable_template_portal.repair_progress_notifications import run
         try:
-            run(PortalRuntime.state_store, PortalRuntime.service)
+            result = run(PortalRuntime.state_store, PortalRuntime.service)
+            if result['errors']:
+                log_warning('维修进度跟进提醒存在待重试任务：'
+                            f'清单完整={result["complete"]}，检查={result["scanned"]}，'
+                            f'链接就绪={result["base_url_ready"]}，'
+                            f'首报={result["noticed"]}，汇总={result["reminded"]}，'
+                            f'异常={len(result["errors"])}')
         except Exception:
             log_warning('维修进度跟进提醒暂未完成，将在下次检查时重试。')
 
