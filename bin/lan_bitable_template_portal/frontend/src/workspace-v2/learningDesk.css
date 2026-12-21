@@ -67,6 +67,20 @@ html.workspace-v2[data-v2-theme] .learning-personal-home .daily-tile {
 .lp-desk :is(input[type=checkbox],input[type=radio],progress),.lp-modal input {accent-color:var(--v2-palette-accent);}
 .lp-tabs,.lp-switch {display:flex;flex-wrap:wrap;align-items:center;gap:3px;padding:4px;background:var(--lp-field);border:1px solid #d4e0e3;border-radius:11px;}
 .lp-tabs button,.lp-switch button {background:transparent;border-color:transparent;}
+.lp-tab-row {display:flex;min-width:0;align-items:stretch;gap:6px}
+.lp-tab-row .lp-tabs {flex:1 1 auto;min-width:0;flex-wrap:nowrap;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:thin}
+.lp-tab-row .lp-tabs button {flex:none;white-space:nowrap}
+.lp-tab-row .lp-tabs button:focus-visible {outline-offset:-3px}
+.lp-all-tabs {flex:none;white-space:nowrap}
+@media(min-width:1025px){.lp-tab-row .lp-all-tabs{display:none}}
+@media(min-width:761px) and (max-width:1024px){.lp-tab-row .lp-tabs button,.lp-tab-row .lp-all-tabs{min-height:40px}}
+.lp-desk .lp-head,.lp-desk .lp-pages,.lp-desk .lp-metric-strip {font-variant-numeric:tabular-nums}
+.lp-desk .lp-bank-list .lp-row {padding:10px 8px}
+.lp-desk .lp-bank-list .lp-row:has(>input:checked) {background:var(--soft-field);box-shadow:inset 3px 0 var(--v2-palette-accent)}
+.lp-desk .lp-bank-list .lp-row .lp-grow {display:grid;gap:4px}
+.lp-desk .lp-bank-list .lp-grow>strong {font-weight:600}
+.lp-desk .lp-bank-list .lp-row>input {width:18px;height:18px;accent-color:var(--v2-palette-accent)}
+.lp-desk .lp-bank-list .lp-row .lp-tools {margin:0}
 .lp-tabs button[aria-current=page],.lp-switch button[aria-pressed=true],.lp-btn[aria-pressed=true] {color:var(--v2-palette-accent-text);background:var(--v2-palette-selection);border-color:var(--lp-line);box-shadow:0 1px 3px #567b8b24;}
 .lp-msg,.lp-empty {padding:8px 11px;border-radius:8px;font-size:13px;overflow-wrap:anywhere;}.lp-msg {background:#e4f0ed;color:#305f51;border-inline-start:3px solid #73a992;}
 .lp-msg.warn {background:#fbf2dc;color:#715123;border-color:#b89758;}.lp-msg.error {background:#fbedeb;color:#833e35;border-color:#b66e62;}
@@ -137,3 +151,16 @@ html.workspace-v2[data-v2-theme] .learning-personal-home .daily-tile {
   .lp-mobile-answer .lp-tools {gap:4px;flex-wrap:nowrap;}
 }
 @media (max-width:380px) { .lp-mobile-answer > span {display:none;} }
+@media(max-width:760px) {
+  .lp-tab-row .lp-tabs {padding:2px;scrollbar-width:none}
+  .lp-tab-row .lp-tabs::-webkit-scrollbar {display:none}
+  .lp-tab-row .lp-tabs button {min-height:40px}
+  .lp-desk .lp-head {gap:6px;align-items:center}
+  .lp-desk .lp-head .lp-tools {gap:6px}
+  .lp-desk .lp-switch button {min-height:36px;padding:4px 8px}
+  .lp-desk .lp-head .lp-switch {padding:2px}
+  .lp-desk .lp-mobile-answer {max-width:none}
+  .lp-mobile-answer .lp-tools {flex:1;justify-content:space-between}
+  .lp-mobile-answer .lp-btn {flex:1;padding-inline:5px;white-space:nowrap}
+  .lp-mobile-answer .lp-btn.primary {flex:1.35}
+}

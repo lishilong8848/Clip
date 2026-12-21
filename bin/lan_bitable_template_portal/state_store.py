@@ -9869,6 +9869,56 @@ class LanPortalStateStore:
                 conn.commit()
                 return deleted, event_id
 
+    def discard_recreated_qt_event_draft(
+        self, *, active_item_id: str, local_record_id: str, operation_id: str
+    ) -> tuple[bool, int]:
+        """Discard only the local draft, even if its active ID was used by an older event."""
+        active_item_id = self._text(active_item_id)
+        local_record_id = self._text(local_record_id)
+        operation_id = self._text(operation_id)
+        if not active_item_id or not local_record_id or not is_local_record_id(local_record_id):
+            return False, 0
+        now = time.time()
+        receipt_key = f"qt-event-draft-delete:{operation_id}" if operation_id else ""
+        with self._lock, closing(self._connect()) as conn:
+            self._ensure_schema_locked(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            if receipt_key:
+                prior = conn.execute(
+                    "SELECT id, payload_json FROM event_outbox WHERE channel='qt_action' AND idempotency_key=?",
+                    (receipt_key,),
+                ).fetchone()
+                if prior:
+                    saved = self._loads(prior['payload_json'], {}).get('payload', {})
+                    if (saved.get('active_item_id'), saved.get('local_record_id')) == (active_item_id, local_record_id):
+                        return True, int(prior['id'])
+                    return False, 0
+            row = conn.execute("SELECT * FROM qt_active_items WHERE active_item_id=?", (active_item_id,)).fetchone()
+            data = self._loads(row['payload_json'], {}) if row else {}
+            if (not row or row['notice_type'] != '事件通告' or row['record_id']
+                    or not data.get('_is_placeholder_record') or data.get('origin') != 'clipboard_recreated_after_delete'
+                    or data.get('record_id') != local_record_id or canonical_target_record_id(data)
+                    or canonical_source_record_id(data) or any(data.get(key) for key in (
+                        '_event_delivery_pending', '_event_delivery_sent', '_upload_in_progress',
+                        '_event_wait_job_id', '_queued_upload_requested', '_upload_verification_pending',
+                        '_remote_written_pending_verification',
+                    ))):
+                return False, 0
+            if row['deleted_at'] is None:
+                if not self._delete_qt_active_item_locked(conn, active_item_id=active_item_id, record_id='', now=now):
+                    return False, 0
+                # The same active ID can still have a historical target identity. Keep it addressable by its own ID.
+                conn.execute("""UPDATE notice_identity_map SET deleted_at=?, updated_at=?
+                    WHERE active_item_id=? AND work_type='event' AND deleted_at IS NULL
+                      AND target_record_id='' AND source_record_id=''""", (now, now, active_item_id))
+            event_id = self._enqueue_outbox_event_locked(conn, channel='qt_action', now=now, payload={
+                'kind': 'active_delete', 'idempotency_key': receipt_key,
+                'payload': {'active_item_id': active_item_id, 'record_id': '', 'local_record_id': local_record_id,
+                            'work_type': 'event', 'notice_type': '事件通告', 'source': 'local_remove'},
+            })
+            conn.commit()
+            return True, event_id
+
     def restore_live_portal_qt_active_items(
         self,
         *,

@@ -31,7 +31,7 @@ export function adaptLearningPage(source) {
       <span :data-v2-layout-tools="tab==='profile'?'learning-profile':'learning-practice'" class="v2-toolbar-end"></span>
     </div>
   </header>`);
-  code = replaceNode(code, has('building-tabs'), `<div v-if="ready && tab !== 'sharing' && tab !== 'issues' && viewMode === 'overview' && !learner && canViewBuildings" class="v2-learning-building" data-v2-navigation>
+  code = replaceNode(code, has('building-tabs'), `<div v-if="ready && !exerciseTab && tab !== 'issues' && viewMode === 'overview' && !learner && canViewBuildings" class="v2-learning-building" data-v2-navigation>
     <NRadioGroup v-if="!v2Mobile" :value="scope" aria-label="学练楼栋" :disabled="busy" @update:value="v2Building"><NRadioButton v-for="building in overviewScopes" :key="building.value" :value="building.value">{{building.label}}</NRadioButton></NRadioGroup>
     <NSelect v-else :value="scope" :options="overviewScopes" aria-label="学练楼栋" :disabled="busy" @update:value="v2Building" />
   </div>`);
@@ -132,6 +132,14 @@ export function modernizeControls(source) {
 
 const learningExtras = `
 const v2Mobile=ref(matchMedia('(max-width:760px)').matches),v2AnswerCard=ref(false),v2NotesOpen=ref(false),v2CompletionHidden=ref(false);
+const v2TabNav = ref<HTMLElement | null>(null);
+watch([tab, ready, v2Mobile], async () => {
+  await nextTick();
+  const nav = v2TabNav.value;
+  const active = nav?.querySelector<HTMLElement>('[aria-current=page]');
+  if (!nav || !active || nav.scrollWidth <= nav.clientWidth) return;
+  nav.scrollLeft += active.getBoundingClientRect().left - nav.getBoundingClientRect().left - (nav.clientWidth - active.offsetWidth)/2;
+}, { flush: 'post' });
 const v2AnswerScene=computed(()=>ready.value && viewMode.value==='practice' && (tab.value==='today' || reading.value && ['review','history'].includes(tab.value)));
 const v2Media=matchMedia('(max-width:760px)');
 const v2MediaChange=()=>v2Mobile.value=v2Media.matches;
@@ -153,6 +161,7 @@ const v2LearningTabs=computed(()=>{
     {id:'history',label:'学习历史'},
     {id:'issues',label:'题目反馈'},
     {id:'sharing',label:'分享会练习'},
+    {id:'quiz',label:'随堂测验'},
     {id:'completion',label:'每日完成'},
     ...(isAdmin.value?[{id:'questions',label:'题库管理'},{id:'settings',label:'发布设置'}]:[]),
   ];
@@ -199,11 +208,18 @@ function v2Period(value:string){setPeriod(value);if(value)void loadView();}
 function v2Range(value:[string,string]|null){filters.from=value?.[0]||'';filters.to=value?.[1]||'';}
 async function v2Drill(value:Dict){
   if(busy.value||loading.value)return;
-  if(value.date){Object.assign(filters,{from:value.date,to:value.date,period:''});if(viewMode.value==='overview')await loadView();else await switchTab('history');return;}
+  if(value.date){
+    if(viewMode.value==='overview'){Object.assign(filters,{from:value.date,to:value.date,period:''});pages.profile=1;await loadView();}
+    else {Object.assign(historyRange,{from:value.date,to:value.date});legacyHistory.value=false;pages.history=1;await switchTab('history');}
+    return;
+  }
   if(value.kind==='wrong'&&learner.value){
     filters.review='mistakes';filters.reviewBank=String(value.bank||'');filters.search=String(value.search||'');
     if(tab.value==='review')await loadView();else await switchTab('review');
-  }else if(value.kind==='history')await switchTab('history');
+  }else if(value.kind==='history'){
+    Object.assign(historyRange,{from:profile.value.from || '',to:profile.value.to || ''});
+    legacyHistory.value=false;pages.history=1;await switchTab('history');
+  }
 }
 `;
 

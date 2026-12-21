@@ -1612,6 +1612,18 @@ class LearningTests(unittest.TestCase):
         self.assertEqual(self.dispatch("paper.get", {"id": paper["id"]})["stats"]["answered"], 0)
         self.assertEqual(self.service.profile(ACTOR, {})["summary"]["answered"], 0)
 
+    def test_ninety_days_matches_profile_and_csv_inclusive(self):
+        self.seed_pool(written=12)
+        for age in [90, 89, 1]:
+            self.publish_people(DAY - dt.timedelta(days=age))
+        query = {'period': '90', 'scope': 'A'}
+        profile = self.service.profile(ADMIN, query)
+        start = DAY - dt.timedelta(days=89)
+        self.assertEqual((profile['from'], profile['to']), (start.isoformat(), DAY.isoformat()))
+        csv = self.service.export('results', query, ADMIN)[0].decode('utf-8-sig')
+        self.assertIn(start.isoformat(), csv)
+        self.assertNotIn((start - dt.timedelta(days=1)).isoformat(), csv)
+
     def test_exports_follow_question_filters_and_profile_period(self):
         self.seed([self.question(1), self.question(2, status="draft"), self.question(3, status="deleted")])
         for query, count in (({}, 2), ({"status": "published"}, 1), ({"status": "deleted"}, 1), ({"search": "question 2"}, 1)):

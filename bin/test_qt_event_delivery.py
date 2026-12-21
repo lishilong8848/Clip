@@ -135,6 +135,16 @@ class QtEventDeliveryTests(unittest.TestCase):
         self.create.side_effect = create
         self.query.side_effect = lambda rid, nt: ((True, {"record_id":rid, "fields":fields[rid], "record_version":"v1"})
                                                    if rid in fields else (False, "RecordIdNotFound"))
+        # A neighbouring unuploaded E-building notice is independently removable.
+        ordinary = project(text.replace("A楼", "E楼").replace("2026-08-31 10:00", "2026-12-17 12:16:04"),
+                           "qt_notice:ordinary-draft")
+        ordinary_delete = qt_command("delete_active_item", {"data_dict": {
+            **ordinary["data_dict"], "scope": "E", "operation_id": "qt-delete:ordinary-draft"}})
+        self.assertTrue(ordinary_delete["ok"] and ordinary_delete["local_only_removed"], ordinary_delete)
+        self.assertFalse(ordinary_delete["remote_deleted"])
+        self.assertEqual(self.store.list_visible_qt_active_items(), [])
+        delete_call.assert_not_called()
+        self.send.assert_not_called()
         start = project(text, "qt_notice:first")
         foreign = TestClient(app, client=("192.0.2.5", 5000))
         self.addCleanup(foreign.close)
@@ -146,6 +156,10 @@ class QtEventDeliveryTests(unittest.TestCase):
         self.assertFalse(self.delivery.delete_active_item(start, local_only=True)["ok"])
         self.delivery.process_archives()
         self.assertEqual(targets, ["recQtGeneration1"])
+        stale_draft_delete = qt_command("delete_active_item", {"data_dict": {
+            **start["data_dict"], "scope": "A", "operation_id": "qt-delete:stale-draft"}})
+        self.assertFalse(stale_draft_delete["ok"], stale_draft_delete)
+        delete_call.assert_not_called()
         first_event = self.delivery.operation(start["operation_id"])["event_id"]
         duplicate = deepcopy(start)
         duplicate["operation_id"] = "qt_notice:not-deleted"
@@ -167,6 +181,28 @@ class QtEventDeliveryTests(unittest.TestCase):
         self.assertTrue(deleted["ok"] and deleted["remote_deleted"], deleted)
         self.restart()
         service._state_store = self.store
+        discarded = project(text, "qt_notice:unused-draft")
+        self.assertEqual(discarded["data_dict"]["active_item_id"], active)
+        self.assertFalse(discarded["data_dict"].get("target_record_id"))
+        self.assertTrue(discarded["data_dict"]["_is_placeholder_record"])
+        original_event = self.store.get_document(EVENTS, first_event)
+        original_lifecycle = self.store.get_document(event_priority.NAMESPACE, targets[0])
+        draft_delete = {"data_dict": {**discarded["data_dict"], "scope": "A", "operation_id": "qt-delete:unused-draft"}}
+        removed_draft = qt_command("delete_active_item", draft_delete)
+        self.assertTrue(removed_draft["ok"], removed_draft)
+        self.assertTrue(removed_draft["recreated_draft_removed"])
+        self.assertFalse(removed_draft.get("remote_deleted"), removed_draft)
+        self.assertEqual(delete_call.call_count, 2)
+        self.assertEqual(self.send.call_count, 1)
+        self.assertEqual(self.store.list_visible_qt_active_items(), [])
+        self.assertEqual(self.store.get_document(EVENTS, first_event), original_event)
+        self.assertEqual(self.store.get_document(event_priority.NAMESPACE, targets[0]), original_lifecycle)
+        project(text, "qt_notice:recopy-before-old-delete-retry")
+        retried = qt_command("delete_active_item", draft_delete)
+        self.assertTrue(retried["ok"], retried)
+        self.assertEqual(retried["qt_event_id"], removed_draft["qt_event_id"])
+        self.assertEqual(len(self.store.list_visible_qt_active_items()), 1)
+        self.assertEqual(delete_call.call_count, 2)
         for index, body in enumerate((text.replace("现场核对中","现场调整后复核"), text)):
             request = project(body, f"qt_notice:new-{index}")
             self.assertEqual(request["data_dict"]["active_item_id"], active)

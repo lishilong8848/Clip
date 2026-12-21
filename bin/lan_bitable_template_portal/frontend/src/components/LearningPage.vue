@@ -3,20 +3,20 @@
     <header class="page-head">
       <div class="heading"><VnetBackButton :to="undefined" :disabled="busy" @click="handleBack" /><BookOpen :size="22" /><h1>画像学练</h1><span v-if="isAdmin" class="badge">管理员</span></div>
       <div class="actions">
-        <strong v-if="scopeLabel && tab !== 'sharing' && tab !== 'issues'">{{ scopeLabel }}</strong>
+        <strong v-if="scopeLabel && !exerciseTab && tab !== 'issues'">{{ scopeLabel }}</strong>
         <span v-if="ready && canViewBuildings" class="view-switch" role="group" aria-label="答题/画像视图">
           <button v-if="boot.can_answer" :class="{ active: viewMode === 'practice' }" :aria-pressed="viewMode === 'practice'" :disabled="busy" @click="goPractice"><BookOpen :size="14" />个人学习</button>
           <button v-if="canViewBuildings" :class="{ active: viewMode === 'overview' }" :aria-pressed="viewMode === 'overview'" :disabled="busy" @click="goOverview"><ChartNoAxesCombined :size="14" />学习管理</button>
         </span>
         <span v-if="ready && isAdmin" class="sync-label" :class="{ danger: !!boot.sync?.error, pending: !!boot.sync?.pending }"><Loader2 v-if="syncActive" :size="15" class="spin" />{{ syncLabel }}<template v-if="boot.sync?.pending"> · {{ boot.sync.pending }} 项待同步</template></span>
         <time v-if="tab === 'home'" :datetime="date">{{ date }}</time>
-        <button class="icon-button" title="刷新当前页面" aria-label="刷新当前页面" :disabled="busy || loading" @click="refreshView"><RefreshCw :size="17" :class="{ spin: loading }" /></button>
+        <button v-if="!exerciseTab" class="icon-button" title="刷新当前页面" aria-label="刷新当前页面" :disabled="busy || loading" @click="refreshView"><RefreshCw :size="17" :class="{ spin: loading }" /></button>
       </div>
     </header>
 
-    <div v-if="ready && tab !== 'sharing' && tab !== 'issues' && viewMode === 'overview' && !learner && canViewBuildings" class="building-tabs" :class="{ 'with-all': isAdmin }" aria-label="学练楼栋"><button v-for="building in overviewScopes" :key="building.value" :class="{ active: scope === building.value }" :disabled="busy" @click="changeScope(building.label)">{{ building.label }}<span>{{ building.value ? '人员学练' : '全员' }}</span></button></div>
-    <div v-if="ready && tab !== 'sharing' && viewMode === 'practice' && !learner && identityIssue" class="alert error" role="alert"><AlertCircle :size="18" /><span>{{ identityIssue }}</span></div>
-    <div v-if="ready && !['sharing', 'home', 'issues'].includes(tab)" class="learner-strip"><div><strong>{{ learner ? learner.name : scopeLabel + '学习汇总' }}</strong><span v-if="learner">工号 {{ learner.employee_no || '未填写' }}<template v-if="viewMode === 'practice'"> · 当前答题人</template></span></div><div class="actions"><button v-if="viewMode === 'overview' && canViewBuildings" :disabled="busy" @click="openPeople"><Search :size="16" />{{ learner ? '切换人员' : '选择人员' }}</button></div></div>
+    <div v-if="ready && !exerciseTab && tab !== 'issues' && viewMode === 'overview' && !learner && canViewBuildings" class="building-tabs" :class="{ 'with-all': isAdmin }" aria-label="学练楼栋"><button v-for="building in overviewScopes" :key="building.value" :class="{ active: scope === building.value }" :disabled="busy" @click="changeScope(building.label)">{{ building.label }}<span>{{ building.value ? '人员学练' : '全员' }}</span></button></div>
+    <div v-if="ready && !exerciseTab && viewMode === 'practice' && !learner && identityIssue" class="alert error" role="alert"><AlertCircle :size="18" /><span>{{ identityIssue }}</span></div>
+    <div v-if="ready && !exerciseTab && !['home', 'issues'].includes(tab)" class="learner-strip"><div><strong>{{ learner ? learner.name : scopeLabel + '学习汇总' }}</strong><span v-if="learner">工号 {{ learner.employee_no || '未填写' }}<template v-if="viewMode === 'practice'"> · 当前答题人</template></span></div><div class="actions"><button v-if="viewMode === 'overview' && canViewBuildings" :disabled="busy" @click="openPeople"><Search :size="16" />{{ learner ? '切换人员' : '选择人员' }}</button></div></div>
     <nav v-if="ready && (!isLearningHub || isAdmin)" class="tabs" aria-label="学练页面">
       <button v-for="item in tabs" :key="item.id" :class="{ active: tab === item.id }" :aria-current="tab === item.id ? 'page' : undefined" :disabled="busy" @click="switchTab(item.id as Tab)"><component :is="item.icon" :size="17" />{{ item.label }}</button>
     </nav>
@@ -26,7 +26,7 @@
     <div v-if="boot.sync?.error && isAdmin" class="alert warning"><AlertCircle :size="18" /><span>{{ boot.sync.error }}</span><button v-if="isAdmin" :disabled="busy || jobRunning" @click="switchTab('settings')"><Settings :size="15" />前往设置</button></div>
     <div v-if="ready && !boot.settings?.enabled && isAdmin" class="alert warning"><AlertCircle :size="18" /><span>自动发布未启用。{{ isAdmin ? '仍可手动发布今日题单，且不发送通知。' : '请等待管理员发布题单。' }}</span><button v-if="isAdmin" @click="switchTab('settings')"><Settings :size="15" />发布设置</button></div>
     <div v-if="!ready" class="empty"><Loader2 v-if="loading" :size="24" class="spin" /><span>{{ loading ? '正在加载学练数据…' : '学练数据加载失败' }}</span><button v-if="!loading" @click="bootstrap()"><RefreshCw :size="16" />重试</button></div>
-    <div v-else-if="tab !== 'sharing' && viewMode === 'practice' && !learner && identityIssue" class="empty"><AlertCircle :size="30" /><strong>尚未关联个人身份</strong><span>{{ identityIssue || '无法进行个人答题，请与管理员核对人员目录。' }}</span></div>
+    <div v-else-if="!exerciseTab && viewMode === 'practice' && !learner && identityIssue" class="empty"><AlertCircle :size="30" /><strong>尚未关联个人身份</strong><span>{{ identityIssue || '无法进行个人答题，请与管理员核对人员目录。' }}</span></div>
 
     <template v-else>
       <div v-if="isAdmin && ['issues', 'pending'].includes(tab) && boot.question_problem_count > 0" class="actions">
@@ -34,7 +34,7 @@
       </div>
       <LearningHome v-if="tab === 'home'" :data="profile" :person="learner" :date="date" :loading="loading || busy" :failed="homeProgressError || !profile.today_summary" :daily-duty="dailyDuty" @open="openLearning" @refresh="refreshView" />
       <LearningPendingQuestions v-else-if="isAdmin && tab === 'pending'" :queue="pendingQueue" :loading="pendingLoading" :error="pendingError" :busy="busy" :labels="typeLabels" @page="loadPendingQuestions" @edit="openReview($event, '', true)" />
-      <LearningSharing v-else-if="tab === 'sharing'" :is-admin="isAdmin" :user-id="userId" @dirty="sharingDirty = $event" @busy="busy = $event" />
+      <LearningSharing v-else-if="exerciseTab" :key="tab" :initial-batch-id="exerciseBatchId" :quiz="tab === 'quiz'" :is-admin="isAdmin" :user-id="userId" @dirty="sharingDirty = $event" @busy="busy = $event" />
       <LearningCompletion v-else-if="tab === 'completion'" :scope="viewMode === 'overview' ? scope : ''" :person-id="learner?.id" :can-view-buildings="canViewBuildings" :refresh-key="completionRefresh" @open-paper="openCompletionPaper" />
       <template v-else-if="tab === 'today' || (reading && ['review', 'history'].includes(tab))">
         <div class="toolbar">
@@ -98,7 +98,7 @@
         <form class="toolbar" @submit.prevent="filterChanged">
           <div class="filters">
             <VnetSelect input-id="learning-select-3" v-if="tab === 'review'" :model-value="reviewLabels[filters.review]" :options="Object.values(reviewLabels)" label="复习类别" @update:model-value="filters.review = keyFor(reviewLabels, $event); filterChanged()" /><VnetSelect input-id="learning-select-3b" v-if="tab === 'review'" :model-value="bankLabels[filters.reviewBank] || '全部题库'" :options="['全部题库', ...Object.values(bankLabels)]" label="题库检索" @update:model-value="filters.reviewBank = keyFor(bankLabels, $event); filterChanged()" />
-            <template v-if="tab === 'history'"><label v-if="viewMode === 'overview'" class="checkbox-label"><input v-model="legacyHistory" type="checkbox" @change="filterChanged" />旧楼栋只读历史</label><label class="inline-field">开始<input v-model="filters.from" aria-label="开始日期" type="date" /></label><label class="inline-field">结束<input v-model="filters.to" aria-label="结束日期" type="date" /></label></template>
+            <template v-if="tab === 'history'"><label v-if="viewMode === 'overview'" class="checkbox-label"><input v-model="legacyHistory" type="checkbox" @change="filterChanged" />旧楼栋只读历史</label><label class="inline-field">开始<input v-model="historyRange.from" aria-label="开始日期" type="date" /></label><label class="inline-field">结束<input v-model="historyRange.to" aria-label="结束日期" type="date" /></label></template>
             <template v-if="tab === 'questions'"><VnetSelect input-id="learning-select-4" :model-value="bankLabels[filters.bank] || '全部题库'" :options="['全部题库', ...Object.values(bankLabels)]" label="题库筛选" @update:model-value="filters.bank = keyFor(bankLabels, $event); filterChanged()" /><VnetSelect input-id="learning-select-5" :model-value="statusLabels[filters.status] || '全部状态'" :options="['全部状态', ...Object.values(statusLabels)]" label="题目状态筛选" @update:model-value="filters.status = keyFor(statusLabels, $event); filterChanged()" /><label class="checkbox-label"><input v-model="filters.problems" type="checkbox" @change="filterChanged" />仅问题题目</label></template>
             <template v-if="tab === 'issues'">
               <VnetSelect input-id="learning-issue-scope" :model-value="issueScopes[filters.issueScope] || '全部楼栋'" :options="['全部楼栋', ...Object.values(issueScopes)]" label="质疑楼栋筛选" @update:model-value="filters.issueScope = keyFor(issueScopes, $event); filterChanged()" />
@@ -108,7 +108,7 @@
             <button type="button" :disabled="loading || busy" @click="clearFilters"><X :size="16" />清空筛选</button><button type="submit" :disabled="loading || busy"><Search :size="16" />查询</button>
           </div>
           <div v-if="tab === 'questions'" class="actions"><button type="button" :disabled="busy" @click="modalKind = 'import'; importRows = []; importName = ''; error = ''"><Upload :size="16" />导入</button><button type="button" :disabled="busy" @click="exportData('questions')"><Download :size="16" />导出</button><button type="button" class="primary" :disabled="busy" @click="editQuestion()"><Plus :size="16" />新增题目</button></div>
-          <button v-if="isAdmin && tab === 'history'" type="button" :disabled="busy" @click="exportData('results')"><Download :size="16" />导出学习记录</button>
+          <button v-if="isAdmin && tab === 'history'" type="button" :disabled="busy || loading || !!error" @click="exportData('results')"><Download :size="16" />导出学习记录</button>
         </form>
         <div v-if="tab === 'questions' && selected.length" class="batch-bar"><span>已选 {{ selected.length }} 题</span><button :disabled="busy || loading" @click="setQuestionStatus(rows.filter((q:Dict) => selected.includes(q.id)), 'published')"><CheckCircle2 :size="16" />批量启用</button><button :disabled="busy || loading" @click="setQuestionStatus(rows.filter((q:Dict) => selected.includes(q.id)), 'disabled')"><X :size="16" />批量停用</button><button :disabled="busy || loading" @click="selected = []">取消选择</button></div>
         <div v-if="loading" class="loading-line" role="status"><Loader2 :size="16" class="spin" />正在读取…</div>
@@ -124,7 +124,7 @@
 
       <template v-else-if="tab === 'profile'">
         <LearningHome v-if="viewMode === 'overview' && !learner" management :is-admin="isAdmin" :data="profile" :date="date" :loading="loading || busy" @open="openLearning" />
-        <form class="toolbar profile-toolbar" :class="{ 'custom-period': !filters.period }" @submit.prevent="loadView"><div class="filters"><VnetSelect input-id="learning-select-7" :model-value="({ '7': '近7天', '30': '近30天' } as Dict)[filters.period] || '自定义'" :options="['近7天', '近30天', '自定义']" label="统计周期" @update:model-value="setPeriod(keyFor({ '7': '近7天', '30': '近30天' }, $event)); loadView()" /><label class="inline-field">开始<input v-model="filters.from" aria-label="统计开始日期" type="date" /></label><label class="inline-field">结束<input v-model="filters.to" aria-label="统计结束日期" type="date" /></label><button :disabled="loading || busy"><Search :size="16" />查询</button></div><button v-if="isAdmin" type="button" :disabled="busy || loading" @click="exportData('results')"><Download :size="16" />导出报表</button></form>
+        <form class="toolbar profile-toolbar" :class="{ 'custom-period': !filters.period }" @submit.prevent="loadView"><div class="filters"><VnetSelect input-id="learning-select-7" :model-value="({ '7': '近7天', '30': '近30天', '90': '近90天' } as Dict)[filters.period] || '自定义'" :options="['近7天', '近30天', '近90天', '自定义']" label="统计周期" @update:model-value="setPeriod(keyFor({ '7': '近7天', '30': '近30天', '90': '近90天' }, $event)); loadView()" /><label class="inline-field">开始<input v-model="filters.from" aria-label="统计开始日期" type="date" /></label><label class="inline-field">结束<input v-model="filters.to" aria-label="统计结束日期" type="date" /></label><button :disabled="loading || busy"><Search :size="16" />查询</button></div><button v-if="isAdmin" type="button" :disabled="busy || loading" @click="exportData('results')"><Download :size="16" />导出报表</button></form>
         <div v-if="loading" class="loading-line" role="status"><Loader2 :size="16" class="spin" />正在读取统计…</div>
         <LearningDashboard :data="profile" :person="learner" :all-scopes="allPortrait" :show-continue="!!dailyDuty" :disabled="busy || loading" @select="selectLearner" @continue="continueLearning" />
       </template>
@@ -462,7 +462,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { AlertCircle, ArrowRight, BookOpen, Check, CheckCircle2, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Copy, Download, Eye, FileText, History, Lightbulb, Loader2, MessageSquare, Pencil, Plus, RefreshCw, RotateCcw, Save, Search, Send, Settings, Shuffle, Star, Trash2, Upload, Users, X, ChartNoAxesCombined } from "lucide-vue-next";
 import { ApiError, downloadFile, requestJson } from "../api/client";
 import { usePageReadRefresh } from '../api/usePageReadRefresh';
-import { requestLearning, type LearningApiOptions } from "../api/learning";
+import { bankLabels, requestLearning, type LearningApiOptions } from "../api/learning";
 import { beijingDate } from "../workspace-v2/eventPeriod";
 import { navigate, registerNavigationGuard } from "../navigation";
 import { acquireModal } from "../modalState";
@@ -479,11 +479,11 @@ import LearningCompletion from "./LearningCompletion.vue";
 import LearningPendingQuestions from "./LearningPendingQuestions.vue";
 
 const props = defineProps<{ scope?: string; personId?: string; userId: string; embedded?: boolean }>();
-type Tab = "home" | "today" | "review" | "history" | "issues" | "pending" | "profile" | "questions" | "settings" | "sharing" | "completion";
+type Tab = "home" | "today" | "review" | "history" | "issues" | "pending" | "profile" | "questions" | "settings" | "sharing" | "quiz" | "completion";
 const completionRefresh = ref(0);
+const exerciseBatchId = ref('');
 const completionReturn = ref<{ person:Dict|null }|null>(null);
 const sharingDirty = ref(false);
-const bankLabels: Dict = { written: "笔试题库", duty: "值班面试", professional: "专业面试", supplemental: "专项题库" };
 const typeLabels: Dict = { single: "单选题", multiple: "多选 / 不定项", interview: "面试题" };
 const statusLabels: Dict = { draft: "草稿", published: "已发布", disabled: "已停用", deleted: "已删除" };
 const issueLabels: Dict = { pending: "待处理", processing: "处理中", needs_info: "待补充", resolved: "已解决", no_change: "无需修改", withdrawn: "已撤回" };
@@ -500,6 +500,7 @@ const tabs = computed(() => {
         { id: "profile", label: learner.value ? "个人画像" : "管理总览", icon: ChartNoAxesCombined },
         { id: "history", label: "学习历史", icon: History }, { id: "issues", label: isAdmin.value ? "问题中心" : "人员质疑", icon: MessageSquare },
         { id: "sharing", label: "分享会练习", icon: Users },
+        { id: "quiz", label: "随堂测验", icon: Pencil },
         { id: "completion", label: "每日完成", icon: CheckCircle2 },
         ...(isAdmin.value ? [pendingTab.value, { id: "questions", label: "题库管理", icon: FileText }, { id: "settings", label: "发布设置", icon: Settings }] : []),
       ];
@@ -510,6 +511,7 @@ const tabs = computed(() => {
       ...(learner.value ? [{ id: "today", label: "今日学练", icon: BookOpen }, { id: "review", label: "错题与复习", icon: Star }] : []),
       { id: "history", label: "学习历史", icon: History }, { id: "issues", label: isAdmin.value ? "问题中心" : "人员质疑", icon: MessageSquare },
       { id: "sharing", label: "分享会练习", icon: Users },
+      { id: "quiz", label: "随堂测验", icon: Pencil },
       { id: "completion", label: "每日完成", icon: CheckCircle2 },
       ...(isAdmin.value ? [pendingTab.value, { id: "questions", label: "题库管理", icon: FileText }, { id: "settings", label: "发布设置", icon: Settings }] : []),
     ];
@@ -518,6 +520,7 @@ const boot = ref<Dict>({});
 const ready = ref(false), loading = ref(true), busy = ref(false);
 const error = ref(""), notice = ref(""), storageWarning = ref("");
 const scope = ref(props.scope || ""), date = ref(""), tab = ref<Tab>("profile");
+const exerciseTab = computed(() => tab.value === 'sharing' || tab.value === 'quiz');
 const isLearningHub = computed(() => tab.value === 'home' || (viewMode.value === 'overview' && tab.value === 'profile' && !learner.value));
 const viewParam = ref(new URLSearchParams(window.location.search).get("view") || "");
 const learner = ref<Dict | null>(null), legacyHistory = ref(false);
@@ -582,10 +585,14 @@ const pages = reactive<Record<string, number>>({ review: 1, history: 1, issues: 
 const rows = ref<Dict[]>([]), total = ref(0), profile = ref<Dict>({});
 const homeProgressError = ref(false);
 const profileSection = ref("topics");
-const profileSections = computed(() => [...(isAdmin.value ? [{ value: "buildings", label: "六楼进度" }] : []), { value: "topics", label: "知识点薄弱项" }, ...(isAdmin.value ? [{ value: "questions", label: "题目统计" }] : [])]);
+const profileSections = computed(() => [...(isAdmin.value ? [{ value: "buildings", label: "楼栋进度" }] : []), { value: "topics", label: "知识点薄弱项" }, ...(isAdmin.value ? [{ value: "questions", label: "题目统计" }] : [])]);
 const profileRows = computed<Dict[]>(() => profileSection.value === "buildings" ? (boot.value.scopes || []).filter((s: Dict) => s.value && (!scope.value || s.value === scope.value)).map((s: Dict) => (profile.value.buildings || []).find((b: Dict) => b.scope === s.value) || { scope: s.value, assigned: 0, answered: 0 }) : profile.value[profileSection.value] || []);
 const visibleProfileRows = computed(() => profileRows.value.slice((pages.profile - 1) * 20, pages.profile * 20));
 const filters = reactive({ search: "", bankSearch: "", issueSearch: "", status: "", bank: "", problems: false, review: "mistakes", reviewBank: "", issue: "", issueScope: "", from: "", to: "", period: "7" });
+const historyRange = reactive({ from: '', to: '' });
+function historyQuery() {
+  return { ...historyRange, ...(legacyHistory.value ? { legacy: 1, person_id: '' } : {}) };
+}
 const searchField = computed(() => tab.value === "questions" ? "bankSearch" : tab.value === "issues" ? "issueSearch" : "search");
 const listSearch = computed({ get: () => filters[searchField.value], set: value => { filters[searchField.value] = value; } });
 const selected = ref<string[]>([]);
@@ -944,7 +951,7 @@ async function openCompletionPaper(value:{paperId:string;person:Dict;date:string
   if(!await allowLearningSectionChange())return;
   completionReturn.value={person:learner.value};
   saveDraft();tab.value='history';reading.value=false;notice.value='';
-  filters.from=value.date;filters.to=value.date;
+  historyRange.from=value.date; historyRange.to=value.date; legacyHistory.value=false;
   await loadPaper(value.paperId);
 }
 async function returnToCompletion():Promise<void>{
@@ -972,7 +979,7 @@ function todayPaper(data: Dict, duty: Dict | null): Dict | null {
 }
 async function loadView(): Promise<void> {
   if (tab.value === 'pending') { ++epoch; readRequest?.abort(); loading.value = false; await loadPendingQuestions(); return; }
-  if (tab.value === 'sharing' || tab.value === 'completion') { ++epoch; readRequest?.abort(); loading.value = false; return; }
+  if (exerciseTab.value || tab.value === 'completion') { ++epoch; readRequest?.abort(); loading.value = false; error.value = ''; return; }
   const token = ++epoch; readRequest?.abort(); readRequest = new AbortController(); const readOptions = { signal: readRequest.signal }; loading.value = true; error.value = ""; selected.value = [];
   try {
     if (tab.value === "today") {
@@ -994,7 +1001,8 @@ async function loadView(): Promise<void> {
       const extra = tab.value === "questions" ? { search: filters.bankSearch, status: filters.status, bank: filters.bank, problems: filters.problems ? 1 : "" }
         : tab.value === "review" ? { kind: filters.review, bank: filters.reviewBank, search: filters.search }
         : tab.value === "issues" ? { scope: filters.issueScope, person_id: undefined, status: filters.issue, search: filters.issueSearch }
-        : { from: filters.from, to: filters.to, period: filters.period, ...(tab.value === 'profile' && allPortrait.value ? { all_people: 1 } : {}), ...(tab.value === "history" && legacyHistory.value ? { legacy: 1, person_id: "" } : {}) };
+        : tab.value === 'history' ? historyQuery()
+        : { from: filters.from, to: filters.to, period: filters.period, ...(allPortrait.value ? { all_people: 1 } : {}) };
       const data = await requestLearning(readOptions,`/${tab.value === 'home' ? 'profile' : tab.value}?${query(tab.value === 'home' ? {period:'7'} : extra)}`);
       if (token !== epoch) return;
       if (tab.value === "profile" || tab.value === 'home') { profile.value = data; if (learner.value && data.person) learner.value = data.person; }
@@ -1007,12 +1015,20 @@ async function loadView(): Promise<void> {
         if (/^\d{4}-\d{2}-\d{2}$/.test(String(data.to || ''))) date.value = data.to;
       }
     }
-  } catch (e) { if (token === epoch && !disposed) { error.value = String((e as Error).message); if (tab.value === 'home') homeProgressError.value = true; } }
+  } catch (e) {
+    if (token === epoch && !disposed) {
+      error.value = String((e as Error).message);
+      if (tab.value === 'home') homeProgressError.value = true;
+      if (['history','review','issues','questions'].includes(tab.value)) {
+        rows.value = []; total.value = 0; selected.value = [];
+      }
+    }
+  }
   finally { if (token === epoch) loading.value = false; }
 }
 function leaveBlockReason(): string {
   const parts: string[] = [];
-  if (sharingDirty.value) parts.push("分享会练习的题目修改尚未保存");
+  if (sharingDirty.value) parts.push(tab.value === 'quiz' ? "随堂测验有尚未保存的修改" : "分享会练习的题目修改尚未保存");
   if (modalDirty.value) parts.push("窗口中有未保存内容或未上传附件");
   if (tab.value === "settings" && JSON.stringify(settingsForm) !== settingsSnapshot) parts.push("发布设置尚未保存");
   const draftText = unsavedDraftText();
@@ -1027,9 +1043,10 @@ async function allowLearningSectionChange(): Promise<boolean> {
   sharingDirty.value = false;
   return true;
 }
-async function switchTab(value: Tab): Promise<void> {
+async function switchTab(value: Tab, batchId = ''): Promise<void> {
   if (busy.value || value === tab.value || (value === 'pending' && !isAdmin.value)) return;
   if (!await allowLearningSectionChange()) return;
+  exerciseBatchId.value = batchId;
   saveDraft(); rows.value = []; total.value = 0; tab.value = value; reading.value = false; notice.value = "";
   if (value === "today" && !scope.value) scope.value = boot.value.scopes?.find((s: Dict) => s.value)?.value || "";
   if (value === 'today' && viewMode.value === 'practice') {
@@ -1045,14 +1062,20 @@ async function returnToLearningList(): Promise<void> {
   reading.value = false;
   await loadView();
 }
-async function openLearning(value:string): Promise<void> {
+async function openLearning(value:string, batchId = ''): Promise<void> {
   if (busy.value || loading.value || (value === 'today' && !dailyDuty.value)) return;
+  if (value === 'record' && batchId) {
+    if (!await allowLearningSectionChange()) return;
+    tab.value = 'history'; rows.value = []; total.value = 0; notice.value = '';
+    await loadPaper(batchId);
+    return;
+  }
   if (value === 'practice' || value === 'today') {
     const mode = value === 'practice' ? 'practice' : 'daily';
     if (mode !== studyMode.value && !await allowLearningSectionChange()) return;
     saveDraft(); studyMode.value = value === 'practice' ? 'practice' : 'daily';
     await loadTodayPaper();
-  } else if (tabs.value.some(item=>item.id===value)) await switchTab(value as Tab);
+  } else if (tabs.value.some(item=>item.id===value)) await switchTab(value as Tab, batchId);
 }
 async function changeScope(label: string): Promise<void> {
   const next = overviewScopes.value.find(s => s.label === label)?.value;
@@ -1159,7 +1182,7 @@ function openQuestionProblems(): void {
 }
 function clearFilters(): void {
   if (tab.value === "review") { filters.review = "mistakes"; filters.reviewBank = ""; filters.search = ""; }
-  else if (tab.value === "history") { filters.from = ""; filters.to = ""; }
+  else if (tab.value === "history") { historyRange.from = ""; historyRange.to = ""; legacyHistory.value = false; }
   else if (tab.value === "issues") { filters.issue = ""; filters.issueScope = ""; filters.issueSearch = ""; }
   else if (tab.value === "questions") { filters.bankSearch = ""; filters.status = ""; filters.bank = ""; filters.problems = false; }
   filterChanged();
@@ -1234,8 +1257,8 @@ async function bootstrap(): Promise<void> {
         tab.value='pending'; await loadView();
       } else if (link.get('tab')==='issues') {
         tab.value='issues'; await loadView();
-      } else if (['sharing', 'completion'].includes(link.get('tab') || '')) {
-        tab.value = new URLSearchParams(window.location.search).get('tab') as Tab; loading.value = false;
+      } else if (['sharing', 'quiz', 'completion'].includes(link.get('tab') || '')) {
+        tab.value = link.get('tab') as Tab; loading.value = false;
       } else if (viewMode.value === "practice" && boot.value.can_answer === true && learner.value?.id && boot.value.self_scope) {
         const entry = new URLSearchParams(window.location.search);
         if (entry.get('tab') === 'today' && !entry.has('paper_id') && !entry.has('date') && !entry.has('shift')) {
@@ -1260,7 +1283,8 @@ async function bootstrap(): Promise<void> {
         if (section === 'history' || (section === 'home' && document.documentElement.classList.contains('workspace-v2'))) tab.value = section;
         const from = entry.get('from'), to = entry.get('to');
         if (from && to && /^\d{4}-\d{2}-\d{2}$/.test(from) && /^\d{4}-\d{2}-\d{2}$/.test(to)) {
-          Object.assign(filters, { from, to, period: '' });
+          if (section === 'history') Object.assign(historyRange, { from, to });
+          else Object.assign(filters, { from, to, period: '' });
         }
         await loadView();
       }
@@ -1335,7 +1359,7 @@ async function exportData(kind: string): Promise<void> {
   await perform(async () => {
     if (kind === "questions") downloadJson(await requestLearning(learningOptions,`/export?${query({ kind, bank: filters.bank, status: filters.status, search: filters.bankSearch, problems: filters.problems ? 1 : "" })}`), "学练题库.json");
     else {
-      const reportQuery: Dict = { kind, from: filters.from, to: filters.to };
+      const reportQuery: Dict = tab.value === 'history' ? { kind, ...historyQuery() } : { kind, from: filters.from, to: filters.to };
       if (tab.value === "profile") reportQuery.period = filters.period;
       await downloadFile(`/api/learning/export?${query(reportQuery)}`);
     }

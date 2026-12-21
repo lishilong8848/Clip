@@ -2771,7 +2771,7 @@ class MainWindowWorkflowMixin:
             canonical_target_record_id(data_dict)
         )
 
-        def _remove_from_qt() -> None:
+        def _remove_from_qt(result: dict) -> None:
             list_widget_now, item_now = (
                 self._find_active_item_by_active_item_id(active_item_id)
                 if active_item_id
@@ -2782,8 +2782,10 @@ class MainWindowWorkflowMixin:
             if item_now and self._is_valid_list_item(item_now) and data_dict.get("notice_type") == "事件通告":
                 current = item_now.data(Qt.ItemDataRole.UserRole) or {}
                 deleted_target = canonical_target_record_id(data_dict)
-                if deleted_target and canonical_target_record_id(current) != deleted_target:
+                if canonical_target_record_id(current) != deleted_target:
                     # Clipboard projection may already have reused the card ID before this callback.
+                    return
+                if result.get("recreated_draft_removed") and current.get("_delete_operation_id") != delete_operation_id:
                     return
             if preserve_sibling_upload:
                 if bool(data_dict.get("_queued_upload_requested")):
@@ -2808,7 +2810,11 @@ class MainWindowWorkflowMixin:
             if item_now and self._is_valid_list_item(item_now):
                 self._remove_active_item_widget_only(list_widget_now, item_now)
             cache_deleted = False
-            if hasattr(self, "_delete_active_cache_record"):
+            if result.get("recreated_draft_removed"):
+                # Backend already removed the exact unbound draft and enqueued the change.
+                # Repeating the deletion by active ID could remove a newer projection.
+                cache_deleted = True
+            elif hasattr(self, "_delete_active_cache_record"):
                 cache_deleted = bool(self._delete_active_cache_record(data_dict))
             if (
                 local_only_remove
@@ -2834,7 +2840,7 @@ class MainWindowWorkflowMixin:
                         pass
                 self.show_message(error or "删除失败。")
                 return
-            _remove_from_qt()
+            _remove_from_qt(result or {})
             if preserve_sibling_upload:
                 self.show_message("已移除此重复显示项，原事件和对应多维记录仍保留。")
                 return
@@ -2843,6 +2849,8 @@ class MainWindowWorkflowMixin:
                 log_info(f"UI操作: 删除事件(同步删除多维), Record ID: {record_id}")
             else:
                 log_info(f"UI操作: 移除未上传本地事件, Record ID: {record_id}")
+                if (result or {}).get("local_only_removed"):
+                    self.show_message("已移除未上传通告。")
 
         def _worker() -> None:
             if preserve_sibling_upload:

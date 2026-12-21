@@ -129,3 +129,17 @@ bin/upload_event_module/app_log.txt
 /灯塔汇报-重构交付/
 /交付快照/
 /qwenwork/
+
+# Local video production files and exported frames in the project root.
+/视频重制_领导汇报版/
+/*.mp4
+/*.mov
+/*.mkv
+/*.webm
+/*.avi
+/*.m4v
+/*.jpg
+/*.jpeg
+/*.png
+/*.webp
+/*.gif

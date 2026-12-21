@@ -1,22 +1,30 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ArrowLeft, CheckCircle2, ChevronLeft, ChevronRight, FileText, Link, Loader2, Pencil, Plus, RefreshCw, Save, Send, Square, Trash2, Upload, Users, X } from 'lucide-vue-next';
-import { requestLearning } from '../api/learning';
+import { bankLabels, requestLearning } from '../api/learning';
 import type { Dict } from '../api/client';
 import { randomHexId, resilientStorage } from '../browserStorage';
 import { NModal, NPagination, NRadioButton, NRadioGroup, NTab, NTabs } from 'naive-ui';
 import ConfirmDialog from './ConfirmDialog.vue';
+import LearningQuizDraw from './LearningQuizDraw.vue';
 import LearningQuestionImages from './LearningQuestionImages.vue';
 import LearningAnswerImages from './LearningAnswerImages.vue';
 import { readAnswerImages, stageAnswerPictures, type AnswerPicture } from '../learningAnswerImages';
 import { logicalUrl } from '../workspace-v2/version';
 
-const props = defineProps<{ isAdmin: boolean; userId: string }>();
+const props = defineProps<{ isAdmin: boolean; userId: string; quiz?: boolean; initialBatchId?: string }>();
+// The parent keys each tab separately so drafts, requests and deep links stay scoped.
+const exerciseKind = props.quiz ? 'quiz' : 'sharing';
+const exerciseLabel = props.quiz ? '随堂测验' : '分享会练习';
+const participantLabel = props.quiz ? '答题人' : '参会人';
 const emit = defineEmits<{ dirty: [value: boolean]; busy: [value: boolean] }>();
 
 const TYPES = ['single', 'multiple', 'interview'] as const;
 const typeLabels: Record<string, string> = { single: '单选题', multiple: '多选题', interview: '问答题' };
-const originLabels: Record<string, string> = { ai: 'AI生成', manual: '手动录入' };
+const originLabels: Record<string, string> = { ai: 'AI生成', manual: '手动录入', bank: '题库抽题' };
+function originLabel(q: Dict) {
+  return bankLabels[q.bank_ref?.bank] || originLabels[q.origin || 'ai'];
+}
 const AI_MAX = 40, TOTAL_MAX = 100, PAGE_SIZE = 5, CHOICE_MIN = 2, CHOICE_MAX = 6;
 const letters = (n: number) => String.fromCharCode(65 + n);
 
@@ -27,7 +35,7 @@ const autoGenerate = ref(true), includeMinutes = ref(true);
 const creationMode = ref<'materials' | 'manual' | 'import'>('materials');
 const importing = computed(() => creationMode.value === 'import');
 const manualQuestions = ref<Dict[]>([]);
-const filledManualQuestions = computed(() => manualQuestions.value.filter(q => q.stem?.trim() || q.explanation?.trim() || q.reference_answer?.trim() || q.options?.some((o: string) => o.trim())));
+const filledManualQuestions = computed(() => manualQuestions.value.filter(q => q.origin === 'bank' || q.correct?.length || q.stem?.trim() || q.explanation?.trim() || q.reference_answer?.trim() || q.options?.some((o: string) => o.trim())));
 const manualOnly = computed(() => creationMode.value === 'manual');
 const manualEditing = computed(() => manualOnly.value || (!importing.value && !autoGenerate.value));
 watch(manualEditing, value => { if (value && !manualQuestions.value.length) manualQuestions.value = [newQuestion('single')]; });
@@ -36,15 +44,37 @@ const uploadedNames = ref<Record<string, string>>({});
 const materialFiles = ref<File[]>([]), uploading = ref(false);
 const people = ref<Dict[]>([]), participants = ref<Dict[]>([]), peopleSearch = ref(''), peopleLoading = ref(false);
 const page = ref(1), total = ref(0), questionPage = ref(1), personSearch = ref('');
+const listStatus = ref(''), listSearch = ref(''), appliedSearch = ref('');
+function filterBatches(clear = false) {
+  if (clear) { listSearch.value = ''; listStatus.value = ''; }
+  appliedSearch.value = listSearch.value.trim();
+  page.value = 1; message.value = '';
+  void load();
+}
+function batchState(row: Dict) {
+  if (row.mine?.submitted) return '已提交';
+  if (row.mine && row.status === 'published') {
+    if (row.mine.answered === row.mine.total) return '待提交';
+    return row.mine.answered ? '继续答题' : '待作答';
+  }
+  return labels[row.status];
+}
 const selectedPerson = ref('');
 const busy = ref(false), loading = ref(false), error = ref(''), message = ref(''), dirty = ref(false);
 watch(() => busy.value || uploading.value, value => emit('busy', value));
 const creating = ref(false), sectionTab = ref('questions'), personPage = ref(1), storageWarning = ref('');
-watch(() => [creating.value, creationMode.value], () => { if (creating.value) questionPage.value = 1; });
+watch(() => [creating.value, creationMode.value], () => {
+  if (!creating.value) return;
+  questionPage.value = 1;
+  if (props.quiz) {
+    if (!manualQuestions.value.length) manualQuestions.value = [newQuestion('single')];
+    void loadPeople();
+  }
+});
 const additionIds = ref<string[]>([]), evidenceQuestion = ref<Dict | null>(null);
 const creationDirty = computed(() => !!(filledManualQuestions.value.length || title.value || url.value || materialUrl.value || materialUrls.value.length || materialIds.value.length || materialFiles.value.length || participants.value.length));
 const storage = resilientStorage('localStorage', () => { storageWarning.value = '浏览器暂不能保存草稿，请保持页面打开并先保存。'; });
-const creationKey = () => 'clipflow:sharing:create:v1:' + props.userId;
+const creationKey = () => 'clipflow:' + exerciseKind + ':create:v1:' + props.userId;
 const labels: Record<string, string> = { queued: '等待生成', generating: '正在生成', draft: '待核对发布', published: '答题中', closed: '已关闭', failed: '生成失败' };
 const confirm = ref<{ open: boolean; action: string; title: string; message: string }>({ open: false, action: '', title: '', message: '' });
 let request: AbortController | undefined, epoch = 0, timer: ReturnType<typeof setTimeout> | undefined, disposed = false;
@@ -74,17 +104,20 @@ const counts = computed(() => {
 });
 const publishIssue = computed(() => {
   const c = counts.value;
-  if (c.total < 5) return '至少需要5道题才能发布。';
+  if (props.quiz && !c.total) return '请至少录入1道题。';
+  if (!props.quiz && c.total < 5) return '至少需要5道题才能发布。';
   if (c.ai > AI_MAX) return `AI生成题超过 ${AI_MAX} 道，请删除或改为手动录入。`;
   if (c.total > TOTAL_MAX) return `手动与AI合计超过 ${TOTAL_MAX} 道。`;
-  if (!assignedCount.value) return '请至少选择1位参加答题的参会人。';
+  if (!assignedCount.value) return '请至少选择1位答题人。';
   const unconfirmed = (detail.value?.questions || []).findIndex((q: Dict) => needsImageConfirmation(q) && q.image_confirmed !== true);
   if (unconfirmed >= 0) return `第${unconfirmed + 1}题需勾选“已对照原图核对题目与答案”后再发布。`;
   const incomplete = (detail.value?.questions || []).map((q: Dict, i: number) => questionProblem(q, i, c.ai)).find(Boolean);
   if (incomplete) return incomplete;
   return '';
 });
-const paperSizeHint = computed(() => counts.value.manualSized
+const paperSizeHint = computed(() => props.quiz
+  ? `共 ${counts.value.total} 道题，每人作答全部题目。`
+  : counts.value.manualSized
   ? `已手动录入 ${counts.value.manual} 道，每人完整作答这 ${counts.value.manual} 道（不额外补AI题）。`
   : counts.value.ai === 0 ? `已手动录入 ${counts.value.manual} 道，还需补充 ${PAGE_SIZE - counts.value.manual} 道题后发布。`
   : `手动录入 ${counts.value.manual} 道（全部必答），不足5道时由AI生成题补足到5道。`);
@@ -111,6 +144,10 @@ const answerPage = ref(1), answers = ref<Dict>({}), answerVersion = ref(0), answ
 const answerBaseline = ref<Dict>({}), answerConflicts = ref<{ id: string; mine: unknown; latest: unknown }[]>([]);
 let answerOperation: { fingerprint: string; id: string } | undefined;
 const answerPageQuestions = computed(() => myQuestions.value.slice((answerPage.value - 1) * PAGE_SIZE, answerPage.value * PAGE_SIZE));
+const answerPane = ref<HTMLElement | null>(null);
+const firstMissing = computed(() => myQuestions.value.findIndex((q: Dict) =>
+  paper.value?.review_ids?.includes(q.id) || !hasAnswer(q)));
+const firstMissingPage = computed(() => Math.floor(firstMissing.value / PAGE_SIZE) + 1);
 const answeredCount = computed(() => myQuestions.value.filter((q: Dict) => hasAnswer(q)).length);
 const lastPageComplete = computed(() => answerPageQuestions.value.every((q: Dict) => hasAnswer(q)));
 const resultDetail = ref<Dict | null>(null), resultLoading = ref(false), resultError = ref('');
@@ -142,7 +179,7 @@ function askRevision() {
   const numbers = revision.value.flatMap((q,i) => JSON.stringify(q) !== JSON.stringify(detail.value!.questions[i]) ? [i+1] : []);
   if (!numbers.length) { error.value = '试题内容没有变化。'; return; }
   confirm.value = { open:true, action:'revise', title:'确认修改已发布试题？',
-    message:`将更新第${numbers.join('、')}题并同步原题库。已提交的选择题按原选项位置和新答案重新计分，原作答和提交时间保留。不会重新抽题或重发飞书卡片。请确认选项顺序和含义未变。` };
+    message:`将更新第${numbers.join('、')}题${props.quiz ? '' : '并同步原题库'}。已提交的选择题按原选项位置和新答案重新计分，原作答和提交时间保留。不会重新抽题或重发飞书卡片。请确认选项顺序和含义未变。` };
 }
 function cancelRevision() {
   if (dirty.value) { ask('discard'); return; }
@@ -227,7 +264,7 @@ function questionProblem(q: Dict, index: number, pageAi: number) {
   } else if (!String(q.reference_answer || '').trim()) return `${base}为问答题，需填写参考答案。`;
   if (String(q.explanation || '').trim().length > 600) return `${base}答案解析超过600字。`;
   if (String(q.evidence || '').trim().length > 800) return `${base}纪要/图片依据超过800字。`;
-  if (!String(q.explanation || '').trim()) return `${base}需填写答案解析。`;
+  if (q.origin !== 'bank' && !String(q.explanation || '').trim()) return `${base}需填写答案解析。`;
   if (q.type === 'multiple' && (q.correct || []).length < 2) return `${base}为多选题，需至少2个正确选项。`;
   return '';
 }
@@ -325,6 +362,17 @@ function setParticipation(person: Dict, checked: boolean) {
 }
 
 /* ---------- manual question editor ---------- */
+function applyQuizDraw(items: Dict[]) {
+  if (!props.quiz || !props.isAdmin) return;
+  if (detail.value) {
+    if (!isDraft.value) return;
+    detail.value.questions = items;
+    changed();
+  } else manualQuestions.value = items;
+  error.value = ''; message.value = '';
+  questionPage.value = 1;
+}
+
 function newQuestion(type: string): Dict {
   return { id: `new-${randomHexId()}`, type, origin: 'manual', stem: '', options: type === 'interview' ? [] : ['', '', '', ''], correct: [], reference_answer: '', explanation: '', evidence: '', image_ids: [], image_confirmed: false };
 }
@@ -333,7 +381,7 @@ function addQuestion(type: string) {
   if (!canEditQuestions.value) return;
   if (countOf('ai') > AI_MAX) { error.value = `AI生成题已超过 ${AI_MAX} 道，请先删除多余的AI题。`; return; }
   const target = detail.value?.questions || manualQuestions.value;
-  if (target.length >= TOTAL_MAX) { error.value = `手动与AI合计最多 ${TOTAL_MAX} 道。`; return; }
+  if (target.length >= TOTAL_MAX) { error.value = `每批最多 ${TOTAL_MAX} 道。`; return; }
   const next = [...target, newQuestion(type)];
   if (detail.value) { detail.value.questions = next; changed(); }
   else manualQuestions.value = next;
@@ -372,13 +420,94 @@ function choose(q: Dict, index: number, checked: boolean) {
   q.correct = q.type === 'single' ? (checked ? [index] : []) : checked ? [...new Set([...current, index])].sort((a, b) => a - b) : current.filter((i: number) => i !== index);
   questionChanged(q);
 }
+// A refresh may happen before the page is submitted. Keep only this tab's unsaved
+// choices, text and already staged image references. Never serialize File objects.
+const answerStorage = resilientStorage('sessionStorage', () => {
+  storageWarning.value = '此页面无法暂存作答，请及时保存本页进度。';
+});
+function draftKey() {
+  return paper.value?.id && props.userId && detail.value?.id
+    ? ['clipflow', exerciseKind, 'answers', props.userId, detail.value.id, paper.value.id].join(':') : '';
+}
+function clearPageDraft() {
+  const key = draftKey();
+  if (key) answerStorage.removeItem(key);
+}
+function rememberPage() {
+  const key = draftKey();
+  if (!key || !canAnswer.value || !editingAnswers.value || answerConflicts.value.length) return;
+  const edits: Dict = {};
+  let pendingImages = false;
+  for (const q of answerPageQuestions.value) {
+    const value = answers.value[q.id];
+    const baseline = answerSignature(answerBaseline.value[q.id], q);
+    if (answerSignature(value, q) === baseline) continue;
+    if (q.type !== 'interview') edits[q.id] = { baseline, value };
+    else {
+      const written = writtenAnswer(value);
+      pendingImages ||= written.pictures.some(p => p.file && !p.attachment);
+      edits[q.id] = { baseline, value: { text: written.text,
+        answer_images: written.pictures.flatMap(p => p.attachment ? [p.attachment] : []) } };
+    }
+  }
+  if (!Object.keys(edits).length) { clearPageDraft(); editingAnswers.value = false; return; }
+  answerStorage.setItem(key, JSON.stringify({ version: detail.value?.version, page: answerPage.value, edits, pendingImages }));
+}
+function restorePage() {
+  const key = draftKey();
+  if (!key) return;
+  if (!canAnswer.value) { clearPageDraft(); return; }
+  try {
+    const saved = JSON.parse(answerStorage.getItem(key) || 'null');
+    if (!saved) return;
+    if (saved.version !== detail.value?.version || !Number.isInteger(saved.page) || saved.page < 1 || saved.page > answerPages.value) {
+      clearPageDraft();
+      answerError.value = '试题版本已更新，已读取服务端最新进度，请核对后继续。';
+      return;
+    }
+    answerPage.value = saved.page;
+    for (const q of answerPageQuestions.value) {
+      const entry = saved.edits[q.id];
+      if (!entry) continue;
+      const latest = answers.value[q.id];
+      const mine = q.type === 'interview' ? writtenAnswer(entry.value) : entry.value;
+      if (q.type !== 'interview' && (!Array.isArray(mine) || mine.some(i => !Number.isInteger(i) || i < 0 || i >= q.options.length))) continue;
+      if (answerSignature(mine, q) === answerSignature(latest, q)) continue;
+      if (entry.baseline !== answerSignature(latest, q)) answerConflicts.value.push({ id: q.id, mine, latest });
+      answers.value[q.id] = mine;
+      editingAnswers.value = true;
+    }
+    if (answerConflicts.value.length) answerError.value = '另一端已修改同一题，请选择要保留的答案。';
+    else if (editingAnswers.value) message.value = '已恢复本页未提交的作答，请保存进度。';
+    else clearPageDraft();
+    if (saved.pendingImages) storageWarning.value = '此前有图片尚未上传，请重新选择后保存。';
+  } catch { clearPageDraft(); answerError.value = '本页暂存内容无法读取，请检查已保存的答案。'; }
+}
+function revealPage() {
+  void nextTick(() => answerPane.value?.scrollIntoView({ block: 'start' }));
+}
+function changeAnswerPage(target: number) {
+  if (busy.value || answerConflicts.value.length) return;
+  if (canAnswer.value && (editingAnswers.value || answerPageQuestions.value.some((q: Dict) => paper.value?.review_ids?.includes(q.id)))) {
+    void sendAnswers(false, target);
+  } else {
+    answerPage.value = target;
+    revealPage();
+  }
+}
+
 /* ---------- requests ---------- */
 async function load(id = detail.value?.id, silent = false) {
   const ticket = ++epoch; request?.abort(); request = new AbortController();
   if (!silent) loading.value = true;
-  error.value = '';
+  if (!silent) error.value = '';
   try {
-    let result = await requestLearning({ signal: request.signal }, id ? `/sharing/${id}${silent ? '?progress=1' : '?compact=1'}` : `/sharing?page=${page.value}`);
+    const params = new URLSearchParams({ page: String(page.value) });
+    if (props.quiz) params.set('exercise_kind', 'quiz');
+    if (listStatus.value) params.set('status', listStatus.value);
+    if (appliedSearch.value) params.set('search', appliedSearch.value);
+    const listPath = '/sharing?' + params;
+    let result = await requestLearning({ signal: request.signal }, id ? `/sharing/${id}${silent ? '?progress=1' : '?compact=1'}` : listPath);
     if (disposed || ticket !== epoch) return;
     if (id) {
       if (silent && detail.value && (result.version !== detail.value.version || result.status !== detail.value.status || result.paper?.submitted_at !== detail.value.paper?.submitted_at)) {
@@ -386,10 +515,24 @@ async function load(id = detail.value?.id, silent = false) {
         if (disposed || ticket !== epoch) return;
       } else if (silent) result = { ...detail.value, ...result };
       if (silent && (revision.value || dirty.value || editingAnswers.value)) return;
+      if ((result.exercise_kind || 'sharing') !== exerciseKind) throw new Error('此练习不属于当前栏目，请从列表中重新打开。');
+      const opening = detail.value?.id !== id;
       if (!dirty.value) detail.value = result;
       if (!editingAnswers.value) resetAnswers(true);
-    } else { rows.value = result.items || []; total.value = result.total; }
-  } catch (e) { if (!disposed && ticket === epoch) error.value = (e as Error).message; }
+      if (opening && canAnswer.value) {
+        answerPage.value = props.initialBatchId === id ? (firstMissingPage.value || answerPages.value) : 1;
+        restorePage();
+      } else if (submitted.value) clearPageDraft();
+    } else {
+      rows.value = result.items || []; total.value = result.total || 0;
+      if (result.page) page.value = result.page;
+    }
+  } catch (e) {
+    if (!disposed && ticket === epoch && !silent) {
+      if (!id) { rows.value = []; total.value = 0; }
+      error.value = (e as Error).message;
+    }
+  }
   finally { if (ticket === epoch) loading.value = false; }
 }
 function resetAnswers(force = false) {
@@ -408,13 +551,14 @@ function resetAnswers(force = false) {
   answerError.value = '';
 }
 const editingAnswers = ref(false);
+watch([answers, editingAnswers, answerConflicts], rememberPage);
 async function openBatch(row: Dict) {
   if (busy.value || uploading.value) return;
   if (creationDirty.value) { error.value = '新建草稿已保留，请先完成或放弃后打开其他批次。'; return; }
   clean(); questionPage.value = 1; personSearch.value = ''; selectedPerson.value = ''; resultPage.value = 1;
   answerPage.value = 1; editingAnswers.value = false;
   await load(row.id);
-  if (canAnswer.value) resetAnswers(true);
+  if (detail.value?.id === row.id && !editingAnswers.value) message.value = '';
 }
 async function mutate(action: string) {
   if (busy.value) return;
@@ -429,6 +573,7 @@ async function mutate(action: string) {
     if (action === 'create') {
       const minutes = !manualOnly.value && includeMinutes.value && url.value.trim() ? url.value.trim() : '';
       result = await requestLearning({}, '/sharing', 'POST', {
+        ...(props.quiz ? { exercise_kind: 'quiz' } : {}),
         url: minutes, title: title.value.trim(), question_types: questionTypes.value.length ? questionTypes.value : ['single'],
         operation_id: createId, material_urls: manualOnly.value ? [] : materialUrls.value, material_ids: manualOnly.value ? [] : materialIds.value,
         participant_ids: participants.value.map(p => p.person_id).filter(Boolean),
@@ -458,9 +603,9 @@ async function mutate(action: string) {
       if (action === 'save' || action === 'revise') { revision.value = null; clean(); additionIds.value = []; }
     }
     await load(result.id);
-    const doneMessages: Record<string, string> = { revise: `已修改 ${result.changed} 道题，${result.regraded} 份答卷分数变化。可在「通知与同步」查看题库同步进度。`, save: '题目与答题名单已保存。', publish: '已发布答题，正在后台发送答题卡并同步题目到题库。', retry: '已重新排队生成。', close: '已关闭本批答题及未答提醒，历史成绩保留。', 'retry-delivery': '已继续失败的原任务，不重新抽题，也不重复发送已成功的卡片。' };
+    const doneMessages: Record<string, string> = { revise: `已修改 ${result.changed} 道题，${result.regraded} 份答卷分数变化。${props.quiz ? '' : '可在「通知与同步」查看题库同步进度。'}`, save: '题目与答题名单已保存。', publish: props.quiz ? '测验已发布，正在向答题人发送飞书私聊卡片。' : '已发布答题，正在后台发送答题卡并同步题目到题库。', retry: '已重新排队生成。', close: '已关闭本批答题及未答提醒，历史成绩保留。', 'retry-delivery': '已继续失败的原任务，不重新抽题，也不重复发送已成功的卡片。' };
     message.value = action === 'create'
-      ? generating ? '已进入生成队列，生成完成后可核对题目。' : '已创建草稿，可手动录入题目，不使用AI生成。'
+      ? props.quiz ? '草稿已保存。核对题目和名单后，点击「发布测验」。' : generating ? '已进入生成队列，生成完成后可核对题目。' : '已创建草稿，可手动录入题目，不使用AI生成。'
       : doneMessages[action] || '已完成。';
   } catch (e) { error.value = (e as Error).message; }
   finally { busy.value = false; }
@@ -468,11 +613,13 @@ async function mutate(action: string) {
 function ask(action: string) {
   const size = counts.value.manualSized ? counts.value.manual : 5;
   confirm.value = { open: true, action,
-    title: action === 'discard' ? '放弃未保存修改' : action === 'publish' ? '发布分享会练习' : action === 'close' ? '关闭此批次' : action === 'remove-participant' ? '移出答题名单' : '重试未确认发送',
-    message: action === 'publish' ? `${publishIssue.value ? publishIssue.value + ' ' : ''}确认已核对全部${counts.value.total}道题（手动${counts.value.manual}道、AI${counts.value.ai}道）？将向${assignedCount.value}位参会人真实发送每人${size}题的飞书答题卡，${exemptedCount.value}人本次不做；全部题目同步至纪要题库。发布后可订正试题和答案，不能重新抽题或新增答题人员。`
+    title: action === 'discard' ? '放弃未保存修改' : action === 'publish' ? '发布' + exerciseLabel : action === 'close' ? '关闭此批次' : action === 'remove-participant' ? '移出答题名单' : '重试未确认发送',
+    message: action === 'publish' && props.quiz
+      ? `确认向 ${assignedCount.value} 人发送「${detail.value?.title}」的飞书私聊答题卡？每人作答全部 ${counts.value.total} 道题。发布后可订正题目和答案，不能新增答题人。`
+      : action === 'publish' ? `${publishIssue.value ? publishIssue.value + ' ' : ''}确认已核对全部${counts.value.total}道题（手动${counts.value.manual}道、AI${counts.value.ai}道）？将向${assignedCount.value}位参会人真实发送每人${size}题的飞书答题卡，${exemptedCount.value}人本次不做；全部题目同步至纪要题库。发布后可订正试题和答案，不能重新抽题或新增答题人员。`
       : action === 'discard' ? '放弃本页尚未保存的题目和答题名单修改，读取服务器最新版本。'
       : action === 'close' ? '关闭后不能继续提交，停止未答提醒；已有答题及正确答案保留。'
-      : action === 'remove-participant' ? '移出后该参会人不再收到答题卡，草稿发布前可随时重新加入。'
+      : action === 'remove-participant' ? '移出后该人员不再收到答题卡，草稿发布前可随时重新加入。'
       : '将继续失败的原任务，不重新分配题目。若上次网络中断但对方已经收到，超出飞书去重时限后可能再次收到相同卡片，请先核对。' };
 }
 const personOperation = ref<{ id: string; openId: string; version: number } | null>(null);
@@ -483,8 +630,8 @@ function askPerson(person: Dict, action: 'delete' | 'recall' | 'retry-delivery')
   confirm.value = { open: true, action: 'person-' + action,
     title: action === 'delete' ? '删除本场个人答题记录？' : action === 'recall' ? '撤回本场个人通知？' : '重试本场个人通知？',
     message: action === 'delete'
-      ? `将移除「${person.name}」本场的参会及答题记录（含草稿、成绩），不影响其人员档案或其他场次。此操作不会撤回已发通知，如需撤回请先撤回通知。确认删除？`
-      : action === 'recall' ? `尝试撤回「${person.name}」本场已发送的私聊答题、提醒及成绩通知，不影响答题记录或其他参会人。以飞书返回结果为准。` : `重新排队发送「${person.name}」本场失败的私聊通知，不重发已发送或撤回的通知。` };
+      ? `将移除「${person.name}」本次答题记录（含草稿、成绩），不影响其人员档案或其他场次。此操作不会撤回已发通知，如需撤回请先撤回通知。确认删除？`
+      : action === 'recall' ? `尝试撤回「${person.name}」本场已发送的私聊答题、提醒及成绩通知，不影响答题记录或其他人员。以飞书返回结果为准。` : `重新排队发送「${person.name}」本场失败的私聊通知，不重发已发送或撤回的通知。` };
 }
 async function mutatePerson(action: 'delete' | 'recall' | 'retry-delivery') {
   const target = personOperation.value;
@@ -502,16 +649,16 @@ async function mutatePerson(action: 'delete' | 'recall' | 'retry-delivery') {
   } catch (e) { error.value = (e as Error).message; }
   finally { busy.value = false; }
 }
-function resolved(ok: boolean) { const action = confirm.value.action; confirm.value = { ...confirm.value, open: false }; if (!ok) { personOperation.value = null; return; } if (action === 'person-delete' || action === 'person-recall' || action === 'person-retry-delivery') { void mutatePerson(action === 'person-delete' ? 'delete' : action === 'person-recall' ? 'recall' : 'retry-delivery'); return; } if (action === 'discard-create') { url.value = ''; title.value = ''; materialUrl.value = ''; materialUrls.value = []; materialIds.value = []; participants.value = []; materialFiles.value = []; manualQuestions.value = []; storage.removeItem(creationKey()); creating.value = false; } else if (action === 'delete') void deleteBatch(); else if (action === 'discard') { revision.value = null; clean(); additionIds.value = []; editingAnswers.value = false; void load(); } else void mutate(action); }
-function closeCreate() { if (uploading.value || busy.value) return; if (creationDirty.value) confirm.value = { open: true, action: 'discard-create', title: '放弃新建草稿？', message: '将清空本次未创建的标题、材料和人员选择，已经发布的批次不受影响。' }; else creating.value = false; }
-function askDelete() { confirm.value = { open: true, action: 'delete', title: '删除分享会批次？', message: '删除后停止本批答题、提醒和后续同步；已上传到多维题库的题目不会删除。' }; }
+function resolved(ok: boolean) { const action = confirm.value.action; confirm.value = { ...confirm.value, open: false }; if (!ok) { personOperation.value = null; return; } if (action === 'person-delete' || action === 'person-recall' || action === 'person-retry-delivery') { void mutatePerson(action === 'person-delete' ? 'delete' : action === 'person-recall' ? 'recall' : 'retry-delivery'); return; } if (action === 'discard-create') { url.value = ''; title.value = ''; materialUrl.value = ''; materialUrls.value = []; materialIds.value = []; participants.value = []; materialFiles.value = []; manualQuestions.value = []; storage.removeItem(creationKey()); creating.value = false; } else if (action === 'delete') void deleteBatch(); else if (action === 'discard') { clearPageDraft(); revision.value = null; clean(); additionIds.value = []; editingAnswers.value = false; void load(); } else void mutate(action); }
+function closeCreate() { if (uploading.value || busy.value) return; if (creationDirty.value) confirm.value = { open: true, action: 'discard-create', title: '放弃新建草稿？', message: props.quiz ? '将清空本次填写的测验标题、题目和答题名单。' : '将清空本次未创建的标题、材料和人员选择，已经发布的批次不受影响。' }; else creating.value = false; }
+function askDelete() { confirm.value = { open: true, action: 'delete', title: props.quiz ? '删除随堂测验？' : '删除分享会批次？', message: props.quiz ? '删除后停止本次测验的答题和后续通知，已发送的卡片不会自动撤回。' : '删除后停止本批答题、提醒和后续同步；已上传到多维题库的题目不会删除。' }; }
 async function deleteBatch() {
   if (!props.isAdmin || !detail.value || busy.value) return;
   busy.value = true; error.value = '';
-  try { await requestLearning({}, `/sharing/${detail.value.id}/delete`, 'POST', { version: detail.value.version }); clean(); editingAnswers.value = false; detail.value = null; selectedPerson.value = ''; message.value = '批次已删除，已上传题目保留。'; await load(); if (!rows.value.length && page.value > 1) { page.value--; await load(); } }
+  try { await requestLearning({}, `/sharing/${detail.value.id}/delete`, 'POST', { version: detail.value.version }); clearPageDraft(); clean(); editingAnswers.value = false; detail.value = null; selectedPerson.value = ''; message.value = props.quiz ? '测验已删除。' : '批次已删除，已上传题目保留。'; await load(); if (!rows.value.length && page.value > 1) { page.value--; await load(); } }
   catch (e) { error.value = (e as Error).message; } finally { busy.value = false; }
 }
-async function back() { if (busy.value) return; if (dirty.value || editingAnswers.value) { error.value = '请先保存当前修改或答题进度，再返回列表。'; return; } revision.value = null; detail.value = null; selectedPerson.value = ''; await load(); }
+async function back() { if (busy.value) return; if (dirty.value || editingAnswers.value) { error.value = '请先保存当前修改或答题进度，再返回列表。'; return; } message.value = ''; revision.value = null; detail.value = null; selectedPerson.value = ''; await load(); }
 
 /* ---------- answering ---------- */
 function pick(q: Dict, index: number, checked: boolean) {
@@ -562,6 +709,8 @@ async function sendAnswers(submit: boolean, target = answerPage.value) {
         throw new Error('作答图片尚未回读确认，本页输入已保留，请重试。');
       }
     }
+    clearPageDraft();
+    storageWarning.value = '';
     detail.value = loaded;
     resetAnswers(true);
     if (submit) {
@@ -571,6 +720,7 @@ async function sendAnswers(submit: boolean, target = answerPage.value) {
       answerPage.value = target;
       message.value = '答题进度已保存，尚未提交整卷。';
     }
+    if (submit || target !== pageIndex + 1) revealPage();
   } catch (e) {
     if (!samePaper()) return;
     answerError.value = (e as Error).message;
@@ -584,7 +734,7 @@ async function reconcileAnswers() {
     const latest = await requestLearning({}, `/sharing/${detail.value!.id}`);
     if (disposed) return;
     detail.value = latest; resetAnswers(true);
-    if (submitted.value) { answerError.value = '另一端已提交，保留首次成绩。当前显示已提交答卷，未覆盖。'; return; }
+    if (submitted.value) { clearPageDraft(); answerError.value = '另一端已提交，保留首次成绩。当前显示已提交答卷，未覆盖。'; return; }
     if (latest.status !== 'published') { answers.value = mine; editingAnswers.value = true; answerError.value = '此批次已关闭，本页未提交输入仍保留，不能继续保存或提交。'; return; }
     for (const q of myQuestions.value) {
       const retained = answerSignature(mine[q.id], q), previous = answerSignature(baseline[q.id], q), latest = answerSignature(answers.value[q.id], q);
@@ -597,7 +747,13 @@ async function reconcileAnswers() {
     answerError.value = answerConflicts.value.length ? '其他页面已修改同一题，请逐题选择要保留的答案；本页输入未丢失。' : '已合并另一端进度并保留本页输入，请确认后保存。';
   } catch { answerError.value = '最新答题进度暂不可用，本页输入已保留。请稍后重新保存。'; }
 }
-function resolveAnswer(id: string, useMine: boolean) { const value = answerConflicts.value.find(item => item.id === id); if (value) answers.value[id] = useMine ? value.mine : value.latest; answerConflicts.value = answerConflicts.value.filter(item => item.id !== id); }
+function resolveAnswer(id: string, useMine: boolean) {
+  const value = answerConflicts.value.find(item => item.id === id);
+  if (!value) return;
+  answers.value[id] = useMine ? value.mine : value.latest;
+  answerConflicts.value = answerConflicts.value.filter(item => item.id !== id);
+  if (!answerConflicts.value.length) answerError.value = '';
+}
 const deliveryLabel = (value: string) => (({ sent: '已发送', recalled: '已撤回', pending: '等待发送', failed: '发送失败', skipped: '已停止' } as Record<string, string>)[value] || '暂无');
 function showEvidence(q: Dict) { evidenceQuestion.value = q; }
 const evidenceLocations = computed(() => detail.value?.evidence_locations?.[evidenceQuestion.value?.id] || []);
@@ -613,16 +769,17 @@ async function selectResult(openId: string) {
 /* ---------- polling ---------- */
 function schedule() {
   timer = setTimeout(async () => {
+    if (loading.value || document.hidden) { if (!disposed) schedule(); return; }
     const fingerprint = () => `${detail.value?.progress_version ?? ''}|${detail.value?.status ?? ''}`;
     const before = fingerprint();
-    if (!disposed && !document.hidden && !busy.value && !dirty.value && !editingAnswers.value && !revision.value && detail.value
+    if (!disposed && !busy.value && !dirty.value && !editingAnswers.value && !revision.value && detail.value
       && (['queued', 'generating', 'published'].includes(detail.value.status) || (detail.value.bank_sync?.total > detail.value.bank_sync?.synced + detail.value.bank_sync?.failed))) await load(detail.value.id, true);
-    else if (!disposed && !document.hidden && !busy.value && !uploading.value && !detail.value && !creating.value) await load(undefined, true);
+    else if (!disposed && !busy.value && !uploading.value && !detail.value && !creating.value) await load(undefined, true);
     if (!disposed && fingerprint() !== before && paper.value && !canAnswer.value) resetAnswers(true);
     if (!disposed) schedule();
   }, 8000);
 }
-watch(() => detail.value?.id, () => { revision.value = null; answerPage.value = 1; editingAnswers.value = false; });
+watch(() => detail.value?.id, () => { revision.value = null; }, { flush: 'sync' });
 watch(personSearch, () => { selectedPerson.value = ''; });
 watch(personSearch, () => { personPage.value = 1; });
 watch(() => detail.value?.id, () => { sectionTab.value = paper.value ? 'mine' : ['draft', 'failed', 'queued', 'generating'].includes(detail.value?.status) ? 'questions' : 'people'; personPage.value = 1; additionIds.value = []; });
@@ -640,15 +797,16 @@ onMounted(() => {
       materialUrls.value = Array.isArray(saved.materialUrls) ? saved.materialUrls : []; materialIds.value = Array.isArray(saved.materialIds) ? saved.materialIds : [];
       participants.value = Array.isArray(saved.participants) ? saved.participants : []; uploadedNames.value = saved.uploadedNames || {};
       autoGenerate.value = saved.autoGenerate !== false; includeMinutes.value = saved.includeMinutes !== false; questionTypes.value = Array.isArray(saved.questionTypes) ? saved.questionTypes : ['single'];
-      creationMode.value = saved.creationMode === 'import' ? 'import' : saved.creationMode === 'manual' ? 'manual' : 'materials';
+      creationMode.value = props.quiz ? 'manual' : saved.creationMode === 'import' ? 'import' : saved.creationMode === 'manual' ? 'manual' : 'materials';
       manualQuestions.value = Array.isArray(saved.manualQuestions) ? saved.manualQuestions.slice(0, TOTAL_MAX) : [];
       if (manualEditing.value && !manualQuestions.value.length) manualQuestions.value = [newQuestion('single')];
       if (/^[a-f0-9]{32}$/.test(saved.createId)) createId = saved.createId;
-      creating.value = creationDirty.value; message.value = '已恢复本账号的新建草稿；尚未上传的文件需重新选择。';
+      creating.value = creationDirty.value; message.value = props.quiz ? '已恢复本账号未保存的测验。' : '已恢复本账号的新建草稿；尚未上传的文件需重新选择。';
     }
   } catch { storageWarning.value = '上次新建草稿无法读取，请重新核对填写。'; }
-  const batchId = logicalUrl().searchParams.get('batch_id');
-  if (batchId && !/^[a-f0-9]{32}$/.test(batchId)) error.value = '分享会批次编号无效。';
+  const params = logicalUrl().searchParams;
+  const batchId = props.initialBatchId || ((params.get('tab') || 'sharing') === exerciseKind ? params.get('batch_id') : null);
+  if (batchId && !/^[a-f0-9]{32}$/.test(batchId)) error.value = exerciseLabel + '编号无效。';
   else void load(batchId || undefined);
   schedule();
 });
@@ -661,30 +819,34 @@ onBeforeUnmount(() => { disposed = true; epoch++; request?.abort(); answerLifeti
     <div v-if="message" role="status" data-v2-inline-feedback class="sharing-alert success">{{ message }}</div>
     <div v-if="storageWarning" role="alert" data-v2-inline-feedback class="sharing-alert error">{{ storageWarning }}</div>
     <header class="sharing-toolbar" :class="{ 'sharing-creating-toolbar': creating && !detail }">
-      <div class="sharing-title"><button v-if="detail" type="button" :disabled="busy" @click="back"><ArrowLeft :size="16" />批次列表</button><button v-else-if="creating" type="button" :disabled="busy || uploading" @click="closeCreate"><ArrowLeft :size="16" />返回批次列表</button><h2>{{ detail ? detail.title : '分享会练习' }}</h2></div>
-      <button type="button" :disabled="busy || loading || dirty || editingAnswers || !!revision" title="刷新分享会练习" @click="load()"><RefreshCw :size="16" :class="{ spin: loading }" />刷新</button>
-      <button v-if="isAdmin && !detail && !creating" type="button" class="primary" @click="creationMode = 'materials'; autoGenerate = true; creating = true"><Plus :size="16" />AI出题</button>
-      <button v-if="isAdmin && !detail && !creating" type="button" @click="creationMode = 'manual'; creating = true"><FileText :size="16" />人工出题</button>
-      <button v-if="isAdmin && !detail && !creating" type="button" @click="creationMode = 'import'; creating = true"><Upload :size="16" />导入表格/文档</button>
+      <div class="sharing-title"><button v-if="detail" type="button" :disabled="busy" @click="back"><ArrowLeft :size="16" />批次列表</button><button v-else-if="creating" type="button" :disabled="busy || uploading" @click="closeCreate"><ArrowLeft :size="16" />返回批次列表</button><h2>{{ detail ? detail.title : exerciseLabel }}</h2></div>
+      <button v-if="!creating || detail" type="button" :disabled="busy || loading || dirty || editingAnswers || !!revision" :title="'刷新' + exerciseLabel" @click="load()"><RefreshCw :size="16" :class="{ spin: loading }" />刷新</button>
+      <button v-if="!quiz && isAdmin && !detail && !creating" type="button" class="primary" @click="creationMode = 'materials'; autoGenerate = true; creating = true"><Plus :size="16" />AI出题</button>
+      <button v-if="isAdmin && !detail && !creating" type="button" :class="{ primary: quiz }" @click="creationMode = 'manual'; creating = true"><FileText :size="16" />{{ quiz ? '新建测验' : '人工出题' }}</button>
+      <button v-if="!quiz && isAdmin && !detail && !creating" type="button" @click="creationMode = 'import'; creating = true"><Upload :size="16" />导入表格/文档</button>
       <button v-if="isAdmin && detail && !revision" type="button" class="sharing-danger" :disabled="busy || uploading" @click="askDelete"><Trash2 :size="16" />删除批次</button>
     </header>
     <template v-if="!detail">
-      <form v-if="isAdmin && creating" class="sharing-create" aria-label="新建分享会练习" @submit.prevent="mutate('create')">
+      <form v-if="isAdmin && creating" class="sharing-create" :aria-label="'新建' + exerciseLabel" @submit.prevent="mutate('create')">
         <div class="sharing-create-fields" :class="{ 'sharing-import-fields': importing }">
-          <fieldset class="sharing-mode" :disabled="busy || uploading">
+          <fieldset v-if="!quiz" class="sharing-mode" :disabled="busy || uploading">
             <legend>出题方式</legend>
             <NRadioGroup v-model:value="creationMode" name="sharing-creation-mode" aria-label="出题方式" size="large" :disabled="busy || uploading">
               <NRadioButton value="materials">资料出题</NRadioButton><NRadioButton value="manual">纯手工出题</NRadioButton><NRadioButton v-if="importing" value="import">文件导入</NRadioButton>
             </NRadioGroup>
           </fieldset>
-          <label for="sharing-title" class="sharing-create-title"><span>练习标题（可选）</span><input id="sharing-title" v-model="title" type="text" maxlength="120" :placeholder="manualOnly ? '请输入练习标题' : '留空则使用纪要或资料名称'" :disabled="busy" /></label>
+          <label for="sharing-title" class="sharing-create-title"><span>{{ quiz ? '测验标题' : '练习标题' }}（可选）</span><input id="sharing-title" v-model="title" type="text" maxlength="120" :placeholder="quiz ? '例如：交接班要点测验' : manualOnly ? '请输入练习标题' : '留空则使用纪要或资料名称'" :disabled="busy" /></label>
         </div>
+        <LearningQuizDraw v-if="quiz" :questions="filledManualQuestions" :disabled="busy || loading"
+          @drawing="busy = $event" @apply="applyQuizDraw" />
         <section v-if="manualEditing" class="sharing-manual-create" aria-label="人工题目填写">
-          <h3>填写题目与答案</h3><p class="sharing-hint">直接手工填写，不调用AI；可以先保存未填完的草稿，发布前须补齐正确答案和解析。</p>
+          <h3>填写题目与答案</h3>
+          <p v-if="quiz" class="sharing-hint">可单独手动出题，也可配合题库抽题。核对题目、答案和名单后发布，所有人作答同一套题。</p>
+          <p v-else class="sharing-hint">直接手工填写，不调用AI；可以先保存未填完的草稿，发布前须补齐正确答案和解析。</p>
           <div class="sharing-editor-bar"><button v-for="(label, kind) in typeLabels" :key="kind" type="button" :disabled="busy || manualQuestions.length >= TOTAL_MAX" @click="addQuestion(kind)"><Plus :size="15" />新增{{ label }}</button></div>
           <div class="sharing-question-grid is-editing">
           <article v-for="(q, i) in manualQuestions.slice((questionPage - 1) * PAGE_SIZE, questionPage * PAGE_SIZE)" :key="q.id" class="sharing-question">
-            <header><strong>第 {{ (questionPage - 1) * PAGE_SIZE + i + 1 }} 题</strong><label>题型<select :value="q.type" :disabled="busy" @change="switchType(q, ($event.target as HTMLSelectElement).value)"><option v-for="(label, kind) in typeLabels" :key="kind" :value="kind">{{ label }}</option></select></label><button type="button" :disabled="busy" @click="removeQuestion(q)">删除此题</button></header>
+            <header><strong>第 {{ (questionPage - 1) * PAGE_SIZE + i + 1 }} 题</strong><span v-if="q.origin === 'bank'" class="sharing-origin bank">{{ originLabel(q) }}</span><label>题型<select :value="q.type" :disabled="busy" @change="switchType(q, ($event.target as HTMLSelectElement).value)"><option v-for="(label, kind) in typeLabels" :key="kind" :value="kind">{{ label }}</option></select></label><button type="button" :disabled="busy" @click="removeQuestion(q)">删除此题</button></header>
             <label :for="`sharing-${q.id}`">题干<textarea :id="`sharing-${q.id}`" v-model="q.stem" rows="2" maxlength="500" :disabled="busy" @input="questionChanged(q)" /></label>
             <template v-if="q.type === 'interview'">
               <label>参考答案（问答题不自动判分）<textarea v-model="q.reference_answer" rows="3" maxlength="1000" :disabled="busy" @input="questionChanged(q)" /></label>
@@ -696,7 +858,7 @@ onBeforeUnmount(() => { disposed = true; epoch++; request?.abort(); answerLifeti
               </div>
               <button type="button" :disabled="!canEditQuestions || q.options.length >= CHOICE_MAX" @click="addOption(q)"><Plus :size="15" />增加选项</button>
             </template>
-            <label>答案解析<textarea v-model="q.explanation" rows="2" maxlength="600" :disabled="busy" @input="questionChanged(q)" /></label>
+            <label>答案解析{{ q.origin === 'bank' ? '（可选）' : '' }}<textarea v-model="q.explanation" rows="2" maxlength="600" :disabled="busy" @input="questionChanged(q)" /></label>
           </article>
           </div>
           <div class="sharing-pagination"><button type="button" :disabled="questionPage <= 1" @click="questionPage--">上一页</button><span>第 {{ questionPage }} / {{ Math.max(1, Math.ceil(manualQuestions.length / PAGE_SIZE)) }} 页 · 共 {{ manualQuestions.length }} 题</span><button type="button" :disabled="questionPage * PAGE_SIZE >= manualQuestions.length" @click="questionPage++">下一页</button></div>
@@ -727,24 +889,47 @@ onBeforeUnmount(() => { disposed = true; epoch++; request?.abort(); answerLifeti
         <fieldset class="sharing-roster" :disabled="busy || uploading">
           <legend>答题名单{{ !manualOnly && includeMinutes && url.trim() ? '（未选则沿用纪要参会人）' : '（必选）' }} · {{ participants.length }}人</legend>
           <div class="sharing-people-tools"><input v-model="peopleSearch" type="search" aria-label="搜索可添加人员" placeholder="搜索姓名 / 楼栋" @focus="loadPeople()" /><button type="button" :disabled="peopleLoading" @click="loadPeople(true)"><RefreshCw :size="15" />读取人员目录</button></div>
-          <div class="sharing-people-list"><button v-for="p in visiblePeople" :key="p.open_id" type="button" :disabled="participantOpenIds.has(p.open_id)" :aria-label="`添加参会人：${p.name}`" @click="addParticipant(p)"><Plus :size="14" /><span>{{ p.name }}<small>{{ p.scope || '未归楼' }}</small></span></button></div>
+          <div class="sharing-people-list"><button v-for="p in visiblePeople" :key="p.open_id" type="button" :disabled="participantOpenIds.has(p.open_id)" :aria-label="`添加${participantLabel}：${p.name}`" @click="addParticipant(p)"><Plus :size="14" /><span>{{ p.name }}<small>{{ p.scope || '未归楼' }}</small></span></button></div>
         </fieldset>
         <div class="sharing-create-actions">
-          <ul class="sharing-chips" aria-label="已选答题名单"><li v-for="p in participants" :key="p.open_id"><span>{{ p.name }}</span><button type="button" :disabled="busy || uploading" :aria-label="`移除参会人：${p.name}`" @click="removeParticipant(p)"><X :size="14" /></button></li></ul>
-          <button type="submit" class="primary" :disabled="!canCreate"><Loader2 v-if="busy" :size="16" class="spin" /><FileText v-else :size="16" />{{ importing ? '导入并提取题目' : manualEditing ? '保存人工题草稿' : '读取资料并生成题目' }}</button>
+          <ul class="sharing-chips" aria-label="已选答题名单"><li v-for="p in participants" :key="p.open_id"><span>{{ p.name }}</span><button type="button" :disabled="busy || uploading" :aria-label="`移除${participantLabel}：${p.name}`" @click="removeParticipant(p)"><X :size="14" /></button></li></ul>
+          <button type="submit" class="primary" :disabled="!canCreate"><Loader2 v-if="busy" :size="16" class="spin" /><FileText v-else :size="16" />{{ quiz ? '保存并核对' : importing ? '导入并提取题目' : manualEditing ? '保存人工题草稿' : '读取资料并生成题目' }}</button>
         </div>
       </form>
       <template v-if="!creating">
+      <form class="exercise-filter" role="search" :aria-label="exerciseLabel + '筛选'" @submit.prevent="filterBatches()">
+        <input v-model="listSearch" type="search" maxlength="200" placeholder="按标题搜索" aria-label="搜索练习标题" @search="!listSearch && appliedSearch && filterBatches()" />
+        <select v-model="listStatus" aria-label="练习状态" @change="filterBatches()">
+          <option value="">全部状态</option>
+          <option value="published">答题中</option>
+          <option value="closed">已关闭</option>
+          <option v-if="isAdmin" value="draft">待核对发布</option>
+          <option v-if="isAdmin && !quiz" value="generating">生成中</option>
+          <option v-if="isAdmin && !quiz" value="failed">生成失败</option>
+        </select>
+        <button type="submit" :disabled="loading">搜索</button>
+        <button v-if="appliedSearch || listSearch || listStatus" type="button" @click="filterBatches(true)">重置</button>
+      </form>
       <div v-if="loading && !rows.length" class="sharing-empty" role="status"><Loader2 :size="24" class="spin" />正在读取批次…</div>
-      <div v-else-if="!rows.length" class="sharing-empty"><FileText :size="30" /><span>{{ isAdmin ? '暂无分享会练习批次' : '暂无与你相关的分享会练习' }}</span></div>
-      <div v-else class="sharing-batches">
-        <button v-for="row in rows" :key="row.id" type="button" class="sharing-batch" @click="openBatch(row)"><span class="sharing-batch-title"><strong>{{ row.title }}</strong><small>{{ row.created_at?.slice(0, 16).replace('T', ' ') }}</small></span><span class="sharing-batch-meta"><span class="sharing-status" :class="row.status">{{ labels[row.status] }}</span><span>{{ row.question_count }}题</span><span>{{ row.completed }}/{{ row.total }}人完成</span><ChevronRight :size="18" /></span></button>
+      <div v-else-if="!rows.length && !error" class="sharing-empty"><FileText :size="30" /><span>{{ appliedSearch || listStatus ? '没有符合条件的练习' : isAdmin ? '暂无' + exerciseLabel : '暂无与你相关的' + exerciseLabel }}</span></div>
+      <div v-else-if="rows.length" class="sharing-batches">
+        <button v-for="row in rows" :key="row.id" type="button" class="sharing-batch" :disabled="loading" @click="openBatch(row)">
+          <span class="sharing-batch-title"><strong>{{ row.title }}</strong>
+            <small>{{ row.published_at ? '发布于' : '创建于' }} {{ (row.published_at || row.created_at)?.slice(0,16).replace('T',' ') }}</small>
+          </span>
+          <span class="sharing-batch-meta">
+            <span class="sharing-status" :class="row.mine?.submitted ? 'submitted' : row.status">{{ batchState(row) }}</span>
+            <span v-if="row.mine && !isAdmin">已答 {{ row.mine.answered }} / {{ row.mine.total }} 题</span>
+            <template v-else><span>{{ row.question_count }}题</span><span>{{ row.completed }}/{{ row.total }}人完成</span></template>
+            <ChevronRight :size="18" />
+          </span>
+        </button>
       </div>
-      <footer class="sharing-pagination"><span>共 {{ total }} 批</span><div><button type="button" aria-label="上一页" :disabled="busy || loading || page <= 1" @click="page--; load()"><ChevronLeft :size="16" /></button><span>{{ page }} / {{ Math.max(1, Math.ceil(total / 15)) }}</span><button type="button" aria-label="下一页" :disabled="busy || loading || page * 15 >= total" @click="page++; load()"><ChevronRight :size="16" /></button></div></footer>
+      <footer v-if="total > 15" class="sharing-pagination"><span>共 {{ total }} 批</span><div><button type="button" aria-label="上一页" :disabled="busy || loading || page <= 1" @click="page--; load()"><ChevronLeft :size="16" /></button><span>{{ page }} / {{ Math.max(1, Math.ceil(total / 15)) }}</span><button type="button" aria-label="下一页" :disabled="busy || loading || page * 15 >= total" @click="page++; load()"><ChevronRight :size="16" /></button></div></footer>
       </template>
     </template>
     <template v-else>
-      <div class="sharing-meta"><span class="sharing-status" :class="detail.status">{{ labels[detail.status] }}</span><a v-if="detail.url" :href="detail.url" target="_blank" rel="noopener noreferrer">查看原纪要</a><span v-if="detail.published_at">发布于 {{ detail.published_at.slice(0, 16).replace('T', ' ') }}</span><span class="sharing-counts" role="status">手动 {{ counts.manual }} 题 · AI {{ counts.ai }} 题 · 合计 {{ counts.total }} 题（AI上限 {{ AI_MAX }}，合计上限 {{ TOTAL_MAX }}）</span></div>
+      <div class="sharing-meta"><span class="sharing-status" :class="detail.status">{{ labels[detail.status] }}</span><a v-if="detail.url" :href="detail.url" target="_blank" rel="noopener noreferrer">查看原纪要</a><span v-if="detail.published_at">发布于 {{ detail.published_at.slice(0, 16).replace('T', ' ') }}</span><span v-if="quiz || !isAdmin" class="sharing-counts">共 {{ paper?.question_ids?.length ?? detail.question_count }} 题</span><span v-else class="sharing-counts" role="status">手动 {{ counts.manual }} 题 · AI {{ counts.ai }} 题 · 合计 {{ counts.total }} 题（AI上限 {{ AI_MAX }}，合计上限 {{ TOTAL_MAX }}）</span></div>
       <button v-if="!revision && (dirty || editingAnswers)" type="button" :disabled="busy" @click="ask('discard')"><RefreshCw :size="16" />放弃修改，读取最新</button>
       <div v-if="['queued', 'generating'].includes(detail.status)" class="sharing-empty" role="status"><Loader2 :size="28" class="spin" /><span>{{ detail.progress || '等待后台生成，不影响其它功能使用' }}</span></div>
       <div v-if="detail.error" class="sharing-alert error">{{ detail.error }}</div>
@@ -759,19 +944,27 @@ onBeforeUnmount(() => { disposed = true; epoch++; request?.abort(); answerLifeti
           <button type="button" :disabled="busy" @click="cancelRevision">取消修改</button>
           <span v-if="dirty">试题有未保存的修改</span>
         </div>
-        <div v-else class="sharing-buttons"><button v-if="canRevise" type="button" class="primary" :disabled="busy || loading || editingAnswers" @click="startRevision"><Pencil :size="16" />修改试题</button><button v-if="isDraft" type="button" :disabled="!canEditQuestions" @click="sectionTab = 'questions'; addQuestion('single')"><Plus :size="16" />人工出题</button><button v-if="detail.status === 'failed'" type="button" :disabled="busy || dirty" @click="mutate('retry')"><RefreshCw :size="16" />重新生成</button><button v-if="isDraft" type="button" :disabled="busy || (!dirty && detail.status !== 'failed')" @click="mutate('save')"><Save :size="16" />保存题目与名单</button><button v-if="isDraft" type="button" class="primary" :disabled="busy || dirty || detail.status === 'failed' || !!publishIssue" :title="detail.status === 'failed' ? '请先保存题目与名单为草稿' : publishIssue" @click="ask('publish')"><Send :size="16" />核对后发布给参会人</button><button v-if="['published', 'closed'].includes(detail.status)" type="button" :disabled="busy" @click="ask('retry-delivery')"><RefreshCw :size="16" />重试未完成任务</button><button v-if="detail.status === 'published'" type="button" :disabled="busy" @click="ask('close')"><Square :size="15" />关闭本批</button><span v-if="dirty">题目或答题名单有未保存修改</span><span v-if="busy" role="status"><Loader2 :size="16" class="spin" />正在保存…</span></div>
+        <div v-else class="sharing-buttons"><button v-if="canRevise" type="button" class="primary" :disabled="busy || loading || editingAnswers" @click="startRevision"><Pencil :size="16" />修改试题</button><button v-if="isDraft" type="button" :disabled="!canEditQuestions" @click="sectionTab = 'questions'; addQuestion('single')"><Plus :size="16" />人工出题</button><button v-if="detail.status === 'failed'" type="button" :disabled="busy || dirty" @click="mutate('retry')"><RefreshCw :size="16" />重新生成</button><button v-if="isDraft" type="button" :disabled="busy || (!dirty && detail.status !== 'failed')" @click="mutate('save')"><Save :size="16" />保存题目与名单</button><button v-if="isDraft" type="button" class="primary" :disabled="busy || dirty || detail.status === 'failed' || !!publishIssue" :title="detail.status === 'failed' ? '请先保存题目与名单为草稿' : publishIssue" @click="ask('publish')"><Send :size="16" />{{ quiz ? '发布测验' : '核对后发布给参会人' }}</button><button v-if="['published', 'closed'].includes(detail.status)" type="button" :disabled="busy" @click="ask('retry-delivery')"><RefreshCw :size="16" />重试未完成任务</button><button v-if="detail.status === 'published'" type="button" :disabled="busy" @click="ask('close')"><Square :size="15" />关闭本批</button><span v-if="dirty">题目或答题名单有未保存修改</span><span v-if="busy" role="status"><Loader2 :size="16" class="spin" />正在保存…</span></div>
       </div>
       <p v-if="isAdmin && isDraft && publishIssue" class="sharing-hint" role="status">{{ publishIssue }}</p>
-      <div v-if="detail.participants.length" class="sharing-metrics"><div><Users :size="18" /><strong>{{ assignedCount }}</strong><span>需答题人数</span></div><div><CheckCircle2 :size="18" /><strong>{{ detail.completed }}</strong><span>已完成</span></div><div><strong>{{ assignedCount - detail.completed }}</strong><span>未完成</span></div><div><strong>{{ percent }}%</strong><span>完成率</span><progress :value="percent" max="100" aria-label="分享会练习完成率" /></div></div>
+      <div v-if="detail.participants.length && (isAdmin || !paper)" class="sharing-metrics"><div><Users :size="18" /><strong>{{ assignedCount }}</strong><span>需答题人数</span></div><div><CheckCircle2 :size="18" /><strong>{{ detail.completed }}</strong><span>已完成</span></div><div><strong>{{ assignedCount - detail.completed }}</strong><span>未完成</span></div><div><strong>{{ percent }}%</strong><span>完成率</span><progress :value="percent" max="100" :aria-label="exerciseLabel + '完成率'" /></div></div>
 
       <p v-if="revision" class="sharing-hint">可订正题干、选项文字、答案和解析。请勿调换选项顺序。题型、题号、选项数量及题图已锁定。</p>
       <p v-else-if="detail.revised_at" role="status" class="sharing-hint">试题已于 {{ detail.revised_at.slice(0,16).replace('T',' ') }} 订正，答案与成绩以灯塔最新记录为准。</p>
-      <NTabs v-model:value="sectionTab" type="line" class="v2-sharing-tabs" aria-label="分享会内容">
-        <NTab v-if="paper" name="mine" :disabled="!!revision">我的答题</NTab><NTab v-if="isAdmin || (!paper && detail.questions?.length)" name="questions">{{ isAdmin ? '题目核对' : '我的题目' }}</NTab><NTab name="people" :disabled="!!revision">参会人 · {{ detail.participants.length }}</NTab><NTab v-if="isAdmin" name="delivery" :disabled="!!revision">通知与同步</NTab>
+      <NTabs v-model:value="sectionTab" type="line" class="v2-sharing-tabs" :aria-label="exerciseLabel + '内容'">
+        <NTab v-if="paper" name="mine" :disabled="!!revision">我的答题</NTab><NTab v-if="isAdmin || (!paper && detail.questions?.length)" name="questions">{{ isAdmin ? '题目核对' : '我的题目' }}</NTab><NTab name="people" :disabled="!!revision">{{ participantLabel }} · {{ detail.participants.length }}</NTab><NTab v-if="isAdmin" name="delivery" :disabled="!!revision">通知与同步</NTab>
       </NTabs>
       <div v-if="isAdmin && sectionTab === 'delivery' && detail.bank_sync?.total" class="sharing-bank" role="status"><strong>题库同步 {{ detail.bank_sync.synced }} / {{ detail.bank_sync.total }} 题</strong><span v-if="detail.bank_sync.total > detail.bank_sync.synced + detail.bank_sync.failed"><Loader2 :size="15" class="spin" />后台同步中</span><span v-if="detail.bank_sync.failed" class="error-text">{{ detail.bank_sync.failed }} 题待重试</span><a href="https://vnet.feishu.cn/wiki/P8R2w5FXRiNpBjkJ3WVcegJ0nzh?table=tblQevBJ9knFaBNh&view=vewhuXAYog" target="_blank" rel="noopener noreferrer">查看纪要题库</a><p v-if="detail.bank_sync.error" class="error-text">{{ detail.bank_sync.error }}</p></div>
-      <section v-if="paper && sectionTab === 'mine'" class="sharing-answer-pane" aria-label="我的答题">
+      <section ref="answerPane" v-if="paper && sectionTab === 'mine'" class="sharing-answer-pane" aria-label="我的答题">
         <header><h3>{{ submitted ? '我的答卷' : canAnswer ? `我的答题 · 第${answerPage}页 / 共${answerPages}页` : '我的答题记录' }}</h3><span v-if="submitted">已于 {{ paper!.submitted_at.slice(0, 16).replace('T', ' ') }} 提交</span><span v-else>已答 {{ answeredCount }} / {{ myQuestions.length }} 题 · 每页5题</span></header>
+        <div v-if="canAnswer" class="exercise-position">
+          <progress :value="answeredCount" :max="myQuestions.length || 1" aria-label="整卷作答进度" />
+          <button v-if="firstMissingPage && firstMissingPage !== answerPage" type="button"
+            :disabled="busy || !!answerConflicts.length" @click="changeAnswerPage(firstMissingPage)">跳到第 {{ firstMissing + 1 }} 题</button>
+          <span v-else-if="firstMissing >= 0">待答 {{ myQuestions.length - answeredCount }} 题</span>
+          <button v-else-if="answerPage < answerPages" type="button" :disabled="busy || !!answerConflicts.length" @click="changeAnswerPage(answerPages)">已答完，去交卷</button>
+          <span v-else>已答完，待提交</span>
+        </div>
         <p v-if="canAnswer && reviewNumbers" class="sharing-hint">第 {{ reviewNumbers }} 题已更新，请核对原作答并保存对应页面。</p>
         <div v-if="answerError" role="alert" class="sharing-alert error">{{ answerError }}</div>
         <section v-if="answerConflicts.length" class="sharing-conflicts" aria-label="答题冲突核对">
@@ -795,33 +988,33 @@ onBeforeUnmount(() => { disposed = true; epoch++; request?.abort(); answerLifeti
             <div v-if="submitted" class="sharing-answer"><strong>我的作答：{{ showAnswer(answers[q.id], q) || '未答' }}</strong><p v-if="q.reference_answer">参考答案（不自动判分）：{{ q.reference_answer }}</p><p>{{ q.explanation }}</p><blockquote v-if="q.evidence && (isAdmin || !q.images?.length)">{{ q.evidence }}</blockquote></div>
           </template>
           <template v-else>
-            <fieldset class="sharing-choices" :disabled="busy || !canAnswer"><legend class="sharing-visually-hidden">第{{ i + 1 }}题选项</legend>
-              <label v-for="(option, n) in q.options" :key="n" :class="{ checked: (answers[q.id] || []).includes(n) }"><input :type="q.type === 'single' ? 'radio' : 'checkbox'" :name="`sharing-answer-${q.id}`" :checked="(answers[q.id] || []).includes(n)" :aria-label="`第${i + 1}题选项${letters(n)}`" @change="pick(q, n, ($event.target as HTMLInputElement).checked)" /><span>{{ letters(n) }}. {{ option }}</span></label>
+            <fieldset class="sharing-choices" :disabled="busy || !canAnswer"><legend class="sharing-visually-hidden">第{{ (answerPage - 1) * PAGE_SIZE + i + 1 }}题选项</legend>
+              <label v-for="(option, n) in q.options" :key="n" :class="{ checked: (answers[q.id] || []).includes(n) }"><input :type="q.type === 'single' ? 'radio' : 'checkbox'" :name="`sharing-answer-${q.id}`" :checked="(answers[q.id] || []).includes(n)" :aria-label="`第${(answerPage - 1) * PAGE_SIZE + i + 1}题选项${letters(n)}`" @change="pick(q, n, ($event.target as HTMLInputElement).checked)" /><span>{{ letters(n) }}. {{ option }}</span></label>
             </fieldset>
             <div v-if="submitted" class="sharing-answer"><strong>我的作答：{{ showAnswer(q.selected ?? answers[q.id]) || '未答' }}</strong><p v-if="q.correct">正确答案：{{ correctAnswer(q) }}</p><p v-if="q.explanation">{{ q.explanation }}</p><blockquote v-if="q.evidence && (isAdmin || !q.images?.length)">{{ q.evidence }}</blockquote></div>
           </template>
         </article>
         <fieldset class="sharing-answer-controls" :disabled="busy || !!answerConflicts.length"><footer class="sharing-pagination v2-sharing-answerbar">
-          <button type="button" aria-label="答题上一页" :disabled="busy || answerPage <= 1" @click="canAnswer ? sendAnswers(false, answerPage - 1) : answerPage--"><ChevronLeft :size="16" />上一页</button>
+          <button type="button" aria-label="答题上一页" :disabled="busy || answerPage <= 1" @click="changeAnswerPage(answerPage - 1)"><ChevronLeft :size="16" />上一页</button>
           <span>第 {{ answerPage }} / {{ answerPages }} 页</span>
           <button v-if="canAnswer" type="button" :disabled="busy" @click="sendAnswers(false)"><Save :size="16" />保存本页进度</button>
-          <button v-if="answerPage < answerPages" type="button" aria-label="答题下一页" :disabled="busy" @click="canAnswer ? sendAnswers(false, answerPage + 1) : answerPage++"><ChevronRight :size="16" />{{ canAnswer ? '保存并下一页' : '下一页' }}</button>
+          <button v-if="answerPage < answerPages" type="button" aria-label="答题下一页" :disabled="busy" @click="changeAnswerPage(answerPage + 1)"><ChevronRight :size="16" />{{ canAnswer && editingAnswers ? '保存并下一页' : '下一页' }}</button>
           <button v-if="canAnswer && answerPage >= answerPages" type="button" class="primary" aria-label="提交全部答题" :disabled="busy || !lastPageComplete || answeredCount < myQuestions.length" @click="sendAnswers(true)"><Loader2 v-if="busy" :size="16" class="spin" /><Send v-else :size="16" />提交全部答题</button>
         </footer></fieldset>
       </section>
 
       <section v-if="sectionTab === 'people'" class="sharing-section">
-        <header><h3>参会人答题情况</h3><input v-model="personSearch" type="search" aria-label="搜索参会人" placeholder="搜索姓名 / 楼栋" /></header>
-        <p class="sharing-selection-summary" role="status">参会 {{ detail.participants.length }} 人 · 参加答题 {{ assignedCount }} 人 · 本次不做 {{ exemptedCount }} 人</p>
-        <p v-if="isAdmin && isDraft" class="sharing-selection-hint">取消勾选无需答题的参会人，保存后再发布。免做人员不发送题目或催答提醒。</p>
-        <details v-if="isAdmin && isDraft" class="sharing-add-people"><summary @click="loadPeople()">补充参会人</summary><input v-model="peopleSearch" type="search" aria-label="搜索补充参会人" placeholder="姓名或楼栋" /><div class="sharing-people-list"><button v-for="person in visiblePeople" :key="person.open_id" type="button" :disabled="busy || detail.participants.some((p: Dict) => p.open_id === person.open_id)" @click="addDraftParticipant(person)"><Plus :size="15" />{{ person.name }} {{ person.scope }}</button></div></details>
+        <header><h3>{{ quiz ? '测验答题情况' : '参会人答题情况' }}</h3><input v-model="personSearch" type="search" :aria-label="'搜索' + participantLabel" placeholder="搜索姓名 / 楼栋" /></header>
+        <p class="sharing-selection-summary" role="status">{{ quiz ? '名单' : '参会' }} {{ detail.participants.length }} 人 · 参加答题 {{ assignedCount }} 人 · 本次不做 {{ exemptedCount }} 人</p>
+        <p v-if="isAdmin && isDraft" class="sharing-selection-hint">取消勾选无需答题的人员，保存后再发布。免做人员不发送题目或催答提醒。</p>
+        <details v-if="isAdmin && isDraft" class="sharing-add-people"><summary @click="loadPeople()">补充{{ participantLabel }}</summary><input v-model="peopleSearch" type="search" :aria-label="'搜索补充' + participantLabel" placeholder="姓名或楼栋" /><div class="sharing-people-list"><button v-for="person in visiblePeople" :key="person.open_id" type="button" :disabled="busy || detail.participants.some((p: Dict) => p.open_id === person.open_id)" @click="addDraftParticipant(person)"><Plus :size="15" />{{ person.name }} {{ person.scope }}</button></div></details>
         <div class="sharing-table"><table><thead><tr><th v-if="isAdmin && isDraft">参加答题</th><th>姓名</th><th>楼栋</th><th>提交状态</th><th>选择题正确数</th><th>选择题正确率</th><th>通知</th><th v-if="detail.results?.length">答卷</th><th v-if="canManagePerson">操作</th></tr></thead><tbody>
           <tr v-for="p in pagedParticipants" :key="p.open_id" :class="{ 'sharing-exempted': p.exempted }">
             <td v-if="isAdmin && isDraft"><label class="sharing-participation"><input type="checkbox" :checked="!p.exempted" :disabled="busy" :aria-label="'参加答题：' + p.name" @change="setParticipation(p, ($event.target as HTMLInputElement).checked)" /><span>{{ p.exempted ? '本次不做' : '参加' }}</span></label></td>
             <td>{{ p.name }}</td><td>{{ p.scope || '未归楼' }}</td><td>{{ p.exempted ? '无需作答' : p.submitted_at ? '已提交' : '未提交' }}</td><td>{{ !p.submitted_at || !p.choice_count ? '—' : p.correct + '/' + p.choice_count }}</td><td>{{ !p.submitted_at || !p.choice_count ? '—' : Math.round(p.correct * 100 / p.choice_count) + '%' }}</td><td><span v-if="p.exempted">免做，不推送</span><span v-else-if="p.delivery_error" class="error-text">{{ p.delivery_error }}</span><span v-else>{{ p.delivery_status === 'pending' ? (isDraft ? '待发布' : '待发送') : deliveryLabel(p.delivery_status) }}</span></td><td v-if="detail.results?.length"><button v-if="!p.exempted" type="button" @click="selectResult(p.open_id)"><FileText :size="15" />{{ selectedPerson === p.open_id ? '收起答卷' : '查看答卷' }}</button><span v-else>—</span></td><td v-if="canManagePerson"><div class="sharing-person-actions"><button v-if="!isDraft && p.can_retry_delivery" type="button" :disabled="busy" :aria-label="'重试通知：' + p.name" @click="askPerson(p, 'retry-delivery')">重试通知</button><button v-if="!isDraft" type="button" :disabled="busy || !p.can_recall" :aria-label="'撤回通知：' + p.name" @click="askPerson(p, 'recall')">撤回通知</button><button type="button" class="sharing-danger" :disabled="busy || dirty" :aria-label="'删除记录：' + p.name" @click="askPerson(p, 'delete')">删除记录</button></div></td>
           </tr>
         </tbody></table></div>
-        <NPagination v-model:page="personPage" :item-count="participantsView.length" :page-size="12" :page-slot="5" aria-label="参会人分页" />
+        <NPagination v-model:page="personPage" :item-count="participantsView.length" :page-size="12" :page-slot="5" :aria-label="participantLabel + '分页'" />
       </section>
       <NModal :show="!!resultPaper" preset="card" class="v2-sharing-paper" :title="resultPaper?.name + ' · 本次答卷'" :style="{width:'min(760px,calc(100vw - 24px))'}" @update:show="(value: boolean) => { if (!value) selectedPerson = ''; }"><p v-if="resultLoading" role="status">正在读取答卷…</p><p v-if="resultError" role="alert">{{ resultError }}<button type="button" @click="selectedPerson && selectResult(selectedPerson)">关闭</button></p><section v-if="resultPaper && !resultLoading && !resultError" class="sharing-section"><header><span>共 {{ (resultPaper.question_ids || []).length }} 题 · 每页5题 · {{ resultPaper.submitted_at?.slice(0, 16).replace('T', ' ') || '尚未提交' }}</span></header><article v-for="(q, i) in resultQuestions" :key="q.id" class="sharing-question"><strong>{{ (resultPage - 1) * PAGE_SIZE + i + 1 }}. {{ q.stem }}</strong><LearningQuestionImages :batch-id="detail.id" :images="q.images || []" /><p v-for="(option, n) in q.options" :key="n">{{ letters(n) }}. {{ option }}</p>
         <p>作答：{{ showAnswer(q.type === 'interview' ? resultWrittenAnswer(q) : resultPaper.answers?.[q.id], q) || '未答' }}</p>
@@ -830,17 +1023,19 @@ onBeforeUnmount(() => { disposed = true; epoch++; request?.abort(); answerLifeti
       <section v-if="isAdmin && sectionTab === 'delivery'" class="sharing-section"><header><h3>通知与同步</h3><input v-model="personSearch" aria-label="搜索通知人员" placeholder="姓名或楼栋" /></header><div class="sharing-table"><table><thead><tr><th>人员</th><th>题单发送</th><th>最近催答</th><th>成绩通知</th></tr></thead><tbody><tr v-for="p in pagedParticipants" :key="p.open_id"><td>{{ p.name }} {{ p.scope }}</td><td v-for="prefix in ['delivery', 'reminder_delivery', 'result_delivery']" :key="prefix">{{ p.exempted ? '无需发送' : deliveryLabel(p[prefix + '_status']) }}<small v-if="p[prefix + '_error']" class="error-text">{{ p[prefix + '_error'] }}</small><small v-else>{{ p[prefix + '_at']?.slice(0, 16).replace('T', ' ') }}</small></td></tr></tbody></table></div><NPagination v-model:page="personPage" :item-count="participantsView.length" :page-size="12" :page-slot="5" aria-label="通知人员分页" /></section>
       <section v-if="isAdmin && sectionTab === 'delivery' && detail.weekly_reports?.length" class="sharing-section"><header><h3>最近群汇总</h3></header><div class="sharing-table"><table><thead><tr><th>统计截止</th><th>分组</th><th>发送状态</th><th>说明</th></tr></thead><tbody><tr v-for="r in detail.weekly_reports" :key="`${r.date}-${r.part}`"><td>{{ r.end }}</td><td>{{ r.part }} / {{ r.parts }}</td><td>{{ deliveryLabel(r.status) }}</td><td>{{ r.error || r.sent_at?.slice(0, 16).replace('T', ' ') || '等待后台发送' }}</td></tr></tbody></table></div></section>
       <section v-if="sectionTab === 'questions' && (isAdmin || (!paper && detail.questions?.length))" class="sharing-section v2-sharing-questions">
-        <header><h3>{{ isAdmin ? '题目与答案' : `我的${detail.questions.length}道题` }}</h3><span>{{ detail.questions.length }}题 · 手动{{ counts.manual }} / AI{{ counts.ai }}</span></header>
+        <header><h3>{{ isAdmin ? '题目与答案' : `我的${detail.questions.length}道题` }}</h3><span v-if="!quiz">{{ detail.questions.length }}题 · 手动{{ counts.manual }} / AI{{ counts.ai }}</span></header>
+        <LearningQuizDraw v-if="quiz && isAdmin && isDraft" :questions="detail.questions" :disabled="busy || loading"
+          @drawing="busy = $event" @apply="applyQuizDraw" />
         <div v-if="isAdmin && isDraft" class="sharing-editor-bar">
           <button type="button" aria-label="新增单选题" title="新增单选题" :disabled="!canEditQuestions" @click="addQuestion('single')"><Plus :size="15" />单选题</button>
           <button type="button" aria-label="新增多选题" title="新增多选题" :disabled="!canEditQuestions" @click="addQuestion('multiple')"><Plus :size="15" />多选题</button>
           <button type="button" aria-label="新增问答题" title="新增问答题" :disabled="!canEditQuestions" @click="addQuestion('interview')"><Plus :size="15" />问答题</button>
-          <span>手动 {{ counts.manual }} · AI {{ counts.ai }} · 合计 {{ counts.total }} / {{ TOTAL_MAX }} · AI剩余 {{ counts.aiLeft }}</span>
+          <span v-if="!quiz">手动 {{ counts.manual }} · AI {{ counts.ai }} · 合计 {{ counts.total }} / {{ TOTAL_MAX }} · AI剩余 {{ counts.aiLeft }}</span>
           <span class="sharing-paper-size">{{ paperSizeHint }}</span>
         </div>
         <div class="sharing-question-grid" :class="{'is-editing': isAdmin && (isDraft || !!revision)}">
         <article v-for="(q, i) in questions" :key="q.id" class="sharing-question" :data-origin="q.origin || 'ai'" :data-kind="q.type">
-          <header><strong>第 {{ (questionPage - 1) * PAGE_SIZE + i + 1 }} 题</strong><span>{{ typeLabels[q.type] }}</span><span class="sharing-origin" :class="q.origin || 'ai'">{{ originLabels[q.origin || 'ai'] }}</span></header>
+          <header><strong>第 {{ (questionPage - 1) * PAGE_SIZE + i + 1 }} 题</strong><span>{{ typeLabels[q.type] }}</span><span class="sharing-origin" :class="q.origin || 'ai'">{{ originLabel(q) }}</span></header>
           <template v-if="isAdmin && (isDraft || revision)">
             <div v-if="isDraft" class="sharing-question-tools">
               <label :for="`sharing-type-${q.id}`">题型<select :id="`sharing-type-${q.id}`" :value="q.type" :disabled="!canEditQuestions" @change="switchType(q, ($event.target as HTMLSelectElement).value)"><option v-for="(label, kind) in typeLabels" :key="kind" :value="kind">{{ label }}</option></select></label>
@@ -857,8 +1052,8 @@ onBeforeUnmount(() => { disposed = true; epoch++; request?.abort(); answerLifeti
               </div>
               <button v-if="!revision" type="button" :disabled="!canEditQuestions || q.options.length >= CHOICE_MAX" @click="addOption(q)"><Plus :size="15" />增加选项</button>
             </template>
-            <label>答案解析<textarea v-model="q.explanation" rows="2" maxlength="600" :disabled="busy" @input="questionChanged(q)" /></label>
-            <label>纪要/图片依据{{ (q.origin || 'ai') === 'manual' ? '（手动题可选）' : '（AI题必填，需能在纪要/资料或所选图片中核对）' }}<textarea v-model="q.evidence" rows="2" maxlength="800" :disabled="busy" @input="questionChanged(q)" /></label>
+            <label>答案解析{{ q.origin === 'bank' ? '（可选）' : '' }}<textarea v-model="q.explanation" rows="2" maxlength="600" :disabled="busy" @input="questionChanged(q)" /></label>
+            <label v-if="!quiz">纪要/图片依据{{ (q.origin || 'ai') === 'manual' ? '（手动题可选）' : '（AI题必填，需能在纪要/资料或所选图片中核对）' }}<textarea v-model="q.evidence" rows="2" maxlength="800" :disabled="busy" @input="questionChanged(q)" /></label>
             <LearningQuestionImages :batch-id="detail.id" :images="questionImages(q)" :source-images="detail.source_images || []" :image-ids="imageIds(q)" :editable="isDraft" :disabled="!canEditQuestions" @update:image-ids="selectQuestionImages(q, $event)" />
             <label v-if="needsImageConfirmation(q)" class="sharing-image-confirm"><input v-model="q.image_confirmed" type="checkbox" :disabled="!canEditQuestions" @change="changed" /><span>已对照原图核对题目与答案</span></label>
             <p v-if="questionIssues[i]" role="alert" class="sharing-question-error">{{ questionIssues[i] }}</p>
@@ -867,7 +1062,7 @@ onBeforeUnmount(() => { disposed = true; epoch++; request?.abort(); answerLifeti
           <template v-else><p>{{ q.stem }}</p><LearningQuestionImages :batch-id="detail.id" :images="q.images || []" /><p v-for="(option, n) in q.options" :key="n">{{ letters(Number(n)) }}. {{ option }}</p><div v-if="(isAdmin || submitted || !q.images?.length) && ((q.correct && q.correct.length) || q.reference_answer || q.explanation || q.evidence)" class="sharing-answer"><strong>{{ q.type === 'interview' ? '参考答案（不自动判分）：' + (q.reference_answer || '—') : '正确答案：' + (correctAnswer(q) || '—') }}</strong><p v-if="q.explanation">{{ q.explanation }}</p><blockquote v-if="q.evidence && (isAdmin || !q.images?.length)">{{ q.evidence }}</blockquote></div></template>
         </article>
         </div>
-        <footer class="sharing-pagination"><span>每页5题<span v-if="isAdmin && isDraft"> · 第{{ questionPage }}页手动{{ (detail.questions || []).slice((questionPage - 1) * PAGE_SIZE, questionPage * PAGE_SIZE).filter((q: Dict) => (q.origin || 'ai') === 'manual').length }}题</span></span><div><button type="button" aria-label="题目上一页" :disabled="questionPage <= 1" @click="questionPage--"><ChevronLeft :size="16" /></button><span>{{ questionPage }} / {{ Math.max(1, Math.ceil(detail.questions.length / PAGE_SIZE)) }}</span><button type="button" aria-label="题目下一页" :disabled="questionPage * PAGE_SIZE >= detail.questions.length" @click="questionPage++"><ChevronRight :size="16" /></button></div></footer>
+        <footer class="sharing-pagination"><span>每页5题<span v-if="!quiz && isAdmin && isDraft"> · 第{{ questionPage }}页手动{{ (detail.questions || []).slice((questionPage - 1) * PAGE_SIZE, questionPage * PAGE_SIZE).filter((q: Dict) => (q.origin || 'ai') === 'manual').length }}题</span></span><div><button type="button" aria-label="题目上一页" :disabled="questionPage <= 1" @click="questionPage--"><ChevronLeft :size="16" /></button><span>{{ questionPage }} / {{ Math.max(1, Math.ceil(detail.questions.length / PAGE_SIZE)) }}</span><button type="button" aria-label="题目下一页" :disabled="questionPage * PAGE_SIZE >= detail.questions.length" @click="questionPage++"><ChevronRight :size="16" /></button></div></footer>
       </section>
     </template>
     <ConfirmDialog :open="confirm.open" :title="confirm.title" :message="confirm.message" @resolve="resolved" />
@@ -893,12 +1088,26 @@ small,.sharing-meta,.sharing-pagination,.sharing-hint,.sharing-counts {color:#52
 .sharing-generate{display:grid;grid-template-columns:20px minmax(0,1fr);gap:4px 8px;align-items:center;margin:0 0 14px;font-weight:600;}.sharing-generate input{width:18px;height:18px;margin:0;accent-color:#2463df;}.sharing-generate small{font-weight:400;grid-column:2;}
 .sharing-inline{min-width:0;}.sharing-inline>input{flex:1 1 220px;min-width:0;}.sharing-inline button{flex:none;}
 .sharing-chips{list-style:none;display:flex;flex-wrap:wrap;gap:6px;margin:0;padding:0;min-width:0;}.sharing-chips li{display:inline-flex;align-items:center;gap:4px;max-width:100%;background:#f2f6fb;border:1px solid #dbe5f0;border-radius:999px;padding:3px 4px 3px 10px;font-size:12px;color:#405e85;}.sharing-chips li>span{overflow-wrap:anywhere;min-width:0;}.sharing-chip-x{min-height:26px;height:26px;width:26px;padding:0;border-radius:50%;border-color:transparent;color:#58708a;flex:none;}
+.sharing-create-fields>.sharing-create-title:only-child{grid-column:1/-1;}
 .sharing-create>.sharing-create-fields{display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:end;gap:10px;margin-bottom:10px;}.sharing-create-title{display:grid;gap:4px;max-width:520px;min-width:0;font-weight:600;}.sharing-create-title input{width:100%;box-sizing:border-box;font-weight:400;}.sharing-mode{border:0;margin:0;padding:0;min-width:0;}.sharing-mode legend{font-size:14px;font-weight:600;margin-bottom:6px;padding:0;}
 .sharing-exercises .sharing-creating-toolbar .sharing-title{flex-basis:auto;}.sharing-exercises .sharing-create .sharing-people-tools{display:grid;grid-template-columns:minmax(0,320px) auto;gap:8px;width:fit-content;max-width:100%;}.sharing-create>.sharing-roster{border:0;margin:0 0 12px;padding:0;}
 .sharing-create>.sharing-generation-options{align-items:center;flex-wrap:wrap;gap:8px 20px;margin-bottom:14px;}.sharing-generation-options>.sharing-generate,.sharing-generation-options>.sharing-types{margin:0;}
 .sharing-create>.sharing-create-actions{align-items:center;justify-content:space-between;flex-wrap:wrap;}.sharing-create-actions>.sharing-chips{flex:1 1 140px;}.sharing-create-actions>button{flex:none;}
 @media(max-width:360px){.sharing-create>.sharing-create-fields{grid-template-columns:minmax(0,1fr);}}
 .sharing-types{display:flex;align-items:center;flex-wrap:wrap;gap:8px 20px;border:0;margin:0 0 14px;padding:0;}.sharing-types label{display:flex;gap:8px;align-items:center;min-height:40px;cursor:pointer;}.sharing-types input{flex:none;width:18px;height:18px;margin:0;accent-color:#2463df;}.sharing-types small{flex-basis:100%;line-height:1.6;}
+.exercise-filter,.exercise-position {display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0 12px}
+.exercise-filter input {flex:1 1 180px;min-width:0;max-width:450px}
+.exercise-filter :is(input,select) {padding:8px 10px;border:1px solid var(--cf-border,#cad6e5);background:var(--soft-face,#fff);color:inherit;border-radius:8px}
+.sharing-answer-pane {scroll-margin-top:80px}
+.exercise-position progress {flex:1;min-width:0;max-width:100%;height:7px;accent-color:var(--v2-palette-accent,#1665cc)}
+.exercise-position {font-size:13px;color:var(--cf-muted,#52667d);font-variant-numeric:tabular-nums}
+.sharing-batch-meta,.sharing-metrics {font-variant-numeric:tabular-nums}
+@media(max-width:600px){
+  .exercise-filter{display:grid;grid-template-columns:minmax(0,1fr) auto auto}
+  .exercise-filter input{width:100%;grid-column:1/-1;box-sizing:border-box;min-height:40px}
+  .exercise-filter select{min-width:0;width:100%}
+  .sharing-answer-controls{padding-bottom:12px}
+}
 .sharing-empty{display:flex;min-height:160px;align-items:center;justify-content:center;flex-direction:column;gap:14px;color:#58708a;text-align:center;}.sharing-batches{border-top:1px solid #dce5ee;display:grid;min-width:0;}.sharing-batch{display:grid;width:100%;box-sizing:border-box;grid-template-columns:minmax(0,1fr) auto;gap:12px;text-align:left;border:0;border-bottom:1px solid #dce5ee;border-radius:0;padding:12px;color:inherit;height:auto;white-space:normal;}.sharing-batch-title{display:block;min-width:0;text-align:left;}.sharing-batch strong{display:block;overflow-wrap:anywhere;line-height:1.6;}.sharing-batch small{display:block;margin-top:4px;}.sharing-batch-meta{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0;white-space:nowrap;font-size:13px;}
 .sharing-status{background:#eef3fa;color:#405e85;border-radius:4px;padding:4px 8px;font-size:12px;white-space:nowrap;}.sharing-status.published{background:#e4f6ef;color:#11704f;}.sharing-status.failed{background:#fff0f0;color:#ab2948;}.sharing-status.generating,.sharing-status.queued{background:#fff4dc;color:#805a17;}
 .sharing-counts{overflow-wrap:anywhere;}

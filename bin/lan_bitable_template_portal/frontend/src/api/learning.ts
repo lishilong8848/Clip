@@ -1,6 +1,10 @@
 import { requestJson, requestPeople, type Dict } from "./client";
 import { completionDateError } from "../learningDates";
 
+export const bankLabels: Record<string, string> = {
+  written: "笔试题库", duty: "值班面试", professional: "专业面试", supplemental: "专项题库",
+};
+
 export type LearningApiOptions = {
   signal?: AbortSignal | null;
   onSyncPending?: () => void;

@@ -83,6 +83,15 @@ try{
           const items=url.searchParams.get('problems')==='1'?[problem]:[revision,problem];
           return ok({items,total:items.length,page:1});
         }
+        const quizId='0'.repeat(32),quizTitle='交接班风险识别';
+        if(url.pathname==='/api/learning/sharing' && url.searchParams.get('pending')==='1'){
+          return ok({items:[{id:quizId,title:quizTitle,exercise_kind:'quiz',answered:5,question_count:6,review_count:0}]});
+        }
+        if(url.pathname==='/api/learning/sharing/'+quizId){
+          const questions=Array.from({length:6},(_,i)=>({id:'q'+i,type:'single',stem:'值守安全第'+(i+1)+'题',options:['核对','跳过']}));
+          return ok({id:quizId,title:quizTitle,status:'published',exercise_kind:'quiz',version:1,questions,participants:[],
+            paper:{id:'attempt1',open_id:'ou_fixture',question_ids:questions.map(q=>q.id),draft_answers:{q0:[0],q1:[0],q2:[0],q3:[0],q4:[0]}}});
+        }
         if(designTest && url.pathname==='/api/learning/history')return ok({items:daily?[publicPaper(daily)]:[],total:daily?1:0});
         if(['/api/learning/review','/api/learning/history','/api/learning/issues','/api/learning/sharing'].includes(url.pathname))return ok({items:[],total:0});
         if(url.pathname==='/api/learning/papers')return ok({today:day,published,items:[url.searchParams.get('mode')==='practice'?practice:daily].filter(Boolean).map(publicPaper)});
@@ -140,6 +149,7 @@ try{
         for(const [width,height] of [[402,874],[820,1180]]){
           await page.setViewportSize({width,height});
           assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+          await page.getByRole('button',{name:'选择学练栏目',exact:true}).waitFor();
           const cta=tile.locator('.daily-action'), box=await cta.boundingBox();
           assert(box.width<=100&&box.height<=36&&box.x>=0&&box.x+box.width<=width,'continue action stays compact and within the viewport');
           assert((await tile.boundingBox()).height>=44,'the full card remains a comfortably sized target');
@@ -156,7 +166,7 @@ try{
         const bank=page.getByRole('region',{name:'题库列表'});
         await bank.getByText(revision.stem,{exact:true}).waitFor();
         const nav=page.getByRole('navigation',{name:'学练页面'});
-        const expectedTabs=['学习首页','个人画像','今日学练','错题与复习','学习历史','题目反馈','分享会练习','每日完成','题库管理','发布设置'];
+        const expectedTabs=['学习首页','个人画像','今日学练','错题与复习','学习历史','题目反馈','分享会练习','随堂测验','每日完成','题库管理','发布设置'];
         const tabNames=()=>nav.getByRole('button').allTextContents().then(items=>items.map(item=>item.trim()));
         assert.deepEqual(await tabNames(),expectedTabs);
         await nav.getByRole('button',{name:'学习首页',exact:true}).click();
@@ -234,7 +244,11 @@ try{
         assert.equal(await home.getByText('当班题单',{exact:true}).count(),0);
         await home.getByText('历史题单',{exact:true}).waitFor();
         await page.screenshot({path:path.join(output,'redesign-mobile-off-duty.png'),fullPage:true});
-        await nav.getByRole('button',{name:'分享会练习',exact:true}).click();
+        await home.getByRole('button',{name:/历史题单/}).click();
+        await page.locator('.lp-question .stem').getByText('隔离每日题单第1题',{exact:true}).waitFor();
+        await nav.getByRole('button',{name:'学习首页',exact:true}).click();
+        await page.getByRole('button',{name:'选择学练栏目',exact:true}).click();
+        await page.locator('.n-dropdown-option').filter({hasText:'分享会练习'}).click();
         await page.locator('.sharing-exercises').waitFor();
         assert.equal(claims.length,0);
         assert.deepEqual(errors,[]);
@@ -270,7 +284,12 @@ try{
         assert.equal(await page.getByRole('navigation',{name:'学练页面'}).count(),v2?1:0);
         const home=page.getByRole('region',{name:'个人学习首页'});
         const homeEntries=await home.getByRole('navigation',{name:'学习入口'}).getByRole('button').allTextContents();
-        assert.deepEqual(homeEntries,v2?[]:['自主练习','分享会练习','复习中心']);
+        assert.deepEqual(homeEntries,v2?[]:['自主练习','分享会练习','随堂测验','复习中心']);
+        const pending=home.getByRole('button',{name:/交接班风险识别/});
+        await pending.click();
+        await page.getByRole('radio',{name:'第6题选项A',exact:true}).waitFor();
+        assert.equal(await page.getByRole('button',{name:'刷新当前页面',exact:true}).count(),0);
+        await openSection('学习首页');await pending.waitFor();await ready();
         profileFailure=true;await page.getByRole('button',{name:'刷新当前页面',exact:true}).click();await ready();
         await home.getByText(/进度暂未读取/).waitFor();assert.equal(await home.getByText(/暂无已领取题目/).count(),0,'read failures must not claim no assignments');
         if(!v2){await page.getByRole('button',{name:'关闭错误提示',exact:true}).click();assert(await home.getByText(/进度暂未读取/).isVisible(),'dismissing an error is not a successful refresh');}
@@ -375,7 +394,8 @@ try{
         admin=true;await page.goto(origin+entry.replace('view=practice','view=overview')+(v2?'&tab=home':''));const management=page.getByRole('region',{name:'学习管理工作台'});await management.waitFor();await ready();
         if(v2)await page.getByRole('navigation',{name:'学练页面'}).getByRole('button',{name:'题目反馈',exact:true}).waitFor();
         else {
-          assert.equal(await management.getByRole('button').count(),6);
+          assert.equal(await management.getByRole('button').count(),7);
+          await management.getByRole('button',{name:/随堂测验/}).waitFor();
           await page.getByRole('navigation',{name:'学练页面'}).getByRole('button',{name:'待处理题目 0',exact:true}).waitFor();
         }
         await page.screenshot({path:path.join(output,`${v2?'v2':'legacy'}-${width}-admin.png`),fullPage:true,animations:'disabled'});

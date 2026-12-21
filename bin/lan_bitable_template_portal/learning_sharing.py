@@ -12,14 +12,19 @@ import secrets
 import unicodedata
 from contextlib import closing
 
-from .learning import LearningError, TZ, now, stamp
+from .learning import BANKS, LearningError, TZ, canonical, now, problems, stamp
 
 KINDS = {'sharing_batch', 'sharing_attempt', 'sharing_delivery'}
 QUESTION_TYPES = {'single': '单选题', 'multiple': '多选题', 'interview': '问答题'}
+EXERCISE_LABELS = {'sharing': '分享会练习', 'quiz': '随堂测验'}
+
+
+def exercise_path(batch):
+    return '/learning?tab=' + batch.get('exercise_kind', 'sharing') + '&batch_id=' + batch['id']
 
 
 def published_in_week(batch, start, end):
-    if not batch or batch.get('status') not in {'published', 'closed'}:
+    if not batch or batch.get('exercise_kind', 'sharing') != 'sharing' or batch.get('status') not in {'published', 'closed'}:
         return False
     try:
         instant = dt.datetime.fromisoformat(batch.get('published_at', ''))
@@ -124,12 +129,16 @@ def evidence_locations(batch, question):
     return result
 
 
-def validate_questions(questions, source, types=None, *, draft=False, images=()):
-    if not isinstance(questions, list) or not (0 if draft else 5) <= len(questions) <= 100:
+def validate_questions(questions, source, types=None, *, draft=False, images=(), quiz=False):
+    minimum = 1 if quiz else 5
+    if not isinstance(questions, list) or not (0 if draft else minimum) <= len(questions) <= 100:
+        if quiz:
+            raise LearningError('随堂测验发布时须有1至100道题。')
         raise LearningError('每批发布至少5题、合计最多100题；AI题最多40题。')
     if sum(isinstance(q, dict) and q.get('origin', 'ai') == 'ai' for q in questions) > 40:
         raise LearningError('AI题最多40题。')
     allowed = selected_types(types) if types is not None else list(QUESTION_TYPES)
+    normalize = canonical if quiz else normalized
     result, seen = [], set()
     image_by_id = {image['id']: image for image in images}
     source_basis = evidence_text(source)
@@ -138,14 +147,21 @@ def validate_questions(questions, source, types=None, *, draft=False, images=())
         if not isinstance(q, dict):
             raise LearningError('题目格式无效。')
         origin = q.get('origin', 'ai')
-        if not isinstance(origin, str) or origin not in {'ai', 'manual'}:
+        if not isinstance(origin, str) or origin not in ({'bank', 'manual'} if quiz else {'ai', 'manual'}):
             raise LearningError('题目来源无效。')
         permitted_types = allowed if origin == 'ai' else list(QUESTION_TYPES)
-        incomplete_draft = draft and origin == 'manual'
+        incomplete_draft = draft and origin != 'ai'
         values = {}
+        if origin == 'bank':
+            ref = q.get('bank_ref')
+            if (not isinstance(ref, dict) or not all(isinstance(ref.get(k), str) and 0 < len(ref[k]) <= 256
+                                                    for k in ('bank', 'id', 'version')) or ref['bank'] not in BANKS):
+                raise LearningError(f'第{index + 1}题缺少题库来源，请重新抽题。')
+            values['bank_ref'] = {k: ref[k] for k in ('bank', 'id', 'version')}
         for name, limit in (('stem', 500), ('explanation', 600)):
             value = q.get(name)
-            if not isinstance(value, str) or not value.strip() and not incomplete_draft or len(value) > limit:
+            required = not incomplete_draft and not (origin == 'bank' and name == 'explanation')
+            if not isinstance(value, str) or (required and not value.strip()) or len(value) > limit:
                 raise LearningError(f'第{index + 1}题的题干、解析或纪要依据缺失/过长。')
             values[name] = value.strip()
         evidence = q.get('evidence', '')
@@ -168,7 +184,7 @@ def validate_questions(questions, source, types=None, *, draft=False, images=())
             if not draft and any(image_by_id[i].get('mode') == 'vision' for i in ids) and not confirmed:
                 raise LearningError(f'第{index + 1}题包含图片识别内容，请对照原图核对题目与答案后再发布。')
             values.update(image_ids=ids, image_confirmed=confirmed)
-        identity = normalized(values['stem'])
+        identity = normalize(values['stem'])
         if not identity and not incomplete_draft or identity and identity in seen:
             raise LearningError('存在重复题干，请修订；不通过改编号凑足题量。')
         if identity:
@@ -185,7 +201,7 @@ def validate_questions(questions, source, types=None, *, draft=False, images=())
             continue
         if (not isinstance(options, list) or not 2 <= len(options) <= 6
                 or any(not isinstance(o, str) or not o.strip() and not incomplete_draft or len(o) > 300 for o in options)
-                or len({normalized(o) for o in options if o.strip()}) != len([o for o in options if o.strip()])):
+                or len({normalize(o) for o in options if o.strip()}) != len([o for o in options if o.strip()])):
             raise LearningError(f'第{index + 1}题须有2至6个不重复的非空选项。')
         if (not isinstance(correct, list) or not correct and not incomplete_draft or len(set(str(v) for v in correct)) != len(correct)
                 or any(type(v) is not int or not 0 <= v < len(options) for v in correct)):
@@ -198,6 +214,32 @@ def validate_questions(questions, source, types=None, *, draft=False, images=())
     if not draft and types is not None and ai_types and ai_types != set(allowed):
         raise LearningError('题目未包含所有已选题型，请补充题目后再发布。')
     return result
+
+
+def _quiz_snapshot(question):
+    """Convert a bank item without exposing its sync fields or dropping attachments."""
+    if (not question or question.get('status') != 'published' or question.get('_dirty')
+            or question.get('problems') or question.get('attachments')
+            or not isinstance(question.get('bank'), str) or question['bank'] not in BANKS):
+        return None
+    try:
+        if question.get('type') not in QUESTION_TYPES or problems(question):
+            return None
+        ref = {k: question[k] for k in ('bank', 'id', 'version')}
+        item = {'origin': 'bank', 'bank_ref': ref, 'type': question['type'], 'stem': question['stem'],
+                'explanation': question.get('analysis') or ''}
+        if question['type'] == 'interview':
+            item['reference_answer'] = question['answer_text']
+        else:
+            # Resolve stable option IDs in the current display order, never by answer letter.
+            options = question['options']
+            answers = set(question['correct_option_ids'])
+            item['options'] = [o['text'] for o in options]
+            item['correct'] = [i for i, o in enumerate(options) if o['id'] in answers]
+        return validate_questions([item], '', quiz=True)[0]
+    except (LearningError, KeyError, TypeError, AttributeError):
+        # One incompatible item must not prevent a draw from the rest of the bank.
+        return None
 
 
 def read_source(portal, url):
@@ -300,7 +342,7 @@ class SharingExercises:
     def batch(self, identity, conn=None):
         value = self.learning._get('sharing_batch', identity, conn)
         if not value or value.get('status') == 'deleted':
-            raise LearningError('分享会批次不存在。', 404)
+            raise LearningError('练习批次不存在。', 404)
         if value.get('status') == 'failed' and not value.get('participants'):
             value['participants'] = copy.deepcopy(value.get('requested_participants') or [])
         return value
@@ -314,6 +356,8 @@ class SharingExercises:
                 logging.warning('Sharing completion projection deferred after committed transaction')
 
     def changed_batch(self, batch, *dates):
+        if batch.get('exercise_kind') == 'quiz':
+            return
         published = ''
         try:
             value = dt.datetime.fromisoformat(str(batch.get('published_at') or '').replace('Z', '+00:00'))
@@ -341,7 +385,7 @@ class SharingExercises:
         with self.learning.transaction() as conn:
             batch = self.learning._get('sharing_batch', identity, conn)
             if not batch:
-                raise LearningError('分享会批次不存在。', 404)
+                raise LearningError('练习批次不存在。', 404)
             if batch.get('status') == 'deleted':
                 return {'id': identity, 'deleted': True}
             if version != batch['version']:
@@ -398,9 +442,70 @@ class SharingExercises:
         self.changed_batch(batch, (attempt or {}).get('date'), now().date().isoformat())
         return {'id': identity, 'deleted': True}
 
-    def create(self, url, operation_id, actor, question_types=None, *, material_urls=None, material_ids=None,
-               participant_ids=None, auto_generate=True, title='', import_questions=False, initial_questions=None):
+    def draw_quiz(self, payload, actor):
+        """Read-only preview. Only the reviewed snapshots are saved by create/edit."""
+        from .learning_personal import candidates
         self.learning._admin(actor)
+        count, bank = payload.get('count'), payload.get('bank', '')
+        excluded = payload.get('exclude_stems', [])
+        if type(count) is not int or not 1 <= count <= 100:
+            raise LearningError('请输入1至100之间的整数题量。')
+        if not isinstance(bank, str) or bank and bank not in BANKS:
+            raise LearningError('请选择有效题库。')
+        if (not isinstance(excluded, list) or len(excluded) + count > 100
+                or any(not isinstance(stem, str) or len(stem) > 500 for stem in excluded)):
+            raise LearningError('手动题和抽取题合计不能超过100道，请核对保留的题目。')
+        if not self.learning._restored:
+            raise LearningError('题库还在同步，请稍后再抽题。', 503)
+        stems, pool = {canonical(s) for s in excluded if s.strip()}, []
+        with closing(self.learning._connect()) as conn:
+            available = candidates(self.learning, conn)
+        # A retained manual stem also excludes rewrites of that question, in any bank.
+        families = {q['family_id'] for q in available if stems and isinstance(q.get('family_id'), str)
+                    and canonical(q.get('stem')) in stems}
+        for source in available:
+            if bank and source.get('bank') != bank:
+                continue
+            item = _quiz_snapshot(source)
+            if not item:
+                continue
+            stem = canonical(item['stem'])
+            family = source.get('family_id') or stem
+            if stem in stems or not isinstance(family, str) or family in families:
+                continue
+            stems.add(stem)
+            families.add(family)
+            pool.append(item)
+        if len(pool) < count:
+            raise LearningError(f'去重后仅有 {len(pool)} 道可用题，无法抽取 {count} 道。请减少题量或更换题库。')
+        picked = random.SystemRandom().sample(pool, count)
+        return {'questions': [{**item, 'id': f'q{i}'} for i, item in enumerate(picked, 1)], 'available': len(pool)}
+
+    def _check_quiz_sources(self, questions, conn):
+        # A draft may outlive an edit or withdrawal in the source bank. Never silently redraw.
+        families = set()
+        for index, question in enumerate(questions, 1):
+            if question.get('origin') != 'bank':
+                continue
+            ref = question['bank_ref']
+            source = self.learning._get('question', ref['id'], conn)
+            snapshot = _quiz_snapshot(source)
+            if not snapshot or snapshot['bank_ref'] != ref:
+                raise LearningError(f'第{index}题的题库原题已变更或不可用，请删除该题或重新抽题。', 409)
+            family = source.get('family_id') or canonical(source['stem'])
+            if not isinstance(family, str) or family in families:
+                raise LearningError(f'第{index}题与本次测验中的题库题重复。')
+            families.add(family)
+
+    def create(self, url, operation_id, actor, question_types=None, *, material_urls=None, material_ids=None,
+               participant_ids=None, auto_generate=True, title='', import_questions=False, initial_questions=None,
+               exercise_kind='sharing'):
+        self.learning._admin(actor)
+        if not isinstance(exercise_kind, str) or exercise_kind not in EXERCISE_LABELS:
+            raise LearningError('练习类型无效。')
+        quiz = exercise_kind == 'quiz'
+        if quiz and (auto_generate or import_questions or url or material_urls or material_ids):
+            raise LearningError('随堂测验请手动录题或从题库抽题，并选择答题人员。')
         types = selected_types(question_types if question_types is not None else ['single'])
         from .sharing_sources import source_url
         target = source_url(url) if url is not None and url != '' else ''
@@ -416,9 +521,10 @@ class SharingExercises:
         initial = []
         if initial_questions is not None:
             if auto_generate or not isinstance(initial_questions, list) or any(
-                    not isinstance(q, dict) or q.get('origin') != 'manual' for q in initial_questions):
+                    not isinstance(q, dict) or not (q.get('origin') == 'manual' or quiz and q.get('origin') == 'bank')
+                    for q in initial_questions):
                 raise LearningError('初始题目仅用于关闭AI生成后的人工出题草稿。')
-            initial = validate_questions(initial_questions, '', draft=True)
+            initial = validate_questions(initial_questions, '', draft=True, quiz=quiz)
         if (auto_generate and not (target or links or files)) or not isinstance(operation_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{16,80}', operation_id):
             raise LearningError('请选择出题资料，并重新提交。')
         if not target and not selected:
@@ -434,22 +540,25 @@ class SharingExercises:
         with self.learning.transaction() as conn:
             prior = self.learning._get('sharing_batch', identity, conn)
             if prior:
-                if (prior['url'] != target or prior.get('question_types', ['single']) != types
+                if (prior.get('exercise_kind', 'sharing') != exercise_kind
+                        or prior['url'] != target or prior.get('question_types', ['single']) != types
                         or prior.get('request_fingerprint', fingerprint) != fingerprint
                         or not prior.get('request_fingerprint') and (links or files or selected or not auto_generate or title)):
-                    raise LearningError('重复提交的链接已变化，请刷新。', 409)
+                    raise LearningError('重复提交的练习内容已变化，请刷新。', 409)
                 return {'id': identity}
+            if quiz:
+                self._check_quiz_sources(initial, conn)
             active = conn.execute("SELECT count(*) FROM documents WHERE kind='sharing_batch' AND json_extract(payload,'$.status') IN ('queued','generating')").fetchone()[0]
             if active >= 3 and (auto_generate or not selected):
                 raise LearningError('已有纪要正在生成，请等待完成后再提交。', 429)
             batch = {'id': identity, 'url': target, 'title': '正在读取纪要', 'status': 'queued', 'version': 1,
                      'owner': actor['id'], 'created_at': stamp(), 'date': now().date().isoformat(), 'questions': initial, 'participants': [], 'question_types': types}
-            batch.update(material_urls=links, material_ids=files, requested_participants=[directory[pid] for pid in selected],
+            batch.update(exercise_kind=exercise_kind, material_urls=links, material_ids=files, requested_participants=[directory[pid] for pid in selected],
                          auto_generate=auto_generate, requested_title=title.strip(), request_fingerprint=fingerprint,
                          import_questions=import_questions)
             batch['participants'] = copy.deepcopy(batch['requested_participants'])
             if not auto_generate and selected and not (target or links or files):
-                batch.update(status='draft', title=title.strip() or '手动录题', questions=initial, source={'text': '', 'sources': []})
+                batch.update(status='draft', title=title.strip() or ('随堂测验' if quiz else '手动录题'), questions=initial, source={'text': '', 'sources': []})
             self.learning._put('sharing_batch', identity, batch, conn)
             self.learning._put('local', 'self_practice_sync', {'enabled': True}, conn, False)
         return {'id': identity}
@@ -472,7 +581,7 @@ class SharingExercises:
         batch = self.batch(identity)
         participants = [p for p in batch['participants'] if self.permitted(actor, p)]
         if not actor.get('is_admin') and (not participants or batch['status'] not in {'published', 'closed'}):
-            raise LearningError('无权查看此分享会练习。', 403)
+            raise LearningError('无权查看此练习。', 403)
         all_attempts = self.attempts(identity, summary=progress_only or compact)
         attempts = [p for p in all_attempts if self.permitted(actor, p)]
         values = {p['open_id']: p for p in attempts}
@@ -528,7 +637,7 @@ class SharingExercises:
         result = {k: batch.get(k, '') for k in ('id', 'title', 'url', 'status', 'version', 'created_at', 'published_at', 'error', 'progress', 'generation_note')}
         if batch.get('revised_at'):
             result['revised_at'] = batch['revised_at']
-        result.update(participants=participants, question_count=len(batch['questions']),
+        result.update(exercise_kind=batch.get('exercise_kind', 'sharing'), participants=participants, question_count=len(batch['questions']),
                       completed=sum(bool(p['submitted_at']) for p in participants if not p['exempted']),
                       total=sum(not p['exempted'] for p in participants), attendee_total=len(participants))
         result['question_types'] = batch.get('question_types') or [kind for kind in QUESTION_TYPES if any(q['type'] == kind for q in batch['questions'])]
@@ -555,6 +664,7 @@ class SharingExercises:
         if not progress_only:
             own_questions = [copy.deepcopy(q) for q in batch['questions'] if mine and q['id'] in mine['question_ids']]
             for q in own_questions:
+                q.pop('bank_ref', None)
                 if not mine.get('submitted_at'):
                     for name in ('correct', 'reference_answer', 'explanation', 'evidence'): q.pop(name, None)
                 else:
@@ -570,6 +680,8 @@ class SharingExercises:
             if not progress_only:
                 fields = ('name', 'open_id', 'correct', 'submitted_at') if compact else ('name', 'open_id', 'question_ids', 'answers', 'correct', 'submitted_at')
                 result['results'] = [{k: p.get(k) for k in fields} for p in attempts]
+            if batch.get('exercise_kind') == 'quiz':
+                return result
             with closing(self.learning._connect()) as conn:
                 notices = [json.loads(row[0]) for row in conn.execute("""
                     SELECT payload FROM documents
@@ -598,10 +710,47 @@ class SharingExercises:
             raise LearningError('此批次没有该人员答卷。', 404)
         return {k: attempt.get(k) for k in ('name', 'open_id', 'question_ids', 'answers', 'correct', 'submitted_at')}
 
-    def listing(self, actor, page=1):
+    def pending_for_user(self, actor):
+        """Home shows only this account's active assignments, never the managed roster."""
+        if actor.get('shared_account') or not actor.get('id'):
+            return {'items': []}
+        with closing(self.learning._connect()) as conn:
+            rows = conn.execute("""
+                SELECT b.key AS id, json_extract(b.payload,'$.title') AS title,
+                       COALESCE(json_extract(b.payload,'$.exercise_kind'),'sharing') AS exercise_kind,
+                       json_array_length(a.payload,'$.question_ids') AS question_count,
+                       (SELECT count(*) FROM json_each(a.payload,'$.draft_answers')) AS answered,
+                       COALESCE(json_array_length(a.payload,'$.review_ids'),0) AS review_count
+                FROM documents b JOIN documents a ON a.kind='sharing_attempt'
+                     AND json_extract(a.payload,'$.batch_id')=b.key AND json_extract(a.payload,'$.open_id')=?
+                WHERE b.kind='sharing_batch' AND json_extract(b.payload,'$.status')='published'
+                  AND COALESCE(json_extract(a.payload,'$.submitted_at'),'')=''
+                  AND COALESCE(json_extract(a.payload,'$.deleted_at'),'')=''
+                  AND EXISTS (SELECT 1 FROM json_each(b.payload,'$.participants') p WHERE json_extract(p.value,'$.open_id')=?)
+                  AND NOT EXISTS (SELECT 1 FROM json_each(b.payload,'$.excluded_open_ids') x WHERE x.value=?)
+                ORDER BY json_extract(b.payload,'$.published_at') DESC, b.key
+            """, (actor['id'],) * 3)
+            return {'items': [dict(row) for row in rows]}
+
+    def listing(self, actor, page=1, exercise_kind='sharing', *, search='', status=''):
+        if not isinstance(exercise_kind, str) or exercise_kind not in EXERCISE_LABELS:
+            raise LearningError('练习类型无效。')
+        if status not in ('', 'published', 'closed', 'draft', 'failed', 'generating') or len(search) > 200:
+            raise LearningError('请检查练习状态或搜索内容。')
         try: page = max(1, min(10000, int(page)))
         except (TypeError, ValueError): raise LearningError('页码无效。') from None
         where, args = "kind='sharing_batch' AND COALESCE(json_extract(payload,'$.status'),'')!='deleted'", []
+        # Existing manual exercises predate the discriminator and remain sharing exercises.
+        where += " AND COALESCE(json_extract(payload,'$.exercise_kind'),'sharing')=?"
+        args.append(exercise_kind)
+        if search.strip():
+            where += " AND instr(lower(json_extract(payload,'$.title')),lower(?))>0"
+            args.append(search.strip())
+        if status == 'generating':
+            where += " AND json_extract(payload,'$.status') IN ('queued','generating')"
+        elif status:
+            where += " AND json_extract(payload,'$.status')=?"
+            args.append(status)
         if not actor.get('is_admin'):
             where += " AND json_extract(payload,'$.status') IN ('published','closed') AND EXISTS (SELECT 1 FROM json_each(documents.payload,'$.participants') p WHERE "
             if actor.get('shared_account') and actor.get('scope'):
@@ -610,14 +759,31 @@ class SharingExercises:
                 where += "json_extract(p.value,'$.open_id')=?)"; args.append(actor['id'])
         with closing(self.learning._connect()) as conn:
             total = conn.execute('SELECT count(*) FROM documents WHERE ' + where, args).fetchone()[0]
-            rows = conn.execute("SELECT json_object('id',key,'title',json_extract(payload,'$.title'),'status',json_extract(payload,'$.status'),'version',json_extract(payload,'$.version'),'created_at',json_extract(payload,'$.created_at'),'question_count',json_array_length(payload,'$.questions'),'participants',json_extract(payload,'$.participants'),'excluded',json_extract(payload,'$.excluded_open_ids')) FROM documents WHERE " + where + ' ORDER BY updated DESC LIMIT 15 OFFSET ?', [*args, (page - 1) * 15]).fetchall()
+            page = min(page, max(1, (total + 14) // 15))
+            rows = conn.execute("SELECT json_object('id',key,'title',json_extract(payload,'$.title'),'status',json_extract(payload,'$.status'),'version',json_extract(payload,'$.version'),'created_at',json_extract(payload,'$.created_at'),'published_at',json_extract(payload,'$.published_at'),'question_count',json_array_length(payload,'$.questions'),'participants',json_extract(payload,'$.participants'),'excluded',json_extract(payload,'$.excluded_open_ids')) FROM documents WHERE " + where + ' ORDER BY updated DESC, key DESC LIMIT 15 OFFSET ?', [*args, (page - 1) * 15]).fetchall()
             items = [json.loads(row[0]) for row in rows]
             ids = [item['id'] for item in items]
-            submitted = {(row[0], row[1]) for row in conn.execute("SELECT json_extract(payload,'$.batch_id'),json_extract(payload,'$.open_id') FROM documents WHERE kind='sharing_attempt' AND COALESCE(json_extract(payload,'$.submitted_at'),'')<>'' AND json_extract(payload,'$.batch_id') IN (" + ','.join('?' for _ in ids) + ')', ids)} if ids else set()
+            submitted, mine = set(), {}
+            if ids:
+                owner = '' if actor.get('shared_account') else actor['id']
+                for bid, person, done, size, saved in conn.execute("""
+                    SELECT json_extract(payload,'$.batch_id'), json_extract(payload,'$.open_id'),
+                           json_extract(payload,'$.submitted_at'), json_array_length(payload,'$.question_ids'),
+                           CASE WHEN json_extract(payload,'$.open_id')=? THEN
+                             (SELECT count(*) FROM json_each(documents.payload,'$.draft_answers')) END
+                    FROM documents WHERE kind='sharing_attempt'
+                      AND COALESCE(json_extract(payload,'$.deleted_at'),'')=''
+                      AND json_extract(payload,'$.batch_id') IN (""" + ','.join('?' for _ in ids) + ')', [owner, *ids]):
+                    if done:
+                        submitted.add((bid, person))
+                    if owner and person == owner:
+                        mine[bid] = {'submitted': bool(done), 'answered': size if done else saved, 'total': size}
         for item in items:
             excluded = set(item.pop('excluded') or [])
             people = [p for p in item.pop('participants') or [] if self.permitted(actor, p) and p['open_id'] not in excluded]
-            item.update(total=len(people), completed=sum((item['id'], p['open_id']) in submitted for p in people))
+            if item['id'] in mine and any(p['open_id'] == actor['id'] for p in people):
+                item['mine'] = mine[item['id']]
+            item.update(exercise_kind=exercise_kind, total=len(people), completed=sum((item['id'], p['open_id']) in submitted for p in people))
         return {'items': items, 'total': total, 'page': page}
 
     def image(self, identity, image_id, actor):
@@ -650,7 +816,10 @@ class SharingExercises:
             if (not isinstance(excluded, list) or any(not isinstance(oid, str) or oid not in known for oid in excluded)
                     or len(set(excluded)) != len(excluded)):
                 raise LearningError('免做人员必须从本批参会名单选择，且不能重复。')
-            batch['questions'] = validate_questions(payload.get('questions'), batch.get('source', {}).get('text', ''), batch.get('question_types'), draft=True, images=batch.get('source', {}).get('images', []))
+            batch['questions'] = validate_questions(payload.get('questions'), batch.get('source', {}).get('text', ''), batch.get('question_types'),
+                                                    draft=True, images=batch.get('source', {}).get('images', []), quiz=batch.get('exercise_kind') == 'quiz')
+            if batch.get('exercise_kind') == 'quiz':
+                self._check_quiz_sources(batch['questions'], conn)
             batch['excluded_open_ids'] = excluded
             if batch['status'] == 'failed':
                 batch.update(status='draft', auto_generate=False, error='', progress='', generation_state={})
@@ -702,6 +871,7 @@ class SharingExercises:
                 if (not isinstance(after, dict) or after.get('id') != before['id']
                         or after.get('type') != before['type']
                         or after.get('origin', 'ai') != before.get('origin', 'ai')
+                        or after.get('bank_ref') != before.get('bank_ref')
                         or after.get('image_ids', []) != before.get('image_ids', [])
                         or not isinstance(after.get('options'), list)
                         or len(after['options']) != len(before['options'])):
@@ -710,8 +880,9 @@ class SharingExercises:
                        for n, opt in enumerate(after['options'])):
                     raise LearningError(f'第{i}题不能调整原选项顺序，避免已有作答错位。')
             source = batch.get('source') or {}
+            quiz = batch.get('exercise_kind') == 'quiz'
             questions = validate_questions(incoming, source.get('text', ''), batch.get('question_types'),
-                                           images=source.get('images', []))
+                                           images=source.get('images', []), quiz=quiz)
             changes = {q['id']: prev for prev, q in zip(old, questions) if prev != q}
             if not changes:
                 raise LearningError('试题内容没有变化。')
@@ -747,7 +918,9 @@ class SharingExercises:
                 self._check_card_size(sizing, attempt)
                 if not attempt['submitted_at'] or changed_keys.intersection(ids):
                     self.learning._put('sharing_attempt', attempt['id'], attempt, conn)
-            for qid, previous in changes.items():
+            # Classroom questions live in the batch, never in the meeting minutes bank.
+            bank_changes = {} if quiz else changes
+            for qid, previous in bank_changes.items():
                 jid = f'bank:{identity}:{qid}'
                 job = self.learning._get('sharing_delivery', jid, conn)
                 if not job or job.get('kind') != 'bank' or job.get('batch_id') != identity or job.get('question_id') != qid:
@@ -776,14 +949,21 @@ class SharingExercises:
                 raise LearningError('仅可发布当前版本的已核对草稿。', 409)
             if self.attempts(identity, conn):
                 raise LearningError('此批已有分配记录但发布状态尚未恢复完整，禁止重新抽题；请先恢复同步。', 409)
-            questions = validate_questions(batch['questions'], batch['source']['text'], batch.get('question_types'), images=batch['source'].get('images', []))
+            quiz = batch.get('exercise_kind') == 'quiz'
+            questions = validate_questions(batch['questions'], batch['source']['text'], batch.get('question_types'),
+                                           images=batch['source'].get('images', []), quiz=quiz)
             if any(q.get('image_ids') for q in questions):
                 url = self.learning.portal_url()
                 if not url:
                     raise LearningError('题图需要可用的学练入口，请核对门户地址后发布。', 503)
-                batch['image_page_url'] = url.rstrip('/') + '/learning?tab=sharing&batch_id=' + identity
+                batch['image_page_url'] = url.rstrip('/') + exercise_path(batch)
             participants = assigned_participants(batch)
-            if not participants: raise LearningError('请至少保留一位参会人参加答题。')
+            if not participants: raise LearningError('请至少保留一位答题人。')
+            if quiz:
+                self._check_quiz_sources(questions, conn)
+                directory = {p['person_id']: p['open_id'] for p in self.people()}
+                if any(directory.get(p['person_id']) != p['open_id'] for p in participants):
+                    raise LearningError('答题名单中有人员已停用或账号已变化，请核对后再发布。', 409)
             batch['date'] = now().date().isoformat()
             batch['business_date'] = batch['date']
             sizing_batch = self._sizing_batch(batch, questions, app_id)
@@ -792,14 +972,16 @@ class SharingExercises:
                 aid = key(identity, person['open_id'])
                 attempt = {**person, 'id': aid, 'batch_id': identity, 'date': batch['date'], 'app_id': app_id,
                            'card_created_at': stamp(),
-                           'question_ids': sample_questions(questions, rng), 'ticket': secrets.token_urlsafe(32),
+                           'question_ids': [q['id'] for q in questions] if quiz else sample_questions(questions, rng),
+                           'ticket': secrets.token_urlsafe(32),
                            'answers': {}, 'correct': None, 'submitted_at': '', 'delivery_status': 'pending'}
                 attempt.update(draft_answers={}, progress_version=0)
                 self._check_card_size(sizing_batch, attempt)
                 self.learning._put('sharing_attempt', aid, attempt, conn)
                 self.enqueue(conn, 'paper', 'paper:' + aid, batch_id=identity, attempt_id=aid)
-            for question in questions:
-                self.enqueue(conn, 'bank', f"bank:{identity}:{question['id']}", batch_id=identity, question_id=question['id'])
+            if not quiz:
+                for question in questions:
+                    self.enqueue(conn, 'bank', f"bank:{identity}:{question['id']}", batch_id=identity, question_id=question['id'])
             batch.update(status='published', questions=questions, version=batch['version'] + 1,
                          published_at=stamp(), published_by=actor['id'], app_id=app_id)
             self.learning._put('sharing_batch', identity, batch, conn)
@@ -821,7 +1003,7 @@ class SharingExercises:
             from .feishu_card_lifetime import expired, EXPIRED_CARD_MESSAGE, expired_card
             if expired(attempt.get('card_created_at') or batch.get('published_at'), now=now().timestamp()):
                 return {'ok': True, 'toast': EXPIRED_CARD_MESSAGE,
-                        'card': expired_card(self.learning.portal_url().rstrip('/') + '/learning?tab=sharing&batch_id=' + batch['id'])}
+                        'card': expired_card(self.learning.portal_url().rstrip('/') + exercise_path(batch))}
             if attempt['submitted_at']:
                 batch = self.batch(attempt['batch_id'], conn)
                 return {'ok': True, 'toast': '已提交，保留首次成绩。请在灯塔查看答卷。' if attempt.get('notifications_recalled') else '已提交，保留首次成绩；答案已安排发送。',
@@ -1007,7 +1189,8 @@ def exercise_card(batch, attempt, *, reminder=False, result=False, page=None):
         page = missing // 5
     if type(page) is not int or not 0 <= page < pages:
         raise LearningError('答卷页码无效。')
-    title = ('分享会练习 · 答题结果' if result else '分享会练习 · 未完成提醒' if reminder else f'分享会练习 · {count}道题')
+    label = EXERCISE_LABELS[batch.get('exercise_kind', 'sharing')]
+    title = label + ' · ' + ('答题结果' if result else '未完成提醒' if reminder else f'{count}道题')
     elements = [{'tag': 'div', 'text': plain(batch['title'])}, {'tag': 'div', 'text': plain(attempt['name'] + (' · 已完成' if result else f' · 共{count}题，已保存{len(attempt.get("draft_answers", {}))}题') + f' · 第{page + 1}/{pages}页')}]
     if attempt.get('review_ids') and not result:
         numbers = '、'.join(str(attempt['question_ids'].index(qid)+1) for qid in attempt['review_ids'])
@@ -1025,6 +1208,10 @@ def exercise_card(batch, attempt, *, reminder=False, result=False, page=None):
         q = questions[qid]
         heading = f"{index + 1}. {QUESTION_TYPES[q['type']]} · {q['stem']}"
         target = elements if result else form
+        if result:
+            basis = ('画像学练题库' if q.get('origin') == 'bank' else '专业经验人工题'
+                     if q.get('origin') == 'manual' else '原文依据：' + q['evidence'])
+            explanation = '\n'.join(filter(None, (q['explanation'], basis)))
         target.append({'tag': 'div', 'text': plain(heading)})
         inline_images = []
         for image_id in q.get('image_ids', []):
@@ -1046,7 +1233,7 @@ def exercise_card(batch, attempt, *, reminder=False, result=False, page=None):
                 answer = text[:200] + ('…（完整作答已保存）' if len(text) > 200 else '')
                 if image_count:
                     answer += ('\n' if answer else '') + f'作答图片 {image_count} 张，已保存在灯塔答卷中。'
-                target.append({'tag': 'div', 'text': plain('你的作答：' + answer + '\n参考答案：' + q['reference_answer'] + '\n' + q['explanation'] + '\n' + ('专业经验人工题' if q.get('origin') == 'manual' else '原文依据：' + q['evidence']))})
+                target.append({'tag': 'div', 'text': plain('你的作答：' + answer + '\n参考答案：' + q['reference_answer'] + '\n' + explanation)})
             else:
                 target.append({'tag': 'input', 'name': qid, 'input_type': 'multiline_text', 'rows': 3,
                                'max_length': 1000, 'required': False, 'default_value': text, 'placeholder': plain('请输入文字答案，最多1000字')})
@@ -1066,7 +1253,7 @@ def exercise_card(batch, attempt, *, reminder=False, result=False, page=None):
                 lines.append(label)
             target.append({'tag': 'markdown', 'content': '\n'.join(lines)})
             target.append({'tag': 'div', 'text': plain('你的选择：' + '、'.join(chr(65 + i) for i in attempt['answers'][qid])
-                + '\n正确答案：' + '、'.join(chr(65 + i) for i in q['correct']) + '\n' + q['explanation'] + '\n' + ('专业经验人工题' if q.get('origin') == 'manual' else '原文依据：' + q['evidence']))})
+                + '\n正确答案：' + '、'.join(chr(65 + i) for i in q['correct']) + '\n' + explanation)})
         else:
             target.append({'tag': 'div', 'text': plain('\n'.join(f'{chr(65 + i)}. {text}' for i, text in enumerate(q['options'])))})
             target.append({'tag': 'select_static' if q['type'] == 'single' else 'multi_select_static', 'name': qid,

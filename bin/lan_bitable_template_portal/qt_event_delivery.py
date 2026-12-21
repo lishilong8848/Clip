@@ -75,13 +75,23 @@ class QtEventDelivery:
             if event:
                 latest = self.operation(event["latest"])
                 archive = self.operation(event["last_archive_operation"]) if event.get("last_archive_operation") else None
-                if (latest["delivery_state"] == "pending" or (archive and archive.get("archive_state") != "synced")
-                        or (local_only and event.get("target_record_id"))):
+                if latest["delivery_state"] == "pending" or (archive and archive.get("archive_state") != "synced"):
                     return {"ok": False, "message": "事件正在发送或归档，请等待多维记录同步并刷新后再删除。"}
                 if target and active and self.bound_event(active) not in ("", event_id):
                     return {"ok": False, "message": "当前活动条目已关联另一代事件，请刷新后核对。"}
                 if target and event.get("target_record_id") not in ("", target):
                     return {"ok": False, "message": "删除目标与原事件记录不一致。"}
+                if local_only and event.get("target_record_id"):
+                    if not target and data.get("_is_placeholder_record"):
+                        removed, qt_event_id = self.store.discard_recreated_qt_event_draft(
+                            active_item_id=active, local_record_id=record, operation_id=data.get("operation_id"),
+                        )
+                        if removed:
+                            self.runtime.action_queue_event.set()
+                            return {"ok": True, "record_id": "", "active_item_id": active,
+                                    "remote_deleted": False, "local_cleanup_completed": True,
+                                    "recreated_draft_removed": True, "qt_event_id": qt_event_id}
+                    return {"ok": False, "message": "原事件已关联多维记录，当前条目状态有变化，请刷新后再删除。"}
             result = remove(command)
             if (event and target and result.get("ok") and result.get("remote_deleted")
                     and result.get("local_cleanup_completed") and result.get("record_id") == target):

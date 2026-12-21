@@ -125,6 +125,37 @@ class QtEventDeliveryTests(unittest.TestCase):
         w._remove_active_item_widget_only.assert_not_called()
         self.assertEqual(w.cache_delete_count,0)
 
+    def test_recreated_draft_delete_ack_removes_only_the_confirmed_projection(self):
+        from test_qt_shell_backend_events import _ImmediateDeleteHarness
+
+        old = {**self.data, "origin": "clipboard_recreated_after_delete", "_upload_operation_id": ""}
+        for name, replacement in (
+            ("same draft", None),
+            ("newly copied draft", {**old, "text": old["text"] + "（重新复制）"}),
+            ("newly uploaded event", {**old, "record_id": "recNext", "target_record_id": "recNext",
+                                     "_is_placeholder_record": False}),
+        ):
+            with self.subTest(name=name):
+                self.write(old)
+                w = _ImmediateDeleteHarness(remote_deleted=False)
+                w._find_active_item_by_active_item_id = Mock(return_value=(self.window.list_active_event, self.card))
+                w._is_valid_list_item = Mock(return_value=True)
+                w._remove_active_item_widget_only = Mock()
+                def submit(data):
+                    w.backend_started.set()
+                    self.assertTrue(w.backend_release.wait(2))
+                    return True, "", {"remote_deleted": False, "local_only_removed": True,
+                                      "recreated_draft_removed": True}
+                w._submit_delete_active_item_to_backend = submit
+                w._delete_active_item(old)
+                self.assertTrue(w.backend_started.wait(2))
+                if replacement is not None:
+                    self.write(replacement)
+                w.backend_release.set()
+                self.assertTrue(w.backend_finished.wait(2))
+                self.assertEqual(w.cache_delete_count, 0)
+                self.assertEqual(w._remove_active_item_widget_only.call_count, int(replacement is None))
+
     def test_receipt_before_ack_and_replayed_http_final_finish_end_once(self):
         self.deliver(self.final(name="结束"), "end")
         self.window._do_move_to_history.assert_called_once()

@@ -13,7 +13,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect
 
 from .learning import LearningError, now, stamp
-from .learning_sharing import SharingExercises, exercise_card, key, published_in_week, read_source, weekly_card
+from .learning_sharing import SharingExercises, exercise_card, exercise_path, key, published_in_week, read_source, weekly_card
 from .sharing_sources import SharingMaterials, combine_sources, read_material_link, source_url
 
 
@@ -500,11 +500,11 @@ class SharingRuntime:
                         raise LearningError('飞书应用已更换，旧批次不能跨应用发送；请核对原应用设置。', 409)
                     if not await asyncio.to_thread(self.allowed, attempt['open_id']):
                         raise LearningError('参会账号已停用或无学练权限，未发送。', 403)
-                    batch = {**batch, 'learning_url': core.learning.portal_url().rstrip('/') + '/learning?tab=sharing&batch_id=' + batch['id']}
+                    batch = {**batch, 'learning_url': core.learning.portal_url().rstrip('/') + exercise_path(batch)}
                     if batch.get('image_page_url'):
                         url = core.learning.portal_url()
                         if url:
-                            batch = {**batch, 'image_page_url': url.rstrip('/') + '/learning?tab=sharing&batch_id=' + batch['id']}
+                            batch = {**batch, 'image_page_url': url.rstrip('/') + exercise_path(batch)}
                     from .feishu_card_lifetime import expired
                     if not expired(attempt.get('card_created_at') or batch.get('published_at'), now=now().timestamp()):
                         batch = await self.prepare_card_images(batch, attempt, bot)
@@ -617,14 +617,23 @@ def install(app, controller, runtime, get_learning, identity, read_json, check_o
                 if request.url.path.endswith('/sharing/people'):
                     core.learning._admin(actor)
                     data = {'items': await asyncio.to_thread(core.people)}
+                elif not bid and request.query_params.get('pending') == '1':
+                    data = await asyncio.to_thread(core.pending_for_user, actor)
                 elif bid and request.query_params.get('person'):
                     data = await asyncio.to_thread(core.answer_detail, bid, actor, request.query_params['person'])
+                elif bid:
+                    data = await asyncio.to_thread(core.detail, bid, actor, progress_only=request.query_params.get('progress') == '1',
+                                                   compact=request.query_params.get('compact') == '1')
                 else:
-                    data = await asyncio.to_thread(core.detail, bid, actor, progress_only=request.query_params.get('progress') == '1', compact=request.query_params.get('compact') == '1') if bid else await asyncio.to_thread(core.listing, actor, request.query_params.get('page', 1))
+                    data = await asyncio.to_thread(core.listing, actor, request.query_params.get('page', 1),
+                                                   request.query_params.get('exercise_kind', 'sharing'),
+                                                   search=request.query_params.get('search', ''), status=request.query_params.get('status', ''))
             else:
                 check_origin(request)
                 payload = await read_json(request)
-                if bid and request.path_params.get('action') == 'answers':
+                if request.url.path.endswith('/sharing/quiz-draw'):
+                    data = await asyncio.to_thread(core.draw_quiz, payload, actor)
+                elif bid and request.path_params.get('action') == 'answers':
                     data = await asyncio.to_thread(core.answer, bid, payload, actor, feature.allowed)
                 elif bid and 'open_id' in request.path_params:
                     core.learning._admin(actor)
@@ -646,7 +655,8 @@ def install(app, controller, runtime, get_learning, identity, read_json, check_o
                     data = await asyncio.to_thread(core.create, payload.get('url'), payload.get('operation_id'), actor, payload.get('question_types'),
                         material_urls=payload.get('material_urls'), material_ids=payload.get('material_ids'),
                         participant_ids=payload.get('participant_ids'), auto_generate=payload.get('auto_generate', True), title=payload.get('title', ''),
-                        import_questions=payload.get('import_questions', False), initial_questions=payload.get('initial_questions'))
+                        import_questions=payload.get('import_questions', False), initial_questions=payload.get('initial_questions'),
+                        exercise_kind=payload.get('exercise_kind', 'sharing'))
                 elif request.method == 'POST' and request.path_params.get('action') == 'delete':
                     if feature.active_delivery_batch == bid or bid in feature.deleting_batches:
                         raise LearningError('后台正在处理发送或入库任务，请稍后再删除；已上传题目不会删除。', 409)
@@ -769,6 +779,7 @@ def install(app, controller, runtime, get_learning, identity, read_json, check_o
     app.add_api_route('/api/learning/sharing/{batch_id}/images/{image_id}', source_image, methods=['GET'])
     app.add_api_route('/api/learning/sharing/materials', material_upload, methods=['POST'])
     app.add_api_route('/api/learning/sharing/people', endpoint, methods=['GET'])
+    app.add_api_route('/api/learning/sharing/quiz-draw', endpoint, methods=['POST'])
     app.add_api_route('/api/learning/sharing', endpoint, methods=['GET', 'POST'])
     app.add_api_route('/api/learning/sharing/{batch_id}', endpoint, methods=['GET', 'PUT'])
     app.add_api_route('/api/learning/sharing/{batch_id}/{action}', endpoint, methods=['POST'])

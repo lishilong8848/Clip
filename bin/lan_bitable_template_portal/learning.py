@@ -1616,11 +1616,14 @@ class LearningService:
     @staticmethod
     def _date_filters(query):
         query = dict(query)
-        if query.get("period") in {"day", "week", "month", "7", "30"} and not (query.get("from") or query.get("to")):
+        period = query.get("period")
+        if period in {"day", "week", "month", "7", "30", "90"} and not (query.get("from") or query.get("to")):
             today = now().date()
-            start = today if query["period"] == "day" else today - dt.timedelta(days=today.weekday()) if query["period"] == "week" else today.replace(day=1)
-            if query["period"] in {"7", "30"}:
-                start = today - dt.timedelta(days=int(query["period"]) - 1)
+            if period == "month":
+                start = today.replace(day=1)
+            else:
+                days = today.weekday() + 1 if period == "week" else 1 if period == "day" else int(period)
+                start = today - dt.timedelta(days=days - 1)
             query.update({"from": start.isoformat(), "to": today.isoformat()})
         try:
             for key in ("from", "to"):

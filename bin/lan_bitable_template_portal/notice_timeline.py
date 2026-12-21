@@ -13,6 +13,7 @@ from . import portal_service as portal
 from .module_access import allowed_modules, engineer_professions, profession_codes, profession_visible, record_profession
 from .notice_history import BUILDING_FIELDS, FULL_DAY, NoticeHistory, SCOPES, ZONE, _record_with_schema, digest, ledger_timestamp, normalize_edit
 from .notice_history_relations import _Relations
+from .identity_utils import is_local_record_id
 from .workbench_lite import NOTICE_TYPE_BY_WORK_TYPE, WORK_TYPE_LABELS
 
 VIEW = 'notice_timeline'
@@ -22,6 +23,7 @@ REPAIR_TYPES = {'repair_project', 'repair_followup'}
 REPAIR_END = portal.REPAIR_EVENT_STATUS_FIELDS[portal.EVENT_REPAIR_COMPLETION_FIELD_NAME][0]
 EVENT_END = portal.EVENT_REPAIR_COMPLETION_FIELD_NAME
 EVENT_LINK = '关联事件单'
+REPAIR_CHAIN = {'repair', 'repair_project', 'repair_followup', 'event'}
 TIME_NAME = re.compile(r'时间|日期|耗时|用时|时长|截止|有效期')
 STAMP_NAME = re.compile(r'时间|日期|截止')
 DURATION_NAME = re.compile(r'耗时|用时|时长')
@@ -109,7 +111,10 @@ class NoticeTimeline(NoticeHistory):
 
     def _codes(self, fields, work):
         if work not in {'event', *REPAIR_TYPES}:
-            return super()._codes(fields, work)
+            codes = super()._codes(fields, work)
+            if work == 'change':
+                codes.update(set(self.service._building_codes_from_value(fields.get('变更楼栋'))) & set(SCOPES))
+            return codes
         return {code for name in (*BUILDING_FIELDS, EVENT_NOTICE_FIELDS['building'])
                 for code in self.service._building_codes_from_value(fields.get(name))} & set(SCOPES)
 
@@ -123,6 +128,8 @@ class NoticeTimeline(NoticeHistory):
     def _authorize_group(self, session, work, group, fields, *, inherited=None, snapshot=False):
         kind = group.get('record_kind', work)
         self._user(session, kind)
+        if kind == 'change' and fields.get('变更楼栋') and not self.service._building_codes_from_value(fields['变更楼栋']):
+            raise AssistantError('源计划的楼栋尚未准确识别。', 403)
         if kind == 'repair_followup' and not self._codes(fields, kind):
             parent = self._parent_id(fields)
             if not parent:
@@ -374,25 +381,34 @@ class NoticeTimeline(NoticeHistory):
             raise AssistantError('该记录已不在所选楼栋，请重新读取列表。', 403)
         return self._public(session, work_type, groups, {**normalized, '_timeline_scopes': sorted(codes)}, revision, warnings)
 
-    def _repair_owners(self, event_id):
-        _, schema = self.service._load_table_fields(app_token=portal.REPAIR_SOURCE_APP_TOKEN,
-                                                    table_id=portal.REPAIR_MANAGEMENT_TABLE_ID)
-        meta = schema.get(EVENT_LINK)
+    def _linked_ids(self, kind, field, value, *, limit=None, schemas=None):
+        target = self._target(kind)
+        address = target['base_token'], target['table_id']
+        if schemas is None:
+            schemas = {}
+        if address not in schemas:
+            _, schemas[address] = self.service._load_table_fields(app_token=address[0], table_id=address[1])
+        schema = schemas[address]
+        meta = schema.get(field)
         if meta is None or meta.field_type != 1:
-            raise AssistantError('维修项目的事件关联字段尚未核对。', 409)
-        return self.service._search_table_records(
-            app_token=portal.REPAIR_SOURCE_APP_TOKEN, table_id=portal.REPAIR_MANAGEMENT_TABLE_ID,
+            raise AssistantError(f'{LABELS[kind]}的关联字段“{field}”尚未核对。', 409)
+        records = self.service._search_table_records(
+            app_token=target['base_token'], table_id=target['table_id'],
             meta_by_name=schema, work_type='repair', notice_type=NOTICE_TYPE_BY_WORK_TYPE['repair'],
-            field_names=[EVENT_LINK], limit=2, filter_payload={'conjunction': 'and', 'conditions': [
-                {'field_name': EVENT_LINK, 'operator': 'is', 'value': [event_id]}]})
+            field_names=[field], limit=limit, require_complete=True, filter_payload={'conjunction': 'and', 'conditions': [
+                {'field_name': field, 'operator': 'is', 'value': [value]}]})
+        return _Relations.ids([row['record_id'] for row in records])
 
-    def _add_related(self, session, work, resolver, kind, record_id, mappings=(), constraints=(), target_constraints=(), *, loaded=None):
+    def _add_related(self, session, work, resolver, kind, record_id, mappings=(), constraints=(), target_constraints=(), *, loaded=None, key=None):
         target = self._target(kind)
         schema, raw = loaded if loaded is not None else self._read(kind, record_id)
-        self._authorize_group(session, work, target, raw['fields'])
-        descriptor = resolver.add(kind, LABELS[kind], target['base_token'], target['table_id'], raw, schema,
+        inherited = self._codes(resolver.target['fields'], work)
+        related_scope = self._authorize_group(session, work, {**target, 'record_kind': kind}, raw['fields'], inherited=inherited)
+        if inherited and related_scope and not inherited.intersection(related_scope):
+            raise AssistantError('关联维修记录的楼栋不一致，请核对。', 409)
+        descriptor = resolver.add(key or kind, LABELS[kind], target['base_token'], target['table_id'], raw, schema,
                                   dict(mappings), constraints, target_constraints=target_constraints,
-                                  snapshot_key=target.get('snapshot_key', ''))
+                                  snapshot_key=target.get('snapshot_key') or self.service._notice_target_snapshot_source_key(kind))
         descriptor['record_kind'] = kind
         return descriptor
 
@@ -404,101 +420,241 @@ class NoticeTimeline(NoticeHistory):
     def _value(cls, fields, name):
         return fields.get(cls._field_name(fields, name)) if name else None
 
-    def _link_project_event(self, session, work, resolver, project, source_field, project_descriptor=None):
-        fields = project['fields']
-        link = self.service._repair_physical_field_name(portal.REPAIR_MANAGEMENT_TABLE_ID, EVENT_LINK)
-        link = self._field_name(fields, link)
-        value = fields.get(link)
-        if not value:
-            return
-        ids = resolver.ids(value)
-        if len(ids) != 1:
-            raise AssistantError('维修项目关联的事件不唯一。', 409)
-        event_id, = ids
-        if [row['record_id'] for row in self._repair_owners(event_id)] != [project['record_id']]:
-            raise AssistantError('同一事件关联多张维修项目，请先核对。', 409)
-        constraint = dict(field=link, value=value, allow_desired=False)
-        if project_descriptor is not None:
-            project_descriptor.setdefault('constraints', []).append(constraint)
-        self._add_related(session, work, resolver, 'event', event_id, {source_field: EVENT_END},
-                          target_constraints=[constraint] if project_descriptor is None else [])
+    def _milestones(self, kind):
+        if kind == 'event':
+            return {'fault': (EVENT_NOTICE_FIELDS['occurrence_time'],), 'end': (EVENT_END,)}
+        if kind == 'repair':
+            return {'fault': ('发生故障时间',), 'start': ('实际开始时间',), 'end': ('实际结束时间',)}
+        table = self._target(kind)['table_id']
+        physical = lambda name: self.service._repair_physical_field_name(table, name)
+        if kind == 'repair_project':
+            return {'fault': (physical('故障发生时间'),), 'start': (physical('维修开始时间'),), 'end': (REPAIR_END,)}
+        return {'start': (physical('维修开始时间'),), 'end': (physical('维修结束时间'), physical('结束时间'))}
 
-    def _block(self, work, raw, field, reason):
-        return {**self._target(work), 'record_id': raw['record_id'], 'blocked_mappings': {field: reason}}
+    def _repair_relations(self, session, work, resolver):
+        root = resolver.target
+        root_id = resolver.target_id
+        loaded = {(work, root_id): (list(resolver.fields.values()), root)}
+        constraints = defaultdict(list)
+        schemas, lookups = {}, {}
+
+        def find(kind, field, value, *, limit=None):
+            key = (kind, field, value, limit)
+            if key not in lookups:
+                lookups[key] = self._linked_ids(kind, field, value, limit=limit, schemas=schemas)
+            return lookups[key]
+
+        def read(kind, record_id):
+            address = kind, record_id
+            if address not in loaded:
+                self._user(session, kind)
+                loaded[address] = self._read(kind, record_id)
+            schema, row = loaded[address]
+            return row['fields'], {field['field_name']: field for field in schema}
+
+        def reference(kind, record_id, name, *, multiple=False):
+            values, schema = read(kind, record_id)
+            field = schema.get(name)
+            if not field or field['type'] not in ({1, 18, 21} if multiple else {1}):
+                raise AssistantError(f'{LABELS[kind]}缺少可核验的记录ID字段“{name}”。', 409)
+            value = values.get(name)
+            ids = resolver.ids(value)
+            if not multiple and len(ids) > 1:
+                raise AssistantError(f'{LABELS[kind]}的关联记录不唯一。', 409)
+            constraints[kind, record_id].append(dict(field=name, value=value, allow_desired=False))
+            return ids
+
+        def unique(ids, label):
+            ids = list(dict.fromkeys(ids))
+            if len(ids) > 1:
+                raise AssistantError(f'{label}的关联不唯一，请核对原记录ID。', 409)
+            return ids[0] if ids else ''
+
+        project_table = self._target('repair_project')['table_id']
+        project_event = self.service._repair_physical_field_name(project_table, EVENT_LINK)
+        project_notice = portal.REPAIR_MANAGEMENT_REPAIR_LINK_STORAGE_FIELD_NAME
+        notice_project = portal.REPAIR_TARGET_SUMMARY_ID_FIELD_NAME
+        followup_parent = self.service._repair_physical_field_name(portal.REPAIR_FOLLOWUP_TABLE_ID,
+                                                                   portal.REPAIR_FOLLOWUP_PARENT_ID_FIELD_NAME)
+        root_milestones = self._milestones(work)
+        editable_names = {name for names in root_milestones.values() for name in names if name in resolver.fields}
+        try:
+            if work == 'event':
+                project_id = unique(find('repair_project', EVENT_LINK, root_id, limit=2), '事件与维修项目')
+            elif work == 'repair_project':
+                project_id = root_id
+            elif work == 'repair_followup':
+                project_id = unique(reference(work, root_id, followup_parent), '维修跟进与项目')
+            else:
+                direct = reference(work, root_id, notice_project)
+                reverse = find('repair_project', portal.REPAIR_MANAGEMENT_REPAIR_LINK_FIELD_NAME, root_id, limit=2)
+                project_id = unique(direct + reverse, '检修通告与维修项目')
+                identity = resolver.identity or {}
+                source = str(identity.get('source_record_id') or '')
+                if source and source != root_id and not is_local_record_id(source) and (source != project_id or
+                        (identity.get('source_app_token'), identity.get('source_table_id')) !=
+                        (portal.REPAIR_SOURCE_APP_TOKEN, project_table)):
+                    raise AssistantError('检修通告的原源表绑定尚未核对。', 409)
+            if not project_id:
+                if work == 'event' and EVENT_END in resolver.fields:
+                    return [{**self._target(work), 'record_id': root_id,
+                             'blocked_mappings': {EVENT_END: '未找到唯一关联维修项目，请先核对。'}}], []
+                if constraints[work, root_id]:
+                    return [{**self._target(work), 'record_id': root_id, 'constraints': constraints[work, root_id]}], []
+                return [], []
+
+            event_id = unique(reference('repair_project', project_id, project_event), '维修项目与事件')
+            if event_id:
+                if (work == 'event' and event_id != root_id or
+                        find('repair_project', EVENT_LINK, event_id, limit=2) != [project_id]):
+                    raise AssistantError('事件与维修项目的唯一关联已变化。', 409)
+                read('event', event_id)
+            elif work == 'event':
+                raise AssistantError('维修项目未反向关联本事件。', 409)
+
+            declared = reference('repair_project', project_id, project_notice)
+            reverse = find('repair', notice_project, project_id, limit=2)
+            notice_id = unique(declared + reverse + ([root_id] if work == 'repair' else []), '维修项目与检修通告')
+            if notice_id:
+                owners = reference('repair', notice_id, notice_project)
+                projects = find('repair_project', portal.REPAIR_MANAGEMENT_REPAIR_LINK_FIELD_NAME, notice_id, limit=2)
+                if unique(owners + projects, '检修通告与维修项目') != project_id:
+                    raise AssistantError('检修通告的反向维修项目关联已变化。', 409)
+
+            followup_ids = find('repair_followup', portal.REPAIR_FOLLOWUP_PARENT_ID_FIELD_NAME, project_id)
+            project_values, project_schema = read('repair_project', project_id)
+            followup_link = self.service._repair_physical_field_name(project_table, portal.REPAIR_MANAGEMENT_FOLLOWUP_LINK_FIELD_NAME)
+            if followup_link in project_schema:
+                explicit = reference('repair_project', project_id, followup_link, multiple=True)
+                if not set(explicit) <= set(followup_ids):
+                    raise AssistantError('维修项目的跟进记录与原汇总ID不一致。', 409)
+            if work == 'repair_followup' and root_id not in followup_ids:
+                raise AssistantError('维修跟进与汇总的关系尚未核对。', 409)
+            for followup_id in followup_ids:
+                if reference('repair_followup', followup_id, followup_parent) != [project_id]:
+                    raise AssistantError('维修跟进的原汇总ID已变化。', 409)
+
+            # Each group receives only its corresponding business milestone. The event's
+            # response, recovery and close times are independent of the repair interval.
+            root_constraints = constraints[work, root_id]
+            for (kind, record_id), (schema, row) in loaded.items():
+                if (kind, record_id) == (work, root_id):
+                    continue
+                fields = {field['field_name']: field for field in schema}
+                mappings = {}
+                for role, names in self._milestones(kind).items():
+                    destinations = [name for name in names if name in fields] or [names[0]]
+                    for source in root_milestones.get(role, ()):
+                        if source in resolver.fields:
+                            mappings[source] = destinations
+                derived = {}
+                if kind == 'event' and fields.get(EVENT_END, {}).get('type') == 20:
+                    formula = str((fields[EVENT_END].get('property') or {}).get('formula_expression') or '')
+                    project_end_id = (project_schema.get(REPAIR_END) or {}).get('field_id')
+                    project_link_id = (project_schema.get(project_event) or {}).get('field_id')
+                    if project_end_id and project_link_id and all(value in formula for value in (project_table, project_end_id, project_link_id)):
+                        for source, destinations in list(mappings.items()):
+                            if destinations == [EVENT_END]:
+                                derived[source] = EVENT_END
+                                del mappings[source]
+                descriptor = self._add_related(session, work, resolver, kind, record_id, mappings,
+                    constraints[kind, record_id], root_constraints, loaded=(schema, row),
+                    key=f'repair_followup:{record_id}' if kind == 'repair_followup' else kind)
+                if derived:
+                    descriptor['derived_mappings'] = derived
+            if not resolver.descriptors and root_constraints:
+                resolver.descriptors.append({**self._target(work), 'record_id': root_id, 'constraints': root_constraints})
+            if work == 'event' and ledger_timestamp(self.service, project_values.get(REPAIR_END)) is None:
+                resolver.descriptors.append({**self._target(work), 'record_id': root_id,
+                    'blocked_mappings': {EVENT_END: '关联维修项目尚未记录实际结束时间，请先通过原办理流程结束。'}})
+            return resolver.descriptors, []
+        except (AssistantError, ValueError, portal.PortalError) as exc:
+            reason = str(exc) if isinstance(exc, AssistantError) else '关联记录的原ID或字段尚未核对。'
+            return [{**self._target(work), 'record_id': root_id,
+                     'blocked_mappings': {name: reason for name in editable_names}}], []
 
     def _relations(self, session, work, raw, fields, identity):
         resolver = _Relations(self.service, self.store, work, raw, fields, identity)
+        if work in REPAIR_CHAIN:
+            return self._repair_relations(session, work, resolver)
+        if work == 'maintenance' and self.service._is_paired_maintenance_identity(identity):
+            return self._paired_maintenance_relations(session, resolver)
         snapshot = raw['fields']
-        if work in WORK_TYPE_LABELS:
-            related, warnings = super()._relations(session, work, raw, fields, identity)
-            for item in related:
-                key = item['key']
-                kind = ('maintenance' if key == 'paired_maintenance' else 'event' if key == 'repair_event' else
-                        'repair_project' if key == 'repair_project' else 'repair_followup' if key.startswith('repair_followup:') else work)
-                if key == 'source_plan':
-                    kind = 'change' if item['table_id'] == portal.CHANGE_SOURCE_TABLE_ID else 'maintenance'
-                try:
-                    codes = self._codes(snapshot, work)
-                    self._authorize_group(session, work, {'record_kind': kind}, item['raw_record']['fields'], inherited=codes)
-                except AssistantError:
-                    if item.get('mappings'):
-                        warnings.append('存在需由有权限人员核对的关联记录。')
-                    continue
-                item['record_kind'] = kind
-                if kind == 'repair_followup':
-                    # Preserve the independent record's dates. Only explicit project/notice times are mirrored.
-                    item['mappings'] = {}
-                if kind == 'event':
-                    continue  # The project adapter below applies the exact completion-time edge once.
-                resolver.descriptors.append(item)
-            resolver.warnings.extend(warnings)
-            project = next((item for item in resolver.descriptors if item['key'] == 'repair_project'), None)
-            if project and '实际结束时间' in project['mappings']:
-                try:
-                    self._link_project_event(session, work, resolver, project['raw_record'], '实际结束时间', project)
-                except (AssistantError, ValueError):
-                    resolver.descriptors.append(self._block(work, raw, '实际结束时间', '关联事件待核对。'))
-            return resolver.descriptors, resolver.warnings
-
-        if work == 'repair_followup':
-            parent = self._parent_id(snapshot)
-            if parent:
-                physical = self.service._repair_physical_field_name(portal.REPAIR_FOLLOWUP_TABLE_ID,
-                                                                    portal.REPAIR_FOLLOWUP_PARENT_ID_FIELD_NAME)
-                physical = self._field_name(snapshot, physical)
-                self._add_related(session, work, resolver, 'repair_project', parent,
-                                  target_constraints=[dict(field=physical, value=snapshot[physical], allow_desired=False)])
-        elif work == 'repair_project':
-            end = self._field_name(resolver.fields, REPAIR_END)
+        related, warnings = super()._relations(session, work, raw, fields, identity)
+        for item in related:
+            key = item['key']
+            kind = 'maintenance' if key == 'paired_maintenance' else work
+            if key == 'source_plan':
+                kind = 'change' if item['table_id'] == portal.CHANGE_SOURCE_TABLE_ID else 'maintenance'
             try:
-                self._link_project_event(session, work, resolver, raw, end)
-            except (AssistantError, ValueError):
-                resolver.descriptors.append(self._block(work, raw, end, '关联事件待核对。'))
-        elif EVENT_END in resolver.fields:
-            try:
-                self._user(session, 'repair_project')
-                owners = self._repair_owners(raw['record_id'])
-                if len(owners) != 1:
-                    raise AssistantError('未找到唯一的关联维修项目。', 409)
-                project_id = owners[0]['record_id']
-                schema, project = self._read('repair_project', project_id)
-                link = self.service._repair_physical_field_name(portal.REPAIR_MANAGEMENT_TABLE_ID, EVENT_LINK)
-                link = self._field_name(project['fields'], link)
-                if resolver.ids(project['fields'].get(link)) != [raw['record_id']]:
-                    raise AssistantError('维修项目的事件关联已变化。', 409)
-                end = self._field_name({f['field_name']: f for f in schema}, REPAIR_END)
-                if ledger_timestamp(self.service, project['fields'].get(end)) is None:
-                    raise AssistantError('维修项目尚未记录实际结束时间。', 409)
-                self._add_related(session, work, resolver, 'repair_project', project_id, {EVENT_END: end},
-                                  [dict(field=link, value=project['fields'][link])], loaded=(schema, project))
-            except (AssistantError, ValueError):
-                resolver.descriptors.append(self._block(work, raw, EVENT_END, '请先核对唯一已结束的关联维修项目。'))
+                codes = self._codes(snapshot, work)
+                related_codes = self._authorize_group(session, work, {'record_kind': kind}, item['raw_record']['fields'], inherited=codes)
+                if codes and related_codes and codes.isdisjoint(related_codes):
+                    raise AssistantError('关联记录楼栋不一致。', 403)
+            except AssistantError:
+                if item.get('mappings'):
+                    warnings.append('存在需由有权限人员核对的关联记录。')
+                continue
+            item['record_kind'] = kind
+            if key == 'paired_maintenance':
+                item['related_identity_revision'] = self._identity_revision(kind, item['record_id'])
+            resolver.descriptors.append(item)
+        resolver.warnings.extend(warnings)
         return resolver.descriptors, resolver.warnings
+
+    def _paired_maintenance_relations(self, session, resolver):
+        identity = resolver.identity
+        root_id = resolver.target_id
+        source_id = identity.get('source_record_id') or ''
+        main = self.store.resolve_notice_identity(work_type='change', source_record_id=source_id) if source_id else None
+        if not main and identity.get('active_item_id'):
+            main = self.store.resolve_notice_identity(work_type='change', active_item_id=identity['active_item_id'])
+        main = main or {}
+        payload = main.get('payload') or {}
+        change_id = main.get('target_record_id')
+        blocked = {'计划开始时间': '配对变更的原记录ID尚未核对。', '实际结束时间': '配对变更的原记录ID尚未核对。'}
+        try:
+            if not change_id or payload.get('paired_maintenance_target_record_id') != root_id or (main.get('source_record_id') or '') != source_id:
+                raise AssistantError('配对变更的原记录ID尚未核对。', 409)
+            self._user(session, 'change')
+            schema, row = self._read('change', change_id)
+            related, warnings = super()._relations(session, 'change', row, schema, main)
+            pair = next((item for item in related if item['key'] == 'paired_maintenance' and item['record_id'] == root_id), None)
+            if pair is None or warnings:
+                raise AssistantError('配对通告与源计划的原关系尚未完整核对。', 409)
+            reverse = {source: destination for source, destination in (('计划开始时间', '变更开始时间'), ('实际结束时间', '变更结束时间'))
+                       if pair['mappings'].get(destination) == source}
+            blocked = {source: pair['blocked_mappings'].get(destination, blocked[source]) for source, destination in
+                       (('计划开始时间', '变更开始时间'), ('实际结束时间', '变更结束时间')) if source not in reverse}
+            plan = next((item for item in related if item['key'] == 'source_plan'), None)
+            descriptor = self._add_related(session, 'maintenance', resolver, 'change', change_id, reverse,
+                [*pair.get('target_constraints', []), *(plan or {}).get('target_constraints', [])],
+                pair.get('constraints', []), loaded=(schema, row))
+            descriptor['related_identity_revision'] = self._identity_revision('change', change_id)
+            descriptor['blocked_mappings'].update(blocked)
+            if plan:
+                plan['mappings'] = {source: plan['mappings'][destination] for source, destination in reverse.items()
+                                    if destination in plan['mappings']}
+                plan['blocked_mappings'] = {source: plan['blocked_mappings'][destination] for source, destination in reverse.items()
+                                           if destination in plan['blocked_mappings']}
+                plan['target_constraints'] = []
+                plan['record_kind'] = 'change' if plan['table_id'] == portal.CHANGE_SOURCE_TABLE_ID else 'maintenance'
+                plan['source_binding'] = {'work_type': 'change', 'source_record_id': plan['record_id'], 'target_record_id': change_id}
+                codes = self._codes(resolver.target['fields'], 'maintenance')
+                related_codes = self._authorize_group(session, 'maintenance', plan, plan['raw_record']['fields'], inherited=codes)
+                if codes and related_codes and codes.isdisjoint(related_codes):
+                    raise AssistantError('关联源计划楼栋不一致。', 403)
+                resolver.descriptors.append(plan)
+            return resolver.descriptors, []
+        except (AssistantError, ValueError, portal.PortalError):
+            return [{**self._target('maintenance'), 'record_id': root_id, 'blocked_mappings': blocked}], []
 
     def _editable(self, field, work):
         name = field['field_name']
         if not time_field(field) or readonly(field) or not (field['type'] == 5 or field['type'] == 1 and STAMP_NAME.search(name)):
             return False, '系统时间或计算字段'
+        if work in REPAIR_TYPES and self.service._repair_physical_field_name(self._target(work)['table_id'], name) != name:
+            return False, '历史显示字段，沿用现行可写时间字段。'
         return super()._editable(field, work)
 
     def _normalize_edit(self, field, value):
@@ -517,9 +673,44 @@ class NoticeTimeline(NoticeHistory):
         raise AssistantError(f'“{field["field_name"]}”的时间格式无效，请使用北京时间。')
 
     def _validate_times(self, work, raw, patch):
+        if work == 'repair_followup':
+            canonical, alias = self._milestones(work)['end']
+            if not raw.get(canonical) and raw.get(alias):
+                raw = raw | {canonical: raw[alias]}
         super()._validate_times(work, raw, patch)
+        self._validate_time_order(work, raw, patch)
+
+    def _expand_target_patch(self, work, group, patch):
+        if work != 'repair_followup':
+            return patch
+        names = self._milestones(work)['end']
+        changed = [name for name in names if name in patch]
+        if not changed:
+            return patch
+        times = {ledger_timestamp(self.service, patch[name]) for name in changed}
+        if len(times) != 1 or None in times:
+            raise AssistantError('维修结束时间与结束时间必须一致，回退请使用原办理流程。')
+        schema = {field['field_name']: field for field in group['schema']}
+        for name in names:
+            if name in schema and name not in patch:
+                if not self._editable(schema[name], work)[0]:
+                    raise AssistantError(f'“{name}”不可同步，请先核对原字段。', 409)
+                patch[name] = self._normalize_edit(schema[name], next(iter(times)))
+        return patch
+
+    def _validate_time_order(self, work, raw, patch, *, source=False):
+        fields = raw | patch
+        if source:
+            pairs = [('实际开始时间', '实际结束时间'), ('计划开始维护时间', '计划结束维护时间')]
+        elif work in REPAIR_CHAIN:
+            milestones = self._milestones(work)
+            pairs = [(left, right) for first, second in (('fault', 'start'), ('fault', 'end'), ('start', 'end'))
+                     for left in milestones.get(first, ()) for right in milestones.get(second, ())]
+        else:
+            mapping = self._work_mapping(work)
+            pairs = [(mapping.get('plan_start'), mapping.get('plan_end')),
+                     (mapping.get('actual_start') or mapping.get('start_time'), mapping.get('actual_end') or mapping.get('end_time'))]
         if work == 'event':
-            fields = raw | patch
             occurrence = EVENT_NOTICE_FIELDS['occurrence_time']
             recovered = EVENT_NOTICE_FIELDS['recover_time']
             closed = EVENT_NOTICE_FIELDS['end_time']
@@ -528,33 +719,94 @@ class NoticeTimeline(NoticeHistory):
             if EVENT_END in patch and patch[EVENT_END] is None:
                 raise AssistantError('请通过维修项目的回退流程清空检修完成时间。')
             response = EVENT_NOTICE_FIELDS['response_time']
-            for first, second in ((occurrence, response), (occurrence, recovered), (occurrence, closed), (recovered, closed)):
-                if {first, second}.isdisjoint(patch):
-                    continue
-                left, right = (ledger_timestamp(self.service, fields.get(name)) for name in (first, second))
-                if left is not None and right is not None and right < left:
-                    raise AssistantError(f'“{second}”不能早于“{first}”。')
+            pairs.extend(((occurrence, response), (occurrence, recovered), (occurrence, closed), (recovered, closed)))
+        for first, second in pairs:
+            if not first or not second or {first, second}.isdisjoint(patch):
+                continue
+            left, right = (ledger_timestamp(self.service, fields.get(name)) for name in (first, second))
+            if left is not None and right is not None and right < left:
+                raise AssistantError(f'“{second}”不能早于“{first}”。')
+
     def _verify_sync_destinations(self, operation):
-        project = next((step for step in operation['steps'] if step['record_kind'] == 'repair_project' and REPAIR_END in step['fields']), None)
-        event = next((step for step in operation['steps'] if step['record_kind'] == 'event' and EVENT_END in step['fields']), None)
-        if not project or not event:
+        steps = operation['steps']
+        primary = steps[0]
+        work = operation['work_type']
+        if work not in REPAIR_CHAIN:
             return
-        if [row['record_id'] for row in self._repair_owners(event['record_id'])] != [project['record_id']]:
+        milestones = {name for names in self._milestones(work).values() for name in names}
+        if primary['fields'].keys().isdisjoint(milestones):
+            return
+        project = next((step for step in steps if step['record_kind'] == 'repair_project'), None)
+        if not project:
+            if work in {'event', 'repair'}:
+                field = EVENT_LINK if work == 'event' else portal.REPAIR_MANAGEMENT_REPAIR_LINK_FIELD_NAME
+                if self._linked_ids('repair_project', field, primary['record_id'], limit=2):
+                    raise AssistantError('原记录已新增维修关联，请重新核对。', 409)
+            return
+        event = next((step for step in steps if step['record_kind'] == 'event'), None)
+        if event and self._linked_ids('repair_project', EVENT_LINK, event['record_id'], limit=2) != [project['record_id']]:
             raise AssistantError('事件与维修项目的唯一关联已变化，已暂停同步。', 409)
+        notice = next((step for step in steps if step['record_kind'] == 'repair'), None)
+        actual = set(self._linked_ids('repair', portal.REPAIR_TARGET_SUMMARY_ID_FIELD_NAME, project['record_id'], limit=2))
+        if notice:
+            owners = self._linked_ids('repair_project', portal.REPAIR_MANAGEMENT_REPAIR_LINK_FIELD_NAME, notice['record_id'], limit=2)
+            if actual - {notice['record_id']} or set(owners) - {project['record_id']} or not (actual or owners):
+                raise AssistantError('检修通告与维修项目的唯一关联已变化，已暂停同步。', 409)
+        elif actual:
+            raise AssistantError('维修项目已关联检修通告，请重新核对。', 409)
+        followups = {step['record_id'] for step in steps if step['record_kind'] == 'repair_followup'}
+        if set(self._linked_ids('repair_followup', portal.REPAIR_FOLLOWUP_PARENT_ID_FIELD_NAME, project['record_id'])) != followups:
+            raise AssistantError('维修跟进记录集合已变化，请核对原同步任务。', 409)
 
     def _validate_linked_changes(self, groups, steps):
         for group, step in zip(groups[1:], steps[1:]):
-            if step['record_kind'] == 'repair_project' and step['fields']:
-                self._validate_times('repair_project', group['raw']['fields'], step['fields'])
+            patch = step['fields'] | step.get('derived_times', {})
+            if patch:
+                self._validate_time_order(step['record_kind'], group['raw']['fields'], patch, source=step['snapshot_kind'] == 'source')
 
     def _check_step(self, session, operation, step, remote):
         row = super()._check_step(session, operation, step, remote)
-        if step['record_kind'] == 'repair_project' and step['fields']:
+        patch = step['fields'] | step.get('derived_times', {})
+        if patch:
             try:
-                self._validate_times('repair_project', row['fields'], step['fields'])
+                self._validate_time_order(step['record_kind'], row['fields'], patch, source=step['snapshot_kind'] == 'source')
             except AssistantError as exc:
                 raise AssistantError(str(exc), 409) from exc
         return row
+
+    def _refresh_local(self, operation, step, fields):
+        if step['record_kind'] in REPAIR_TYPES:
+            fields = fields | self.service._repair_logical_record_fields(step['table_id'], fields)
+        super()._refresh_local(operation, step, fields)
+
+    def _after_sync(self, operation):
+        # Keep source-date ownership receipts aligned with verified corrections so a
+        # later delete/start undo can still recognize the dates owned by this notice.
+        for step in operation['steps']:
+            if step['key'] != 'source_plan':
+                continue
+            binding = next((item for item in operation['source_bindings'] if item['source_record_id'] == step['record_id']), None)
+            if not binding:
+                continue
+            key = f"{binding['work_type']}:{binding['target_record_id']}:{step['record_id']}"
+            for name, namespace, stamp_key in (('实际开始时间', portal.STATE_NS_NOTICE_SOURCE_START, 'started_at_ms'),
+                    ('实际结束时间', portal.STATE_NS_NOTICE_SOURCE_END, 'ended_at_ms')):
+                if name not in step['fields']:
+                    continue
+                receipt = self.store.get_document(namespace, key) or {}
+                before = ledger_timestamp(self.service, step['before'].get(name))
+                after = ledger_timestamp(self.service, step['fields'][name])
+                if (not receipt or before is None or after is None or receipt.get(stamp_key) != before
+                        or (receipt.get('period') or {}).get('source_record_id') not in (None, step['record_id'])):
+                    continue
+                if name == '实际结束时间' and ((receipt.get('app_token'), receipt.get('table_id')) !=
+                        (step['base_token'], step['table_id']) or ledger_timestamp(self.service, (receipt.get('after') or {}).get(name)) != before):
+                    continue
+                receipt[stamp_key] = after
+                if name == '实际结束时间' and name in (receipt.get('after') or {}):
+                    receipt.setdefault('original_ended_at_ms', before)
+                    receipt['after'][name] = after
+                self.store.put_document(namespace, key, receipt)
 
     def _notice_receipts(self, record_id):
         record_id = str(record_id or '').strip()
@@ -600,6 +852,7 @@ class NoticeTimeline(NoticeHistory):
             data.update(editable=False, pending_operation=None)
         if not revision:
             data['editable'] = False
+        blocked = {name: reason for group in groups for name, reason in group.get('blocked_mappings', {}).items()}
         for group, raw_group in zip(data['groups'], groups):
             for field in group['fields']:
                 field['editable'] = data['editable'] and field['editable']
@@ -610,6 +863,14 @@ class NoticeTimeline(NoticeHistory):
                 field['affects'] = [f"{item['label']} · {destination}" for item in groups[1:]
                                     for mapped in [item.get('mappings', {}).get(name, [])]
                                     for destination in ([mapped] if isinstance(mapped, str) else mapped)] if group['key'] == 'target' else []
+                if group['key'] == 'target':
+                    field['affects'].extend(f"{item['label']} · {item['derived_mappings'][name]}（自动计算）" for item in groups[1:]
+                        if name in item.get('derived_mappings', {}))
+                if group['key'] == 'target' and name in blocked:
+                    field['relation_blocked'] = True
+                if group['key'] == 'target' and work == 'repair_followup' and name in self._milestones(work)['end']:
+                    field['affects'].extend(other for other in self._milestones(work)['end'] if other != name
+                                            and any(f['field_name'] == other for f in raw_group['schema']))
                 for attachment in field['attachments']:
                     attachment['url'] = attachment['url'].replace('/api/notice-history/', '/api/notice-timeline/', 1)
                     if re.search(r'\.(?:png|jpe?g|webp|gif|bmp|heic|heif|tiff?)$', attachment['name'], re.I):

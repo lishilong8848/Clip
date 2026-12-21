@@ -12,13 +12,19 @@
       </div>
       <label v-if="ready && viewMode==='overview' && ['home','profile','history','completion'].includes(tab) && overviewScopes.length>1" class="lp-field">范围<select aria-label="学练范围" :value="scope" :disabled="busy" @change="v2Building(($event.target as HTMLSelectElement).value)"><option v-for="s in overviewScopes" :key="s.value" :value="s.value">{{ s.label }}</option></select></label>
       <button v-if="ready && viewMode==='overview' && canViewBuildings && tab==='profile'" type="button" class="lp-btn" :disabled="busy" @click="openPeople">{{ learner?'切换人员':'选择人员' }}</button>
-      <button type="button" class="lp-btn" aria-label="刷新当前页面" :disabled="loading || busy || pendingLoading" @click="refreshView"><RefreshCw :size="16" aria-hidden="true" />刷新</button>
+      <button v-if="!exerciseTab" type="button" class="lp-btn" aria-label="刷新当前页面" :disabled="loading || busy || pendingLoading" @click="refreshView"><RefreshCw :size="16" aria-hidden="true" />刷新</button>
     </div>
   </header>
-  <nav v-if="ready" class="lp-tabs" aria-label="学练页面" data-v2-navigation>
-    <button v-for="entry in v2LearningTabs" :key="entry.id" type="button"
-      :aria-current="(tab==='pending'?'issues':tab)===entry.id?'page':undefined" :disabled="busy" @click="v2OpenSection(entry.id)">{{ entry.label }}</button>
-  </nav>
+  <div v-if="ready" class="lp-tab-row" data-v2-navigation>
+    <nav ref="v2TabNav" class="lp-tabs" aria-label="学练页面">
+      <button v-for="entry in v2LearningTabs" :key="entry.id" type="button"
+        :aria-current="(tab==='pending'?'issues':tab)===entry.id?'page':undefined" :disabled="busy" @click="v2OpenSection(entry.id)">{{ entry.label }}</button>
+    </nav>
+    <NDropdown trigger="click" placement="bottom-end"
+      :options="v2LearningTabs.map(item => ({ key:item.id, label:item.label, disabled:busy }))" @select="v2OpenSection">
+      <button class="lp-btn lp-all-tabs" type="button" aria-label="选择学练栏目" :disabled="busy">全部<ChevronDown :size="15" /></button>
+    </NDropdown>
+  </div>
   <p v-if="error && !modalKind" class="lp-msg error" role="alert" data-v2-inline-feedback>{{ error }}</p>
   <p v-if="notice && !modalKind" class="lp-msg" role="status" data-v2-inline-feedback>{{ notice }}</p>
   <p v-if="storageWarning || identityIssue" class="lp-msg warn">{{ [identityIssue,storageWarning].filter(Boolean).join(' · ') }}</p>
@@ -120,21 +126,21 @@
         <div v-for="(r,i) in visibleProfileRows" :key="i" class="lp-line"><b>{{ r.scope || r.label || r.topic || r.stem || '未分类' }}</b><span>已答 {{ r.answered ?? r.summary?.answered ?? '—' }}</span><span>错题 {{ r.wrong ?? r.summary?.wrong ?? '—' }}</span><span>正确率 {{ percent(r.accuracy ?? r.summary?.accuracy) }}</span></div><p v-if="!profileRows.length" class="lp-empty">暂无分项记录</p>
       </details>
     </section>
-    <LearningSharing v-if="tab==='sharing'" :is-admin="isAdmin" :user-id="userId" @dirty="sharingDirty=$event" @busy="busy=$event" />
+    <LearningSharing v-if="exerciseTab" :key="tab" :initial-batch-id="exerciseBatchId" :quiz="tab==='quiz'" :is-admin="isAdmin" :user-id="userId" @dirty="sharingDirty=$event" @busy="busy=$event" />
     <LearningCompletion v-if="tab==='completion'" :scope="scope" :person-id="learner?.id" :can-view-buildings="canViewBuildings" :refresh-key="completionRefresh" @open-paper="openCompletionPaper" />
 
     <section v-if="!reading && ['review','history'].includes(tab)" class="lp-panel">
       <header class="lp-heading"><h2>{{ tab==='review'?'复习记录':'学习历史' }}</h2><div class="lp-tools">
         <template v-if="tab==='review'"><label class="lp-field">分类<select v-model="filters.review" @change="filterChanged"><option v-for="(label,key) in reviewLabels" :key="key" :value="key">{{ label }}</option></select></label>
           <label class="lp-field">题库<select v-model="filters.reviewBank" @change="filterChanged"><option value="">全部题库</option><option v-for="(label,key) in bankLabels" :key="key" :value="key">{{ label }}</option></select></label><label class="lp-field">关键词<input type="search" v-model="filters.search" @change="filterChanged"></label>
-        </template><template v-else><label class="lp-field">开始<input v-model="filters.from" type="date" @change="filterChanged"></label><label class="lp-field">结束<input v-model="filters.to" type="date" @change="filterChanged"></label>
-          <label v-if="isAdmin" class="lp-check"><input type="checkbox" v-model="legacyHistory" @change="filterChanged">旧版题单</label><button v-if="isAdmin" class="lp-btn" :disabled="busy" @click="exportData('history')">导出学习记录</button></template>
+        </template><template v-else><label class="lp-field">开始<input v-model="historyRange.from" type="date" @change="filterChanged"></label><label class="lp-field">结束<input v-model="historyRange.to" type="date" @change="filterChanged"></label>
+          <label v-if="isAdmin" class="lp-check"><input type="checkbox" v-model="legacyHistory" @change="filterChanged">旧版题单</label><button v-if="isAdmin" class="lp-btn" :disabled="busy || loading || !!error" @click="exportData('history')">导出学习记录</button></template>
         <button class="lp-btn" :disabled="busy" @click="clearFilters">重置</button></div></header>
       <div v-if="rows.length" class="lp-list"><article v-for="(r,i) in rows" :key="r.id || (r.paper_id+'-'+i)" class="lp-row">
         <div><strong>{{ tab==='review'?r.question?.stem || r.stem : (r.person?.name || r.person_name || scopeLabel) + ' · ' + (r.mode==='practice'?'自主练习':'当班题单') }}</strong>
           <small>{{ r.date }} · {{ r.scope }}楼 <template v-if="tab==='review'"> · 错题次数 {{ r.mistake_count ?? '—' }}</template><template v-else> · {{ r.stats?.answered ?? r.answered ?? '—' }} / {{ r.stats?.total ?? r.total ?? '—' }} 题 · {{ r.status==='completed' ? '已完成' : '待完成' }}</template></small></div>
         <div class="lp-tools"><button class="lp-btn" :disabled="busy || loading" @click="loadPaper(r.paper_id || r.id,tab==='review' ? r.question_id || r.question?.id : '')">{{ tab==='review'?'查看题目':'查看题单' }}</button><button v-if="isAdmin && tab==='history'" class="lp-btn danger" :disabled="busy" @click="deletePaper(r.id)">删除题单</button></div>
-      </article></div><p v-else class="lp-empty">{{ loading?'正在读取…':'所选范围暂无记录' }}</p>
+      </article></div><p v-else-if="!error" class="lp-empty">{{ loading?'正在读取…':'所选范围暂无记录' }}</p>
     </section>
     <section v-if="tab==='issues'" class="lp-panel">
       <header class="lp-heading"><small>{{ total }} 条反馈</small><div class="lp-tools">
@@ -151,7 +157,7 @@
       </div></header>
       <form class="lp-tools lp-bank-filters" @submit.prevent="filterChanged"><label class="lp-field">题库<select v-model="filters.bank" @change="filterChanged"><option value="">全部题库</option><option v-for="(label,key) in bankLabels" :key="key" :value="key">{{ label }}</option></select></label><label class="lp-field">状态<select v-model="filters.status" @change="filterChanged"><option value="">全部状态</option><option v-for="(label,key) in statusLabels" :key="key" :value="key">{{ label }}</option></select></label><label class="lp-field lp-bank-search">关键词<input type="search" v-model="filters.bankSearch" @change="filterChanged"></label><label class="lp-check"><input type="checkbox" v-model="filters.problems" @change="filterChanged">仅待修正</label><button v-if="filters.bank || filters.status || filters.bankSearch || filters.problems" type="button" class="lp-btn" @click="clearFilters">清空筛选</button></form>
       <div v-if="rows.length" class="lp-tools lp-batch"><label class="lp-check"><input type="checkbox" :checked="rows.every(r=>selected.includes(r.id))" :disabled="busy || loading" @change="selected=($event.target as HTMLInputElement).checked?rows.map(r=>r.id):[]">全选本页</label><template v-if="selected.length"><span>已选 {{ selected.length }} 题</span><button v-for="(label,key) in statusLabels" :key="key" class="lp-btn" :disabled="busy || loading" @click="setQuestionStatus(rows.filter(r=>selected.includes(r.id)),String(key))">设为{{ label }}</button></template></div>
-      <div class="lp-list lp-bank-list"><article v-for="q in rows" :key="q.id" class="lp-row"><input type="checkbox" v-model="selected" :value="q.id" :aria-label="'选择 '+q.stem" :disabled="busy || loading"><div class="lp-grow"><strong>{{ q.stem }}</strong><small>{{ bankLabels[q.bank] }} · {{ q.type_label || typeLabels[q.type] }} · {{ statusLabels[q.status] }}</small><p v-if="q.problems?.length" class="lp-msg warn">{{ q.problems.join('、') }}</p></div><div class="lp-tools"><button class="lp-btn" :disabled="busy || loading" @click="editQuestion(q.id)">编辑</button><button class="lp-btn" :disabled="busy || loading" @click="copyQuestion(q)">复制</button></div></article></div><p v-if="!rows.length" class="lp-empty">{{ loading?'正在读取题库…':'当前筛选下没有题目' }}</p>
+      <div class="lp-list lp-bank-list"><article v-for="q in rows" :key="q.id" class="lp-row"><input type="checkbox" v-model="selected" :value="q.id" :aria-label="'选择 '+q.stem" :disabled="busy || loading"><div class="lp-grow"><strong>{{ q.stem }}</strong><small>{{ bankLabels[q.bank] }} · {{ q.type_label || typeLabels[q.type] }} · {{ statusLabels[q.status] }}</small><p v-if="q.problems?.length" class="lp-msg warn">{{ q.problems.join('、') }}</p></div><div class="lp-tools"><button class="lp-btn" :disabled="busy || loading" @click="editQuestion(q.id)">编辑</button><button class="lp-btn" :disabled="busy || loading" @click="copyQuestion(q)">复制</button></div></article></div><p v-if="!rows.length && !error" class="lp-empty">{{ loading?'正在读取题库…':'当前筛选下没有题目' }}</p>
     </section>
     <section v-if="tab==='settings' && isAdmin" class="lp-panel lp-settings">
       <header class="lp-heading"><h2>发布与提醒</h2><div class="lp-tools"><span class="lp-badge">{{ syncLabel }} · 待同步 {{ boot.sync?.pending ?? '—' }}</span><button class="lp-btn" :disabled="busy || jobRunning" @click="runJob('refresh')">同步题库</button><button class="lp-btn" :disabled="busy || jobRunning || !boot.silent_manual_publish" :title="boot.silent_manual_publish?'':'请重启主程序后使用静默发布'" @click="runJob('publish')">手动发布题单</button><button class="lp-btn primary" :disabled="busy || loading" @click="saveSettings">保存设置</button></div></header>

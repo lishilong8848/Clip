@@ -1,4 +1,4 @@
-<LearningPersonalHome v-if="!management" :data="data" :person="person" :loading="loading" :failed="failed" :daily-duty="dailyDuty" @open="emit('open', $event)" @refresh="emit('refresh')" />
+<LearningPersonalHome v-if="!management" :data="data" :person="person" :loading="loading" :failed="failed" :daily-duty="dailyDuty" @open="(value, batchId) => emit('open', value, batchId)" @refresh="emit('refresh')" />
 <section v-else class="lp-hub" aria-label="学习管理工作台">
   <section class="lp-panel lp-agenda">
     <header class="lp-heading"><h2>当班学习进度</h2><small>{{ date }}</small></header>

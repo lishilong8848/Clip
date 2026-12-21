@@ -178,14 +178,14 @@ class _Relations:
         constraints, target_constraints, blocked = [], [], {}
         end = self.timestamp(self.target["fields"].get("变更结束时间"))
         if (self.finished("change", self.target) and self.finished("maintenance", row)
-                and end is not None and self.timestamp(row["fields"].get("实际结束时间")) == end):
+                and end is not None):
             mappings["变更结束时间"] = "实际结束时间"
             constraints = [dict(field=name, value=deepcopy(row["fields"].get(name)))
                            for name in ("实际结束时间", "维保状态")]
             target_constraints = [dict(field="变更状态", value=deepcopy(self.target["fields"].get("变更状态")),
                                        allow_desired=False)]
         else:
-            blocked["变更结束时间"] = "须确认两条通告已结束且配对实际结束时间与主目标原结束时间一致"
+            blocked["变更结束时间"] = "须确认原配对的两条通告均已结束"
         self.add("paired_maintenance", "配对维保通告", base, table, row, schema, mappings, constraints,
                  blocked_mappings=blocked, target_constraints=target_constraints,
                  snapshot_key=self.service._notice_target_snapshot_source_key("maintenance"))
@@ -291,7 +291,7 @@ class _Relations:
         actual = self.service.notice_source_period_snapshot(dict(
             source_record_id=source_id, source_work_type=kind,
             plan_month=self.service._repair_management_plain_text(raw.get("计划维护月份")),
-            maintenance_cycle=self.service._repair_management_plain_text(raw.get("维护周期"))))
+            maintenance_cycle=self.service._repair_management_plain_text(raw.get("维护周期"))), source_fields=raw)
         overrides = self.verified_overrides(payload, base, table, row, schema, starts, expected)
         if "maintenance_cycle" in overrides:
             expected["maintenance_cycle"] = overrides["maintenance_cycle"]
@@ -305,11 +305,33 @@ class _Relations:
         original_start = overrides.get("start_time", self.timestamp(payload.get("start_time")))
         main_start = "变更开始时间" if self.kind == "change" else "计划开始时间"
         metas = _schema(schema)
-        if (not start_field or original_start is None
-                or not self.source_start_matches(raw.get(start_field), original_start, metas.get(start_field, {}))
-                or self.timestamp(self.target["fields"].get(main_start)) != original_start):
-            raise ValueError("原通告、主目标与源计划完整开始日期不一致，无法排除跨月/跨年复用")
-        constraints.append(dict(field=start_field, value=raw.get(start_field)))
+        change_period = {key: value for key, value in expected.items() if key.startswith("change_")}
+        if kind == "change" and any(change_period.get(key) is not None for key in ("change_plan_start", "change_delay_start")):
+            if any(actual.get(key) != value for key, value in change_period.items()):
+                raise ValueError("变更源计划的原计划时段已变化")
+            # The saved plan interval identifies this occurrence; the notice's actual
+            # start may legitimately differ from the plan (or already be corrected).
+            for name in (*starts, "变更结束日期（阿里）", "计划结束日期（阿里）", "计划结束时间",
+                         "计划结束", "计划延迟结束日期"):
+                if name in metas:
+                    constraints.append(dict(field=name, value=raw.get(name)))
+        else:
+            start_matches = self.source_start_matches(raw.get(start_field), original_start, metas.get(start_field, {}))
+            if not start_matches and self.kind == "change" and start_field and original_start is not None:
+                # Older identities stored the declared execution time instead of the
+                # plan interval. The exact linked actual time and original full day
+                # still identify that occurrence, without confusing different months/years.
+                plan_start = self.timestamp(raw.get(start_field))
+                actual_start = self.timestamp(raw.get("实际开始时间"))
+                target_start = self.timestamp(self.target["fields"].get(main_start))
+                if plan_start is not None and actual_start is not None and actual_start == target_start:
+                    from .notice_history import ZONE
+                    start_matches = (dt.datetime.fromtimestamp(plan_start / 1000, ZONE).date()
+                                     == dt.datetime.fromtimestamp(original_start / 1000, ZONE).date())
+            if (not start_field or original_start is None or not start_matches
+                    or self.kind != "change" and self.timestamp(self.target["fields"].get(main_start)) != original_start):
+                raise ValueError("原通告、主目标与源计划完整开始日期不一致，无法排除跨月/跨年复用")
+            constraints.append(dict(field=start_field, value=raw.get(start_field)))
         target_constraints = [dict(field=main_start, value=deepcopy(self.target["fields"].get(main_start)),
                                    allow_desired=True)]
         # Explicit read-field aliases only; never treat progress/status or a
@@ -333,16 +355,18 @@ class _Relations:
                 mappings[source] = found[0]
             elif len(found) > 1:
                 blocked[source] = f"源计划候选字段不唯一：{'、'.join(found)}"
-        mappings[main_start] = start_field
         if self.kind != "change":
+            if start_field:
+                mappings[main_start] = start_field
             mappings.update({"实际开始时间": "实际开始时间", "实际结束时间": "实际结束时间"})
             if kind == "maintenance":
                 mappings["计划结束时间"] = "计划结束维护时间"
         elif self.kind == "change":
+            mappings[main_start] = "实际开始时间"
             end = self.timestamp(self.target["fields"].get("变更结束时间"))
-            if self.finished("change", self.target) and end is not None and self.timestamp(raw.get("实际结束时间")) == end:
+            if self.finished("change", self.target) and end is not None:
                 mappings["变更结束时间"] = "实际结束时间"
-                constraints.append(dict(field="实际结束时间", value=raw["实际结束时间"]))
+                constraints.append(dict(field="实际结束时间", value=raw.get("实际结束时间")))
                 target_constraints.append(dict(field="变更状态", value=deepcopy(self.target["fields"].get("变更状态")),
                                                allow_desired=False))
             else:

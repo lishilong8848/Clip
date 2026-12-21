@@ -32885,7 +32885,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             end_field = config.get("actual_end") or config.get("end_time")
             target_end_ms = self._repair_management_datetime_ms((undo.get("target_written_fields") or {}).get(end_field))
             if (float(receipt.get("written_at") or 0) < float(undo.get("created_at") or 0) or not receipt.get('after')
-                    or target_end_ms is not None and receipt.get("ended_at_ms") != target_end_ms):
+                    or target_end_ms is not None and target_end_ms not in (receipt.get("ended_at_ms"), receipt.get("original_ended_at_ms"))):
                 return skip
             kind, app_token, table_id = source_remote["work_type"], receipt["app_token"], receipt["table_id"]
             _metas, meta_by_name = self._load_table_fields(app_token=app_token, table_id=table_id)

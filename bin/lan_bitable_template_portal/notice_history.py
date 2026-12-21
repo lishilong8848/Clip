@@ -300,6 +300,12 @@ class NoticeHistory:
     def _validate_linked_changes(self, groups, steps):
         pass
 
+    def _expand_target_patch(self, work, group, patch):
+        return patch
+
+    def _after_sync(self, operation):
+        pass
+
     def _snapshot(self, session, work, record_id, *, reuse_related=False, include_relations=True):
         self._user(session, work)
         if not re.fullmatch(r'rec[A-Za-z0-9]+', str(record_id)):
@@ -458,7 +464,7 @@ class NoticeHistory:
             if pending and pending.get('status') not in {'completed', 'abandoned'}:
                 raise AssistantError('该通告还有保存结果待核验，请先由原办理人继续原保存任务。', 409)
             config_identity = self._config_identity()
-            groups, normalized, revision, warnings, codes = self._snapshot(session, work, record_id)
+            groups, normalized, revision, warnings, codes = self._snapshot(session, work, record_id, reuse_related=True)
             if payload.get('expected_revision') != revision:
                 raise AssistantError('通告或关联字段已变化，请保留当前填写并重新核对，未覆盖其它人的修改。', 409)
             if warnings:
@@ -482,6 +488,7 @@ class NoticeHistory:
                         raise AssistantError(str(exc)) from exc
                 if comparable(field, value) != comparable(field, groups[0]['raw']['fields'].get(field['field_name'])):
                     patch[field['field_name']] = value
+            patch = self._expand_target_patch(work, groups[0], patch)
             if not patch:
                 return {'operation_id': operation_id, 'status': 'completed', 'message': '没有需要保存的字段变化。', 'steps': []}
             self._validate_times(work, groups[0]['raw']['fields'], patch)
@@ -500,11 +507,15 @@ class NoticeHistory:
                     if not field or field.get('is_computed') or field.get('type') not in WRITABLE:
                         raise AssistantError(f'关联字段“{name}”不可直接更新，未修改任何记录。', 409)
                     normalized_fields[name] = self._normalize_edit(field, value)
+                derived = {name: ledger_timestamp(self.service, patch[source])
+                           for source, name in group.get('derived_mappings', {}).items() if source in patch}
                 steps.append({key: copy.deepcopy(group[key]) for key in ('key', 'label', 'base_token', 'table_id', 'record_id')}
                     | {'fields': normalized_fields, 'before': {name: group['raw']['fields'].get(name) for name in normalized_fields},
                        'schema': {name: schema[name] for name in normalized_fields}, 'constraints': group.get('constraints', []),
+                       'derived_times': derived, 'derived_schema': {name: schema[name] for name in derived},
                        'snapshot_key': group.get('snapshot_key', ''), 'snapshot_kind': group.get('snapshot_kind', 'repair'),
-                       'record_kind': group.get('record_kind', work), 'status': 'pending'})
+                       'record_kind': group.get('record_kind', work), 'status': 'pending',
+                       'related_identity_revision': group.get('related_identity_revision', '')})
             self._validate_linked_changes(groups, steps)
             if self._config_identity() != config_identity:
                 raise AssistantError('飞书应用或目标表配置已变化，请重新读取后保存。', 409)
@@ -512,7 +523,7 @@ class NoticeHistory:
                 'work_type': work, 'record_id': record_id, 'scope': payload.get('scope') or 'ALL',
                 'scopes': sorted(codes), 'configuration': config_identity, 'steps': steps, 'status': 'pending',
                 'identity_revision': self._identity_revision(work, record_id),
-                'source_bindings': [{'work_type': work, 'source_record_id': group['record_id'], 'target_record_id': record_id}
+                'source_bindings': [group.get('source_binding') or {'work_type': work, 'source_record_id': group['record_id'], 'target_record_id': record_id}
                     for group in groups if group['key'] == 'source_plan'],
                 'created_at': time.time(), 'reason': str(payload.get('reason') or '')[:500]}
             self.store.put_documents(NAMESPACE, {'operation:' + operation_id: operation,
@@ -549,6 +560,10 @@ class NoticeHistory:
             current = self.store.resolve_notice_identity(work_type=binding['work_type'], source_record_id=binding['source_record_id']) or {}
             if current.get('target_record_id') != binding['target_record_id']:
                 raise AssistantError('源计划已绑定其它目标，未覆盖新周期的数据。', 409)
+        for step in operation['steps']:
+            revision = step.get('related_identity_revision')
+            if revision and self._identity_revision(step['record_kind'], step['record_id']) != revision:
+                raise AssistantError('配对通告的原关联已变化，已暂停同步。', 409)
 
     def _check_record(self, session, operation, step, record):
         self._check_operation(session, operation)
@@ -566,6 +581,9 @@ class NoticeHistory:
         fields, record = _record_with_schema(remote, step['record_id'],
             check_record=lambda row: self._check_record(session, operation, step, row))
         current_schema = {field['field_name']: field for field in fields}
+        for name, field in step.get('derived_schema', {}).items():
+            if digest(current_schema.get(name)) != digest(field):
+                raise AssistantError('关联计算字段的定义已变化，请核对原保存任务。', 409)
         for name, field in step['schema'].items():
             if digest(current_schema.get(name)) != digest(field):
                 raise AssistantError('字段结构或选项已变化，请核对原保存任务。', 409)
@@ -588,6 +606,10 @@ class NoticeHistory:
         try:
             keys = {operation['work_type'] + ':target:' + operation['record_id']}
             keys.update('maintenance:target:' + step['record_id'] for step in operation['steps'] if step['key'] == 'paired_maintenance')
+            keys.update(step['record_kind'] + ':target:' + step['record_id'] for step in operation['steps']
+                        if step['snapshot_kind'] != 'source' and step['record_kind'] in WORK_TYPE_LABELS and step['fields'])
+            keys.update('change:plan-time:' + step['record_id'] for step in operation['steps']
+                        if step['snapshot_kind'] == 'source' and step['record_kind'] == 'change' and step['fields'])
             keys.update('history:record:' + digest([step['base_token'], step['table_id'], step['record_id']])
                         for step in operation['steps'] if step['fields'])
             for key in sorted(keys):
@@ -636,6 +658,14 @@ class NoticeHistory:
                     if any(comparable(step['schema'][name], checked['fields'].get(name)) != comparable(step['schema'][name], value)
                            for name, value in step['fields'].items()):
                         raise AssistantError('保存期间字段又被其它操作修改，请核对原保存任务。', 409)
+                    if any(ledger_timestamp(self.service, checked['fields'].get(name)) != value
+                           for name, value in step.get('derived_times', {}).items()):
+                        step['status'] = 'pending'
+                        raise AssistantError('关联计算时间尚未准确读回，请继续原同步任务。', 503)
+                    if step.get('derived_times'):
+                        self._refresh_local(operation, step, checked['fields'])
+            self._verify_sync_destinations(operation)
+            self._after_sync(operation)
             operation['status'], operation['error'] = 'completed', ''
             baseline_key = 'baseline:' + operation['work_type'] + ':' + operation['record_id']
             baseline = self.store.get_document(NAMESPACE, baseline_key) or {}
@@ -685,13 +715,17 @@ class NoticeHistory:
         work = operation['work_type']
         source_key = step.get('snapshot_key') or (self.service._notice_target_snapshot_source_key(work) if step['key'] == 'target' else '')
         if source_key and step.get('snapshot_kind') == 'source':
-            self.store.patch_active_source_record_fields(source_record_id=step['record_id'], work_type=source_key, fields=fields)
+            display = {key: notice_field_text(value) for key, value in fields.items()}
+            for name, field in step['schema'].items():
+                if field['type'] == 5 and (stamp := ledger_timestamp(self.service, fields.get(name))) is not None:
+                    display[name] = dt.datetime.fromtimestamp(stamp / 1000, ZONE).replace(tzinfo=None).isoformat(sep=' ', timespec='milliseconds')
+            self.store.patch_active_source_record_fields(source_record_id=step['record_id'], work_type=source_key, fields=display)
             with self.service._refresh_lock:
                 records = getattr(self.service, '_change_records' if source_key == 'change' else '_records', [])
                 for row in records:
                     if row.get('record_id') == step['record_id']:
                         row.setdefault('raw_fields', {}).update(copy.deepcopy(fields))
-                        row.setdefault('display_fields', {}).update({key: notice_field_text(value) for key, value in fields.items()})
+                        row.setdefault('display_fields', {}).update(display)
         elif source_key:
             self.service._upsert_repair_snapshot_fields(source_key=source_key, record_id=step['record_id'], fields=fields)
         self.service.clear_target_record_cache()

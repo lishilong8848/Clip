@@ -12,7 +12,7 @@ type Row = { record_id:string; work_type:string; title:string; building:string; 
   start_time:string; end_time:string; sent_at:string; photo_count:number; receipts?:Receipt[]; time_fields?:TimeValue[] };
 type Attachment = { name:string; url:string; preview_url?:string };
 type Field = { id:string; name:string; type:number; value:unknown; display:string; editable:boolean; reason:string;
-  affects:string[]; attachments:Attachment[] };
+  affects:string[]; attachments:Attachment[]; relation_blocked?:boolean };
 type Group = { key:string; label:string; fields:Field[] };
 type Operation = { operation_id:string; status:string; message:string; steps:{ label:string; status:string; error?:string }[] };
 type Detail = { record:Row; revision:string; groups:Group[]; editable:boolean; warnings:string[];
@@ -357,7 +357,9 @@ onBeforeUnmount(()=>{listRequest?.abort();detailRequest?.abort();removeGuard();}
                   <small v-if="draft[field.id]??field.display">{{ draft[field.id]?.replace('T',' ') ?? field.display }}（北京时间）</small>
                   <small v-if="field.affects.length">{{ field.affects.join('、') }}</small>
                 </dd>
-                <dd v-else :title="field.reason || undefined">{{ field.display || '—' }}</dd>
+                <dd v-else :title="field.reason || undefined">{{ field.display || '—' }}
+                  <small v-if="field.relation_blocked">{{ field.reason }}</small>
+                </dd>
               </div>
             </dl>
           </section>

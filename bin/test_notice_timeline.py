@@ -44,12 +44,18 @@ class FixtureService(portal.MaintenancePortalService):
         return 'eventbook', 'eventtable', 'event_notice'
 
     def _load_table_fields(self, **kwargs):
-        return [], {EVENT_LINK: SimpleNamespace(field_type=1)}
+        table = kwargs['table_id']
+        metas = self._repair_logical_field_metas(table, self._parse_field_metas(self.fixture.schemas.get(table, [])))
+        return metas, {meta.field_name: meta for meta in metas}
 
     def _search_table_records(self, **kwargs):
-        if kwargs['filter_payload']['conditions'][0]['value'] != ['recEvent']:
-            return []
-        return [{'record_id': rid} for rid in self.event_owners]
+        condition = kwargs['filter_payload']['conditions'][0]
+        table = kwargs['table_id']
+        if condition['field_name'] == EVENT_LINK and condition['value'] == ['recEvent']:
+            return [{'record_id': rid} for rid in self.event_owners]
+        key = self._repair_physical_field_name(table, condition['field_name'])
+        return [{'record_id': rid} for rid, row in self.fixture.records.get(table, {}).items()
+                if row['fields'].get(key) == condition['value'][0]]
 
 
 class Remote:
@@ -88,11 +94,24 @@ class TimelineTests(unittest.TestCase):
                                is_admin=lambda _: False, scope_label=lambda code: code + '楼')
         self.runtime = SimpleNamespace(service=FixtureService(self.store), state_store=self.store, auth_manager=auth,
                                        schemas={}, records={}, photos={}, writes=[], blocked_table='')
+        self.runtime.service.fixture = self.runtime
+        for name, value in (('app_token', 'fixturebase'), ('table_id_overhaul', 'fixture-repair-target')):
+            config_patch = patch.object(portal.config, name, value)
+            config_patch.start()
+            self.addCleanup(config_patch.stop)
         self.page = FixtureTimeline(None, self.runtime)
         self.project_table = portal.REPAIR_MANAGEMENT_TABLE_ID
         self.event = EVENT_NOTICE_FIELDS
         self.link = self.runtime.service._repair_physical_field_name(self.project_table, EVENT_LINK)
         self.start = self.page._work_mapping('repair_project')['actual_start']
+        self.fault = self.page._milestones('repair_project')['fault'][0]
+        self.notice_link = portal.REPAIR_MANAGEMENT_REPAIR_LINK_STORAGE_FIELD_NAME
+        self.followup_parent = self.runtime.service._repair_physical_field_name(portal.REPAIR_FOLLOWUP_TABLE_ID,
+            portal.REPAIR_FOLLOWUP_PARENT_ID_FIELD_NAME)
+        self.runtime.schemas['fixture-repair-target'] = [field(portal.REPAIR_TARGET_SUMMARY_ID_FIELD_NAME, 1)]
+        self.runtime.records['fixture-repair-target'] = {}
+        self.runtime.schemas[portal.REPAIR_FOLLOWUP_TABLE_ID] = [field(self.followup_parent, 1)]
+        self.runtime.records[portal.REPAIR_FOLLOWUP_TABLE_ID] = {}
         self.seed('event', 'recEvent', [
             field(self.event['building'], 1), field('告警描述', 1), field('专业', 1),
             field(self.event['occurrence_time'], 5, 'occur'), field(self.event['end_time'], 5, 'ended'),
@@ -102,9 +121,10 @@ class TimelineTests(unittest.TestCase):
             '事件截图': [{'file_token': 'testfile', 'name': '照片.png'}]})
         self.seed('repair_project', 'recProject', [
             field('楼栋', 1), field('专业', 1), field(self.link, 1), field(self.start, 5),
-            field(REPAIR_END, 5, 'project-end'), field('维修名称', 1), field('维修单编号', 1),
+            field(REPAIR_END, 5, 'project-end'), field(self.fault, 5), field(self.notice_link, 1),
+            field('维修名称', 1), field('维修单编号', 1),
         ], {'楼栋': 'A楼', '专业': '暖通', self.link: 'recEvent', self.start: stamp(10), REPAIR_END: stamp(11),
-            '维修名称': '空调恢复检查', '维修单编号': 'REPAIR-037'})
+            self.fault: stamp(9), '维修名称': '空调恢复检查', '维修单编号': 'REPAIR-037'})
 
     def seed(self, kind, record_id, schema, fields):
         target = self.page._target(kind)
@@ -250,6 +270,159 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(len(self.runtime.writes), 4)
         self.page.save(self.session, event)
         self.assertEqual(len(self.runtime.writes), 4)
+
+    def seed_repair_chain(self):
+        self.profile['modules'].append('repair')
+        repair = {'楼栋': 'A楼', '专业': '暖通', portal.REPAIR_TARGET_SUMMARY_ID_FIELD_NAME: 'recProject',
+                  '检修状态': '结束', '发生故障时间': stamp(9), '期望完成时间': stamp(16),
+                  '实际开始时间': stamp(10), '实际结束时间': stamp(11)}
+        self.seed('repair', 'recRepair', [field(k, 5 if '时间' in k else 1) for k in repair], repair)
+        project = self.runtime.records[self.project_table]['recProject']['fields']
+        project[self.notice_link] = 'recRepair'
+        starts = self.page._milestones('repair_followup')['start']
+        ends = self.page._milestones('repair_followup')['end']
+        for record_id, created in (('recFollow1', stamp(10)), ('recFollow2', stamp(11))):
+            values = {'楼栋': 'A楼', '专业': '暖通', self.followup_parent: 'recProject', '创建时间': created,
+                      starts[0]: stamp(10), **dict.fromkeys(ends, stamp(11))}
+            self.seed('repair_followup', record_id, [field(k, 1001 if k == '创建时间' else 5 if '时间' in k else 1)
+                      for k in values], values)
+        return repair, project, starts[0], ends
+
+    def test_repair_chain_milestones_from_each_entry(self):
+        repair, project, followup_start, followup_ends = self.seed_repair_chain()
+        event = self.runtime.records['eventtable']['recEvent']['fields']
+        followups = list(self.runtime.records[portal.REPAIR_FOLLOWUP_TABLE_ID].values())
+        # Older completed notices can have their summary ID stored only on the source.
+        repair.pop(portal.REPAIR_TARGET_SUMMARY_ID_FIELD_NAME)
+        edits = [('repair', 'recRepair', '实际开始时间', stamp(10)+60_000),
+                 ('repair_project', 'recProject', 'project-end', stamp(12)),
+                 ('event', 'recEvent', 'maintenance-end', stamp(13)),
+                 ('repair_followup', 'recFollow2', followup_ends[1], stamp(14)),
+                 ('event', 'recEvent', 'occur', stamp(8)),
+                 ('repair', 'recRepair', '发生故障时间', stamp(7))]
+        for index, (kind, rid, field_id, value) in enumerate(edits):
+            with self.subTest(kind=kind, field=field_id):
+                request = self.request(kind, rid, field_id, value, f'fixture-chain-time-{index}')
+                result = self.page.save(self.session, request)
+                self.assertEqual(result['status'], 'completed', result)
+        self.assertEqual((event[self.event['occurrence_time']], project[self.fault], repair['发生故障时间']), (stamp(7),)*3)
+        self.assertEqual((repair['实际开始时间'], project[self.start]), (stamp(10)+60_000,)*2)
+        self.assertEqual((repair['实际结束时间'], project[REPAIR_END], event[EVENT_END]), (stamp(14),)*3)
+        self.assertEqual((event[self.event['end_time']], repair['期望完成时间']), (stamp(11), stamp(16)))
+        for row, created in zip(followups, (stamp(10), stamp(11))):
+            self.assertEqual(row['fields'][followup_start], stamp(10)+60_000)
+            self.assertEqual([row['fields'][name] for name in followup_ends], [stamp(14)]*2)
+            self.assertEqual(row['fields']['创建时间'], created)
+
+    def test_repair_chain_retries_partial_write_without_duplicate_or_cross_link(self):
+        repair, project, _, ends = self.seed_repair_chain()
+        request = self.request('repair', 'recRepair', '实际结束时间', stamp(12), 'fixture-repair-chain-retry')
+        self.runtime.blocked_table = portal.REPAIR_FOLLOWUP_TABLE_ID
+        result = self.page.save(self.session, request)
+        self.assertEqual(result['status'], 'pending', result)
+        self.runtime.blocked_table = ''
+        self.runtime.service.event_owners.append('recOther')
+        before = list(self.runtime.writes)
+        self.assertEqual(self.page.retry(self.session, request['operation_id'])['status'], 'conflict')
+        self.assertEqual(self.runtime.writes, before)
+        self.runtime.service.event_owners.pop()
+        result = FixtureTimeline(None, self.runtime).retry(self.session, request['operation_id'])
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertEqual(len(self.runtime.writes), 5)
+        self.assertEqual(repair['实际结束时间'], stamp(12))
+        self.assertEqual(project[REPAIR_END], stamp(12))
+        self.assertEqual(self.runtime.records['eventtable']['recEvent']['fields'][EVENT_END], stamp(12))
+        self.assertTrue(all(all(row['fields'][name] == stamp(12) for name in ends)
+                            for row in self.runtime.records[portal.REPAIR_FOLLOWUP_TABLE_ID].values()))
+
+    def test_readonly_event_completion_waits_for_verified_formula(self):
+        self.seed_repair_chain()
+        meta = next(f for f in self.runtime.schemas['eventtable'] if f['field_name'] == EVENT_END)
+        meta['type'] = 20
+        meta['property'] = {'formula_expression': f'bitable::$table[{self.project_table}].FILTER(CurrentValue.$column[{self.link}]).$column[project-end]'}
+        body = self.request('repair_project', 'recProject', 'project-end', stamp(12), 'fixture-computed-event-end')
+        result = self.page.save(self.session, body)
+        self.assertEqual(result['status'], 'pending', result)
+        self.assertFalse(any(table == 'eventtable' for table, _, _ in self.runtime.writes))
+        written = list(self.runtime.writes)
+        self.runtime.records['eventtable']['recEvent']['fields'][EVENT_END] = stamp(12)
+        result = self.page.retry(self.session, body['operation_id'])
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertEqual(self.runtime.writes, written)
+
+    def test_change_actual_times_update_plan_actual_fields_only(self):
+        self.profile['modules'].extend(('change', 'maintenance'))
+        service = self.runtime.service
+        with patch.object(portal.config, 'table_id_biangeng', 'fixture-change'), \
+             patch.object(portal.config, 'table_id_weibao', 'fixture-paired'), \
+             patch.object(portal, 'CHANGE_SOURCE_APP_TOKEN', 'sourcebase'), patch.object(portal, 'CHANGE_SOURCE_TABLE_ID', 'sourcechange'):
+            main = {'楼栋': 'A楼', '专业': '暖通', '名称': '隔离变更', '变更状态': '结束',
+                    '变更开始时间': stamp(10), '变更结束时间': stamp(12)}
+            source = {'变更楼栋': 'A楼', '专业': '暖通', '计划开始日期（阿里）': stamp(9),
+                      '计划结束日期（阿里）': stamp(15), '实际开始时间': stamp(10), '实际结束时间': stamp(12)}
+            self.seed('change', 'recChange', [field(k, 5 if '时间' in k else 1) for k in main], main)
+            pair = {'楼栋': 'A楼', '专业': '暖通', '名称': '配对维保', '维保状态': '结束',
+                    '计划开始时间': stamp(10), '实际开始时间': stamp(10)+60_000, '实际结束时间': stamp(12)}
+            self.seed('maintenance', 'recPaired', [field(k, 5 if '时间' in k else 1) for k in pair], pair)
+            self.runtime.schemas['sourcechange'] = [field(k, 5 if '时间' in k or '日期' in k else 1) for k in source]
+            self.runtime.records['sourcechange'] = {'recChangePlan': {'record_id': 'recChangePlan', 'fields': source}}
+            identity = {'work_type': 'change', 'source_work_type': 'change', 'target_record_id': 'recChange',
+                        'target_app_token': 'fixturebase', 'target_table_id': 'fixture-change', 'source_record_id': 'recChangePlan',
+                        'source_app_token': 'sourcebase', 'source_table_id': 'sourcechange', 'start_time': stamp(9),
+                        'paired_maintenance_target_record_id': 'recPaired'}
+            identity['_source_period'] = service.notice_source_period_snapshot(identity, source_fields=source)
+            self.store.upsert_notice_identity(identity)
+            self.store.upsert_notice_identity({**identity, 'work_type': 'maintenance', 'target_record_id': 'recPaired',
+                'target_table_id': 'fixture-paired', 'paired_target_role': 'maintenance_mirror'}, origin='paired_maintenance_upload')
+            key = 'change:recChange:recChangePlan'
+            self.store.put_document(portal.STATE_NS_NOTICE_SOURCE_START, key, {'started_at_ms': stamp(10), 'period': identity['_source_period']})
+            self.store.put_document(portal.STATE_NS_NOTICE_SOURCE_END, key, {'ended_at_ms': stamp(12), 'period': identity['_source_period'],
+                'app_token': 'sourcebase', 'table_id': 'sourcechange', 'before': {'实际结束时间': None}, 'after': {'实际结束时间': stamp(12)}})
+            with patch.object(service, '_request_json', side_effect=lambda route, *, app_token, table_id:
+                    {'data': {'record': copy.deepcopy(self.runtime.records[table_id][route.split('/')[-1]])}}), \
+                    patch.object(service, '_load_raw_table_fields', side_effect=lambda *, app_token, table_id: self.runtime.schemas[table_id]):
+                for kind, record_id, field_id, value in (('change', 'recChange', '变更开始时间', stamp(11)),
+                        ('change', 'recChange', '变更结束时间', stamp(13)), ('maintenance', 'recPaired', '计划开始时间', stamp(10)),
+                        ('maintenance', 'recPaired', '实际结束时间', stamp(14))):
+                    body = self.request(kind, record_id, field_id, value, 'fixture-change-time-' + str(len(self.runtime.writes)))
+                    result = self.page.save(self.session, body)
+                    self.assertEqual(result['status'], 'completed', result)
+                self.assertEqual((source['实际开始时间'], source['实际结束时间']), (stamp(10), stamp(14)))
+                self.assertEqual((source['计划开始日期（阿里）'], source['计划结束日期（阿里）']), (stamp(9), stamp(15)))
+                self.assertEqual((main['变更开始时间'], main['变更结束时间']), (stamp(10), stamp(14)))
+                self.assertEqual((pair['计划开始时间'], pair['实际开始时间'], pair['实际结束时间']), (stamp(10), stamp(10)+60_000, stamp(14)))
+                self.assertEqual(len(self.runtime.writes), 12)
+                self.assertEqual(self.store.get_document(portal.STATE_NS_NOTICE_SOURCE_START, key)['started_at_ms'], stamp(10))
+                receipt = self.store.get_document(portal.STATE_NS_NOTICE_SOURCE_END, key)
+                self.assertEqual((receipt['ended_at_ms'], receipt['original_ended_at_ms'], receipt['after']['实际结束时间']),
+                                 (stamp(14), stamp(12), stamp(14)))
+                self.assertIsNone(receipt['before']['实际结束时间'])
+
+    def test_legacy_change_uses_same_full_day_and_exact_actual_binding(self):
+        self.profile['modules'].append('change')
+        service = self.runtime.service
+        with patch.object(portal.config, 'table_id_biangeng', 'fixture-legacy-change'), \
+             patch.object(portal, 'CHANGE_SOURCE_APP_TOKEN', 'sourcebase'), patch.object(portal, 'CHANGE_SOURCE_TABLE_ID', 'legacychangeplan'):
+            main = {'楼栋': 'A楼', '专业': '暖通', '变更状态': '开始', '变更开始时间': stamp(10)}
+            source = {'变更楼栋': 'A楼', '专业': '暖通', '计划开始日期（阿里）': stamp(9), '实际开始时间': stamp(10)}
+            self.seed('change', 'recLegacyChange', [field(k, 5 if '时间' in k else 1) for k in main], main)
+            self.runtime.schemas['legacychangeplan'] = [field(k, 5 if '时间' in k or '日期' in k else 1) for k in source]
+            self.runtime.records['legacychangeplan'] = {'recLegacyPlan': {'record_id': 'recLegacyPlan', 'fields': source}}
+            self.store.upsert_notice_identity({'work_type': 'change', 'target_record_id': 'recLegacyChange',
+                'target_app_token': 'fixturebase', 'target_table_id': 'fixture-legacy-change', 'source_record_id': 'recLegacyPlan',
+                'source_work_type': 'change', 'source_app_token': 'sourcebase', 'source_table_id': 'legacychangeplan', 'start_time': stamp(10)})
+            with patch.object(service, '_request_json', side_effect=lambda route, *, app_token, table_id:
+                    {'data': {'record': copy.deepcopy(self.runtime.records[table_id][route.split('/')[-1]])}}), \
+                    patch.object(service, '_load_raw_table_fields', side_effect=lambda *, app_token, table_id: self.runtime.schemas[table_id]):
+                source['计划开始日期（阿里）'] = stamp(9) + 365*86_400_000
+                detail = self.page.detail(self.session, work_type='change', record_id='recLegacyChange')
+                self.assertFalse(detail['editable'])
+                source['计划开始日期（阿里）'] = stamp(9)
+                request = self.request('change', 'recLegacyChange', '变更开始时间', stamp(11), 'fixture-legacy-change-correction')
+                result = self.page.save(self.session, request)
+                self.assertEqual(result['status'], 'completed', result)
+                self.assertEqual(source['计划开始日期（阿里）'], stamp(9))
+                self.assertEqual(source['实际开始时间'], stamp(11))
 
     def test_bound_maintenance_updates_exact_plan_and_preserves_send_receipts(self):
         self.profile['modules'].append('maintenance')

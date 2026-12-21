@@ -36,6 +36,7 @@ try {
       const admin = new URL(location.href).searchParams.get('role') !== 'member';
       createApp({render:()=>h(NConfigProvider,{},()=>h(NDialogProvider,{},()=>h(Sharing,{isAdmin:admin,userId:'ou_fixture'})))}).component('UiTransition',UiTransition).mount('#app');</script>`;
     const server = await createServer({ root, configFile: false, cacheDir: path.join(output, `cache-${v2}`), logLevel: 'error',
+      optimizeDeps: { noDiscovery: true, include: ['vue', 'naive-ui', 'lucide-vue-next'] },
       plugins: [{ name: 'sharing-materials-fixture', enforce: 'pre',
         transform(code, id) { if (v2 && id.replaceAll('\\', '/').endsWith('/components/LearningSharing.vue')) return adaptLearningSharing(code); },
         configureServer(dev) {
@@ -244,10 +245,20 @@ try {
             await page.reload(); await page.locator('.sharing-batch').click();
             assert(await page.locator('.sharing-answer-pane input').first().isChecked(), 'saved answers survive reload');
           }
+          if (count === 11 && index === 1) {
+            const before = posts;
+            await page.reload(); await page.locator('.sharing-batch').click();
+            await page.getByText('已恢复本页未提交的作答，请保存进度。', { exact: true }).waitFor();
+            await page.getByText('第 2 / 3 页', { exact: true }).waitFor();
+            assert.equal(await articles.first().locator('textarea').inputValue(), '本人答题内容');
+            assert(await articles.nth(1).locator('input').first().isChecked(), 'unsaved choice survives refresh');
+            assert.equal(posts, before, 'recovery is local and must not submit the page');
+          }
           if (index + 1 < pages) { await page.getByRole('button', { name: '答题下一页', exact: true }).click(); await page.getByText(`第 ${index + 2} / ${pages} 页`, { exact: true }).waitFor(); assert.equal(batch.completed, 0); }
           else { await page.getByRole('button', { name: '提交全部答题', exact: true }).click(); await page.getByRole('heading', { name: '我的答卷', exact: true }).waitFor(); }
         }
-        assert.equal(batch.completed, 1); assert.equal(operations.size, pages + (count === 11 ? 1 : 0));
+        assert.equal(batch.completed, 1); assert.equal(operations.size, pages, 'revisiting a saved page does not write it twice');
+        assert.equal(posts, pages + (count === 11 ? 1 : 0), 'only the lost receipt should require another request');
         assert.equal(await page.getByRole('button', { name: '重新答题', exact: true }).count(), 0);
         for (const width of [402, 440]) {
           await page.setViewportSize({ width, height: width===402?874:956 });
@@ -256,6 +267,19 @@ try {
         }
         await page.setViewportSize({ width: 1440, height: 900 });
       }
+      batch = batchFor(6); operations = new Map(); posts = 0;
+      await page.goto(origin + '/__sharing-materials?role=member');
+      await page.locator('.sharing-batch').click();
+      const choice = letter => page.getByRole('radio', {name:'第1题选项' + letter, exact:true});
+      await choice('A').check();
+      batch.paper.draft_answers.q1 = [1]; batch.paper.progress_version++;
+      await page.reload(); await page.locator('.sharing-batch').click();
+      await page.getByRole('button', { name: '使用其他页面答案' }).click();
+      assert(await choice('B').isChecked());
+      assert.equal(await page.getByRole('region', {name:'答题冲突核对'}).count(), 0);
+      await page.getByRole('button', { name: '答题下一页' }).click();
+      await page.getByText('第 2 / 2 页', {exact:true}).waitFor();
+      assert.equal(posts, 0, 'accepting the saved answer must not post another copy');
       if (process.argv.includes('--responsively') && v2) {
         role = 'admin'; batch = batchFor(6); batch.status = 'draft'; delete batch.paper;
         console.log(`ISOLATED_PREVIEW=${origin}/__sharing-materials`);

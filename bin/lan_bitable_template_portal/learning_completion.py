@@ -215,7 +215,8 @@ def _sharing_tasks(data, pid, date, current):
     seen = set()
     for attempt in attempts:
         batch = batches.get(attempt.get('batch_id'))
-        if not batch or attempt.get('person_id') != pid or attempt.get('open_id') in batch.get('excluded_open_ids', []):
+        # Classroom quizzes are tracked in their own roster, outside the shift requirement.
+        if not batch or batch.get('exercise_kind') == 'quiz' or attempt.get('person_id') != pid or attempt.get('open_id') in batch.get('excluded_open_ids', []):
             continue
         business_date = batch.get('business_date') or date_of(batch.get('published_at')) or batch.get('date')
         if business_date != date:

@@ -982,6 +982,271 @@ class SharingRouteTests(unittest.TestCase):
         install(self.app, controller, runtime, lambda: self.fixture.learning, identity, body, origin, error)
         self.client = TestClient(self.app); self.addCleanup(self.client.close)
 
+    def quiz_payload(self, count=1):
+        from bin.test_learning_sharing_materials import manual
+        with self.fixture.learning.transaction() as conn:
+            for pid in ('one', 'two'):
+                self.fixture.learning._put('person', pid, {'id': pid, 'name': pid, 'active': True,
+                    'login_ids': ['ou_' + pid], 'scopes': ['A']}, conn, False)
+        return {'exercise_kind': 'quiz', 'auto_generate': False, 'participant_ids': ['one', 'two'],
+                'title': '交接班小测', 'operation_id': 'classroom-test-001', 'initial_questions': manual(count)}
+
+    def seed_quiz_bank(self, count=1):
+        with self.fixture.learning.transaction() as conn:
+            for i in range(count):
+                # Deliberately use IDs and an order that do not match answer letters.
+                question = dict(id=f'source-{i}', bank='written', type='single', version='1',
+                                family_id=f'family-{i}', status='published', stem=f'题库练习 {i}',
+                                options=[{'id': 'o_b', 'text': '错误'}, {'id': 'o_a', 'text': '正确'}],
+                                correct_option_ids=['o_a'], analysis='')
+                self.fixture.learning._put('question', question['id'], question, conn, False)
+        return question
+
+    def test_quiz_draw_permissions_counts_and_eligibility(self):
+        endpoint = '/api/learning/sharing/quiz-draw'
+        self.actor = {'id': 'ou_one'}
+        self.assertEqual(self.client.post(endpoint, json={'count': 1}).status_code, 403)
+        self.actor = ADMIN
+        self.assertEqual(self.client.post(endpoint, json={'count': 1}, headers={'origin': 'https://foreign.test'}).status_code, 403)
+        for invalid in [None, 0, -1, 101, 1.5, '10', True]:
+            self.assertEqual(self.client.post(endpoint, json={'count': invalid}).status_code, 400)
+        self.assertEqual(self.client.post(endpoint, json={'count': 1, 'bank': 'other'}).status_code, 400)
+        source = self.seed_quiz_bank()
+        variants = [{'status': 'disabled'}, {'status': 'draft'}, {'status': 'deleted'}, {'problems': ['待核实']},
+                    {'correct_option_ids': ['missing']}, {'attachments': [{'kind': 'answer'}]},
+                    {'family_id': source['family_id']}, {'stem': '题库练习0？'}, {'analysis': '长' * 601}, {}]
+        with self.fixture.learning.transaction() as conn:
+            for i, fields in enumerate(variants):
+                item = {**source, 'id': f'z{i}', 'stem': f'样本{i}', 'family_id': f'z{i}', **fields}
+                self.fixture.learning._put('question', item['id'], item, conn, dirty=not fields)
+        preview = self.client.post(endpoint, json={'count': 1, 'bank': 'written'}).json()['data']
+        self.assertEqual(preview['available'], 1)
+        self.assertEqual(preview['questions'][0]['correct'], [1])
+        for params in ({'count': 2}, {'bank': 'duty', 'count': 1}, {'count': 1, 'exclude_stems': ['题库练习 0']},
+                       {'count': 100, 'exclude_stems': ['手写题']}):
+            self.assertEqual(self.client.post(endpoint, json=params).status_code, 400, params)
+        self.assertEqual(self.fixture.core.listing(ADMIN, exercise_kind='quiz')['total'], 0)
+        self.assertFalse(self.fixture.learning._all('sharing_delivery'))
+
+    def test_quiz_draw_100_preserves_snapshot_and_all_pages(self):
+        core, learning = self.fixture.core, self.fixture.learning
+        self.seed_quiz_bank(110)
+        payload = self.quiz_payload()
+        base = '/api/learning/sharing'
+        picked = self.client.post(base + '/quiz-draw', json={'count': 100}).json()['data']['questions']
+        self.assertEqual(len({q['bank_ref']['id'] for q in picked}), 100)
+        payload['initial_questions'] = picked
+        bid = self.client.post(base, json=payload).json()['data']['id']
+        self.assertEqual(self.client.post(base, json=payload).json()['data']['id'], bid)
+        self.assertEqual(core.detail(bid, ADMIN)['questions'], picked)
+        for _ in range(2):
+            core.publish(bid, 1, ADMIN, 'cli_bot')
+        ids = [f'q{i}' for i in range(1, 101)]
+        self.assertEqual([a['question_ids'] for a in core.attempts(bid)], [ids, ids])
+        self.assertEqual([d['kind'] for d in learning._all('sharing_delivery')], ['paper', 'paper'])
+        actor = {'id': 'ou_one'}
+        paper = core.detail(bid, actor)['questions']
+        self.assertTrue(all('bank_ref' not in q and 'correct' not in q for q in paper))
+        self.assertEqual([q['stem'] for q in paper], [q['stem'] for q in picked])
+        for page in range(20):
+            core.answer(bid, {'page': page, 'version': page, 'operation_id': f'quiz-bank-page-{page:02d}',
+                        'answers': {qid: ['1'] for qid in ids[page * 5:page * 5 + 5]}, 'submit': page == 19},
+                        actor, lambda _: True)
+        self.assertEqual(core.answer_detail(bid, ADMIN, actor['id'])['correct'], 100)
+        revised = copy.deepcopy(picked)
+        revised[0]['correct'] = [0]
+        self.assertEqual(core.revise(bid, {'confirmed': True, 'questions': revised, 'version': 2}, ADMIN)['regraded'], 1)
+        self.assertEqual(learning._get('question', picked[0]['bank_ref']['id'])['correct_option_ids'], ['o_a'])
+        self.assertFalse(any(row['kind'] == 'bank' for row in learning._all('sharing_delivery')))
+
+    def test_quiz_draw_mixed_sources_manual_and_stale_bank(self):
+        source = self.seed_quiz_bank()
+        core, learning = self.fixture.core, self.fixture.learning
+        multiple = {**source, 'id': 'multi', 'family_id': 'multi', 'stem': '可选哪些项目？',
+                    'type': 'multiple', 'bank': 'supplemental', 'correct_option_ids': ['o_a', 'o_b']}
+        interview = dict(id='interview', bank='duty', version='1', type='interview', stem='请叙述交接流程',
+                         status='published', answer_text='核对交接事项。')
+        with learning.transaction() as conn:
+            for q in [multiple, interview]:
+                learning._put('question', q['id'], q, conn, False)
+        picked = core.draw_quiz({'count': 3}, ADMIN)['questions']
+        self.assertEqual(next(q for q in picked if q['type'] == 'multiple')['correct'], [0, 1])
+        self.assertEqual(next(q for q in picked if q['type'] == 'interview')['reference_answer'], interview['answer_text'])
+        payload = self.quiz_payload()
+        payload['initial_questions'].extend(picked)
+        bid = self.client.post('/api/learning/sharing', json=payload).json()['data']['id']
+        with learning.transaction() as conn:
+            learning._put('question', 'interview', {**interview, 'version': '2'}, conn, False)
+        with self.assertRaisesRegex(LearningError, '原题已变更'):
+            core.publish(bid, 1, ADMIN, 'cli_bot')
+        self.assertFalse(core.attempts(bid))
+        self.assertFalse(learning._all('sharing_delivery'))
+        replacement = core.draw_quiz({'count': 1, 'bank': 'duty'}, ADMIN)['questions']
+        core.edit(bid, {'questions': payload['initial_questions'][:1] + replacement, 'version': 1}, ADMIN)
+        core.publish(bid, 2, ADMIN, 'cli_bot')
+        self.assertEqual(core.attempts(bid)[0]['question_ids'], ['q1', 'q2'])
+
+    def test_classroom_one_question_permissions_and_separate_list(self):
+        base, payload = '/api/learning/sharing', self.quiz_payload()
+        self.actor = {'id': 'ou_one'}
+        self.assertEqual(self.client.post(base, json=payload).status_code, 403)
+        self.actor = ADMIN
+        bid = self.client.post(base, json=payload).json()['data']['id']
+        self.assertEqual(self.client.post(base, json=payload).json()['data']['id'], bid)
+        self.assertEqual(self.client.post(base, json={**payload, 'exercise_kind': 'sharing'}).status_code, 409)
+        self.assertEqual(self.client.get(base).json()['data']['total'], 1)
+        quizzes = base + '?exercise_kind=quiz'
+        self.assertEqual([i['id'] for i in self.client.get(quizzes).json()['data']['items']], [bid])
+        self.actor = {'id': 'ou_one'}
+        self.assertEqual(self.client.get(quizzes).json()['data']['total'], 0)
+        detail = base + '/' + bid
+        self.assertEqual(self.client.get(detail).status_code, 403)
+        self.assertEqual(self.client.post(detail + '/publish', json={'version': 1}).status_code, 403)
+        self.actor = ADMIN
+        for _ in range(2):
+            self.assertEqual(self.client.post(detail + '/publish', json={'version': 1}).status_code, 200)
+        core = self.fixture.core
+        self.assertEqual([a['question_ids'] for a in core.attempts(bid)], [['q1'], ['q1']])
+        self.assertEqual([j['kind'] for j in self.fixture.learning._all('sharing_delivery')], ['paper', 'paper'])
+        self.actor = {'id': 'ou_other'}
+        self.assertEqual(self.client.get(quizzes).json()['data']['total'], 0)
+        self.assertEqual(self.client.get(detail).status_code, 403)
+        self.actor = {'id': 'ou_one'}
+        self.assertEqual(self.client.get(quizzes).json()['data']['total'], 1)
+        paper = self.client.get(detail + '?compact=1').json()['data']
+        self.assertEqual(paper['exercise_kind'], 'quiz')
+        self.assertFalse(set(paper['questions'][0]) & {'correct', 'explanation', 'reference_answer'})
+        with patch.object(SharingRuntime, 'allowed', return_value=True):
+            for _ in range(2):
+                response = self.client.post(detail + '/answers', json={'version': 0, 'operation_id': 'classroom-answer-01',
+                                             'answers': {'q1': ['0']}, 'submit': True})
+                self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(core.detail(bid, ADMIN)['completed'], 1)
+        self.assertEqual(core.answer_detail(bid, ADMIN, 'ou_one')['correct'], 1)
+        self.actor = ADMIN
+        batch = core.batch(bid)
+        batch['questions'][0]['correct'] = [1]
+        revision = self.client.post(detail + '/revise', json={'confirmed': True, 'version': batch['version'],
+                                                              'questions': batch['questions']})
+        self.assertEqual(revision.json()['data']['regraded'], 1)
+        self.assertEqual(core.answer_detail(bid, ADMIN, 'ou_one')['correct'], 0)
+        self.assertCountEqual([j['kind'] for j in self.fixture.learning._all('sharing_delivery')], ['paper', 'paper', 'result'])
+        self.assertEqual(self.client.post(detail + '/close', json={'version': core.batch(bid)['version']}).status_code, 200)
+        with self.assertRaises(LearningError):
+            core.answer(bid, {}, {'id': 'ou_two'}, lambda _: True)
+
+    def test_home_pending_only_own_active_exercises_and_filtered_paging(self):
+        core, learning = self.fixture.core, self.fixture.learning
+        payload = self.quiz_payload(6)
+        root = '/api/learning/sharing'
+        quiz = self.client.post(root, json=payload).json()['data']['id']
+        core.publish(quiz, 1, ADMIN, 'cli_bot')
+        sharing_id = self.client.post(root, json={**payload, 'title': '交流记录', 'exercise_kind': 'sharing',
+                                                  'operation_id': 'other-session-test-01'}).json()['data']['id']
+        core.publish(sharing_id, 1, ADMIN, 'cli_bot')
+        self.actor = {'id': 'ou_one'}
+        core.answer(quiz, {'operation_id': 'fixture-first-page', 'answers': {'q1': ['0']}, 'version': 0}, self.actor, lambda _: True)
+        def pending():
+            return self.client.get(root + '?pending=1').json()['data']['items']
+        self.assertEqual({q['id'] for q in pending()}, {quiz, sharing_id})
+        item = next(q for q in pending() if q['id'] == quiz)
+        self.assertEqual((item['exercise_kind'], item['answered'], item['question_count']), ('quiz', 1, 6))
+        self.assertEqual(set(item), {'id','title','exercise_kind','answered','question_count','review_count'})
+        self.assertEqual(core.listing(self.actor, exercise_kind='quiz')['items'][0]['mine']['answered'], 1)
+        for actor in (ADMIN, {'id': 'ou_other'}, {'id': 'ou_one', 'scope': 'A', 'shared_account': True}):
+            self.assertFalse(core.pending_for_user(actor)['items'])
+        with learning.transaction() as conn:
+            for i in range(18):
+                batch = {**core.batch(quiz, conn), 'id': f'draft-{i}', 'title': f'Unit试卷{i}', 'status': 'draft'}
+                learning._put('sharing_batch', batch['id'], batch, conn, False)
+        query = root + '?exercise_kind=quiz&search=unit&status=draft&page=5'
+        self.assertEqual(self.client.get(query).json()['data']['total'], 0)
+        self.actor = ADMIN
+        filtered = self.client.get(query).json()['data']
+        self.assertEqual((filtered['total'], filtered['page'], len(filtered['items'])), (18, 2, 3))
+        self.assertEqual(self.client.get(root+'?status=unsupported').status_code, 400)
+        self.assertEqual(self.client.post(root+'/'+sharing_id+'/close',json={'version':2}).status_code,200)
+        self.actor = {'id':'ou_one'}
+        self.assertEqual([p['id'] for p in pending()], [quiz])
+        core.delete_participant(quiz, 'ou_one', 2, ADMIN)
+        self.assertFalse(pending())
+        self.assertEqual(len(core.pending_for_user({'id':'ou_two'})['items']), 1)
+
+    def test_quiz_cards_mixed_questions_and_no_sharing_or_shift_credit(self):
+        from lan_bitable_template_portal.learning_completion import _sharing_tasks
+        payload = self.quiz_payload(3)
+        core = self.fixture.core
+        bid = self.client.post('/api/learning/sharing', json=payload).json()['data']['id']
+        core.publish(bid, 1, ADMIN, 'cli_bot')
+        batch = core.batch(bid)
+        attempt = core.attempts(bid)[0]
+        self.assertEqual(attempt['question_ids'], ['q1', 'q2', 'q3'])
+        self.assertIn('随堂测验', sharing.exercise_card(batch, attempt)['header']['title']['content'])
+        self.assertIn('随堂测验', sharing.exercise_card(batch, attempt, reminder=True)['header']['title']['content'])
+        self.assertEqual(sharing.exercise_path(batch), '/learning?tab=quiz&batch_id=' + bid)
+        value = {'attempt_id': attempt['id'], 'ticket': attempt['ticket']}
+        result = core.submit(value, {'q1': ['0'], 'q2': ['0', '1'], 'q3': '已核对'},
+                             {'open_id': attempt['open_id']}, 'cli_bot', lambda _: True)
+        self.assertIn('随堂测验', result['card']['header']['title']['content'])
+        self.assertEqual(core.answer_detail(bid, ADMIN, attempt['open_id'])['correct'], 2)
+        self.assertFalse(sharing.published_in_week(batch, '2026-10-12', '2026-10-18'))
+        data = {'_sharing_batches': {bid: batch}, '_sharing_by_person': {attempt['person_id']: [attempt]}}
+        self.assertFalse(list(_sharing_tasks(data, attempt['person_id'], batch['date'], TODAY)))
+        core.schedule(TODAY + dt.timedelta(days=7))
+        self.assertFalse(any(job['kind'] in ('bank', 'weekly') for job in self.fixture.learning._all('sharing_delivery')))
+
+    def test_quiz_rechecks_accounts_before_private_delivery(self):
+        payload = self.quiz_payload()
+        core, learning = self.fixture.core, self.fixture.learning
+        bid = self.client.post('/api/learning/sharing', json=payload).json()['data']['id']
+        with learning.transaction() as conn:
+            person = learning._get('person', 'two', conn)
+            learning._put('person', 'two', {**person, 'login_ids': ['ou_replacement']}, conn, False)
+        with self.assertRaisesRegex(LearningError, '账号已变化'):
+            core.publish(bid, 1, ADMIN, 'cli_bot')
+        self.assertEqual(core.attempts(bid), [])
+        self.assertEqual(learning._all('sharing_delivery'), [])
+        core.edit(bid, {'version': 1, 'questions': payload['initial_questions'], 'excluded_open_ids': ['ou_two']}, ADMIN)
+        core.publish(bid, 2, ADMIN, 'cli_bot')
+        job, = learning._all('sharing_delivery')
+        send = AsyncMock(return_value=SimpleNamespace(json=lambda: {'code': 0, 'data': {'message_id': 'om_quiz'}}))
+        messenger = SimpleNamespace(client=AsyncMock(return_value=SimpleNamespace(post=send)), headers=AsyncMock(return_value={}))
+        bot = SimpleNamespace(config={'app_id': 'cli_bot'}, messenger=messenger)
+        worker = SharingRuntime(SimpleNamespace(feishu_assistant_channel=bot), lambda: learning)
+        guard = SimpleNamespace(external_real_write_guard=lambda: {'real_write_allowed': True})
+        with patch.dict(sys.modules, {'lan_bitable_template_portal.portal_service': guard}), patch.object(worker, 'allowed', return_value=True):
+            asyncio.run(worker.send(job))
+            asyncio.run(worker.send(job))
+        send.assert_awaited_once()
+        request = send.call_args.kwargs
+        self.assertEqual(request['params']['receive_id_type'], 'open_id')
+        self.assertEqual(request['json']['receive_id'], 'ou_one')
+        self.assertIn('随堂测验', request['json']['content'])
+        self.assertEqual(learning._get('sharing_delivery', job['id'])['status'], 'sent')
+
+    def test_quiz_rejects_invalid_input_and_keeps_old_manual_rules(self):
+        base, payload = '/api/learning/sharing', self.quiz_payload()
+        for invalid in ({'participant_ids': []}, {'participant_ids': ['unknown']}, {'auto_generate': True},
+                        {'url': URL}, {'exercise_kind': 'unknown'}, {'initial_questions': questions(5)}):
+            self.assertIn(self.client.post(base, json={**payload, **invalid}).status_code, (400, 403))
+        bid = self.client.post(base, json={**payload, 'initial_questions': []}).json()['data']['id']
+        core = self.fixture.core
+        with self.assertRaises(LearningError):
+            core.publish(bid, 1, ADMIN, 'cli_bot')
+        draft = core.edit(bid, {'version': 1, 'questions': payload['initial_questions'], 'excluded_open_ids': ['ou_two']}, ADMIN)
+        core.publish(bid, draft['version'], ADMIN, 'cli_bot')
+        self.assertEqual([a['open_id'] for a in core.attempts(bid)], ['ou_one'])
+        original = {**payload, 'exercise_kind': 'sharing', 'operation_id': 'old-sharing-only-001'}
+        old = self.client.post(base, json=original).json()['data']['id']
+        with self.fixture.learning.transaction() as conn:
+            batch = core.batch(old, conn)
+            batch.pop('exercise_kind')
+            self.fixture.learning._put('sharing_batch', old, batch, conn)
+        self.assertIn(old, [b['id'] for b in core.listing(ADMIN)['items']])
+        self.assertEqual(core.listing(ADMIN, exercise_kind='quiz')['total'], 1)
+        with self.assertRaises(LearningError):
+            core.publish(old, 1, ADMIN, 'cli_bot')
+
     def test_unauthenticated_and_nonadmin_cannot_create_edit_publish(self):
         self.session = None
         self.assertEqual(self.client.get('/api/learning/sharing').status_code, 401)
