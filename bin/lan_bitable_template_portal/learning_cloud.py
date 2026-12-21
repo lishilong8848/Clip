@@ -261,6 +261,8 @@ def _same_fields(expected, actual):
             got = ""
         if value is None and got == "":
             got = None
+        if value == [] and got is None:
+            got = []
         if name == "人员" and isinstance(value, list):
             got = [] if got is None else got
             if not isinstance(got, list) or any(not isinstance(v, dict) for v in got):
@@ -619,7 +621,7 @@ class LearningCloud:
         year = q.get("year", "")
         if year is not None and not isinstance(year, (str, int, float)):
             raise ValueError("year 必须是文本或数字")
-        with self._lock:
+        with self._entity_operation():
             self.ensure_schema()
             year_type = self._source_fields[bank].get(year_name, {}).get('type')
             if year_type == 2:
@@ -635,7 +637,16 @@ class LearningCloud:
                     value = [value] if value else []
             if bank != 'supplemental':
                 fields[year_name] = value
-            record = self._write_record(BANK_TABLES[bank], fields, operation_id, qid, rid)
+            table = BANK_TABLES[bank]
+            if rid:
+                existing = self._request("GET", f"tables/{table}/records/{rid}").get("record")
+                if (not isinstance(existing, dict) or existing.get("record_id") != rid
+                        or not isinstance(existing.get("fields"), dict)):
+                    raise LearningCloudConflict("原题库记录 ID 无法核验，保留当前修改待重试")
+                # A lost PUT response must not cause a second edit after restart.
+                if _same_fields(fields, existing["fields"]):
+                    return {**q, "id": qid, "record_id": rid}
+            record = self._write_record(table, fields, operation_id, qid, rid)
         return {**q, "id": qid, "record_id": record["record_id"]}
 
     @staticmethod

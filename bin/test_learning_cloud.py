@@ -105,6 +105,11 @@ class FakeFeishu:
                 return True
             return self.page([r for r in records if matches(r)], request)
         if method == "GET":
+            if len(parts) == 4:
+                record = next((r for r in records if r["record_id"] == parts[-1]), None)
+                if record is None:
+                    return httpx.Response(200, json={"code": 1254043})
+                return self.response({"record": record})
             return self.page(records, request)
         if method == "PUT":
             record = next(r for r in records if r["record_id"] == parts[-1])
@@ -653,6 +658,44 @@ class LearningCloudTests(unittest.TestCase):
         self.assertEqual(result["id"], latest["id"])
         tokens = {c[2]["client_token"] for c in self.fake.calls if c[0] == "POST" and c[1] == f"tables/{table}/records"}
         self.assertEqual(len(tokens), 1)
+
+    def test_question_retry_after_uncommitted_put_and_missing_original(self):
+        self.remote.ensure_schema()
+        table = cloud.BANK_TABLES["written"]
+        path = f"tables/{table}/records/recExisting"
+        row = {"record_id": "recExisting", "fields": {"题目": "原题干", "备注": "保留"}}
+        self.fake.records[table].append(row)
+        question = self.question(record_id=row["record_id"])
+
+        def fail_before_write(request):
+            if request.method == "PUT" and request.url.path.endswith(path):
+                raise httpx.ReadTimeout("未提交即超时", request=request)
+
+        self.fake.before = fail_before_write
+        with self.assertRaises(cloud.LearningCloudWriteUncertain):
+            self.remote.save_question(question, "same-revision")
+        self.assertEqual(row["fields"]["题目"], "原题干")
+        self.fake.before = None
+        self.remote.save_question(question, "same-revision")
+        self.fake.calls.clear()
+        self.remote.save_question(question, "same-revision")
+        self.assertEqual([c[0] for c in self.fake.calls if c[1] == path], ["GET"])
+        self.assertEqual(row["fields"]["备注"], "保留")
+        self.assertEqual(len(self.fake.records[table]), 1)
+
+        self.fake.calls.clear()
+        with self.assertRaises(cloud.LearningCloudError):
+            self.remote.save_question({**question, "record_id": "recMissing"}, "missing")
+        self.assertEqual(self.fake.mutations(), [])
+
+        def wrong_record(request):
+            if request.method == "GET" and request.url.path.endswith(path):
+                return self.fake.response({"record": {"record_id": "recOther", "fields": {}}})
+
+        self.fake.before = wrong_record
+        with self.assertRaises(cloud.LearningCloudConflict):
+            self.remote.save_question(question, "same-revision")
+        self.assertEqual(self.fake.mutations(), [])
 
     def test_entity_create_token_is_stable_across_revisions_and_stale_search(self):
         self.remote.upsert_entity("doc", "key", {"v": 1}, "revision-1")

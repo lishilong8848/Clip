@@ -236,6 +236,81 @@ class GroupDigestTests(unittest.TestCase):
         self.assertNotIn('tab=sharing', raw)
         self.assertIsNone(self.service._get('sharing_delivery', 'weekly:2026-11-30:group'))
 
+    def test_monthly_feedback_ranks_previous_month_in_one_card_and_retries_same_payload(self):
+        self.plans.current = dt.datetime(2026, 12, 1, 9, 0, 10, tzinfo=core.TZ)
+        self.plans.advance(0)
+        self.put('person', {'id': 'p1', 'name': '学员甲', 'scopes': ['D']})
+        self.put('person', {'id': 'p2', 'name': '学员乙', 'scopes': ['E']})
+        rows = [
+            ('i1', 'p1', '旧姓名甲', '2026-11-01T00:00:00+08:00', 'A', 'pending'),
+            ('i2', 'p1', '学员甲', '2026-11-30T15:59:59Z', 'D', 'resolved'),
+            ('i3', 'p1', '学员甲', '2026-11-20T10:00:00+08:00', 'B', 'withdrawn'),
+            ('i4', 'p2', '学员乙', '2026-11-18T10:00:00+08:00', 'E', 'processing'),
+            ('i5', 'p2', '学员乙', '2026-11-22T10:00:00+08:00', 'A', 'no_change'),
+            ('i6', 'p3', '学员丙', '2026-11-05T10:00:00+08:00', 'C', 'pending'),
+            ('before', 'p1', '学员甲', '2026-10-31T15:59:59Z', 'D', 'resolved'),
+            ('after', 'p2', '学员乙', '2026-11-30T16:00:00Z', 'E', 'pending'),
+            ('unknown', '', '', '2026-11-28T10:00:00+08:00', 'A', 'pending'),
+        ]
+        for identity, pid, name, date, scope, status in rows:
+            self.put('issue', {'id': identity, 'person_id': pid, 'person': {'name': name, 'scopes': [scope]},
+                               'scope': scope, 'date': date[:10], 'created_at': date, 'status': status,
+                               'comments': [{'text': '初次提出'}, {'text': '补充说明'}, {'text': '处理完成', 'is_admin': True}]})
+        self.daily_report.update(date='2026-11-30', completed=[{'person_id': 'p1'}])
+        self.send.side_effect = TimeoutError
+        first = self.tick()
+        rank = first['monthly_issues']
+        self.assertEqual((rank['date'], rank['end']), ('2026-11-01', '2026-11-30'))
+        self.assertEqual(rank['items'], [{'name': '学员甲', 'count': 3}, {'name': '学员乙', 'count': 2},
+                                         {'name': '学员丙', 'count': 1}])
+        self.assertEqual((rank['total'], rank['unidentified']), (7, 1))
+        elements = first['card']['body']['elements']
+        index = next(i for i, e in enumerate(elements) if '每月画像学练' in e.get('content', ''))
+        columns = elements[index + 3]['columns']
+        self.assertEqual([col['elements'][0]['text']['content'] for col in columns],
+                         ['学员甲  3 次\n学员丙  1 次', '学员乙  2 次'])
+        raw = json.dumps(elements[index:], ensure_ascii=False)
+        self.assertNotIn('楼', raw)
+        self.assertNotIn('旧姓名甲', raw)
+        self.assertNotIn('person_id', raw)
+        self.assertIn('另有 1 条提交人员待核对', raw)
+        self.put('issue', {'id': 'late', 'person_id': 'p2', 'created_at': '2026-11-15T10:00:00+08:00'})
+        self.plans.advance()
+        self.digest = group.GroupDigest(self.runtime, self.service)
+        self.digest.deliver = Mock(side_effect=self.receipt)
+        sent = self.tick()
+        self.assertEqual((sent['card'], sent['uuid']), (first['card'], first['uuid']))
+        self.tick()
+        self.digest.deliver.assert_called_once()
+        self.plans.advance(24 * 60)
+        self.daily_report.update(date='2026-12-01', completed=[{'person_id': 'p1'}])
+        self.assertNotIn('monthly_issues', self.tick())
+
+    def test_monthly_feedback_only_when_due_and_learning_reports_enabled(self):
+        # 2027-02-01 is both the first of the month and a Monday (Beijing).
+        self.plans.current = dt.datetime(2027, 2, 1, 9, 0, 10, tzinfo=core.TZ)
+        self.plans.advance(0)
+        self.assertNotIn('card', self.tick())
+        self.send.assert_not_called()
+        self.put('issue', {'id': 'one', 'person_id': 'p1', 'person': {'name': '某学员'},
+                           'date': '2027-01-31', 'status': 'resolved'})
+        self.plans.advance()
+        self.put('settings', dict(core.DEFAULT_SETTINGS, id='main', enabled=True, weekly_report_enabled=False))
+        self.assertNotIn('card', self.tick())
+        self.send.assert_not_called()
+        self.plans.advance()
+        self.put('settings', dict(core.DEFAULT_SETTINGS, id='main', enabled=True, weekly_report_enabled=True))
+        # Monthly feedback alone is a valid group card.
+        sent = self.tick()
+        self.assertEqual(sent['status'], 'sent')
+        self.assertEqual(sent['monthly_issues']['items'], [{'name': '某学员', 'count': 1}])
+        self.send.assert_called_once()
+        both = group.render_digest({**sent, 'weekly': {'date':'2027-01-25','end':'2027-01-31',
+                                     'items':[{'answered':2,'choices':2,'correct':2}]}})
+        raw = json.dumps(both, ensure_ascii=False)
+        self.assertIn('每月画像学练', raw)
+        self.assertIn('每周学练汇总', raw)
+
     def test_weekday_shows_only_due_daily_sections_even_when_weeklies_were_never_sent(self):
         self.add_content()
         self.plans.advance(24 * 60)

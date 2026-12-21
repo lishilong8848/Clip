@@ -125,6 +125,11 @@ def extract_notice_info(content):
     # 提取状态
     status_match = PATTERN_STATUS.search(raw_content)
     status = status_match.group(1).strip() if status_match else ""
+    if notice_type == NOTICE_TYPE_SHIJIAN:
+        # Chat clients can leave formatting marks inside the copied status.
+        header = re.sub(r"[\s\u200b-\u200f\u2060\ufeff]", "", status).rstrip("；;。")
+        if header in {"更新", "结束"}:
+            status = header
 
     # 提取名称/标题作为唯一标识（事件通告使用【标题】，其他使用【名称】）
     title_match = PATTERN_TITLE.search(raw_content)

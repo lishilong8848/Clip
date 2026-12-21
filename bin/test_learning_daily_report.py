@@ -832,7 +832,17 @@ class DailyReportTests(unittest.TestCase):
             self.assertEqual(send.call_count, 2)
             oid, card, identity = send.call_args_list[0].args
             summary = card['body']['elements']
-            self.assertIn('质疑原因', summary[2]['text']['content'])
+            self.assertTrue(any('质疑原因' in element.get('text', {}).get('content', '') for element in summary))
+            form = next(element for element in summary if element['tag'] == 'form')['elements']
+            controls = {element['name']: element for element in form if 'name' in element}
+            self.assertEqual(controls['stem']['default_value'], question['stem'])
+            self.assertEqual(controls['option_0']['default_value'], question['options'][0]['text'])
+            self.assertEqual(controls['correct']['default_value'], 'A')
+            self.assertEqual(controls['delete_options']['tag'], 'multi_select_static')
+            self.assertEqual(controls['save']['form_action_type'], 'submit')
+            save_value = controls['save']['behaviors'][0]['value']
+            from upload_event_module.services.robot_webhook import card_requires_agent
+            self.assertTrue(card_requires_agent(card))
             link = summary[-1]['behaviors'][0]
             self.assertEqual(link['type'], 'open_url')
             from urllib.parse import urlsplit, parse_qs
@@ -841,14 +851,14 @@ class DailyReportTests(unittest.TestCase):
             self.assertEqual(parse_qs(url.query)['review_ticket'], [identity])
             self.assertEqual(parse_qs(url.query)['issue_id'], ['issue1'])
             ticket = self.service._get('local', identity)
-            # Already-delivered callback buttons still work, without creating another form.
+            # Previously delivered cards with an open callback get the current form.
             value = {'ticket':identity, 'token':ticket['token'], 'kind':issue_cards.KIND, 'action':'open'}
             payload = {'header': {'app_id': 'cli_current', 'event_type': 'card.action.trigger'},
                        'event': {'operator': {'open_id': oid}, 'action': {'value': value},
                                  'context': {'open_message_id': 'om_0', 'open_chat_id': 'oc_0'}}}
             reopened = issue_cards.apply(self.service, auth, payload, 'cli_current')['card']
             self.assertEqual(reopened['body']['elements'][-1]['behaviors'], [link])
-            self.assertNotIn('form', [e['tag'] for e in reopened['body']['elements']])
+            self.assertIn('form', [e['tag'] for e in reopened['body']['elements']])
             actor = {'id': oid, 'name':'reviewer'}
             read = issue_cards.review_question(self.service, auth, actor, 'issue1', identity)
             for denied in [{**actor,'shared_account':True},{'id':'ou_outsider'}]:
@@ -857,8 +867,13 @@ class DailyReportTests(unittest.TestCase):
             with self.assertRaises(core.LearningError):
                 issue_cards.review_question(self.service, auth, actor, 'unrelated', identity)
             action = payload['event']['action']
-            action['value'] = {**value, 'action':'save', 'version':question['version'], 'issues':read['issues_version']}
-            action['form_value'] = {'remark': '修正选项', 'delete_options': ['A'], 'new_options': '正确的选项', 'correct': 'A'}
+            self.assertEqual(save_value, {**value, 'action':'save', 'version':question['version'], 'issues':read['issues_version']})
+            action['value'] = save_value
+            action['form_value'] = {
+                **{name: element['default_value'] for name, element in controls.items() if element['tag'] == 'input'},
+                'stem': '修订后的单选题', 'analysis': '已核对规范', 'option_1': '已修改原B项',
+                'remark': '修正选项', 'delete_options': ['A'], 'new_options': '正确的选项', 'correct': 'A',
+            }
             with self.assertRaises(core.LearningError):
                 issue_cards.apply(self.service, auth, payload, 'cli_current')
             self.assertEqual(self.service._get('issue', 'issue1')['status'], 'pending')
@@ -867,6 +882,15 @@ class DailyReportTests(unittest.TestCase):
             with self.assertRaises(core.LearningError):
                 issue_cards.apply(self.service, auth, payload, 'cli_current')
             payload['event']['operator']['open_id'] = oid
+            action['value'] = {**save_value, 'version': 'old-version'}
+            with self.assertRaises(core.LearningError) as stale:
+                issue_cards.apply(self.service, auth, payload, 'cli_current')
+            self.assertEqual(stale.exception.status, 409)
+            action['value'] = {**save_value, 'issues': 'old-issues-version'}
+            with self.assertRaises(core.LearningError) as stale:
+                issue_cards.apply(self.service, auth, payload, 'cli_current')
+            self.assertEqual(stale.exception.status, 409)
+            action['value'] = save_value
             with patch.object(self.service, '_update_issue', side_effect=core.LearningError('模拟处理失败')):
                 with self.assertRaises(core.LearningError):
                     issue_cards.apply(self.service, auth, payload, 'cli_current')
@@ -874,11 +898,115 @@ class DailyReportTests(unittest.TestCase):
             result = issue_cards.apply(self.service, auth, payload, 'cli_current')
             self.assertIn('已保存', result['toast'])
             revised = self.service._get('question', question['id'])
-            self.assertEqual([option['text'] for option in revised['options']], ['Choice 1', 'Choice 2', '正确的选项'])
+            self.assertEqual([option['text'] for option in revised['options']], ['已修改原B项', 'Choice 2', '正确的选项'])
+            self.assertEqual([option['id'] for option in revised['options'][:2]], ['o1', 'o2'])
             self.assertEqual(revised['answer_text'], '正确的选项')
+            self.assertEqual(revised['stem'], '修订后的单选题')
+            self.assertEqual(revised['analysis'], '已核对规范')
             self.assertEqual(self.service._get('issue', 'issue1')['status'], 'resolved')
             issue_cards.apply(self.service, auth, payload, 'cli_current')
             self.assertEqual(len(self.service._all('audit')), 1)
+            self.assertEqual(self.service._all('audit')[0]['reason'], '修正选项')
+            # The other original recipient's card cannot apply a second edit.
+            other_oid, other_card, other_ticket = send.call_args_list[1].args
+            other_form = next(e for e in other_card['body']['elements'] if e['tag'] == 'form')
+            other_value = other_form['elements'][-1]['behaviors'][0]['value']
+            other_payload = copy.deepcopy(payload)
+            other_payload['event'].update(operator={'open_id': other_oid},
+                                          context={'open_message_id': 'om_1', 'open_chat_id': 'oc_1'})
+            other_payload['event']['action']['value'] = other_value
+            self.assertEqual(other_ticket, other_value['ticket'])
+            self.assertIn('已处理', issue_cards.apply(self.service, auth, other_payload, 'cli_current')['toast'])
+            self.assertEqual(len(self.service._all('audit')), 1)
+
+    def test_review_cards_support_multiple_choice_and_long_interview_answers(self):
+        long_answer = '依据A项核对现场。' * 145
+        self.assertGreater(len(long_answer), issue_cards.MAX_INPUT)
+        questions = [self.question(4, kind='multiple'),
+                     self.question(5, bank='duty', answer_text=long_answer)]
+        auth = SimpleNamespace(current_feishu_app_id=lambda: 'cli_current',
+                               account_profile=lambda _: {'enabled': True, 'modules': ['learning']})
+        name, oid = issue_cards.REVIEWERS[0], 'ou_review0'
+        self.directory['reviewer'] = {'name': name, 'selectable': True, 'login_ids': [oid]}
+
+        def receipt(target, card, identity):
+            return True, '', [{'open_id': target, 'ok': True, 'message_id': 'om_review',
+                'chat_id': 'oc_review', 'sender_app_id': 'cli_current',
+                'message_uuid': str(issue_cards.uuid5(issue_cards.NAMESPACE_URL, identity))}]
+
+        with patch.object(issue_cards, 'current_directory', return_value=(self.directory, True, 'cli_current')), \
+             patch('lan_bitable_template_portal.learning_reminders.send_reminder', side_effect=receipt) as send, \
+             patch.object(issue_cards, 'expired', return_value=False):
+            for question in questions:
+                qid = question['id']
+                self.put('question', question)
+                item = self.issue('issue-' + qid, question, version=1, scope='A')
+                issue_cards.send_due(self.service, auth)
+                _, card, _ = send.call_args.args
+                form = next(e for e in card['body']['elements'] if e['tag'] == 'form')['elements']
+                self.assertLessEqual(len(json.dumps(card, ensure_ascii=False).encode()), issue_cards.MAX_CARD_BYTES)
+                value = form[-1]['behaviors'][0]['value']
+                fields = {e['name']: e['default_value'] for e in form if e['tag'] == 'input'}
+                fields['remark'] = '人工核对完成'
+                if question['type'] == 'multiple':
+                    self.assertEqual(fields['correct'], 'A、C')
+                    fields.update(correct='Ｂ、Ｎ１', new_options='新增正确答案\n新增备选答案', delete_options=['C'])
+                else:
+                    parts = [fields[key] for key in sorted(fields) if key.startswith('answer_text_part_')]
+                    self.assertEqual(''.join(parts), long_answer)
+                    fields['answer_text_part_1'] = '修订第二段。'
+                    self.assertNotIn('delete_options', fields)
+                payload = {'header': {'app_id': 'cli_current', 'event_type': 'card.action.trigger'},
+                           'event': {'operator': {'open_id': oid}, 'action': {'value': value, 'form_value': fields},
+                                     'context': {'open_message_id': 'om_review', 'open_chat_id': 'oc_review'}}}
+                denied = copy.deepcopy(payload)
+                denied['event']['context']['open_message_id'] = 'om_wrong'
+                with self.assertRaises(core.LearningError):
+                    issue_cards.apply(self.service, auth, denied, 'cli_current')
+                result = issue_cards.apply(self.service, auth, payload, 'cli_current')
+                self.assertTrue(result['ok'], result)
+                self.assertEqual(result['card']['header']['template'], 'green')
+                saved = self.service._get('question', qid)
+                if question['type'] == 'multiple':
+                    self.assertEqual(saved['answer_text'], 'Choice 1\n新增正确答案')
+                    self.assertEqual(len(saved['options']), 4)
+                    self.assertEqual(saved['options'][1]['id'], 'o1')
+                else:
+                    self.assertEqual(saved['answer_text'], parts[0] + '修订第二段。')
+                self.assertEqual(self.service._get('issue', item['id'])['status'], 'resolved')
+        self.assertEqual(len(self.service._all('audit')), 2)
+        self.assertEqual(send.call_count, 2)
+
+    def test_review_notification_retry_keeps_original_uuid_card(self):
+        q = self.put('question', self.question(3))
+        item = self.issue(question=q, scope='A', version=1)
+        oid, name = 'ou_testreviewer', issue_cards.REVIEWERS[0]
+
+        def receipt(target, card, identity):
+            return False, '模拟明确失败', [{'open_id': target, 'ok': False, 'failure_kind': 'not_sent',
+                'message_uuid': str(issue_cards.uuid5(issue_cards.NAMESPACE_URL, identity))}]
+
+        with patch('lan_bitable_template_portal.learning_reminders.send_reminder', side_effect=receipt) as send:
+            self.assertTrue(issue_cards.deliver(self.service, NOW, name, oid, 'cli_current', q['id'], [item]))
+            before = copy.deepcopy(send.call_args.args)
+            identity = before[-1]
+            self.assertEqual(self.service._get('local', identity)['status'], 'pending')
+            self.assertFalse(issue_cards.deliver(self.service, NOW, name, oid, 'cli_current', q['id'], [item]))
+            with patch.object(issue_cards, 'summary', side_effect=AssertionError('重试不可变更原卡片')):
+                self.assertTrue(issue_cards.deliver(self.service, NOW + dt.timedelta(minutes=5), name, oid,
+                                                   'cli_current', q['id'], [item]))
+            self.assertEqual(send.call_args.args, before)
+            self.assertEqual(send.call_count, 2)
+
+    def test_review_card_oversized_question_uses_complete_bank_editor(self):
+        question = self.question(9, analysis='长' * 12000)
+        card = issue_cards.summary(self.service, {'id': 'fixture', 'token': 'fixture'}, question,
+                                   [{'id': 'issue', 'version': 1, 'description': '核对长解析'}])
+        self.assertLessEqual(len(json.dumps(card, ensure_ascii=False).encode()), issue_cards.MAX_CARD_BYTES)
+        self.assertNotIn('form', [e['tag'] for e in card['body']['elements']])
+        self.assertEqual(card['body']['elements'][-1]['text']['content'], '在灯塔完整编辑')
+        changes, _ = issue_cards.changes(question, {'remark': '保留原解析'})
+        self.assertEqual(changes['analysis'], question['analysis'])
 
     def test_ticket_revision_checks_recipient_expiry_and_only_resolves_assigned_issues(self):
         q = self.put('question', self.question(7))

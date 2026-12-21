@@ -76,6 +76,27 @@ SKIP_DIRS = frozenset((
     "test-results",
 ))
 DATA_DIRS = ("data", "bin/data", "bin/runtime", "bin/resources/knowledge_model")
+LOCAL_OUTPUT_ROOTS = frozenset((
+    "outputs", "视频重制_领导汇报版", "交付快照", "灯塔汇报-重构交付", "qwenwork",
+    "_backup_灯塔汇报_20261113", ".browser-screenshots",
+))
+ROOT_MEDIA_SUFFIXES = frozenset((
+    ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".wmv", ".flv", ".mpeg", ".mpg",
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".tif", ".tiff", ".avif",
+    ".wav", ".m4a", ".mp3", ".aac", ".srt", ".ass",
+))
+
+
+def local_output_path(rel: Path) -> bool:
+    parts = rel.parts
+    if not parts:
+        return False
+    if parts[0] in LOCAL_OUTPUT_ROOTS or rel.as_posix() == FRONTEND + ".tmp-v2-check.config.ts":
+        return True
+    return len(parts) == 1 and (rel.suffix.lower() in ROOT_MEDIA_SUFFIXES or
+                               rel.name.startswith("灯塔宣传片旁白稿") and rel.suffix.lower() == ".md")
+
+
 TRANSIENT_SUFFIXES = (".pyc", ".pyo", ".log", ".tmp", ".tsbuildinfo", ".db", ".sqlite",
                       ".sqlite3", ".db-wal", ".db-shm", ".sqlite-wal", ".sqlite-shm",
                       ".sqlite3-wal", ".sqlite3-shm")
@@ -150,7 +171,10 @@ def _tree(root: Path, *, project=False, exclude=()) -> dict:
         with os.scandir(directory) as entries:
             for entry in entries:
                 path = Path(entry.path)
-                rel = path.relative_to(root).as_posix()
+                relative = path.relative_to(root)
+                if project and local_output_path(relative):
+                    continue
+                rel = relative.as_posix()
                 if any(fnmatchcase(rel, pattern) for pattern in exclude):
                     continue
                 if entry.is_dir(follow_symlinks=False):

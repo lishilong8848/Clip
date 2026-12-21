@@ -109,12 +109,6 @@ class ActiveNoticeModel(QAbstractListModel):
             return ""
         if cls.is_uploaded_record(record) or cls.is_uploading_record(record):
             return ""
-        queued_action = str(record.get("_queued_action") or "").strip()
-        if bool(record.get("_queued_after_upload")) and queued_action in {
-            "update",
-            "end",
-        }:
-            return queued_action
         if bool(record.get("_remote_written_pending_verification")):
             retry_action = str(
                 record.get("_remote_written_retry_action") or ""
@@ -125,6 +119,12 @@ class ActiveNoticeModel(QAbstractListModel):
             info = extract_event_info(record.get("text", "")) or {}
         except Exception:
             info = {}
+        queued_action = str(record.get("_queued_action") or "").strip()
+        if record.get("_queued_after_upload") and queued_action in {"update", "end"}:
+            # A fresh clipboard draft can inherit the previous generation's action.
+            if info.get("notice_type") == "事件通告":
+                return {"更新": "update", "结束": "end"}.get(info.get("status"), queued_action)
+            return queued_action
         if info.get("status") == "结束":
             return "end"
         if not cls.is_placeholder_record(record) or record.get("_event_delivery_sent"):

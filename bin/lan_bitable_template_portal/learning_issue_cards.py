@@ -1,9 +1,11 @@
 """Private question-review cards on the existing learning worker and Feishu bridge."""
 import asyncio
 import hmac
+import json
 import logging
 import re
 import secrets
+import unicodedata
 from collections import defaultdict
 from contextlib import closing
 from urllib.parse import urlencode
@@ -17,6 +19,7 @@ from .learning_shift_storage import current_directory, person_open_id
 REVIEWERS = ('陶必亮', '李世龙')
 KIND = 'learning_question_issue'
 MAX_INPUT = 1000
+MAX_CARD_BYTES = 28_000
 LOGGER = logging.getLogger(__name__)
 
 
@@ -71,46 +74,140 @@ def web_button(service, ticket, issue_id):
     if not base:
         raise core.LearningError('请配置学练门户地址后再打开题目。', 503)
     url = base + '/learning?' + urlencode({'tab': 'issues', 'issue_id': issue_id, 'review_ticket': ticket['id']})
-    return {'tag': 'button', 'text': plain('修改题目与答案'), 'type': 'primary',
+    return {'tag': 'button', 'text': plain('在灯塔完整编辑'), 'type': 'default',
             'behaviors': [{'type': 'open_url', 'default_url': url}]}
 
 
-def summary(service, ticket, question, issues):
+def action_button(ticket, label, action, **values):
+    return {'tag': 'button', 'text': plain(label),
+            'type': 'primary' if action == 'save' else 'default',
+            **({'name': 'save', 'form_action_type': 'submit'} if action == 'save' else {}),
+            'behaviors': [{'type': 'callback', 'value': {'kind': KIND, 'action': action,
+                'ticket': ticket['id'], 'token': ticket['token'], **values}}]}
+
+
+def input_elements(label, name, value='', *, rows=1, placeholder='请填写', required=False):
+    value = value or ''
+    parts = [value[start:start + MAX_INPUT] for start in range(0, len(value), MAX_INPUT)] or ['']
+    elements = []
+    for index, part in enumerate(parts):
+        split = len(parts) > 1
+        heading = f'{label}（第 {index + 1}/{len(parts)} 段）' if split else label
+        elements.extend([
+            {'tag': 'markdown', 'content': f'**{heading}**'},
+            {'tag': 'input', 'name': f'{name}_part_{index}' if split else name,
+             'default_value': part, 'max_length': MAX_INPUT,
+             'input_type': 'multiline_text' if rows > 1 else 'text',
+             **({'rows': rows} if rows > 1 else {}), 'required': required and not split,
+             'placeholder': plain(placeholder)},
+        ])
+    return elements
+
+
+def correct_labels(question):
+    selected = set(question.get('correct_option_ids', []))
+    return '、'.join(chr(65 + i) for i, option in enumerate(question.get('options', []))
+                    if option['id'] in selected)
+
+
+def summary(service, ticket, question, issues, *, live=True):
+    link = web_button(service, ticket, issues[0]['id'])
+    reason = block('质疑原因：' + reasons(issues)[:1000])
+    suggestions = list(dict.fromkeys(core.text(item.get('suggestion')).strip() for item in issues))
+    suggestions = list(filter(None, suggestions))
+    context = [reason]
+    if suggestions:
+        context.append(block('修改建议：' + '；'.join(suggestions)[:1000]))
+    if live and question.get('version') and question.get('type') in {'single', 'multiple', 'interview'} and question.get('status') != 'deleted':
+        form = input_elements('题干', 'stem', question.get('stem'), rows=3, required=True)
+        if question['type'] == 'interview':
+            has_attachment = any(a.get('kind') == 'answer' for a in question.get('attachments', []))
+            form += input_elements('参考答案', 'answer_text', question.get('answer_text'), rows=4,
+                                   required=not has_attachment)
+            if has_attachment:
+                form.append(block('已有参考答案附件，原附件保留。'))
+        else:
+            options = question.get('options') or []
+            for i, option in enumerate(options):
+                rows = 2 if len(option['text']) > 60 or '\n' in option['text'] else 1
+                form += input_elements('选项 ' + chr(65 + i), f'option_{i}', option['text'], rows=rows)
+            if options:
+                form.extend([
+                    {'tag': 'markdown', 'content': '**删除选项**'},
+                    {'tag': 'multi_select_static', 'name': 'delete_options', 'required': False,
+                     'placeholder': plain('不删除可留空'),
+                     'options': [{'text': plain(f'{chr(65 + i)}. {option["text"][:36]}'), 'value': chr(65 + i)}
+                                 for i, option in enumerate(options)]},
+                ])
+            form += input_elements('新增选项', 'new_options', rows=2,
+                                   placeholder='每行一个，新增编号依次为 N1、N2…')
+            form += input_elements('正确选项编号', 'correct', correct_labels(question),
+                                   placeholder='单选填 A，多选填 A、C，新增可填 N1', required=True)
+            form.append(block('保存前沿用原选项编号，新增选项按 N1、N2… 编号；删除正确选项后请修改答案。'))
+        form += input_elements('解析', 'analysis', question.get('analysis'), rows=3)
+        form += input_elements('处理说明', 'remark', rows=2, required=True, placeholder='填写修改原因或核对依据')
+        form.append(action_button(ticket, '保存修改并处理质疑', 'save',
+                                  version=question['version'], issues=issue_version(issues)))
+        refresh = action_button(ticket, '重新读取最新题目', 'open')
+        refresh['confirm'] = {'title': plain('重新读取题目'), 'text': plain('当前未保存的修改将被放弃，确认读取？')}
+        label = {'single': '单选题', 'multiple': '多选题', 'interview': '问答题'}[question['type']]
+        editable = card('学练题目质疑', [
+            block(f'{label} · {len(issues)} 条待处理质疑'),
+            *context,
+            {'tag': 'form', 'name': 'question_revision', 'elements': form},
+            refresh, link,
+        ])
+        if len(json.dumps(editable, ensure_ascii=False).encode('utf-8')) <= MAX_CARD_BYTES:
+            return editable
     return card('学练题目质疑', [
         block('题目：' + (question.get('stem') or '题干待核对')[:1000]),
-        block('当前答案：' + answer(question)[:1000]),
-        block('质疑原因：' + reasons(issues)[:1000]),
-        web_button(service, ticket, issues[0]['id']),
+        block('当前答案：' + answer(question)[:1000]), *context,
+        block('题目内容过长或题库状态待核对，请在灯塔完整编辑。'), link,
     ])
 
 
 def changes(question, fields):
-    if not isinstance(fields, dict) or len(fields) > 34:
+    if not isinstance(fields, dict) or len(fields) > 128:
         raise core.LearningError('提交的表单无效，请重新打开卡片。')
-    def field(name, previous=''):
-        return core.clean(fields.get(name, previous), MAX_INPUT)
 
-    payload = {'stem': field('stem', question['stem']), 'analysis': field('analysis', question.get('analysis', ''))}
+    def field(name, previous='', limit=MAX_INPUT):
+        previous = previous or ''
+        if name in fields:
+            return core.clean(fields[name], MAX_INPUT)
+        if len(previous) <= MAX_INPUT:
+            return previous
+        # Each chunk is bounded, but internal whitespace is part of the original text.
+        parts = [previous[start:start + MAX_INPUT] for start in range(0, len(previous), MAX_INPUT)]
+        for i, part in enumerate(parts):
+            value = fields.get(f'{name}_part_{i}', part)
+            if not isinstance(value, str) or len(value) > MAX_INPUT:
+                raise core.LearningError('题目分段内容无效，请核对后重试。')
+            parts[i] = value
+        return core.clean(''.join(parts), limit)
+
+    payload = {'stem': field('stem', question['stem'], 12000),
+               'analysis': field('analysis', question.get('analysis', ''), 12000)}
     remark = field('remark')
     if not remark:
         raise core.LearningError('请填写处理说明。')
     if question['type'] == 'interview':
-        payload['answer_text'] = field('answer_text', question.get('answer_text', ''))
+        payload['answer_text'] = field('answer_text', question.get('answer_text', ''), 12000)
     else:
         deleted = fields.get('delete_options') or []
         options = question.get('options', [])
         labels = [chr(65 + i) for i in range(len(options))]
         if not isinstance(deleted, list) or any(not isinstance(label, str) or label not in labels for label in deleted):
             raise core.LearningError('删除选项无效，请重新打开卡片。')
-        selected = set(question.get('correct_option_ids', []))
-        correct = re.split(r'[,，、;；\s]+', field('correct', '、'.join(
-            label for label, option in zip(labels, options) if option['id'] in selected)).upper())
-        by_label = {label: {**option, 'text': field(f'option_{index}', option['text'])}
+        correct_text = unicodedata.normalize('NFKC', field('correct', correct_labels(question))).upper()
+        correct = list(correct_text) if re.fullmatch(r'[A-Z]+', correct_text) else re.split(r'[,，、;；\s]+', correct_text)
+        by_label = {label: {**option, 'text': field(f'option_{index}', option['text'], 5000)}
                     for index, (label, option) in enumerate(zip(labels, options)) if label not in deleted}
         for index, line in enumerate(filter(None, (line.strip() for line in field('new_options').splitlines())), 1):
             by_label['N' + str(index)] = {'id': 'o_' + secrets.token_hex(16), 'text': line}
-        if len(by_label) > 26 or not all(label in by_label for label in correct):
-            raise core.LearningError('请核对正确选项和选项数量（最多26项）。删除正确选项后需重新填写答案。')
+        if len(by_label) > 26:
+            raise core.LearningError('选择题最多26个选项，请减少新增选项。')
+        if not all(label in by_label for label in correct):
+            raise core.LearningError('正确选项编号无效。请核对已删除及新增选项，重新填写答案。')
         payload.update(options=list(by_label.values()), correct_option_ids=[by_label[label]['id'] for label in correct])
     return payload, remark
 
@@ -177,7 +274,7 @@ def deliver(service, current, name, oid, app_id, qid, issues):
         live = service.open_question_issues(conn, qid)
         if not live or issue_version(live) != issue_version(issues):
             return False
-        question = service._get('question', qid, conn) or live[0].get('question') or {}
+        question = service._get('question', qid, conn)
         if not ticket:
             ticket = {'id': identity, 'question_id': qid, 'target': oid, 'name': name, 'app_id': app_id,
                       'token': secrets.token_urlsafe(32), 'created_at': timestamp}
@@ -186,7 +283,10 @@ def deliver(service, current, name, oid, app_id, qid, issues):
             service._put('local', identity, ticket, conn, False)
             return False
         ticket['issue_ids'] = [item['id'] for item in live]
-        ticket['card'] = summary(service, ticket, question, live)
+        # The public sender binds a UUID to the exact card, even after a definite rejection.
+        if not ticket.get('card'):
+            ticket['card'] = summary(service, ticket, question or live[0].get('question') or {}, live,
+                                     live=bool(question))
         ticket.update(status='sending', retry_at=timestamp + 300)
         service._put('local', identity, ticket, conn, False)
     receipts = []
@@ -213,9 +313,13 @@ def deliver(service, current, name, oid, app_id, qid, issues):
     return True
 
 
-def save_revision(service, conn, question, issues, actor, edits, version, issues_version, remark):
+def require_revision(question, issues, version, issues_version):
     if version != question['version'] or issues_version != issue_version(issues):
         raise core.LearningError('题目或质疑已更新，请保留填写并读取最新版本核对。', 409)
+
+
+def save_revision(service, conn, question, issues, actor, edits, version, issues_version, remark):
+    require_revision(question, issues, version, issues_version)
     fields = {k: edits[k] for k in ('stem', 'options', 'correct_option_ids', 'answer_text', 'analysis') if k in edits}
     updated = service._save_question({**fields, 'id': question['id'], 'version': version, 'reason': remark},
                                      actor, conn, require_valid=True, correct_papers=False)
@@ -251,7 +355,7 @@ def review_question(service, auth, actor, issue_id, ticket_id, edits=None, *, gr
                     or not item or ticket.get('question_id') != item.get('question_id')
                     or issue_id not in ticket.get('issue_ids', [])):
                 raise core.LearningError('只能打开本人收到的质疑题目。', 403)
-            if expired(ticket.get('sent_at') or ticket['created_at']):
+            if expired(ticket.get('sent_at') or ticket.get('created_at')):
                 raise core.LearningError(EXPIRED_CARD_MESSAGE, 403)
         elif workbench_scopes is not None and (not item or item.get('scope') not in workbench_scopes):
             raise core.LearningError('当前账号无权处理此楼栋质疑。', 403)
@@ -315,14 +419,14 @@ def apply(service, auth, payload, app_id):
         if not service.settings()['enabled']:
             raise core.LearningError('画像学练暂未启用。', 503)
         ticket = service._get('local', identity, conn)
-        if (not ticket or ticket.get('status') != 'sent' or ticket['app_id'] != app_id
-                or ticket['target'] != oid or ticket['name'] not in REVIEWERS
+        if (not ticket or ticket.get('status') != 'sent' or ticket.get('app_id') != app_id
+                or ticket.get('target') != oid or ticket.get('name') not in REVIEWERS
                 or reviewer_open_id(directory, ticket['name'], app_id) != oid
-                or not hmac.compare_digest(token, ticket['token'])
-                or ticket['message_id'] != context.get('open_message_id')
-                or ticket['chat_id'] != context.get('open_chat_id')):
+                or not isinstance(ticket.get('token'), str) or not hmac.compare_digest(token, ticket['token'])
+                or not ticket.get('message_id') or ticket['message_id'] != context.get('open_message_id')
+                or not ticket.get('chat_id') or ticket['chat_id'] != context.get('open_chat_id')):
             raise core.LearningError('只能操作发送给本人的原质疑卡片。', 403)
-        if expired(ticket.get('sent_at') or ticket['created_at']):
+        if expired(ticket.get('sent_at') or ticket.get('created_at')):
             return {'ok': True, 'toast': EXPIRED_CARD_MESSAGE, 'card': expired_card()}
         if value.get('action') not in {'open', 'save'}:
             raise core.LearningError('无效的质疑操作。')
@@ -340,12 +444,14 @@ def apply(service, auth, payload, app_id):
             if 'issue_ids' not in ticket:
                 ticket['issue_ids'] = [i['id'] for i in issues]
                 service._put('local', identity, ticket, conn, False)
-            return {'ok': True, 'card': summary(service, ticket, question, issues), 'toast': '请点「修改题目与答案」打开最新版'}
+            return {'ok': True, 'card': summary(service, ticket, question, issues), 'toast': '已读取最新题目'}
+        require_revision(question, issues, value.get('version'), value.get('issues'))
         edits, remark = changes(question, action.get('form_value'))
         updated = save_revision(service, conn, question, issues, {'id': oid, 'name': ticket['name']},
                                 edits, value.get('version'), value.get('issues'), remark)
     return {'ok': True, 'toast': '题目已保存，质疑已处理。', 'card': card('质疑已处理', [
-        block(updated['stem'][:1000]), block('修订后答案：' + answer(updated)[:1000])], 'green')}
+        block(updated['stem'][:1000]), block('修订后答案：' + answer(updated)[:1000]),
+        *([block('已保存至灯塔，飞书题库将由后台同步。')] if updated.get('sync_pending') else [])], 'green')}
 
 
 async def callback(runtime, payload, app_id):

@@ -20,6 +20,7 @@ from clipflow_backend.process_controller import BackendProcessPortalController
 from lan_bitable_template_portal import portal_service
 from test_active_notice_model import _ReplaceRecordIdHarness
 from upload_event_module.config import EVENT_NOTICE_FIELDS
+from upload_event_module.services import system_alert_webhook
 from upload_event_module.services.handlers import get_notice_handler
 from upload_event_module.ui.dialogs import ScreenshotConfirmDialog
 from upload_event_module.ui.main_window_runtime import MainWindowRuntimeMixin
@@ -63,6 +64,7 @@ class MultiEventClipboardCorrection(unittest.TestCase):
                 return connect(sock, address)
             return self.forbidden(address)
         self.enterContext(patch.object(socket.socket, "connect", isolated_connect))
+        self.enterContext(patch.object(system_alert_webhook.config, "relay_webhook", ""))
         f = self.fixture = delivery_fixture.QtEventDeliveryTests()
         self.addCleanup(f.doCleanups)
         f.setUp()
@@ -218,6 +220,27 @@ class MultiEventClipboardCorrection(unittest.TestCase):
                 self.assertTrue(result["ok"], result)
             f.store.mark_outbox_event(task["id"],"done")
         return receipt["real_record_id"]
+
+    def test_b221_copied_end_uses_end_action_and_bound_record(self):
+        event = ("B", "56", "巡检发现B-221-HUM-01恒湿机温湿度显示异常")
+        active = self.clipboard_step(*event, "新增", "已通知工程师")
+        rid = self.confirm(active)
+        other = self.clipboard_step("D", "46", "其他事件", "新增", "排查中")
+        for status, progress, label, action in (
+            ("更新", "排查结束，继续观察", "更新", "update"),
+            ("结\u200b束；", "探头故障，后续转检修处理", "结束", "end"),
+        ):
+            self.assertEqual(self.clipboard_step(*event, status, progress), active)
+            card = self.model.record_by_active_item_id(active)
+            self.assertEqual(self.model.action_label_for_record(card), label)
+            self.assertEqual(self.model.action_for_record(card), action)
+            self.assertEqual(self.confirm(active), rid)
+        self.assertTrue(self.records[rid][EVENT_NOTICE_FIELDS["end_time"]])
+        self.assertIsNone(self.model.record_by_active_item_id(active))
+        self.assertEqual(self.model.action_for_record(self.model.record_by_active_item_id(other)), "upload")
+        self.assertEqual(self.creates, [rid])
+        self.assertEqual(self.writes, [rid, rid])
+        self.forbidden.assert_not_called()
 
     def test_b_building_recopy_start_then_restore_reposts_current_notice(self):
         from upload_event_module.services import feishu_service, robot_webhook

@@ -1498,6 +1498,8 @@ def _is_development_only_path(path: Path, root: Path, *, relative_path: Path | N
         return False
     if rel in FORCE_PATCH_INCLUDE_FILES:
         return False
+    if packaging_preflight.local_output_path(rel):
+        return True
     parts = tuple(part.lower() for part in rel.parts)
     if not parts:
         return False

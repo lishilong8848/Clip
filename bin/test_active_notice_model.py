@@ -425,6 +425,23 @@ class ActiveNoticeRouteIdentityTests(unittest.TestCase):
 
 
 class ActiveNoticeModelTests(unittest.TestCase):
+    def test_event_draft_header_wins_over_previous_unconfirmed_queue_action(self):
+        record = {
+            "notice_type": "事件通告", "record_id": "recB221",
+            "_is_placeholder_record": False, "_has_unuploaded_changes": True,
+            "_queued_after_upload": True, "_queued_upload_requested": False,
+        }
+        for header, stale, action, label in (
+            ("状态：结束", "update", "end", "结束"),
+            ("状态：更新", "end", "update", "更新"),
+        ):
+            draft = dict(record, _queued_action=stale,
+                         text=f"【事件通告】{header}\n【标题】B楼I3级事件通报\n【进展】排查结束")
+            self.assertEqual(ActiveNoticeModel.action_for_record(draft), action)
+            self.assertEqual(ActiveNoticeModel.action_label_for_record(draft), label)
+            draft["_queued_upload_requested"] = True
+            self.assertEqual(ActiveNoticeModel.action_for_record(draft), "")
+
     def test_textless_bound_event_uses_structured_fields_for_display(self):
         normalized = persistent_active_item_data(
             {

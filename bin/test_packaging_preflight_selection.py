@@ -340,7 +340,11 @@ class SelectionTests(unittest.TestCase):
                     "bin/tests/fixtures/example.json", "bin/tests/fixtures/example.sqlite",
                     "bin/tests/fixtures/parser.log", "bin/wheels/dependency.whl", ".env")
         excluded = ("build_output/.preflight-coverage.json", "bin/data/config.json", "output/run.log",
-                    "bin/__pycache__/x.pyc", "bin/.venv/package.py", preflight.FRONTEND + "node_modules/x.js")
+                    "bin/__pycache__/x.pyc", "bin/.venv/package.py", preflight.FRONTEND + "node_modules/x.js",
+                    "视频重制_领导汇报版/render.py", "视频重制_领导汇报版/clip.mp4", "outputs/report.xlsx",
+                    "灯塔宣传片旁白稿-领导汇报版V2.md", "frame.JPG", "clip.mp4",
+                    preflight.FRONTEND + ".tmp-v2-check.config.ts",
+                    preflight.FRONTEND + ".playwright-cli/preview.png")
         for name in included + excluded:
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)

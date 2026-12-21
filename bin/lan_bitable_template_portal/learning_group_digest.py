@@ -20,10 +20,46 @@ from .zhihang_data_digest import DAILY as ZHIHANG_DAILY
 LOG = logging.getLogger(__name__)
 RETRY_SECONDS = 300
 RETRY_WINDOW = 3000
+DIGEST_SECTIONS = ('maintenance', 'daily', 'weekly', 'sharing', 'zhihang', 'monthly_issues')
 
 
 def digest_key(day):
     return 'group-digest:' + day
+
+
+def monthly_issue_report(current, conn):
+    from .learning_completion import date_of
+    end = (current.date().replace(day=1) - dt.timedelta(days=1))
+    start, end = end.replace(day=1).isoformat(), end.isoformat()
+    people, unidentified = {}, 0
+    # Each document represents one submitted issue, including subsequent handling and supplements.
+    rows = conn.execute("""
+        SELECT COALESCE(NULLIF(i.person_id,''), json_extract(i.payload,'$.person.id')) AS pid,
+               json_extract(p.payload,'$.name') AS current_name,
+               json_extract(i.payload,'$.person.name') AS reported_name,
+               json_extract(i.payload,'$.created_at') AS submitted_at, i.day
+        FROM documents i LEFT JOIN documents p ON p.kind='person'
+             AND p.key=COALESCE(NULLIF(i.person_id,''), json_extract(i.payload,'$.person.id'))
+        WHERE i.kind='issue'
+        ORDER BY submitted_at, i.key
+    """)
+    for row in rows:
+        date = date_of(row['submitted_at']) or date_of(row['day'])
+        if not start <= date <= end:
+            continue
+        if not row['pid']:
+            unidentified += 1
+            continue
+        entry = people.setdefault(row['pid'], {'name': '', 'count': 0})
+        name = (' '.join(core.text(row['current_name']).split()) or
+                ' '.join(core.text(row['reported_name']).split()))
+        if name:
+            entry['name'] = name
+        entry['count'] += 1
+    items = [item for _, item in sorted(people.items(),
+                                      key=lambda pair: (-pair[1]['count'], pair[1]['name'], pair[0]))]
+    return {'date': start, 'end': end, 'items': items,
+            'unidentified': unidentified, 'total': sum(item['count'] for item in items) + unidentified}
 
 
 def render_digest(job, *, remaining=None, preview=False):
@@ -91,6 +127,22 @@ def render_digest(job, *, remaining=None, preview=False):
         section('每周学练汇总', [markdown(muted(f"{report['date']} 至 {report['end']}")), markdown(stats),
                 links(('查看周报明细', f"{url}/learning?view=overview&from={report['date']}&to={report['end']}"))])
 
+    if report := job.get('monthly_issues'):
+        items = report['items']
+        participants = '已核对' if report['unidentified'] else '提出质疑'
+        content = [markdown(muted(f"{report['date']} 至 {report['end']}")),
+                   markdown(f"{participants} **{len(items)}** 人 · 共 **{report['total']}** 条")]
+        if items:
+            # Two columns fit narrow clients. Read the ranking left to right, then down.
+            names = [f"{item['name'] or '姓名待核对'}  {item['count']} 次" for item in items]
+            content.append({'tag': 'column_set', 'flex_mode': 'none', 'columns': [
+                {'tag': 'column', 'width': 'weighted', 'weight': 1,
+                 'elements': [{'tag': 'div', 'text': {'tag': 'plain_text', 'content': '\n'.join(names[index::2])}}]}
+                for index in range(min(2, len(names)))]})
+        if report['unidentified']:
+            content.append(markdown(muted(f"另有 {report['unidentified']} 条提交人员待核对")))
+        section('每月画像学练 · 题目质疑统计', content)
+
     if report := job.get('sharing'):
         card = sharing_weekly_group_card(report, url, limit=3)
         content = card['elements'][:-2]
@@ -153,7 +205,8 @@ class GroupDigest:
         if self.zhihang and (report := self.zhihang.group_report(current, waiting=waiting)):
             job['zhihang'] = report
         weekly_enabled = weekly_due and settings['weekly_report_enabled']
-        if not service._restored and waiting and (settings['enabled'] or weekly_enabled):
+        monthly_enabled = current.day == 1 and settings['weekly_report_enabled']
+        if not service._restored and waiting and (settings['enabled'] or weekly_enabled or monthly_enabled):
             raise RuntimeError('学练数据尚未恢复')
         store = runtime.state_store
         legacy = (store.get_document(MAINTENANCE_NS, job['date']) or {}).get('group_delivery') or {}
@@ -179,6 +232,10 @@ class GroupDigest:
             roster_snapshot(service, yesterday.isoformat(), current=current)
         with closing(service._connect()) as conn:
             conn.execute('BEGIN')
+            if service._restored and monthly_enabled:
+                report = monthly_issue_report(current, conn)
+                if report['total']:
+                    job['monthly_issues'] = report
             if daily_enabled:
                 date = yesterday.isoformat()
                 old = service._get('engagement', 'daily-report:' + date, conn) or {}
@@ -276,7 +333,8 @@ class GroupDigest:
             overdue = {key: item for key, item in snapshot.items() if is_overdue_for_group(item, current.date())}
             remove_maintenance = len(overdue) != len(snapshot)
             remove_weekly = not weekly_due and ('weekly' in job or 'sharing' in job)
-            if job.get('card') and (remove_maintenance or remove_weekly):
+            remove_monthly = current.day != 1 and 'monthly_issues' in job
+            if job.get('card') and (remove_maintenance or remove_weekly or remove_monthly):
                 # The sender saves its route before posting, so only an unclaimed payload can change safely.
                 if self.delivery_status(job['uuid']) is not None:
                     job.update(status='needs_review', error='旧群卡含不符合本次发送条件的内容，请核对原回执；已停止重试。')
@@ -285,6 +343,8 @@ class GroupDigest:
                 if remove_weekly:
                     job.pop('weekly', None)
                     job.pop('sharing', None)
+                if remove_monthly:
+                    job.pop('monthly_issues', None)
                 if remove_maintenance:
                     if overdue:
                         maintenance = job['maintenance']
@@ -292,7 +352,7 @@ class GroupDigest:
                         maintenance['links'] = {key: maintenance['links'][key] for key in overdue}
                     else:
                         job.pop('maintenance')
-                if any(k in job for k in ('daily', 'maintenance', 'weekly', 'sharing', 'zhihang')):
+                if any(k in job for k in DIGEST_SECTIONS):
                     job['card'] = render_digest(job)
                 else:
                     job.pop('card')
@@ -305,7 +365,7 @@ class GroupDigest:
                 job = {'id': identity, 'date': day, 'app_id': app_id, 'url': url, 'status': 'pending', 'waiting_since': waiting_since,
                        'uuid': str(uuid5(NAMESPACE_URL, identity + ':' + WEEKLY_CHAT_ID))}
                 self.collect(job, current, service.settings(), weekly_due=weekly_due)
-                if not any(k in job for k in ('maintenance', 'daily', 'weekly', 'sharing', 'zhihang')):
+                if not any(k in job for k in DIGEST_SECTIONS):
                     self.persist({**job, 'due_at': checked + RETRY_SECONDS})
                     return
                 job.update(card=render_digest(job), attempted_at=checked, due_at=checked + RETRY_SECONDS)
@@ -313,7 +373,7 @@ class GroupDigest:
                     return
             settings = service.settings()
             disabled = ('daily' in job and not settings['enabled']) or (
-                ('weekly' in job or 'sharing' in job) and not settings['weekly_report_enabled'])
+                any(k in job for k in ('weekly', 'sharing', 'monthly_issues')) and not settings['weekly_report_enabled'])
             if report := job.get('zhihang'):
                 disabled = disabled or not self.zhihang or not self.zhihang.joins_group() or (
                     {item['kind'] for item in report['sections']} - set(self.zhihang.members(ZHIHANG_DAILY)))

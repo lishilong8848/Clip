@@ -523,6 +523,171 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
             request = Request({"type": "http", "client": (host, 1), "headers": headers})
             self.assertEqual((await self.channel.receive(request)).status_code, 403)
 
+    async def test_learning_feedback_form_reaches_bank_through_private_card_callback(self):
+        from uuid import NAMESPACE_URL, uuid5
+        import httpx
+        import lark_oapi as lark
+        from lark_oapi.event.callback.model.p2_card_action_trigger import P2CardActionTrigger
+        from bin.test_learning_cloud import FakeFeishu
+        from lan_bitable_template_portal import (learning as core, learning_cloud as adapter,
+                                                learning_issue_cards as issues)
+        from lan_bitable_template_portal.learning_personnel_storage import PROGRESS_KEY
+        from upload_event_module.services.feishu_token_manager import token_manager
+        from upload_event_module.services.http_client import FeishuHttpClient
+
+        fake = FakeFeishu()
+        app_id, oid, name = self.settings.app_id, 'ou_Reviewer', issues.REVIEWERS[0]
+        directory = {'reviewer': {'name': name, 'selectable': True, 'login_ids': [oid]}}
+        self.runtime.auth_manager.account_profile = lambda _: {'enabled': True, 'modules': ['learning']}
+        self.channel.secret = 'fixture-bridge'
+        self.channel._configuration_current = AsyncMock(return_value=True)
+
+        async def callback(payload):
+            # The long-connection worker marshals this SDK model before posting to loopback.
+            encoded = lark.JSON.marshal(P2CardActionTrigger(payload)).encode('utf-8')
+
+            async def stream():
+                return {'type': 'http.request', 'body': encoded, 'more_body': False}
+
+            request = Request({'type': 'http', 'client': ('127.0.0.1', 1),
+                               'headers': [(b'authorization', b'Bearer fixture-bridge')]}, receive=stream)
+            response = await self.channel.receive(request)
+            self.assertEqual(response.status_code, 200)
+            return json.loads(response.body)
+
+        def new_service(suffix):
+            cloud = adapter.LearningCloud(enabled=True, http_client=FeishuHttpClient(
+                transport=httpx.MockTransport(fake), retries=1))
+            self.addCleanup(cloud.close)
+            service = core.LearningService(Path(self.temp.name) / suffix, cloud=cloud,
+                                           get_portal_url=lambda: 'https://fixture.invalid')
+            self.runtime.learning_service = service
+            return service
+
+        choices = 'A. 原A项\nB. 原B项\nC. 原C项'
+        cases = [
+            ('Single', 'written', 'single', {'题型': '单选', '选项': choices, '答案': 'A'},
+             {'option_0': '修订A项', 'delete_options': ['B'], 'new_options': '新增答案', 'correct': 'N1'},
+             ['修订A项', '原C项', '新增答案'], 'C', '新增答案', (0, 2)),
+            ('Multiple', 'supplemental', 'multiple', {'专业': '电气', '选项': choices + '\nD. 原D项', '答案': 'A,C'},
+             {'option_0': '修订A项', 'delete_options': ['B', 'D'], 'new_options': '新增一\n新增二', 'correct': 'A、N2'},
+             ['修订A项', '原C项', '新增一', '新增二'], 'A,D', '修订A项\n新增二', (0, 2)),
+            ('Interview', 'supplemental', 'interview', {'选项': '', '答案': '原参考答案'},
+             {'answer_text': '逐项确认隔离状态。\n复核并记录。'},
+             [], '逐项确认隔离状态。\n复核并记录。', '逐项确认隔离状态。\n复核并记录。', ()),
+        ]
+        def receipt(target, card, identity):
+            return True, '', [{'open_id': target, 'ok': True, 'message_id': 'om_FixtureCard',
+                'chat_id': 'oc_FixtureChat', 'sender_app_id': app_id,
+                'message_uuid': str(uuid5(NAMESPACE_URL, identity))}]
+
+        with patch.object(issues, 'current_directory', return_value=(directory, True, app_id)), \
+             patch('lan_bitable_template_portal.learning_shift_storage.current_directory', return_value=(directory, True, app_id)), \
+             patch('lan_bitable_template_portal.portal_service.external_real_write_guard', return_value={'real_write_allowed': True}), \
+             patch.object(token_manager, '_credentials', return_value=(app_id, 'offline-fixture')), \
+             patch.object(token_manager, 'get_tenant_token', return_value='offline-token'), \
+             patch('lan_bitable_template_portal.learning_reminders.send_reminder', side_effect=receipt) as delivery, \
+             patch('socket.socket.connect', side_effect=AssertionError('no network')), \
+             patch('socket.create_connection', side_effect=AssertionError('no network')):
+            # Only the fixture schema is initialized. The local DB models a migrated installation.
+            new_service('schema').cloud.ensure_schema()
+            for suffix, bank, kind, source, edits, options, remote_answer, answer, kept in cases:
+                with self.subTest(kind=kind):
+                    service = new_service(suffix)
+                    rid = 'recFixture' + suffix
+                    table = adapter.BANK_TABLES[bank]
+                    path = f'tables/{table}/records/{rid}'
+                    original_fields = {'题目': '原始题目', '备注': '原业务字段保留', **source}
+                    target = {'record_id': rid, 'fields': copy.deepcopy(original_fields)}
+                    # A different record with the same title is deliberately present.
+                    neighbor = {'record_id': 'recOther' + suffix, 'fields': copy.deepcopy(original_fields)}
+                    fake.records[table].extend([neighbor, target])
+                    count = len(fake.records[table])
+                    question = core.normalize_question({'bank': bank, **target})
+                    self.assertEqual(question['type'], kind)
+                    item = {'id': 'issue-' + suffix, 'question_id': question['id'], 'question': question,
+                            'version': 1, 'scope': 'A', 'status': 'pending', 'description': '核对题目', 'comments': []}
+                    with service.transaction() as conn:
+                        service._put('settings', 'main', {**core.DEFAULT_SETTINGS, 'enabled': True}, conn, False)
+                        service._put('local', PROGRESS_KEY, {'prepared': True, 'complete': True}, conn, False)
+                        service._put('question', question['id'], question, conn, False)
+                        service._put('issue', item['id'], item, conn, False)
+
+                    fake.calls.clear()
+                    self.assertTrue(issues.deliver(service, core.now(), name, oid, app_id, question['id'], [item]))
+                    _, original, _ = delivery.call_args.args
+                    form = next(e for e in original['body']['elements'] if e['tag'] == 'form')['elements']
+                    action = form[-1]['behaviors'][0]['value']
+                    fields = {e['name']: e['default_value'] for e in form if e['tag'] == 'input'}
+                    if kind == 'interview':
+                        self.assertNotIn('new_options', fields)
+                        self.assertIn('answer_text', fields)
+                    else:
+                        self.assertTrue(any(e.get('name') == 'delete_options' for e in form))
+                    fields.update(stem='修订题干' + suffix, remark='核对后修改', **edits)
+                    payload = {'schema': '2.0', 'header': {'app_id': app_id, 'event_type': 'card.action.trigger'},
+                               'event': {'operator': {'open_id': oid}, 'action': {'value': action, 'form_value': fields},
+                                         'context': {'open_message_id': 'om_FixtureCard', 'open_chat_id': 'oc_FixtureChat'}}}
+                    denied = copy.deepcopy(payload)
+                    denied['event']['operator']['open_id'] = 'ou_Other'
+                    self.assertFalse((await callback(denied))['ok'])
+                    self.assertEqual(fake.mutations(), [])
+                    result = await callback(payload)
+                    self.assertTrue(result['ok'], result)
+                    self.assertEqual(result['card']['header']['title']['content'], '质疑已处理')
+                    self.assertTrue((await callback(payload))['ok'])
+                    self.assertEqual(len(service._all('audit')), 1)
+                    self.assertEqual(service._get('issue', item['id'])['status'], 'resolved')
+
+                    def lose_response(request, response):
+                        if request.method == 'PUT' and request.url.path.endswith(path):
+                            # Bitable commits the edit before the HTTP reply is lost.
+                            raise httpx.ReadTimeout('offline fixture: response lost', request=request)
+
+                    fake.after = lose_response
+                    self.assertEqual(service.sync_pending(force=True), {'pending_errors': 1})
+                    saved = service._get('question', question['id'])
+                    self.assertTrue(saved['_dirty'])
+                    self.assertEqual(target['fields']['答案'], remote_answer)
+                    self.assertEqual(saved['record_id'], rid)
+                    self.assertEqual(saved['answer_text'], answer)
+                    self.assertEqual([opt['text'] for opt in saved['options']], options)
+                    self.assertEqual([opt['id'] for opt in saved['options'][:len(kept)]],
+                                     [question['options'][i]['id'] for i in kept])
+
+                    def rich_readback(request, response):
+                        if request.method == 'GET' and request.url.path.endswith(path):
+                            record = copy.deepcopy(response.json()['data']['record'])
+                            # Bitable can read text as rich text and omit cleared fields.
+                            record['fields'] = {
+                                k: ([{'text': v, 'type': 'text'}] if k in {'题目', '答案', '选项', adapter.META_FIELD}
+                                    and isinstance(v, str) else v)
+                                for k, v in record['fields'].items() if v not in (None, '', [])
+                            }
+                            return fake.response({'record': record})
+
+                    fake.after = rich_readback
+                    service = new_service(suffix)
+                    self.assertEqual(service.sync_pending(force=True), {'pending_errors': 0})
+                    self.assertFalse(service._get('question', question['id'])['_dirty'])
+                    self.assertTrue((await callback(payload))['ok'])
+                    self.assertEqual(service.sync_pending(force=True), {'pending_errors': 0})
+                    self.assertEqual(len(service._all('audit')), 1)
+                    self.assertEqual(len(fake.records[table]), count)
+                    self.assertEqual(neighbor['fields'], original_fields)
+                    self.assertEqual(target['fields']['备注'], original_fields['备注'])
+                    self.assertEqual(target['fields']['题目'], fields['stem'])
+                    self.assertEqual([(m[0], m[1]) for m in fake.mutations()], [('PUT', path)])
+                    fetched = next(row for row in service.cloud.fetch_questions() if row['record_id'] == rid)
+                    readback = core.normalize_question(fetched)
+                    self.assertEqual(readback['id'], question['id'])
+                    self.assertEqual(readback['type'], kind)
+                    self.assertEqual(readback['answer_text'], answer)
+                    self.assertEqual(readback['correct_option_ids'], saved['correct_option_ids'])
+                    self.assertEqual(readback['options'], saved['options'])
+                    fake.after = None
+            self.assertEqual(delivery.call_count, len(cases))
+
     async def test_topic_without_shared_form_does_not_confirm_private_pending_plan(self):
         message = parse_message(event(chat_type='group', content='确认执行'), 'cliTest', 'ouBot')
         message.update(root_id='om_TopicRoot', thread_id='omt_Topic')

@@ -30,6 +30,10 @@ PRIVATE = (
     "private/warehouse-responsibility.json", "private/.stocktake-authority-fixture",
     "private/stocktake-runtime-cache/fixture/node.exe", "bin/data/stocktake/fixture.json",
     "private/ClipFlow/stocktake-local-authority/checkpoint.json",
+    "视频重制_领导汇报版/render.py", "视频重制_领导汇报版/clip.mp4", "outputs/report.xlsx",
+    "灯塔宣传片旁白稿-领导汇报版V2.md", "frame.JPG", "clip.mp4",
+    "bin/lan_bitable_template_portal/frontend/.playwright-cli/preview.png",
+    "bin/lan_bitable_template_portal/frontend/.tmp-v2-check.config.ts",
     ".env", "private/.env.production", str(ENGINE / "generated-engine-test-x/ledger.json"),
     str(ENGINE / "development/src/private-fixture.ts"), str(ENGINE / "verify_engine.cjs"),
 )

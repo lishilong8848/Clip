@@ -32,8 +32,11 @@ __pycache__/
 /.dev_instances/
 /.codex-audit/
 /.codex-review-diff*.txt
-/.playwright-cli/
-/.playwright-mcp/
+.playwright-cli/
+.playwright-mcp/
+/.browser-screenshots/
+/.deepcode/
+/bin/lan_bitable_template_portal/frontend/.tmp-v2-check.config.ts
 /.agents/
 /.workbuddy/
 playwright-report/
@@ -117,6 +120,7 @@ bin/crash_trace.log.legacy_conflict_20260212_113720
 bin/history.json.legacy_conflict_20260212_113720
 bin/upload_event_module/app_log.txt
 /output/
+/outputs/
 /bin/upload_event_module/services/feishu_app_profile.json
 **/feishu_bootstrap.json
 /bin/lan_bitable_template_portal/feishu_identity_profile.json
@@ -132,14 +136,30 @@ bin/upload_event_module/app_log.txt
 
 # Local video production files and exported frames in the project root.
 /视频重制_领导汇报版/
+/灯塔宣传片旁白稿*.md
 /*.mp4
 /*.mov
 /*.mkv
 /*.webm
 /*.avi
 /*.m4v
+/*.wmv
+/*.flv
+/*.mpeg
+/*.mpg
 /*.jpg
 /*.jpeg
 /*.png
 /*.webp
 /*.gif
+/*.bmp
+/*.heic
+/*.tif
+/*.tiff
+/*.avif
+/*.wav
+/*.m4a
+/*.mp3
+/*.aac
+/*.srt
+/*.ass
