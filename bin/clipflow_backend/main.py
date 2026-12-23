@@ -183,6 +183,7 @@ from lan_bitable_template_portal.portal_service import (
     NOTICE_TYPE_BY_WORK_TYPE,
     PortalConflictError,
     PortalError,
+    PortalNotFoundError,
     NoticeSourcePending,
     REPAIR_SOURCE_APP_TOKEN,
     REPAIR_SOURCE_TABLE_ID,
@@ -6640,6 +6641,7 @@ class FastAPIPortalController:
                     "sop_name": group.get("sop_name", ""),
                     "binding_id": group.get("binding_id", ""),
                     "binding_error": group.get("last_error", "") if group.get("state") == "binding_pending" else "",
+                    **PortalRuntime.polling_work_orders().management_status(group),
                 })
             except Exception as exc:
                 return self._portal_error_response(exc, default_status=400)
@@ -7041,16 +7043,22 @@ class FastAPIPortalController:
             if not external_real_write_guard().get("real_write_allowed") and not _mock_external_enabled():
                 return self._portal_error_response(PortalError("当前运行模式未开启外部写入。"), default_status=403)
             try:
-                group = await asyncio.to_thread(PortalRuntime.polling_work_orders().get_group, group_id)
-                self._authorized_scope_or_error(session, str(group.get("scope") or ""))
-                if (group.get("work_type") or "polling") not in allowed_modules(PortalRuntime.auth_manager, session):
-                    raise PortalError("当前账号没有对应通告的办理权限。")
-            except Exception as exc:
-                return self._portal_error_response(exc, default_status=403)
-            try:
                 payload = await self._read_json_request(request, max_bytes=16000)
                 if not isinstance(payload, dict):
                     raise PortalError("工单选择格式不正确。")
+                try:
+                    group = await asyncio.to_thread(PortalRuntime.polling_work_orders().get_group, group_id)
+                except PortalNotFoundError:
+                    scope = str(payload.get("scope") or "")
+                    if payload.get("work_type") != "polling" or scope not in BUILDING_SCOPE_CODES:
+                        raise
+                    group = {"scope": scope, "work_type": "polling"}
+                try:
+                    self._authorized_scope_or_error(session, str(group.get("scope") or ""))
+                except PortalError as exc:
+                    return self._portal_error_response(exc, default_status=403)
+                if (group.get("work_type") or "polling") not in allowed_modules(PortalRuntime.auth_manager, session):
+                    return self._portal_error_response(PortalError("当前账号没有对应通告的办理权限。"), default_status=403)
                 result = await asyncio.to_thread(PortalRuntime.replace_polling_work_order, group_id, payload,
                     user=PortalRuntime.auth_manager.public_user(session),
                     professions=session_engineer_professions(PortalRuntime.auth_manager, session))

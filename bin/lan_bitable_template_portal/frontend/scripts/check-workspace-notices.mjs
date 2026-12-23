@@ -14,6 +14,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repo = path.resolve(root, '../../..');
 const output = path.join(repo, 'output/playwright/workspace-notices');
 const rebindOnly=process.argv.includes('--rebind');
+const pollingManage=process.argv.includes('--polling-manage');
 await mkdir(output, { recursive: true });
 const generated = spawnSync(path.join(repo, 'bin/.venv/Scripts/python.exe'), ['-c', `
 import json,sys
@@ -31,7 +32,7 @@ try:
             'work_type':kind,'scope':'A','building_codes':['A'],'status':'开始','site_photo_count':1} for i in range(6)]
         rows[0]['title']='EA118机房A楼制冷单元及二次泵控制系统年度'+label+'（第三阶段设备状态核验与恢复）'
         ongoing[0]['title']='EA118机房A楼配电系统与电池组'+label+'（多设备联合处理及运行状态核验）'
-        if ${rebindOnly?'True':'False'} and kind=='maintenance':
+        if (${rebindOnly?'True':'False'} and kind=='maintenance') or (${pollingManage?'True':'False'} and kind=='polling'):
             ongoing[0].update(polling_work_order_group_id=ongoing[0]['target_record_id'],
                               polling_work_order_operator_link='https://fixture.invalid/old-link')
         args=dict(payload={'records':rows,'ongoing':ongoing},session={'role':'building','can_delete_business':False,'allowed_modules':list(VALID_STARTS),'user':{'name':'隔离测试'}},scope='A',work_type=kind,month='10月',scope_options=[{'value':'A','label':'A楼'}])
@@ -54,7 +55,7 @@ const layouts=layoutApiFixture();
 let failLogout = true;
 const rebindRequests=[];
 try {
-  const context = await browser.newContext({ viewport: rebindOnly?{width:402,height:874}:{width:1440,height:1000} });
+  const context = await browser.newContext({ viewport: rebindOnly||pollingManage?{width:402,height:874}:{width:1440,height:1000} });
   await context.route('**/*', async route => {
     const req = route.request(), url = new URL(req.url());
     if (url.origin !== origin) return route.abort();
@@ -73,6 +74,14 @@ try {
     if (url.pathname === '/api/workbench/dingtalk-options') return ok({robots:[{id:'fixture-robot',name:'隔离测试机器人',types:[],scopes:[]}],selected_robot_ids:[]});
     if (url.pathname === '/api/workbench') return ok(data.payload);
     if(rebindOnly&&url.pathname==='/api/workbench/polling-delay-status')return ok({state:'active',sop_name:'旧模板'});
+    if(pollingManage&&url.pathname==='/api/workbench/polling-delay-status')return ok({state:'active',sop_name:'隔离轮巡模板',sop_id:'sop-old',sop_version:1,version:7,
+      operator_record_ids:['opA'],reviewer_record_id:'reviewA',runs:[{from_unit:'1#',to_unit:'2#',other_unit:'3#',started:true,step_count:3,completed_steps:3}]});
+    if(pollingManage&&url.pathname==='/api/polling-sops')return ok({items:[{sop_id:'sop-old',name:'隔离轮巡模板',scope:'A',version:1,steps:[]}]});
+    if(pollingManage&&url.pathname==='/api/signatures/people')return ok({people:[{record_id:'opA',name:'隔离操作人'},{record_id:'reviewA',name:'隔离审核人'}]});
+    if(pollingManage&&url.pathname==='/api/polling-work-orders/rec-polling-0/rebind'){
+      rebindRequests.push(req.postDataJSON());
+      return rebindRequests.length===1?route.fulfill({status:503,json:{ok:false,error:'结果待核验'}}):ok({state:'binding_pending',sop_name:'隔离轮巡模板'});
+    }
     if(rebindOnly&&url.pathname==='/api/polling-sops')return ok({items:[{sop_id:'sop-new',name:'隔离新模板',version:2,scope:'A',steps:[]}]});
     if(rebindOnly&&url.pathname==='/api/signatures/people')return ok({people:[{record_id:'opA',name:'隔离操作人'},{record_id:'reviewA',name:'隔离审核人'}]});
     if(rebindOnly&&url.pathname==='/api/polling-work-orders/rec-maintenance-0/rebind'){
@@ -95,6 +104,7 @@ try {
     return ok({ items: [], records: [], fields: [], options: [], summary: {}, settings: {}, stats: {}, available: false });
   });
   const page = await context.newPage();
+  if(rebindOnly||pollingManage)await page.emulateMedia({reducedMotion:'reduce'});
   const plannedLane=page.locator('[data-list=planned]');
   const ongoingLane=page.locator('[data-list=ongoing]');
   const lists=page.getByRole('group',{name:'当前列表',exact:true});
@@ -112,7 +122,43 @@ try {
     await editor.waitFor({state:'detached'});
   };
   page.on('pageerror', error => errors.push(error.message));
-  await page.goto(origin+entry+'?__page=/workbench-lite&scope=A&work_type=maintenance');
+  await page.goto(origin+entry+'?__page=/workbench-lite&scope=A&work_type='+(pollingManage?'polling':'maintenance'));
+  if(pollingManage){
+    await page.locator('.desk-switch').getByRole('button',{name:/进行中/}).click();
+    await ongoingLane.locator('.desk-record').first().click();
+    await editor.getByRole('button',{name:'修改 / 新增工单',exact:true}).click();
+    const modal=page.locator('.v2-notice-confirm').filter({hasText:'管理轮巡工单'});
+    await modal.getByLabel('第1次起点',{exact:true}).waitFor();
+    const firstRun=modal.locator('.lhs-run').first();
+    assert.equal((await firstRun.locator('.n-select').nth(0).innerText()).trim(),'1#');
+    assert.equal((await firstRun.locator('.n-select').nth(1).innerText()).trim(),'2#');
+    const choose=async (control,label)=>{
+      await control.scrollIntoViewIfNeeded();
+      await control.click();
+      const option=page.locator('.n-base-select-option:visible').getByText(label,{exact:true}).last();
+      await option.waitFor();
+      await option.click({force:true});
+    };
+    await choose(modal.locator('.lhs-runs-count .n-select'),'2');
+    await choose(modal.locator('.lhs-run').nth(1).locator('.n-select').nth(0),'4#');
+    await choose(modal.locator('.lhs-run').nth(1).locator('.n-select').nth(1),'5#');
+    await page.screenshot({path:path.join(output,'polling-manage-mobile.png'),animations:'disabled'});
+    await page.setViewportSize({width:1440,height:900});
+    await page.screenshot({path:path.join(output,'polling-manage-desktop.png'),animations:'disabled'});
+    const submit=modal.getByRole('button',{name:'保存工单并通知',exact:true});
+    await submit.click();
+    await modal.getByText('结果待核验',{exact:true}).waitFor();
+    await submit.click();
+    await editor.getByText('新工单待同步，旧链接已作废',{exact:true}).waitFor();
+    assert.equal(rebindRequests.length,2);
+    assert.deepEqual(rebindRequests[0],rebindRequests[1]);
+    assert.equal(rebindRequests[0].version,7);
+    assert.equal(rebindRequests[0].polling_runs.length,2);
+    assert.deepEqual(rebindRequests[0].polling_runs.map(run=>[run.from_unit,run.to_unit]),[['1#','2#'],['4#','5#']]);
+    assert.deepEqual(errors,[]);
+    console.log('PASS: edit existing polling run, add second run, retry unchanged operation and invalidate old link.');
+    await browser.close();await server.close();process.exit(0);
+  }
   if(rebindOnly){
     await page.locator('.desk-switch').getByRole('button',{name:/进行中/}).click();
     await ongoingLane.locator('.desk-record').first().click();
@@ -122,8 +168,12 @@ try {
     await modal.locator('.lhs-sop .n-select').click();
     await page.locator('.n-base-select-option').getByText('隔离新模板',{exact:true}).click();
     for(const [index,label] of ['隔离操作人','隔离审核人'].entries()){
-      await modal.locator('.lhs-people-cols .n-select').nth(index).click();
-      await page.locator('.n-base-select-option:visible').getByText(label,{exact:true}).last().click();
+      const control=modal.locator('.lhs-people-cols .n-select').nth(index);
+      await control.scrollIntoViewIfNeeded();
+      await control.click();
+      const option=page.locator('.n-base-select-option:visible').getByText(label,{exact:true}).last();
+      await option.waitFor();
+      await option.click({force:true});
     }
     const submit=modal.getByRole('button',{name:'确认更换并通知',exact:true});
     assert(!(await submit.isDisabled()));

@@ -64,6 +64,7 @@
             <div v-for="(run, i) in displayRuns" :key="i" class="lhs-run">
               <div class="lhs-run-field"><label class="lhs-label" :for="id + '-run-' + i + '-from'">第{{ i + 1 }}次起点</label><select :id="id + '-run-' + i + '-from'" class="lhs-input" :value="String(run.from_unit || '')" :disabled="disabled" required @change="onPollingFrom(i, $event)"><option value="">请选择</option><option v-for="u in fromOptions(i)" :key="u" :value="u">{{ u }}</option></select></div>
               <div class="lhs-run-field"><label class="lhs-label" :for="id + '-run-' + i + '-to'">第{{ i + 1 }}次终点</label><select :id="id + '-run-' + i + '-to'" class="lhs-input" :value="String(run.to_unit || '')" :disabled="disabled" required @change="onPollingTo(i, $event)"><option value="">请选择</option><option v-for="u in toOptions(i)" :key="u" :value="u">{{ u }}</option></select></div>
+              <button v-if="manageRuns && runs.length > 1" type="button" class="lhs-quick" :disabled="disabled" @click="update({runs: runs.filter((_, index) => index !== i)})">移除第{{ i + 1 }}次工单</button>
             </div>
           </template>
           <template v-else-if="isCooling">
@@ -88,7 +89,7 @@ import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { ChevronDown, ChevronUp, Clock3, Info, Loader2, RefreshCw, Search } from "lucide-vue-next";
 import VnetSelect from "./VnetSelect.vue";
 
-const props = defineProps<{ field: Record<string, any>; modelValue?: any; disabled?: boolean; id: string; requireWorkOrder?: boolean }>();
+const props = defineProps<{ field: Record<string, any>; modelValue?: any; disabled?: boolean; id: string; requireWorkOrder?: boolean; manageRuns?: boolean }>();
 const emit = defineEmits<{ (e: "update:modelValue", value: any): void; (e: "load-options", payload: { scope: string; q?: string }): void }>();
 
 const POLL_GROUPS: string[][] = [["1#", "2#", "3#"], ["4#", "5#", "6#"]];

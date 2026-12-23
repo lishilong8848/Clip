@@ -6,13 +6,13 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_lan_template_work_status import _TestMaintenancePortalService
 from bin import test_polling_work_orders as fixtures
 from lan_bitable_template_portal.polling_work_orders import PollingWorkOrderService, PollingWorkOrderTokenError, POLLING_WORK_ORDER_NAMESPACE
-from lan_bitable_template_portal.server import PortalRuntime
+from lan_bitable_template_portal.server import PortalRuntime, PortalConflictError
 
 
 class WorkOrderUndoTests(unittest.TestCase):
@@ -37,12 +37,12 @@ class WorkOrderUndoTests(unittest.TestCase):
             self.enterContext(patch('lan_bitable_template_portal.server.' + name,
                                     side_effect=AssertionError('No business transport')))
 
-    def group(self, work_type='polling', target='rec-target', *, finished=True, uploaded=True):
+    def group(self, work_type='polling', target='rec-target', *, finished=True, uploaded=True, runs=None):
         staged = self.orders.work_order_root / 'pending' / target / 'manual.txt'
         staged.parent.mkdir(parents=True, exist_ok=True)
         staged.write_bytes(b'fixture instruction')
         spec = {'work_type': work_type, 'scope': 'A', 'sop_id': 'fixture-sop', 'sop_version': 1,
-            'sop_name': 'Same SOP', 'runs': [{'run_index': 1}, {'run_index': 2}],
+            'sop_name': 'Same SOP', 'runs': runs or [{'run_index': 1}, {'run_index': 2}],
             'steps': [{'step_id': 's1', 'content': '核实状态', 'operator_required': True,
                        'reviewer_required': True, 'photo_required': True}],
             'operator': {'record_id': 'op1', 'name': 'operator one', 'open_id': 'ou_one'},
@@ -54,7 +54,7 @@ class WorkOrderUndoTests(unittest.TestCase):
         self.orders.create_group({'polling_work_order_required': True, 'polling_work_order_spec': spec},
             target_record_id=target, title='Same title', public_base_url='https://fixture.invalid')
         if finished:
-            for run in (1, 2):
+            for run in range(1, len(spec['runs']) + 1):
                 operator = self.orders.role_token(target, 'operator')
                 reviewer = self.orders.role_token(target, 'reviewer')
                 current = self.orders.get_group(target)
@@ -174,6 +174,397 @@ class WorkOrderUndoTests(unittest.TestCase):
             with self.assertRaises(PollingWorkOrderTokenError):
                 self.orders.validate_group_token(replacement_token, target)
             self.orders.validate_group_token(self.orders.role_token('rec-recreated', 'operator'), 'rec-recreated')
+
+    def test_polling_manage_active_notice_add_remove_and_keep_completed_run(self):
+        target = 'rec-manage-polling'
+        first = {'run_index': 1, 'from_unit': '1#', 'to_unit': '2#', 'other_unit': '3#'}
+        second = {'run_index': 2, 'from_unit': '4#', 'to_unit': '5#', 'other_unit': '6#'}
+        before = self.group(target=target, runs=[first])
+        old_token = self.orders.role_token(target, 'operator')
+        remote = {'楼栋': 'A楼', '轮巡状态': '开始', '是否涉及重要操作': True,
+                  '操作人': 'operator one、operator two', '现场复核人': 'reviewer',
+                  '工单附件': [{'file_token': 'fixture-workbook'}, {'file_token': 'keep-other'}]}
+        user = {'open_id': 'ou_fixture', 'name': '隔离账号'}
+
+        def prepare(payload, *, job_id, **_):
+            staged = self.orders.work_order_root / 'pending' / job_id / 'manual.txt'
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            staged.write_bytes(b'fixture instruction')
+            spec = {key: copy.deepcopy(before[key]) for key in ('work_type', 'scope', 'sop_id', 'sop_version', 'sop_name', 'operator', 'operators', 'reviewer')}
+            spec['runs'] = [{**run, 'run_index': index} for index, run in enumerate(payload['polling_runs'], 1)]
+            spec['steps'] = [{'step_id': 's1', 'content': '核实状态', 'operator_required': True, 'reviewer_required': True, 'photo_required': True}]
+            spec['attachments'] = [{'attachment_id': 'manual', 'name': 'manual.txt', 'staged_path': str(staged),
+                                    'sha256': hashlib.sha256(staged.read_bytes()).hexdigest()}]
+            return {'polling_work_order_required': True, 'polling_work_order_spec': spec}
+
+        def request(operation, runs, **extra):
+            current = self.orders.get_group(target)
+            return {'operation_id': operation, 'binding_id': current.get('binding_id', ''), 'version': current['version'],
+                    'work_type': 'polling', 'scope': 'A', 'polling_sop_id': 'fixture-sop', 'polling_sop_version': 1,
+                    'polling_operator_record_ids': ['op1', 'op2'], 'polling_reviewer_record_id': 'reviewer',
+                    'polling_runs': runs, 'polling_run_count': len(runs), **extra}
+
+        def read(*_):
+            return True, {'record_id': target, 'fields': copy.deepcopy(remote)}
+
+        def write(_, __, fields):
+            remote.update(fields)
+            return True, target
+
+        with patch('lan_bitable_template_portal.server.query_record_by_id', side_effect=read), \
+             patch('lan_bitable_template_portal.server.update_bitable_record_fields', side_effect=write), \
+             patch.object(self.orders, 'prepare_start', side_effect=prepare), \
+             patch.object(self.service, '_load_signature_people', return_value=[]):
+            add = request('isolated-polling-add-0001', [first, second])
+            added = PortalRuntime.replace_polling_work_order(target, add, user=user)
+            self.assertEqual(added, PortalRuntime.replace_polling_work_order(target, add, user=user))
+            self.assertTrue(PortalRuntime._work_order_end_error(target_record_id=target, work_type='polling', fields=remote))
+            PortalRuntime._sync_polling_work_order_binding(self.orders.get_group(target))
+            current = self.orders.get_group(target)
+            self.assertEqual(current['state'], 'active')
+            self.assertEqual(current['steps'][0]['operator_confirmation'], before['steps'][0]['operator_confirmation'])
+            self.assertEqual(Path(current['steps'][0]['photos'][0]['path']).read_bytes(), Path(before['steps'][0]['photos'][0]['path']).read_bytes())
+            self.assertFalse(current['steps'][1]['operator_confirmation'])
+            self.assertEqual(remote['工单附件'], [{'file_token': 'keep-other'}])
+            with self.assertRaises(PollingWorkOrderTokenError):
+                self.orders.validate_group_token(old_token, target)
+            with self.assertRaises(PortalConflictError):
+                PortalRuntime.replace_polling_work_order(target, request('isolated-polling-deny-0002', [second]), user=user)
+            remove_second = request('isolated-polling-remove-0003', [first])
+            PortalRuntime.replace_polling_work_order(target, remove_second, user=user)
+            PortalRuntime._sync_polling_work_order_binding(self.orders.get_group(target))
+            self.assertEqual(self.orders.get_group(target)['state'], 'upload_pending')
+            with self.assertRaises(PortalConflictError):
+                PortalRuntime.replace_polling_work_order(target, request('isolated-polling-unbind-0004', [], remove=True), user=user)
+            unbind = request('isolated-polling-unbind-0005', [], remove=True, discard_progress=True)
+            PortalRuntime.replace_polling_work_order(target, unbind, user=user)
+            PortalRuntime._sync_polling_work_order_binding(self.orders.get_group(target))
+            self.assertFalse(remote['是否涉及重要操作'])
+            self.assertFalse(PortalRuntime._work_order_end_error(target_record_id=target, work_type='polling', fields=remote))
+            self.assertEqual(self.orders.get_group(target)['cancel_reason'], 'manual_unbound')
+            PortalRuntime.replace_polling_work_order(target, request('isolated-polling-readd-0006', [first]), user=user)
+            PortalRuntime._sync_polling_work_order_binding(self.orders.get_group(target))
+            self.assertTrue(remote['是否涉及重要操作'])
+            self.assertFalse(self.orders.get_group(target)['steps'][0]['operator_confirmation'])
+            # An already-started notice that originally had no work order can add one, too.
+            initial = request('isolated-polling-first-0007', [second])
+            target = 'rec-initially-exempt'
+            remote.update({'是否涉及重要操作': False, '操作人': '', '现场复核人': ''})
+            initial.update(binding_id='', version=0)
+            with patch.object(PortalRuntime, 'polling_work_order_public_relay_enabled', return_value=False):
+                PortalRuntime.replace_polling_work_order(target, initial, user=user)
+            PortalRuntime._sync_polling_work_order_binding(self.orders.get_group(target))
+            self.assertTrue(remote['是否涉及重要操作'])
+            self.assertEqual(self.orders.get_group(target)['runs'][0]['from_unit'], '4#')
+            PortalRuntime.replace_polling_work_order(target, request('isolated-polling-add-0008', [first, second]), user=user)
+            PortalRuntime._sync_polling_work_order_binding(self.orders.get_group(target))
+            self.orders.activate(self.orders.role_token(target, 'operator'), run_index=2,
+                                 expected_version=self.orders.get_group(target)['version'])
+            active_step = self.orders.get_group(target)['steps'][1]
+            PortalRuntime.replace_polling_work_order(target, request('isolated-polling-first-remove-0009', [second]), user=user)
+            PortalRuntime._sync_polling_work_order_binding(self.orders.get_group(target))
+            surviving = self.orders.get_group(target)
+            self.assertEqual(surviving['selected_run_index'], 1)
+            self.assertEqual(surviving['steps'][0]['activated_at_ts'], active_step['activated_at_ts'])
+            self.assertEqual(surviving['steps'][0]['step_key'], '1:1')
+            reversed_run = {**second, 'from_unit': '5#', 'to_unit': '4#'}
+            with self.assertRaises(PortalConflictError):
+                PortalRuntime.replace_polling_work_order(target, request('isolated-polling-change-0010', [reversed_run]), user=user)
+            PortalRuntime.replace_polling_work_order(target, request('isolated-polling-change-0011', [reversed_run], discard_progress=True), user=user)
+            PortalRuntime._sync_polling_work_order_binding(self.orders.get_group(target))
+            changed = self.orders.get_group(target)
+            self.assertEqual(changed['runs'][0]['from_unit'], '5#')
+            self.assertEqual(changed['selected_run_index'], 0)
+            self.assertEqual(changed['steps'][0]['activated_at_ts'], 0.0)
+
+    def test_polling_notice_full_lifecycle_with_isolated_deliveries(self):
+        from datetime import datetime, timedelta
+        from clipflow_backend.main import FastAPIPortalController
+        from lan_bitable_template_portal.dingtalk_notices import DingTalkNotices, NS as DINGTALK_NS
+        from lan_bitable_template_portal.portal_service import CHANGE_CONFIRMATION_NAMESPACE
+        from lan_bitable_template_portal.polling_work_orders import POLLING_WORK_ORDER_SUPERSEDED
+        from upload_event_module.config import ALI_CONFIRMATION_FIELDS, POLLING_NOTICE_FIELDS as fields
+        from upload_event_module.services.handlers.polling_notice import PollingNoticeHandler
+        from openpyxl import load_workbook
+
+        target = 'rec-isolated-polling-lifecycle'
+        actor = 'ou_fixture_initiator'
+        operator, reviewer = 'ou_fixture_operator', 'ou_fixture_reviewer'
+        people = [{'record_id': 'fixture-op', 'name': '隔离操作人', 'open_id': operator},
+                  {'record_id': 'fixture-replacement-op', 'name': '隔离替班操作人', 'open_id': 'ou_fixture_replacement_operator'},
+                  {'record_id': 'fixture-review', 'name': '隔离审核人', 'open_id': reviewer}]
+        handler = PollingNoticeHandler()
+        records, remote_writes, messages, ding_messages, uploaded = {}, [], [], [], {}
+
+        def query(record_id, notice_type):
+            self.assertEqual(notice_type, '设备轮巡')
+            if record_id not in records:
+                return False, 'record not found'
+            return True, {'record_id': record_id, 'fields': copy.deepcopy(records[record_id]),
+                          'record_version': str(len(remote_writes))}
+
+        def write(record_id, notice_type, patch_fields):
+            self.assertEqual((record_id, notice_type), (target, '设备轮巡'))
+            self.assertIn(record_id, records)
+            records[record_id].update(copy.deepcopy(patch_fields))
+            remote_writes.append(copy.deepcopy(patch_fields))
+            return True, record_id
+
+        def create(notice_type, payload, **kwargs):
+            self.assertEqual(notice_type, '设备轮巡')
+            self.assertFalse(records)
+            records[target] = {}
+            patch_fields = handler.build_create_fields(payload)
+            payload._clipflow_written_fields = patch_fields
+            return write(target, notice_type, patch_fields)
+
+        def update(record_id, notice_type, payload):
+            patch_fields = handler.build_update_fields(payload)
+            payload._clipflow_written_fields = patch_fields
+            return write(record_id, notice_type, patch_fields)
+
+        def upload_file(*, file_path, file_name, **_):
+            token = 'fixture-file-' + str(len(uploaded) + 1)
+            uploaded[token] = {'name': file_name, 'bytes': Path(file_path).read_bytes()}
+            return token
+
+        def upload_image(content, *, file_name, **_):
+            token = 'fixture-image-' + str(len(uploaded) + 1)
+            uploaded[token] = {'name': file_name, 'bytes': bytes(content)}
+            return True, token
+
+        def send_personal(text, recipients, *, message_uuid):
+            self.assertTrue(message_uuid)
+            self.assertTrue(recipients)
+            self.assertTrue(all(identity.startswith('ou_fixture_') for identity in recipients))
+            self.assertNotIn(message_uuid, [entry['uuid'] for entry in messages], 'duplicate delivery')
+            messages.append({'text': text, 'recipients': list(recipients), 'uuid': message_uuid})
+            return True, 'fixture delivered', [{'open_id': identity, 'ok': True, 'message_id': 'fixture-msg-' + message_uuid}
+                                                for identity in recipients]
+
+        def send_ding(_transport, token, secret, text, **_):
+            self.assertEqual((token, secret), ('fixture-token', 'fixture-secret'))
+            ding_messages.append(text)
+            return {'state': 'sent'}
+
+        def require_fixture_module(_manager, session, module):
+            self.assertEqual(session['user']['open_id'], actor)
+            self.assertEqual(module, 'polling')
+
+        guard = {'mock_external': False, 'real_write_allowed': True, 'reason': 'isolated transport fixture'}
+        auth = Mock()
+        auth.scope_allowed.side_effect = lambda session, scope: session['user']['open_id'] == actor and scope == 'A'
+        for name, value in (
+            ('external_real_write_guard', lambda: guard), ('query_record_by_id', query),
+            ('create_bitable_record_by_payload', create), ('update_bitable_record_by_payload', update),
+            ('update_bitable_record_fields', write), ('upload_media_to_feishu', upload_image),
+            ('_send_text_to_open_ids_guarded', send_personal),
+        ):
+            self.enterContext(patch('lan_bitable_template_portal.server.' + name, side_effect=value))
+        self.enterContext(patch('lan_bitable_template_portal.portal_service.external_real_write_guard', return_value=guard))
+        self.enterContext(patch('socket.socket.connect_ex', side_effect=AssertionError('No network')))
+        self.enterContext(patch('socket.getaddrinfo', side_effect=AssertionError('No network resolution')))
+        self.enterContext(patch('lan_bitable_template_portal.dingtalk_notice_time.query_record_by_id', side_effect=query))
+        self.enterContext(patch('lan_bitable_template_portal.dingtalk_notice_time.update_bitable_record_fields', side_effect=write))
+        self.enterContext(patch('lan_bitable_template_portal.portal_service.send_text_to_open_ids', side_effect=send_personal))
+        self.enterContext(patch('lan_bitable_template_portal.module_access.require_module', side_effect=require_fixture_module))
+        self.enterContext(patch('clipflow_backend.main._mock_external_enabled', return_value=False))
+        self.enterContext(patch.object(PortalRuntime, 'auth_manager', auth))
+        self.enterContext(patch.object(PortalRuntime, 'polling_work_order_public_relay_enabled', return_value=False))
+        self.enterContext(patch.object(PortalRuntime, 'polling_work_order_public_relay_should_run', return_value=False))
+        self.enterContext(patch.object(PortalRuntime, '_polling_work_order_public_base_url', return_value='http://fixture.invalid'))
+        self.enterContext(patch.object(PortalRuntime, 'dispatch_notice_personal_messages', return_value=False))
+        self.enterContext(patch.object(PortalRuntime, 'enqueue_message_job'))
+        for worker in ('ensure_upload_wait_worker', 'ensure_source_refresh_worker', 'ensure_event_repair_worker',
+                       'ensure_cabinet_notice_worker', 'ensure_message_workers', 'ensure_action_worker'):
+            self.enterContext(patch.object(PortalRuntime, worker))
+        self.enterContext(patch.object(self.service, '_polling_sop_cloud', None, create=True))
+        self.enterContext(patch.object(self.service, '_load_signature_people', return_value=people))
+        self.enterContext(patch.object(self.service, '_recipients_for_building_codes', return_value=('A', ['ou_fixture_duty'], '')))
+        self.enterContext(patch.object(self.service, '_upload_bitable_file', side_effect=upload_file))
+        self.enterContext(patch('openclaw_service.assistant.lighthouse_ai.unprotect_key', side_effect=lambda value: value))
+        self.enterContext(patch('lan_bitable_template_portal.dingtalk_notices.DingTalkTransport.send', autospec=True, side_effect=send_ding))
+        # Run the durable dispatcher synchronously so no test thread outlives the fake transport.
+        self.enterContext(patch('lan_bitable_template_portal.dingtalk_notices.dispatch', side_effect=lambda runtime: DingTalkNotices(self.store).process(runtime)))
+        group_send = self.enterContext(patch('upload_event_module.services.robot_webhook.send_text_to_chat_id', side_effect=AssertionError('No polling Feishu group delivery')))
+        self.store.put_document(DINGTALK_NS, 'config', {'revision': 1, 'robots': [{
+            'id': 'fixture-ding', 'revision': 1, 'name': '隔离钉钉群', 'enabled': True,
+            'types': ['设备轮巡'], 'scopes': ['A'], 'token_cipher': 'fixture-token', 'secret_cipher': 'fixture-secret'}]})
+
+        sop = self.orders.save_sop({'name': '隔离轮巡SOP', 'scope': 'A', 'work_type': 'polling', 'steps': [
+            {'content': '核对{{from}}至{{to}}的状态', 'operator_required': True, 'reviewer_required': True, 'photo_required': True}]})
+        sop = self.orders.add_sop_attachment(sop['sop_id'], file_name='fixture-sop.txt', content=b'fixture SOP', expected_version=sop['version'])
+        site = self.store.put_notice_upload_attachment(open_id=actor, file_name='site.png', mime_type='image/png', content=fixtures._png_bytes())
+        permit = self.store.put_notice_upload_attachment(open_id=actor, file_name='permit.png', mime_type='image/png', content=fixtures._png_bytes('#33a1cc'))
+        first = {'from_unit': '1#', 'to_unit': '2#'}
+        second = {'from_unit': '4#', 'to_unit': '5#'}
+        revised = {'from_unit': '5#', 'to_unit': '4#'}
+        selection = {'polling_sop_id': sop['sop_id'], 'polling_sop_version': sop['version'],
+                     'polling_operator_record_ids': ['fixture-op'], 'polling_reviewer_record_id': 'fixture-review'}
+        now = datetime.now().replace(second=0, microsecond=0)
+        end_at = now + timedelta(minutes=30)
+        common = {'_web_action_request': True, '_auth_open_id': actor, '_auth_user_name': '隔离发起人',
+                  'work_type': 'polling', 'scope': 'A', 'manual': True, 'manual_id': 'manual:fixture-polling',
+                  'title': 'A楼隔离冷源设备轮巡', 'building': 'A楼', 'building_codes': ['A'], 'specialty': '暖通',
+                  'start_time': (now - timedelta(hours=1)).strftime('%Y-%m-%d %H:%M'),
+                  'end_time': (now + timedelta(hours=3)).strftime('%Y-%m-%d %H:%M'), 'device': '制冷单元',
+                  'content': '隔离测试两组制冷单元轮巡', 'impact': '无业务影响', 'progress': '准备就绪',
+                  'dingtalk_robot_ids': ['fixture-ding']}
+
+        def flush_deliveries():
+            for _ in range(2):
+                PortalRuntime.process_notice_personal_messages(limit=10)
+                PortalRuntime.process_notice_robot_messages()
+                FastAPIPortalController._run_scheduled_polling_relay(object())
+
+        def submit(action, operation, **extra):
+            payload = {**common, 'action': action, 'operation_id': operation, **extra}
+            job_id, started = self.service.create_action_job(payload)
+            self.assertTrue(started)
+            PortalRuntime._process_maintenance_action_job(job_id)
+            return job_id, self.service.get_job(job_id)
+
+        def change(operation, runs, *, fail_sync=False, **extra):
+            before = self.orders.get_group(target)
+            payload = {**selection, 'work_type': 'polling', 'scope': 'A', 'operation_id': operation,
+                       'binding_id': before.get('binding_id', ''), 'version': before['version'],
+                       'polling_run_count': len(runs), 'polling_runs': runs, **extra}
+            result = PortalRuntime.replace_polling_work_order(target, payload, user={'open_id': actor, 'name': '隔离发起人'})
+            self.assertEqual(result['state'], 'binding_pending')
+            self.assertEqual(PortalRuntime.replace_polling_work_order(target, payload, user={'open_id': actor, 'name': '隔离发起人'}), result)
+            if fail_sync:
+                count = len(messages)
+                with patch('lan_bitable_template_portal.server.update_bitable_record_fields', return_value=(False, 'fixture temporary failure')):
+                    PortalRuntime.process_polling_work_order_uploads()
+                    FastAPIPortalController._run_scheduled_polling_relay(object())
+                self.assertEqual(self.orders.get_group(target)['state'], 'binding_pending')
+                self.assertEqual(len(messages), count, 'do not notify with incomplete Bitable synchronization')
+            self.assertEqual(PortalRuntime.process_polling_work_order_uploads()['failed'], 0)
+            flush_deliveries()
+            current = self.orders.get_group(target)
+            counts = (len(remote_writes), len(messages), len(ding_messages))
+            replay = PortalRuntime.replace_polling_work_order(target, payload, user={'open_id': actor, 'name': '隔离发起人'})
+            self.assertEqual((replay['binding_id'], replay['state']), (current['binding_id'], current['state']))
+            flush_deliveries()
+            self.assertEqual((len(remote_writes), len(messages), len(ding_messages)), counts)
+            return current
+
+        def complete_run(index):
+            op_token, rv_token = (self.orders.role_token(target, role) for role in ('operator', 'reviewer'))
+            self.orders.activate(op_token, run_index=index, expected_version=self.orders.get_group(target)['version'])
+            step_key = f'{index}:1'
+            self.orders.add_step_photo(op_token, step_key=step_key, expected_version=self.orders.get_group(target)['version'],
+                                       file_name=f'run-{index}.png', mime_type='image/png', content=fixtures._png_bytes())
+            self.orders.confirm(op_token, step_key=step_key, expected_version=self.orders.get_group(target)['version'], actual_open_id=operator)
+            self.orders.confirm(rv_token, step_key=step_key, expected_version=self.orders.get_group(target)['version'], actual_open_id=reviewer)
+
+        start_id, start = submit('start', 'fixture-lifecycle-start', record_id='manual:fixture-polling',
+                                 **selection, polling_runs=[first, second], polling_run_count=2,
+                                 extra_images=[{'upload_id': site['upload_id']}], ali_confirmation_images=[{'upload_id': permit['upload_id']}])
+        self.assertEqual(start['phase'], 'success', start.get('error'))
+        flush_deliveries()
+        self.assertEqual(records[target][fields['status']], '开始')
+        self.assertTrue(records[target][fields['work_order_required']])
+        self.assertEqual(records[target][fields['work_order_operator']], '隔离操作人')
+        self.assertEqual(records[target][fields['work_order_reviewer']], '隔离审核人')
+        self.assertEqual(len(records), 1)
+        self.assertEqual(self.service.get_job(start_id)['message_delivery_state'], 'sent')
+        self.assertEqual(self.service.get_job(start_id)['feishu_group_state'], 'skipped')
+        self.assertEqual(self.service.get_job(start_id)['dingtalk_state'], 'sent')
+        actual_start = records[target][fields['actual_start']]
+        permit_task = self.store.get_document(CHANGE_CONFIRMATION_NAMESPACE, target)
+        self.assertTrue(permit_task)
+        with patch('lan_bitable_template_portal.ali_screenshot_review.review', side_effect=lambda _, task: {
+            'status': 'matched', 'fingerprint': task['screenshot_fingerprint'], 'reason': '隔离审核匹配'}):
+            reviewed = PortalRuntime._process_change_confirmation_task(permit_task)
+        self.assertEqual(reviewed['state'], 'confirmed')
+        self.assertTrue(records[target][ALI_CONFIRMATION_FIELDS['h_confirmation']])
+        initial = self.orders.get_group(target)
+        self.assertEqual(initial['state'], 'active')
+        self.assertTrue(initial['notifications']['operator']['sent'])
+        self.assertTrue(initial['notifications']['reviewer']['sent'])
+        old_token = self.orders.role_token(target, 'operator')
+        complete_run(1)
+        completed = self.orders.get_group(target)['steps'][0]
+        changed = change('fixture-lifecycle-modify', [first, revised], fail_sync=True,
+                         polling_operator_record_ids=['fixture-replacement-op'])
+        self.assertEqual(changed['runs'][1]['from_unit'], '5#')
+        self.assertEqual(records[target][fields['work_order_operator']], '隔离替班操作人')
+        self.assertEqual(changed['notifications']['operator']['recipient_open_id'], 'ou_fixture_replacement_operator')
+        self.assertEqual(changed['steps'][0]['operator_confirmation'], completed['operator_confirmation'])
+        self.assertEqual(Path(changed['steps'][0]['photos'][0]['path']).read_bytes(), Path(completed['photos'][0]['path']).read_bytes())
+        self.assertFalse(changed['steps'][1]['operator_confirmation'])
+        with self.assertRaises(PollingWorkOrderTokenError):
+            self.orders.validate_group_token(old_token, target)
+        removed = change('fixture-lifecycle-delete', [first], polling_operator_record_ids=['fixture-replacement-op'])
+        self.assertEqual(removed['state'], 'completed')
+        old_workbook = records[target][fields['work_order_attachments']][0]['file_token']
+        self.assertIn(old_workbook, uploaded)
+        records[target][fields['work_order_attachments']].append({'file_token': 'fixture-manual-attachment'})
+        new = change('fixture-lifecycle-add', [first, second])
+        self.assertEqual(new['state'], 'active')
+        self.assertEqual(records[target][fields['work_order_operator']], '隔离操作人')
+        self.assertFalse(new['steps'][1]['operator_confirmation'])
+        self.assertNotIn({'file_token': old_workbook}, records[target][fields['work_order_attachments']])
+        self.assertIn({'file_token': 'fixture-manual-attachment'}, records[target][fields['work_order_attachments']])
+        self.assertTrue(PortalRuntime._work_order_end_error(target_record_id=target, work_type='polling', fields=records[target]))
+        messages_before_end = (len(messages), len(ding_messages))
+        _, rejected = submit('end', 'fixture-lifecycle-premature-end', record_id=target, target_record_id=target,
+                             active_item_id=target, progress='尚有工单待完成')
+        self.assertEqual(rejected['phase'], 'failed')
+        flush_deliveries()
+        self.assertEqual((len(messages), len(ding_messages)), messages_before_end)
+        self.assertEqual(records[target][fields['status']], '开始')
+        complete_run(2)
+        self.assertEqual(PortalRuntime.process_polling_work_order_uploads()['failed'], 0)
+        final_group = self.orders.get_group(target)
+        self.assertEqual(final_group['state'], 'completed')
+        self.assertTrue(all(self.orders._step_done(step) for step in final_group['steps']))
+        self.assertEqual(PortalRuntime._work_order_end_error(target_record_id=target, work_type='polling', fields=records[target]), '')
+        final_file = next(item['file_token'] for item in records[target][fields['work_order_attachments']]
+                          if item['file_token'] != 'fixture-manual-attachment')
+        self.assertNotEqual(final_file, old_workbook)
+        from io import BytesIO
+        workbook = load_workbook(BytesIO(uploaded[final_file]['bytes']))
+        try:
+            self.assertEqual(len(workbook.sheetnames), 2)
+            self.assertIn('1#', workbook.sheetnames[0])
+            self.assertIn('4#', workbook.sheetnames[1])
+            self.assertEqual(workbook.worksheets[0]['C3'].value, '隔离操作人')
+        finally:
+            workbook.close()
+        # Advance the isolated robot rate window, rather than sleeping or touching a real group.
+        self.store.put_document(DINGTALK_NS, 'rate:fixture-ding', {'next_at': 0})
+        end_id, end = submit('end', 'fixture-lifecycle-end', record_id=target, target_record_id=target,
+                             active_item_id=target, progress='全部轮巡操作已完成', actual_action_time=end_at.strftime('%Y-%m-%d %H:%M'))
+        self.assertEqual(end['phase'], 'success', end.get('error'))
+        flush_deliveries()
+        self.assertEqual(records[target][fields['status']], '结束')
+        self.assertEqual(records[target][fields['actual_start']], actual_start)
+        self.assertEqual(records[target][fields['actual_end']], int(end_at.timestamp() * 1000))
+        self.assertTrue(records[target][ALI_CONFIRMATION_FIELDS['ali_confirmation_snapshot']])
+        self.assertTrue(records[target][ALI_CONFIRMATION_FIELDS['h_confirmation']])
+        self.assertEqual(records[target][fields['work_order_attachments']], [{'file_token': 'fixture-manual-attachment'}, {'file_token': final_file}])
+        self.assertFalse(self.store.list_visible_qt_active_items())
+        self.assertEqual(self.service.get_job(end_id)['message_delivery_state'], 'sent')
+        self.assertEqual(self.service.get_job(end_id)['dingtalk_state'], 'sent')
+        closed_group = self.orders.get_group(target)
+        self.assertEqual(closed_group['state'], 'cancelled')
+        self.assertEqual(closed_group['cancel_reason'], 'target_terminal')
+        self.assertEqual(closed_group['steps'], final_group['steps'])
+        with self.assertRaises(PollingWorkOrderTokenError):
+            self.orders.validate_group_token(self.orders.role_token(target, 'operator'), target)
+        self.assertEqual(len(ding_messages), 2)
+        self.assertIn('状态：开始', ding_messages[0])
+        self.assertIn('状态：结束', ding_messages[1])
+        group_send.assert_not_called()
+        self.assertEqual(self.service.get_job(end_id)['feishu_group_state'], 'skipped')
+        invites = [message for message in messages if '工单待确认' in message['text'] or '工单已重新绑定' in message['text']]
+        self.assertEqual(len(invites), 6)
+        self.assertEqual(len([message for message in messages if '【设备轮巡】状态：' in message['text']]), 2)
+        self.assertTrue(self.store.get_document(POLLING_WORK_ORDER_SUPERSEDED, 'fixture-lifecycle-delete'))
+        self.assertTrue(self.store.get_document(POLLING_WORK_ORDER_SUPERSEDED, 'fixture-lifecycle-add'))
+        print('ISOLATED lifecycle: one Bitable record, two completed runs, two workbooks, 6 work-order invites, 2 personal notices, 2 DingTalk notices, Feishu group skipped by policy.')
 
     def test_local_restore_failure_retries_without_repeating_remote_undo(self):
         for work_type in ('polling', 'maintenance', 'adjust'):

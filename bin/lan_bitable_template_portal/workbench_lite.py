@@ -845,6 +845,15 @@ def _polling_work_order_status(source: dict[str, Any], work_type: str) -> str:
     if work not in {"maintenance", "polling", "adjust"}:
         return ""
     group_id = str(source.get("polling_work_order_group_id") or "").strip()
+    if not group_id and work == "polling":
+        candidate = _remote_target_record_id(source)
+        if candidate:
+            try:
+                from .server import PortalRuntime
+                if PortalRuntime.polling_work_orders().get_group(candidate).get("work_type") == work:
+                    group_id = candidate
+            except Exception:
+                pass
     if not group_id:
         return ""
     # Link delivery now runs asynchronously. Read the local group projection so
@@ -2576,7 +2585,7 @@ def _detail_form(
         <fieldset data-dingtalk-picker><legend>钉钉群推送（必选，至少一个；后续更新/结束沿用）</legend><input type="hidden" name="dingtalk_robot_ids_json" value="[]"><div data-dingtalk-options style="display:flex;flex-wrap:wrap;gap:8px 18px"></div></fieldset>
         {cycle_warning_html}
         {_polling_work_order_selector(work)}
-        {_polling_work_order_status(source, work)}
+        {_polling_work_order_status({**source, "target_record_id": target_record_id}, work)}
         {_site_photo_uploader(work, site_photo_count, site_photo_images)}
         {_change_confirmation_uploader(work, target_record_id=target_record_id, existing_count=ali_confirmation_count, confirmed=h_building_confirmed, fresh_for_today=ali_confirmation_fresh_for_today, existing_images=ali_confirmation_images, required=ali_required)}
         <section class="notice-preview" aria-live="polite">

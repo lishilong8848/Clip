@@ -1915,6 +1915,75 @@ class PollingWorkOrderService:
     def _group_storage_directory(self, group: dict) -> Path:
         return self._group_directory(str(group.get("storage_key") or group.get("target_record_id") or ""))
 
+    def management_status(self, group: dict) -> dict:
+        runs = []
+        for index, run in enumerate(group.get("runs") or [], 1):
+            steps = [step for step in group.get("steps") or [] if step.get("run_index") == index]
+            completed = sum(self._step_done(step) for step in steps)
+            started = any(step.get("activated_at_ts") or step.get("operator_confirmation")
+                          or step.get("reviewer_confirmation") or step.get("photos") for step in steps)
+            runs.append({**run, "started": bool(started), "completed_steps": completed, "step_count": len(steps)})
+        return {"version": group.get("version"), "sop_id": group.get("sop_id"),
+                "sop_version": group.get("sop_version"), "runs": runs,
+                "operator_record_ids": [person.get("record_id") for person in self.operators(group) if person.get("record_id")],
+                "reviewer_record_id": (group.get("reviewer") or {}).get("record_id"),
+                "cancel_reason": group.get("cancel_reason", "")}
+
+    @staticmethod
+    def _run_identity(run: dict) -> tuple:
+        return tuple(str(run.get(key) or "") for key in ("from_unit", "to_unit", "other_unit"))
+
+    def _preserve_polling_runs(self, existing: dict, group: dict, directory: Path, discard_progress: bool) -> None:
+        old_runs = self.management_status(existing)["runs"]
+        same_sop = (existing.get("sop_id"), existing.get("sop_version")) == (group.get("sop_id"), group.get("sop_version"))
+        old_steps = existing.get("steps") or []
+        matched = {}
+        for new_index, run in enumerate(group["runs"], 1):
+            if same_sop:
+                for old_index, previous in enumerate(old_runs, 1):
+                    if self._run_identity(run) == self._run_identity(previous):
+                        matched[old_index] = new_index
+                        break
+        if not discard_progress and any(run["started"] and index not in matched for index, run in enumerate(old_runs, 1)):
+            raise PortalConflictError("修改或移除已办理的工单需要确认将该工单原进度归档，其他未改动工单仍保留。")
+        old_photo_root = (self._group_storage_directory(existing) / "photos").resolve()
+        for old_index, new_index in matched.items():
+            previous_run = old_runs[old_index - 1]
+            if previous_run["started"]:
+                for role, previous_names, current_names in (
+                    ("operator", [p.get("name", "") for p in self.operators(existing)], [p.get("name", "") for p in self.operators(group)]),
+                    ("reviewer", [(existing.get("reviewer") or {}).get("name", "")], [(group.get("reviewer") or {}).get("name", "")]),
+                ):
+                    key = f"execution_{role}_names"
+                    names = previous_run.get(key) or previous_names
+                    if previous_run["completed_steps"] < previous_run["step_count"]:
+                        names = [*names, *current_names]
+                    group["runs"][new_index - 1][key] = list(dict.fromkeys(name for name in names if name))
+            for old in (step for step in old_steps if step.get("run_index") == old_index):
+                new = next((step for step in group["steps"] if step["run_index"] == new_index and step["step_index"] == old["step_index"]), None)
+                if new is None or new["content"] != old["content"]:
+                    raise PortalConflictError("原工单步骤已变化，请重新选择工单版本。")
+                for key in ("activated_at_ts", "operator_confirmation", "reviewer_confirmation", "delay_reminder", "photos"):
+                    if key in old:
+                        new[key] = copy.deepcopy(old[key])
+                for photo in new.get("photos") or []:
+                    source = Path(str(photo.get("path") or "")).resolve()
+                    if not source.is_relative_to(old_photo_root) or not source.is_file():
+                        raise PortalError("原工单照片暂不可用，请恢复后再修改。")
+                    target = directory / "photos" / source.relative_to(old_photo_root)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, target)
+                    photo["path"] = str(target)
+        selected = matched.get(self._selected_run_index(existing, old_steps), 0)
+        remaining = [step for step in group["steps"] if not self._step_done(step)]
+        selected_steps = [step for step in remaining if step["run_index"] == selected]
+        if selected_steps:
+            group["selected_run_index"] = selected
+            group["selected_by_role"] = existing.get("selected_by_role", "")
+        group["current_index"] = (selected_steps or remaining)[0]["global_index"] if remaining else len(group["steps"])
+        if not remaining:
+            group["binding_next_state"] = "upload_pending"
+
     def create_group(
         self,
         prepared: dict,
@@ -1926,6 +1995,9 @@ class PollingWorkOrderService:
         replace_binding: str | None = None,
         binding_id: str = "",
         binding_request: str = "",
+        expected_version: int | None = None,
+        preserve_progress: bool = False,
+        discard_progress: bool = False,
     ) -> dict:
         target_record_id = str(target_record_id or "").strip()
         spec = prepared.get("polling_work_order_spec")
@@ -1939,11 +2011,15 @@ class PollingWorkOrderService:
             if isinstance(existing, dict) and replace_binding is None:
                 return self.group_with_links(existing, public_base_url)
             if replace_binding is not None:
-                if not binding_id or not isinstance(existing, dict) or str(existing.get("binding_id") or "") != replace_binding:
+                if not binding_id or str((existing or {}).get("binding_id") or "") != replace_binding:
                     raise PortalConflictError("工单关联已变化，请刷新核对。")
                 if self.state_store.get_document(POLLING_WORK_ORDER_SUPERSEDED, binding_id):
                     raise PortalConflictError("该重新绑定请求已处理，请刷新核对。")
-                if existing.get("state") not in {"active", "upload_pending", "completed"}:
+                if existing and expected_version is not None and int(existing.get("version") or 0) != expected_version:
+                    raise PortalConflictError("工单办理进度已变化，请刷新后重新编辑。")
+                if existing and existing.get("state") not in {"active", "upload_pending", "completed"} and not (
+                    existing.get("state") == "cancelled" and existing.get("cancel_reason") == "manual_unbound" and work_type == "polling"
+                ):
                     raise PortalConflictError("当前工单暂不能重新绑定，请先刷新办理状态。")
             directory = self._group_directory(target_record_id + (":" + binding_id if binding_id else ""))
             directory.mkdir(parents=True, exist_ok=True)
@@ -2071,16 +2147,19 @@ class PollingWorkOrderService:
             if replace_binding is None:
                 self.state_store.put_document(POLLING_WORK_ORDER_NAMESPACE, target_record_id, group)
             else:
+                existing = existing or {}
+                if preserve_progress and existing.get("state") in {"active", "upload_pending", "completed"}:
+                    self._preserve_polling_runs(existing, group, directory, discard_progress)
                 generated = set(existing.get("uploaded_file_tokens") or [])
                 for key in ("uploaded_by_sha256", "uploaded_step_attachment_by_sha256"):
                     generated.update((existing.get(key) or {}).values())
                 group.update(binding_id=binding_id, binding_request=binding_request, storage_key=target_record_id + ":" + binding_id,
                              version=int(existing.get("version") or 0) + 1, state="binding_pending",
                              binding_cleanup_tokens=sorted(generated))
-                self.state_store.put_documents_atomic({
-                    (POLLING_WORK_ORDER_NAMESPACE, target_record_id): group,
-                    (POLLING_WORK_ORDER_SUPERSEDED, binding_id): existing,
-                })
+                documents = {(POLLING_WORK_ORDER_NAMESPACE, target_record_id): group}
+                if existing:
+                    documents[(POLLING_WORK_ORDER_SUPERSEDED, binding_id)] = existing
+                self.state_store.put_documents_atomic(documents)
             for staging in staging_directories:
                 if staging.parent == pending_root and staging.is_dir():
                     shutil.rmtree(staging)
@@ -2891,8 +2970,8 @@ class PollingWorkOrderService:
                 run_label = _run_label(work_type, run)
                 sheet.title = f"工单{run_index} {run_label}"[:31]
                 sheet["A1"] = None
-                sheet["C3"] = _excel_text(self.operator_names(group))
-                sheet["D3"] = _excel_text((group.get("reviewer") or {}).get("name"))
+                sheet["C3"] = _excel_text("、".join(run.get("execution_operator_names") or []) or self.operator_names(group))
+                sheet["D3"] = _excel_text("、".join(run.get("execution_reviewer_names") or []) or (group.get("reviewer") or {}).get("name"))
                 confirmed_times = [
                     str((step.get(key) or {}).get("confirmed_at") or "").strip()
                     for step in run_steps
@@ -3080,13 +3159,36 @@ class PollingWorkOrderService:
         return [row["payload"] for row in self.state_store.list_documents(POLLING_WORK_ORDER_NAMESPACE)
                 if isinstance(row.get("payload"), dict) and row["payload"].get("state") == "binding_pending"]
 
+    def remove_binding(self, target_record_id: str, *, binding_id: str, expected_binding: str,
+                       expected_version: int, binding_request: str, discard_progress: bool) -> dict:
+        with self._lock:
+            current = self.get_group(target_record_id)
+            if _stored_work_order_type(current) != "polling" or current.get("state") not in {"active", "upload_pending", "completed"}:
+                raise PortalConflictError("当前轮巡工单不能解除关联。")
+            if str(current.get("binding_id") or "") != expected_binding or current.get("version") != expected_version:
+                raise PortalConflictError("工单状态已变化，请刷新后重新办理。")
+            if self.state_store.get_document(POLLING_WORK_ORDER_SUPERSEDED, binding_id):
+                raise PortalConflictError("该解除关联请求已处理，请刷新核对。")
+            if not discard_progress and any(run["started"] for run in self.management_status(current)["runs"]):
+                raise PortalConflictError("已有办理记录，请确认归档原工单进度后解除关联。")
+            group = copy.deepcopy(current)
+            generated = set(current.get("uploaded_file_tokens") or [])
+            for key in ("uploaded_by_sha256", "uploaded_step_attachment_by_sha256"):
+                generated.update((current.get(key) or {}).values())
+            group.update(binding_id=binding_id, binding_request=binding_request, state="binding_pending",
+                         binding_next_state="cancelled", cancel_reason="manual_unbound", token_hashes={},
+                         binding_cleanup_tokens=sorted(generated), version=current["version"] + 1, last_error="")
+            self.state_store.put_documents_atomic({(POLLING_WORK_ORDER_NAMESPACE, target_record_id): group,
+                                                   (POLLING_WORK_ORDER_SUPERSEDED, binding_id): current})
+            return group
+
     def finish_binding(self, target_record_id: str, binding_id: str, error: str = "") -> None:
         with self._lock:
             group = self.get_group(target_record_id)
             if group.get("binding_id") != binding_id or group.get("state") != "binding_pending":
                 return
             if not error:
-                group["state"] = "active"
+                group["state"] = group.pop("binding_next_state", "active")
                 group.pop("binding_cleanup_tokens", None)
                 group["version"] += 1
             group.update(last_error=error, updated_at=self._now_text())

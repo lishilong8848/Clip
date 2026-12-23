@@ -1977,15 +1977,26 @@ class PortalRuntime:
         if not re.fullmatch(r"[A-Za-z0-9_-]{12,120}", operation):
             raise PortalError("重新绑定请求编号无效。")
         manager = cls.polling_work_orders()
-        base = manager.get_group(group_id)
+        try:
+            base = manager.get_group(group_id)
+        except PortalNotFoundError:
+            if payload.get("work_type") != WORK_TYPE_POLLING or not payload.get("scope"):
+                raise
+            base = {"work_type": WORK_TYPE_POLLING, "scope": str(payload["scope"]), "state": "missing"}
         kind, scope = str(base.get("work_type") or WORK_TYPE_POLLING), str(base.get("scope") or "")
+        if ((payload.get("work_type") and str(payload["work_type"]) != kind)
+                or (payload.get("scope") and str(payload["scope"]) != scope)):
+            raise PortalConflictError("通告楼栋或类型已变化，请刷新核对。")
         notice_type = cls._work_order_notice_type(base)
         lock_key, owner, error = cls._acquire_event_operation_lock(
             {"work_type": kind, "notice_type": notice_type}, action_type="work_order_rebind", target_record_id=group_id)
         if error:
             raise PortalConflictError(error)
         try:
-            current = manager.get_group(group_id)
+            try:
+                current = manager.get_group(group_id)
+            except PortalNotFoundError:
+                current = base
             ok, record = query_record_by_id(group_id, notice_type)
             if not ok:
                 raise PortalExternalError("目标通告暂未读到，请刷新后再试。")
@@ -1997,30 +2008,65 @@ class PortalRuntime:
                 raise PortalConflictError("该通告已不在当前楼栋或专业办理范围。")
             slot = {key: payload[key] for key in ("polling_sop_id", "polling_sop_version", "polling_run_count",
                 "polling_runs", "polling_operator_record_ids", "polling_reviewer_record_id") if key in payload}
-            fingerprint = hashlib.sha256(json.dumps([group_id, user.get("open_id"), slot], sort_keys=True).encode()).hexdigest()
+            remove = payload.get("remove") is True
+            discard = payload.get("discard_progress") is True
+            manage = kind == WORK_TYPE_POLLING
+            if remove and not manage:
+                raise PortalError("仅支持解除轮巡工单关联。")
+            fingerprint_data = [group_id, user.get("open_id"), slot]
+            original_fingerprint = hashlib.sha256(json.dumps(fingerprint_data, sort_keys=True).encode()).hexdigest()
+            if manage:
+                fingerprint_data.extend([remove, discard])
+            fingerprint = hashlib.sha256(json.dumps(fingerprint_data, sort_keys=True).encode()).hexdigest()
             if current.get("binding_id") == operation:
-                if current.get("binding_request") != fingerprint:
+                if current.get("binding_request") != fingerprint and (remove or discard or current.get("binding_request") != original_fingerprint):
                     raise PortalConflictError("重新绑定内容已变化，请刷新后再办理。")
-                return {"state": current["state"], "sop_name": current["sop_name"]}
+                return {"state": current["state"], "sop_name": current["sop_name"], "binding_id": operation, **manager.management_status(current)}
             lifecycle = cls.service._target_record_lifecycle(work_type=kind, notice_type=notice_type,
                 target_record={"record_id": group_id, "display_fields": fields})
             expected = str(payload.get("binding_id") or "")
             if not lifecycle.get("active") or lifecycle.get("finished"):
                 raise PortalConflictError("只有进行中的通告可重新绑定工单。")
-            if expected != str(current.get("binding_id") or "") or current.get("state") not in {"active", "upload_pending", "completed"}:
+            available = current.get("state") in {"active", "upload_pending", "completed"} or (manage and (
+                current.get("state") == "missing" or current.get("state") == "cancelled" and current.get("cancel_reason") == "manual_unbound"))
+            if expected != str(current.get("binding_id") or "") or not available:
                 raise PortalConflictError("工单状态已变化，请刷新核对。")
+            version = int(payload.get("version") or 0) if manage else None
+            if manage and version != int(current.get("version") or 0):
+                raise PortalConflictError("工单办理进度已变化，请刷新后重新编辑。")
+            if current.get("state") == "missing" and cls._change_confirmation_checked(fields.get(field_config["work_order_required"])):
+                raise PortalConflictError("原通告已有工单标记，但未找到工单记录，请先核对原工单。")
+            if remove:
+                with cls._local_upload_lock_for_key(f"polling-work-order-links:{group_id}"):
+                    next_group = manager.remove_binding(group_id, binding_id=operation, expected_binding=expected,
+                        expected_version=version, binding_request=fingerprint, discard_progress=discard)
+                return {"state": next_group["state"], "sop_name": next_group["sop_name"], "binding_id": operation, **manager.management_status(next_group)}
+            if manage and current.get("state") in {"active", "upload_pending", "completed"}:
+                status = manager.management_status(current)
+                old_pairs = [(run.get("from_unit"), run.get("to_unit")) for run in status["runs"]]
+                new_pairs = [(run.get("from_unit"), run.get("to_unit")) for run in slot.get("polling_runs") or [] if isinstance(run, dict)]
+                if (status["sop_id"] == slot.get("polling_sop_id") and status["sop_version"] == slot.get("polling_sop_version")
+                        and status["operator_record_ids"] == slot.get("polling_operator_record_ids")
+                        and status["reviewer_record_id"] == slot.get("polling_reviewer_record_id") and old_pairs == new_pairs):
+                    return {"unchanged": True, "state": current["state"], "sop_name": current["sop_name"],
+                            "binding_id": current.get("binding_id", ""), **status}
             prepared = manager.prepare_start({**slot, "scope": scope, "work_type": kind, "action": "start",
                 "_web_action_request": True, "_auth_open_id": user.get("open_id"), "_auth_user_name": user.get("name")},
                 job_id=operation, people=cls.service._load_signature_people())
             relay = current.get("relay") or {}
-            mode = str(relay.get("mode") or "local")
-            prepared.update(polling_work_order_mode="public_relay" if mode == "public_service" else mode,
-                            polling_work_order_relay_url=relay.get("relay_url") or "")
+            if current.get("state") == "missing":
+                prepared = cls._resolve_polling_work_order_mode({**prepared, "action": "start", "work_type": kind})
+            else:
+                mode = str(relay.get("mode") or "local")
+                prepared.update(polling_work_order_mode="public_relay" if mode == "public_service" else mode,
+                                polling_work_order_relay_url=relay.get("relay_url") or "")
+            mode = prepared.get("polling_work_order_mode", "local")
             with cls._local_upload_lock_for_key(f"polling-work-order-links:{group_id}"):
-                next_group = manager.create_group(prepared, target_record_id=group_id, title=current.get("title") or group_id, public_base_url="",
+                next_group = manager.create_group(prepared, target_record_id=group_id, title=current.get("title") or fields.get(field_config["title"]) or group_id, public_base_url="",
                     public_relay=mode in {"public_service", "public_relay"}, replace_binding=expected,
-                    binding_id=operation, binding_request=fingerprint)
-            return {"state": next_group["state"], "sop_name": next_group["sop_name"]}
+                    binding_id=operation, binding_request=fingerprint, expected_version=version,
+                    preserve_progress=manage, discard_progress=discard)
+            return {"state": next_group["state"], "sop_name": next_group["sop_name"], "binding_id": operation, **manager.management_status(next_group)}
         finally:
             cls._release_event_operation_lock(lock_key, owner)
 
@@ -2056,9 +2102,10 @@ class PortalRuntime:
             attachment_field = config_fields["work_order_attachments"]
             old_tokens = set(current.get("binding_cleanup_tokens") or [])
             tokens = cls._change_confirmation_attachment_tokens(fields.get(attachment_field))
-            patch = {config_fields["work_order_required"]: True,
-                     config_fields["work_order_operator"]: manager.operator_names(current),
-                     config_fields["work_order_reviewer"]: current["reviewer"]["name"]}
+            removed = current.get("binding_next_state") == "cancelled"
+            patch = {config_fields["work_order_required"]: not removed,
+                     config_fields["work_order_operator"]: "" if removed else manager.operator_names(current),
+                     config_fields["work_order_reviewer"]: "" if removed else current["reviewer"]["name"]}
             if old_tokens.intersection(tokens):
                 patch[attachment_field] = [{"file_token": token} for token in tokens if token not in old_tokens]
             if any(not cls._notice_undo_field_equal(fields.get(name), value) for name, value in patch.items()):
