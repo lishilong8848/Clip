@@ -14362,6 +14362,10 @@ class FastAPIPortalController:
                 id="zhihang_data_refresh", replace_existing=True, max_instances=1, coalesce=True,
             )
             scheduler.add_job(
+                self._zhihang_data.change_deadlines.tick, "interval", minutes=1,
+                id="zhihang_change_deadlines", replace_existing=True, max_instances=1, coalesce=True,
+            )
+            scheduler.add_job(
                 self._zhihang_data.h_duty_drills.tick, "interval", minutes=1,
                 id="zhihang_h_duty_drill_refresh", replace_existing=True, max_instances=1, coalesce=True,
             )

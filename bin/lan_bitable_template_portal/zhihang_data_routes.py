@@ -17,6 +17,7 @@ MANUAL_RESULT_WAIT = 15
 
 
 def install_zhihang_data(app, controller, runtime, browser_login):
+    from clipflow_backend.runtime_helpers import send_card_to_open_ids_guarded
     from .learning_engagement import WEEKLY_CHAT_ID
     from .portal_auth import topic_execution
     from .account_impersonation import COOKIE
@@ -24,6 +25,8 @@ def install_zhihang_data(app, controller, runtime, browser_login):
     auth.bind_store(runtime.state_store)
     service = ZhihangSync(runtime.state_store, notify=lambda *args: notify(*args, store=runtime.state_store))
     service.digests = ZhihangDigests(service, group_chat=WEEKLY_CHAT_ID)
+    from .zhihang_change_deadlines import ZhihangChangeDeadlines
+    service.change_deadlines = ZhihangChangeDeadlines(service, runtime.service, send_card_to_open_ids_guarded)
     service.h_duty_drills = h_service = HDutyDrillSync(runtime.state_store)
     h_login = BrowserLogin(runtime.state_store, save_token=h_service.save_login, profile_dir="zhihang_h_drill_auth")
     app.add_event_handler("shutdown", service.close)

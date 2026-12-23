@@ -45,8 +45,10 @@ class ZhihangSourcesTests(unittest.TestCase):
         with patch.object(sources.auth, "build_auth", return_value=({"Authorization": "Bearer synthetic"}, {"token": "synthetic"})):
             with patch.object(sources.auth, "request", side_effect=respond):
                 result = sources.pull(kind, NOW, **options)
-        self.assertEqual(tuple(result), sources.TARGET_KEYS[kind])
-        for table, rows in result.items():
+        tables = [key for key in result if key != "change_reminder_index" or not options.get('include_change_reminders')]
+        self.assertEqual(tuple(tables), sources.TARGET_KEYS[kind])
+        for table in tables:
+            rows = result[table]
             for key, fields in rows.items():
                 self.assertEqual(sources.identity(table, fields), key)
         return result
@@ -140,7 +142,8 @@ class ZhihangSourcesTests(unittest.TestCase):
                 self.assertEqual((payload["pageNo"], payload["pageSize"], payload["operType"], payload["dc"]),
                                  (1, 15, "4", "INSTANCE-7691"))
                 self.assertEqual(payload["actualEndTimeEnd"], "")
-                return page([{"id": "1234", "orderCode": "C-001", "title": "工单摘要", "status": 13, "changeCategory": "2"}])
+                return page([{"id": "1234", "orderCode": "C-001", "title": "工单摘要", "status": 13, "changeCategory": "2",
+                              "applicant": "隔离提交人"}])
             self.assertEqual(path, "/api/change/changeDetails/getBasicInformation")
             self.assertEqual(payload, {"orderId": "1234", "userId": "18871"})
             return {"code": "200", "success": True, "data": {
@@ -148,7 +151,7 @@ class ZhihangSourcesTests(unittest.TestCase):
                 "actual_start_time": "2026-11-13 10:00:00",
             }}
 
-        rows = self.pull("change", respond)
+        rows = self.pull("change", respond, include_change_reminders=True)
         order, detail = (rows[key]["order:C-001"] for key in ("change_workorder", "change_basic"))
         self.assertEqual((order["标题"], detail["标题"]), ("EA118_C01机房工单摘要", "EA118_C01机房工单基础详情"))
         self.assertEqual(sources._change_basic({"title":"切换", "orderCode":"H-001"}, list_buildings="D楼")["标题"],
@@ -156,6 +159,8 @@ class ZhihangSourcesTests(unittest.TestCase):
         self.assertEqual((order["状态"], order["变更类别"]), ("实施成功", "预防问题"))
         self.assertEqual((detail["工单号"], detail["变更等级"], detail["当前节点"], detail["状态"]),
                          ("C-001", "I2级", "交付机房经理审批", "草稿"))
+        self.assertEqual(rows['change_reminder_index']['order:C-001'],
+                         {'order_id': '1234', 'buildings': '', 'submitter': '隔离提交人'})
         self.assertEqual(sources.identity("change_basic", {"工单号": [{"text": "C-001", "type": "text"}]}), "order:C-001")
 
     def test_change_incomplete_pages_and_failed_details_return_no_batch(self):

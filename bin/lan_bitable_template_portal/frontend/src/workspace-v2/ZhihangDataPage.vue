@@ -28,6 +28,7 @@ type Task = {
   kind: string; label: string; times: string[]; enabled: boolean; confirmed: boolean;
   notification_owner?: string; notify?: boolean; targets: Target[]; latest?: RunSummary | null; next_at?: Stamp; notification_targets?: NotificationTarget[];
   last_preview?: RunSummary | null; last_sync?: RunSummary | null;
+  deadline_reminders_ready?: boolean;
 };
 type Auth = { has_token?: boolean; expired?: boolean; expires_at?: Stamp; display_name?: string; login_name?: string; token_owner?: string };
 type Dashboard = { auth: Auth; tasks: Task[]; history: RunSummary[];
@@ -502,6 +503,9 @@ onBeforeUnmount(() => {
               <dt>运行时刻</dt><dd>{{ selectedTask.times.join(' / ') || '未设置' }} <small>北京时间</small></dd>
               <dt>下次定时</dt><dd>{{ selectedTask.enabled ? dateText(selectedTask.next_at) : '定时未启用' }}</dd>
               <dt>卡片通知</dt><dd>{{ selectedTask.notification_owner === 'panorama' ? panoramaNotice : selectedTask.notify ? '已启用' : '已关闭' }}<span v-if="selectedTask.notification_targets?.length"> · {{ targetText(selectedTask.notification_targets) }}</span><span v-if="activeDigest"> · {{ activeDigest.label }}</span></dd>
+              <template v-if="selectedTask.kind === 'change'">
+                <dt>截止提醒</dt><dd>{{ !selectedTask.enabled || !selectedTask.confirmed ? '已关闭' : selectedTask.deadline_reminders_ready ? '已启用' : '等待首次同步核验' }}<span> · 实际开始和结束均为空时，提前 30 分钟提醒、10 分钟升级</span></dd>
+              </template>
             </dl>
             <div class="zh-actions zh-task-actions">
               <button class="zh-btn primary" :disabled="!!operations[selectedTask.kind]" @click="preview(selectedTask)">

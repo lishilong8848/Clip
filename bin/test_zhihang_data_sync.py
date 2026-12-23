@@ -1,4 +1,5 @@
 import datetime as dt
+import json
 import unittest
 from copy import deepcopy
 from threading import Event
@@ -123,6 +124,90 @@ class ZhihangSyncTests(unittest.TestCase):
         self.assertEqual(row, {"工单号":"ZH-110", "标题":"EA118_C01机房C楼设备调整", "楼栋":"C楼"})
         self.assertEqual(self.worker.read("rows:"+run_id), original)
 
+    def test_verified_change_reminders_send_twice_at_beijing_cutoffs_and_recheck_actuals(self):
+        from lan_bitable_template_portal.zhihang_change_deadlines import ZhihangChangeDeadlines
+        from lan_bitable_template_portal.zhihang_data_sync import CHANGE_REMINDER_SNAPSHOT
+
+        end = dt.datetime.now(TZ).replace(second=0, microsecond=0) + dt.timedelta(hours=2)
+        start = end - dt.timedelta(hours=1)
+        rows = {}
+        entries = {}
+        details = {}
+        for number in range(1, 6):
+            key = f'order:Z-{number}'
+            rows[key] = {'工单号': f'Z-{number}', '标题': f'D楼隔离变更{number}', '提交人': '隔离提交人',
+                         '计划开始时间': start.isoformat(), '计划结束时间': end.isoformat(),
+                         '实际开始时间': '', '实际结束时间': '', '状态': '实施中'}
+            entries[key] = {'order_id': str(number), 'buildings': 'D楼', 'submitter': '隔离提交人'}
+            details[str(number)] = {'orderCode': f'Z-{number}', 'planEndTime': end.isoformat(), 'status': '2'}
+        self.cloud.rows.clear()
+        list_all = self.cloud.list_all
+        self.cloud.list_all = lambda path='records': (
+            [{'field_name': name, 'type': 1} for name in next(iter(rows.values()))] if path == 'fields' else list_all(path)
+        )
+        self.worker.pull = lambda kind, now: {'change_basic': rows, 'change_workorder': rows, 'change_reminder_index': entries}
+        self.worker.configure('change', {'confirmed': True, 'enabled': True, 'notify': False})
+        preview, future = self.worker.start_now('change', 'preview')
+        self.assertEqual(future.result(5)['status'], 'success')
+        self.assertFalse(self.worker.read(CHANGE_REMINDER_SNAPSHOT))
+        _, future = self.worker.start_now('change', 'sync', preview['id'])
+        self.assertEqual(future.result(5)['status'], 'success')
+        orders = self.worker.read(CHANGE_REMINDER_SNAPSHOT)['orders']
+        self.assertEqual(len(orders), 5)
+        self.assertEqual(self.notifications, [])
+
+        # The reminders must honor updates made after that successful synchronization.
+        self.cloud.rows[orders['order:Z-2']['record_id']]['实际开始时间'] = start.isoformat()
+        details['3'].update(implementEndTime='null', actualEndTime=end.isoformat())
+        details['4']['status'] = '8'
+        details['5']['planEndTime'] = (end + dt.timedelta(hours=1)).isoformat()
+        people = [{'open_id': 'ou_fixture_submitter', 'name': '隔离提交人', 'selectable': True}]
+        portal = SimpleNamespace(get_permission_directory_people=lambda: {'items': people})
+        calls, sent = [], set()
+        failed_once = {'ou_fixture_D'}
+
+        def send_card(card, recipients, *, message_uuid):
+            recipient, = recipients
+            calls.append((card, recipient, message_uuid))
+            if recipient in failed_once:
+                failed_once.remove(recipient)
+                return False, 'fixture unavailable', []
+            self.assertNotIn(message_uuid, sent)
+            sent.add(message_uuid)
+            return True, 'ok', [{'open_id': recipient, 'message_id': 'fixture-receipt'}]
+
+        current = end - dt.timedelta(minutes=31)
+        read_details = Mock(side_effect=lambda ids: {key: details[key] for key in ids})
+        job_args = {'clock': lambda: current, 'read_details': read_details}
+        with patch('lan_bitable_template_portal.zhihang_change_deadlines.BUILDING_OPEN_ID_MAP', {'D': 'ou_fixture_D', 'H': 'ou_fixture_H'}):
+            job = ZhihangChangeDeadlines(self.worker, portal, send_card, **job_args)
+            job.tick()
+            read_details.assert_not_called()
+            current = end - dt.timedelta(minutes=30)
+            job.tick()
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(len(sent), 2)
+            current += dt.timedelta(minutes=1)
+            job = ZhihangChangeDeadlines(self.worker, portal, send_card, **job_args)
+            job.tick()
+            self.assertEqual(calls[-1], next(call for call in calls if call[1] == 'ou_fixture_D'))
+            self.assertEqual(len(sent), 3)
+            current = end - dt.timedelta(minutes=10)
+            job.tick()
+            job.tick()
+            self.assertEqual(len(sent), 6)
+            self.assertEqual({call[1] for call in calls}, {'ou_fixture_D', 'ou_fixture_H', 'ou_fixture_submitter'})
+            for card, _, _ in calls:
+                self.assertIn('工单：Z-1 ·', card['elements'][0]['text']['content'])
+                self.assertNotIn('://', json.dumps(card))
+            self.assertEqual([card['header']['template'] for card, _, _ in calls], ['orange'] * 4 + ['red'] * 3)
+            self.assertIn('截止前10分钟升级', calls[-1][0]['header']['title']['content'])
+            self.assertIn('请立即核对', calls[-1][0]['elements'][-1]['text']['content'])
+            current = end
+            job.tick()
+            self.assertEqual(len(calls), 7)
+        self.assertTrue(all(set(args.args[0]) <= {'1', '3', '4', '5'} for args in read_details.call_args_list))
+
     def test_panorama_tasks_still_sync_after_upgrade_without_sending_cards(self):
         for kind, fields in (("risk", {"楼栋": "A楼", "风险编号": "R1"}),
                              ("drill", {"计划ID": "D1", "演练月份": "11月"})):
@@ -211,6 +296,7 @@ class ZhihangSyncTests(unittest.TestCase):
         )
         runtime = SimpleNamespace(
             state_store=self.store, auth_manager=SimpleNamespace(is_admin=lambda session: True),
+            service=Mock(),
         )
         with patch.object(routes, "ZhihangSync", return_value=self.worker), patch.object(
             routes, "BrowserLogin", return_value=Mock()

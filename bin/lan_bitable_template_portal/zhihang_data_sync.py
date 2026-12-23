@@ -17,6 +17,8 @@ from .cabinet_power import CabinetFeishu, _stable_uuid4_client_token, equivalent
 
 NS = "zhihang_data"
 WORKBENCH_DRILL_KEY = "workbench-drill:"
+CHANGE_REMINDER_INDEX_KEY = "change-reminder-index:"
+CHANGE_REMINDER_SNAPSHOT = "change-reminder-snapshot"
 TZ = ZoneInfo("Asia/Shanghai")
 HISTORY_PAGE_SIZE = 10
 UPLOAD_BATCH_SIZE = 100
@@ -192,7 +194,7 @@ class ZhihangSync:
     @staticmethod
     def _pull(kind, now, **options):
         from .zhihang_data_sources import pull
-        return pull(kind, now, include_workbench=kind == "drill", **options)
+        return pull(kind, now, include_workbench=kind == "drill", include_change_reminders=kind == "change", **options)
 
     def close(self):
         with self.lock:
@@ -261,6 +263,8 @@ class ZhihangSync:
                 continue
             if run["kind"] == "drill":
                 self.store.delete_document(self.namespace, WORKBENCH_DRILL_KEY + run["id"])
+            if run["kind"] == "change":
+                self.store.delete_document(self.namespace, CHANGE_REMINDER_INDEX_KEY + run["id"])
             for prefix in ("rows:", "journal:", "card:", "run:"):
                 self.store.delete_document(self.namespace, prefix + run["id"])
 
@@ -282,6 +286,7 @@ class ZhihangSync:
                           "latest": self.public(runs[0]) if runs else None,
                           "last_preview": next((self.public(r) for r in runs if r["mode"] == "preview" and r["status"] == "success"), None),
                           "last_sync": next((self.public(r) for r in runs if r["mode"] in {"sync", "scheduled"} and r["status"] == "success"), None),
+                          **({"deadline_reminders_ready": bool(self.read(CHANGE_REMINDER_SNAPSHOT).get("reference"))} if kind == "change" else {}),
                           "next_at": next_at.isoformat() if cfg["enabled"] and next_at else ""})
         result = {"auth": auth.settings_view(self.store), "tasks": tasks}
         if self.digests is not None:
@@ -484,6 +489,7 @@ class ZhihangSync:
             raise SyncError("拉取范围已调整，请重新预览本类数据。")
         if not rows:
             workbench_batch = None
+            change_index = None
             if run["preview_id"]:
                 preview = self.read("run:" + run["preview_id"])
                 if limited and not preview.get("recent_window"):
@@ -491,6 +497,8 @@ class ZhihangSync:
                 rows = self.read("rows:" + preview["id"])
                 if kind == "drill":
                     workbench_batch = self.store.get_document(self.namespace, WORKBENCH_DRILL_KEY + preview["id"])
+                if kind == "change":
+                    change_index = self.store.get_document(self.namespace, CHANGE_REMINDER_INDEX_KEY + preview["id"])
                 reference = date_value(preview["created_at"])
             else:
                 report("读取智航源数据")
@@ -501,6 +509,8 @@ class ZhihangSync:
                     workbench_batch = batches.get("workbench_drill")
                 if kind == "change" and set(rows) != set(batches.get("change_workorder", {})):
                     raise SyncError("变更工单及基础信息数量不一致，保留上次数据。")
+                if kind == "change":
+                    change_index = batches.get("change_reminder_index")
                 # The original configuration points both change feeds at the same table.
                 # Its scheduled publisher writes the enriched basic fields once per work order.
             if not rows:
@@ -511,6 +521,8 @@ class ZhihangSync:
             documents = {"run:" + run["id"]: run, row_key: rows}
             if workbench_batch is not None:
                 documents[WORKBENCH_DRILL_KEY + run["id"]] = workbench_batch
+            if change_index is not None:
+                documents[CHANGE_REMINDER_INDEX_KEY + run["id"]] = change_index
             self.store.put_documents(self.namespace, documents)
         reference = date_value(run.get("reference_at") or run["created_at"])
         report("读取飞书原表", 源数据已核验=len(rows))
@@ -537,7 +549,10 @@ class ZhihangSync:
         report("同步飞书原表")
         self.publish(run, client, remote, saved, target_kind)
         report("回读核验")
-        self.verify_batch(client, target_kind, saved["expected"])
+        verified_ids = self.verify_batch(client, target_kind, saved["expected"])
+        if kind == "change":
+            from .zhihang_change_deadlines import save_verified_snapshot
+            save_verified_snapshot(self, rows, verified_ids, self.read(CHANGE_REMINDER_INDEX_KEY + run["id"]), reference)
         if self.settings(kind)["notify"] and self.notify and not run.get("notification"):
             try:
                 run["notification"] = self.notify(kind, rows, run.get("slot", ""), run["id"])
@@ -811,7 +826,7 @@ class ZhihangSync:
     def verify_batch(client, kind, expected):
         from .zhihang_data_sources import identity
 
-        seen = {}
+        seen, record_ids = {}, {}
         for row in client.list_all():
             fields = row["fields"]
             key = identity(kind, fields)
@@ -822,5 +837,7 @@ class ZhihangSync:
                                     _inspection_business_fields(fields) != _inspection_business_fields(seen[key])):
                     raise Pending("目标表本批数据存在同键业务冲突，保留待核验任务。")
                 seen[key] = fields
+                record_ids[key] = row["record_id"]
         if seen.keys() != expected.keys():
             raise Pending("目标表本批数据尚未完整读回，保留待核验任务。")
+        return record_ids

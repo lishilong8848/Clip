@@ -1,6 +1,0 @@
-import{cp as d,cJ as u,fs as l,ck as s,a5 as h,ga as m,ch as k,ci as p,gC as b,eM as v,ah as y,bw as _}from"./part-v2-BVoKp6xR.js";/**
- * @license lucide-vue-next v0.468.0 - ISC
- *
- * This source code is licensed under the ISC license.
- * See the LICENSE file in the root directory of this source tree.
- */const f=d("ListIcon",[["path",{d:"M3 12h.01",key:"nlz23k"}],["path",{d:"M3 18h.01",key:"1tta3j"}],["path",{d:"M3 6h.01",key:"1rqtza"}],["path",{d:"M8 12h13",key:"1za7za"}],["path",{d:"M8 18h13",key:"1lx6n3"}],["path",{d:"M8 6h13",key:"ik3vkj"}]]),V={class:"record-view-switch",role:"group","aria-label":"显示方式"},w=["title","aria-label","aria-pressed","onClick"],M=u({__name:"RecordViewSwitch",props:{modelValue:{}},emits:["update:modelValue"],setup(a,{emit:c}){const o=a,i=c,r=[{value:"cards",label:"卡片显示",icon:y},{value:"table",label:"表单显示",icon:f}];function n(t){t!==o.modelValue&&i("update:modelValue",t)}return(t,z)=>(l(),s("div",V,[(l(),s(h,null,m(r,e=>k("button",{key:e.value,type:"button",class:v(["rvs-btn",{"is-active":a.modelValue===e.value}]),title:e.label,"aria-label":e.label,"aria-pressed":a.modelValue===e.value,onClick:C=>n(e.value)},[(l(),p(b(e.icon),{size:16,"aria-hidden":"true",focusable:"false"}))],10,w)),64))]))}}),g=_(M,[["__scopeId","data-v-0d52a877"]]);export{g as R};

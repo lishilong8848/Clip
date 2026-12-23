@@ -564,6 +564,8 @@ _CHANGE_CATEGORY = {str(i): label for i, label in enumerate(
 _CHANGE_PROGRESS = {str(i * 10): label for i, label in enumerate(
     "新建变更工单 设施经理审批 区域经理审批 技术中心专业工程师审批 技术中心经理审批 运营支撑部总经理审批 客服审核 撰写实施结果 实施后审批 区域经理关闭 流程抄送".split(), 1)}
 _CHANGE_PROGRESS.update({"61": "交付机房经理审批", "62": "交付高级经理审批", "63": "交付区域负责人审批"})
+CHANGE_ACTUAL_START = "implementStartTime implement_start_time actualStartTime actual_start_time"
+CHANGE_ACTUAL_END = "implementEndTime implement_end_time actualEndTime actual_end_time"
 
 
 def _change_buildings(row):
@@ -587,8 +589,7 @@ def _change_basic(row, *, list_buildings=""):
     fields = _fields(row, {
         "工单号": "orderCode order_code", "标题": "title description name", "提交人": "applicant",
         "计划开始时间": "planStartTime plan_start_time", "计划结束时间": "planEndTime plan_end_time",
-        "实际开始时间": "implementStartTime implement_start_time actualStartTime actual_start_time",
-        "实际结束时间": "implementEndTime implement_end_time actualEndTime actual_end_time",
+        "实际开始时间": CHANGE_ACTUAL_START, "实际结束时间": CHANGE_ACTUAL_END,
         "计划延时开始时间": "planDelayStartTime plan_delay_start_time delayedStartTime delayed_start_time",
         "计划延时结束时间": "planDelayEndTime plan_delay_end_time delayedEndTime delayed_end_time",
     })
@@ -613,7 +614,28 @@ def _change_basic(row, *, list_buildings=""):
     }
 
 
-def _change(source, _now):
+def _change_detail(source, order):
+    data = source.request("change_detail", {"orderId": order, "userId": _CHANGE_USER}).get("data")
+    if not isinstance(data, dict) or not data or data.get("error"):
+        raise _incomplete("change", "工单基础信息缺失。")
+    return data
+
+
+def read_change_deadline_details(orders):
+    """Read the exact source orders due soon, without repeating the full pull."""
+    source = _Source()
+
+    def read(order):
+        try:
+            return order, _change_detail(source, order)
+        except ZhihangSourceError:
+            return order, None
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        return dict(executor.map(read, orders))
+
+
+def _change(source, _now, *, include_reminders=False):
     filters = dict.fromkeys("""
         customParam applyEndTime applyStartTime buildingCode category implementEndTime implementEndTimeEnd
         implementEndTimeStart implementStartTime level planEndTime planEndTimeEnd planEndTimeStart planStartTime
@@ -629,24 +651,25 @@ def _change(source, _now):
     if any(not re.fullmatch(r"[1-9]\d*", order) for order in order_ids) or len(set(order_ids)) != len(order_ids):
         raise _incomplete("change", "工单详情 ID 缺失或重复。")
 
-    def fetch_detail(order):
-        data = source.request("change_detail", {"orderId": order, "userId": _CHANGE_USER}).get("data")
-        if not isinstance(data, dict) or not data or data.get("error"):
-            raise _incomplete("change", "工单基础信息缺失。")
-        return data
-
     with ThreadPoolExecutor(max_workers=6) as executor:
-        details = list(executor.map(fetch_detail, order_ids))
-    by_key = {}
-    for row, detail in zip(rows, details):
+        details = list(executor.map(lambda order: _change_detail(source, order), order_ids))
+    by_key, reminder_index = {}, {}
+    for row, detail, order in zip(rows, details, order_ids):
         fields = _change_basic(detail, list_buildings=_change_buildings(row))
         code = _first(row, "orderCode")
         if fields["工单号"] and fields["工单号"] != code:
             raise _incomplete("change", "基础信息与工单编号不一致。")
         # Older detail responses can omit orderCode. The list supplies the same order's code.
         fields["工单号"] = code
-        by_key[identity("change_basic", fields)] = fields
-    return {"change_workorder": workorders, "change_basic": by_key}
+        key = identity("change_basic", fields)
+        by_key[key] = fields
+        if include_reminders:
+            reminder_index[key] = {"order_id": order, "buildings": _change_buildings(detail) or _change_buildings(row),
+                                   "submitter": fields["提交人"] or _first(row, "applicant", "applicantName")}
+    batch = {"change_workorder": workorders, "change_basic": by_key}
+    if include_reminders:
+        batch["change_reminder_index"] = reminder_index
+    return batch
 
 
 _ORDER_STATUS = dict(zip("1 2 3 4 5 6 8".split(), "待响应 待确认 待解决 待关闭 完成 处理中 已终止".split()))
@@ -1222,7 +1245,7 @@ def _drill(source, now, *, include_workbench=False):
     return batch
 
 
-def pull(kind, now, *, report=None, preview=False, include_workbench=False):
+def pull(kind, now, *, report=None, preview=False, include_workbench=False, include_change_reminders=False):
     """Return a complete batch as {target_key: {identity: Feishu fields}}.
 
     Naive datetimes use Beijing time. A failed pull returns no partial data.
@@ -1233,4 +1256,6 @@ def pull(kind, now, *, report=None, preview=False, include_workbench=False):
     if not isinstance(now, datetime):
         raise _incomplete(kind, "拉取时间必须是有效的日期时间。")
     options = {"include_workbench": True} if kind == "drill" and include_workbench else {}
+    if kind == "change" and include_change_reminders:
+        options["include_reminders"] = True
     return adapters[kind](_Source(report, preview=preview), _local(now), **options)
