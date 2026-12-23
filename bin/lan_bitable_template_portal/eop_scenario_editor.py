@@ -48,6 +48,8 @@ STEP_ACTOR = re.compile(r'^\s*(?:执行方\s*[:：]\s*)?[【\[（(]*\s*(现场|H
 STEP_ACTOR_TAG = re.compile(r'[【\[（(]\s*(现场|H\s*楼|ECC)\s*[】\]）)]', re.IGNORECASE)
 CARD_ROLES = {'field': ('现场', 'green'), 'ecc': ('ECC', 'blue'), 'unassigned': ('待分配', 'grey')}
 CARD_IMAGE_KEY = re.compile(r'img_[A-Za-z0-9_-]{1,500}')
+CARD_RECIPIENT_SETTINGS = 'eop_card_recipient_settings'
+CARD_REQUEST_BYTES = 512 * 1024
 
 
 def plain(value):
@@ -193,26 +195,55 @@ def disposition_cards(fields, steps, image_keys):
     return cards
 
 
-async def send_disposition_cards(runtime, cards, user, rid, revision, delivery_id, app_id=None):
-    from .feishu_delivery import FeishuDeliveryError, send_agent_message
+def card_recipient_directory(runtime):
     from .portal_service import BUILDING_OPEN_ID_MAP, LI_SHILONG_OPEN_ID
 
-    async def deliver(name, recipient):
+    def person(open_id, name, detail=''):
+        return {'id': digest(open_id), 'open_id': open_id, 'name': name, 'detail': detail}
+
+    defaults = [person(BUILDING_OPEN_ID_MAP['H'], 'H楼值班账号'), person(LI_SHILONG_OPEN_ID, '李世龙')]
+    directory = {entry['id']: entry for entry in defaults}
+    for row in runtime.service.get_permission_directory_people().get('items', []):
+        open_id = str(row.get('open_id') or '').strip()
+        name = str(row.get('name') or '').strip()
+        if not row.get('selectable') or not open_id.startswith('ou_') or not name:
+            continue
+        detail = ' · '.join(part for part in (row.get('employee_no'), '、'.join(row.get('scope_labels') or []), row.get('position')) if part)
+        entry = person(open_id, name, detail)
+        directory.setdefault(entry['id'], entry)
+    return directory, [entry['id'] for entry in defaults]
+
+
+def resolve_card_recipients(payload, directory):
+    ids = payload.get('recipient_ids') if isinstance(payload, dict) else None
+    if not isinstance(ids, list) or not ids:
+        raise RiskError('请至少选择一位飞书接收人。')
+    if any(not isinstance(key, str) or key not in directory for key in ids) or len(set(ids)) != len(ids):
+        raise RiskError('接收人名单无效或已变化，请重新选择。')
+    return [directory[key] for key in ids]
+
+
+async def send_disposition_cards(runtime, cards, user, rid, revision, delivery_id, recipients, app_id=None):
+    from .feishu_delivery import FeishuDeliveryError, send_agent_message
+
+    slots = asyncio.Semaphore(8)
+
+    async def deliver(person):
+        recipient = person['open_id']
+        receipt = {'id': person['id'], 'name': person['name']}
         for index, card in enumerate(cards, 1):
             message_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL,
                 'lighthouse:eop:' + digest([user, rid, revision, delivery_id, recipient, index])))
             try:
-                await send_agent_message(runtime, recipient, card, message_uuid=message_uuid,
-                                         **({'expected_app_id': app_id} if app_id else {}))
+                async with slots:
+                    await send_agent_message(runtime, recipient, card, message_uuid=message_uuid,
+                                             **({'expected_app_id': app_id} if app_id else {}))
             except FeishuDeliveryError as exc:
                 prefix = f'第 {index}/{len(cards)} 张：' if len(cards) > 1 else ''
-                return {'name': name, 'sent': False, 'error': prefix + str(exc)}
-        return {'name': name, 'sent': True}
+                return {**receipt, 'sent': False, 'error': prefix + str(exc), **({'uncertain': True} if exc.uncertain else {})}
+        return {**receipt, 'sent': True}
 
-    return await asyncio.gather(
-        deliver('H楼值班账号', BUILDING_OPEN_ID_MAP['H']),
-        deliver('李世龙', LI_SHILONG_OPEN_ID),
-    )
+    return await asyncio.gather(*(deliver(person) for person in recipients))
 
 
 class UnverifiedImages(RiskError):
@@ -763,6 +794,26 @@ def install_eop_scenario_routes(app, controller, runtime):
             if not user or 'eop_scenarios' not in granted:
                 raise RiskError('需要 EOP 场景维护权限。', 403)
             editor = await asyncio.to_thread(runtime.auth_manager.is_admin, session)
+            if request.url.path.endswith('/card-recipients'):
+                if not editor or session.get('impersonation') or session.get('source') == 'admin_impersonation':
+                    raise RiskError('请使用管理员账号设置飞书卡片接收人。', 403)
+                if request.method == 'PUT':
+                    source = urlsplit(request.headers.get('origin') or request.headers.get('referer') or '')
+                    expected = urlsplit(controller._request_base_url(request))
+                    if (source.scheme, source.netloc) != (expected.scheme, expected.netloc) or request.headers.get('sec-fetch-site') == 'cross-site':
+                        raise RiskError('请在当前站点保存飞书接收人。', 403)
+                directory, default_ids = await asyncio.to_thread(card_recipient_directory, runtime)
+                if request.method == 'PUT':
+                    body = await controller._read_json_request(request, max_bytes=CARD_REQUEST_BYTES)
+                    selected = [person['id'] for person in resolve_card_recipients(body, directory)]
+                    await asyncio.to_thread(runtime.state_store.put_document, CARD_RECIPIENT_SETTINGS, user, {'recipient_ids': selected})
+                else:
+                    setting = await asyncio.to_thread(runtime.state_store.get_document, CARD_RECIPIENT_SETTINGS, user)
+                    selected = setting['recipient_ids'] if setting else default_ids
+                data = {'options': [{'id': p['id'], 'name': p['name'], 'detail': p['detail']} for p in directory.values()],
+                        'recipient_ids': [key for key in selected if key in directory],
+                        'unavailable_count': sum(key not in directory for key in selected)}
+                return JSONResponse({'ok': True, 'data': data}, headers={'Cache-Control': 'private, no-store'})
             svc = await asyncio.to_thread(manager)
             rid, ticket = (request.path_params.get(key, '') for key in ('rid', 'ticket'))
             if request.method == 'GET' and ticket:
@@ -805,7 +856,7 @@ def install_eop_scenario_routes(app, controller, runtime):
                 if request.method == 'POST' and request.url.path.endswith('/send-card'):
                     if session.get('impersonation') or session.get('source') == 'admin_impersonation':
                         raise RiskError('请退出代登录后发送处置步骤卡片。', 403)
-                    payload = await controller._read_json_request(request, max_bytes=2048)
+                    payload = await controller._read_json_request(request, max_bytes=CARD_REQUEST_BYTES)
                     delivery_id = payload.get('delivery_id') if isinstance(payload, dict) else None
                     if not isinstance(delivery_id, str) or not re.fullmatch(r'[0-9a-f]{32}', delivery_id):
                         raise RiskError('发送请求无效，请重新打开场景。')
@@ -815,11 +866,13 @@ def install_eop_scenario_routes(app, controller, runtime):
                     revision = svc.revision(fields)
                     if payload.get('revision') != revision:
                         raise RiskError('场景已更新，请刷新并确认最新步骤后再发送。', 409)
+                    directory, _ = await asyncio.to_thread(card_recipient_directory, runtime)
+                    recipients = resolve_card_recipients(payload, directory)
                     photos = attachment_rows(fields)
                     steps = disposition_steps(fields, photos)
                     image_keys, app_id = await svc.prepare_card_images(runtime, rid, steps, photos)
                     cards = disposition_cards(fields, steps, image_keys)
-                    data = {'recipients': await send_disposition_cards(runtime, cards, user, rid, revision, delivery_id, app_id)}
+                    data = {'recipients': await send_disposition_cards(runtime, cards, user, rid, revision, delivery_id, recipients, app_id)}
                 else:
                     if rid and professions is not None:
                         snapshot = await asyncio.to_thread(svc.snapshot)
@@ -849,6 +902,6 @@ def install_eop_scenario_routes(app, controller, runtime):
             logging.exception('EOP scenario editor operation failed')
             return JSONResponse({'ok': False, 'error': '飞书请求未确认，请刷新核对原记录。'}, status_code=503)
 
-    for suffix, methods in (('', ['GET']), ('/{rid}', ['GET', 'PUT']), ('/{rid}/send-card', ['POST']), ('/{rid}/image', ['POST']),
+    for suffix, methods in (('', ['GET']), ('/card-recipients', ['GET', 'PUT']), ('/{rid}', ['GET', 'PUT']), ('/{rid}/send-card', ['POST']), ('/{rid}/image', ['POST']),
                             ('/{rid}/image/{ticket}', ['GET'])):
         app.add_api_route('/api/eop-scenarios' + suffix, endpoint, methods=methods)

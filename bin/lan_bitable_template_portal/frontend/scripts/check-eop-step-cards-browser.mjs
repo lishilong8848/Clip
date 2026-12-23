@@ -20,6 +20,9 @@ const detail={id:'s1',fields:{'场景名称':'冷却泵切换','场景编号':'E
  images:[{token:'t1',name:'泵组全景',url:'/img/pump'},{token:'t2',name:'压力表',url:'/img/gauge'},{token:'t3',name:'控制柜',url:'/img/panel'}]};
 const deliveries=[];
 const refreshes=[];
+const cardOptions=[{id:'h-duty',name:'H楼值班账号',detail:''},{id:'original',name:'李世龙',detail:''},{id:'new',name:'隔离接收人',detail:'E楼'},
+ ...Array.from({length:20},(_,i)=>({id:'person-'+i,name:'测试人员'+(i+1),detail:'D楼'}))];
+let cardDefault=['h-duty','original'];
 const server=await createServer({root,configFile:workspace?path.join(root,'vite.workspace-v2.config.ts'):undefined,
  cacheDir:path.join(root,'node_modules',workspace?'.vite-eop-v2':'.vite-eop-legacy'),
  ...(workspace?{optimizeDeps:{noDiscovery:true,include:['vue','naive-ui','lucide-vue-next']}}:{}),
@@ -33,6 +36,13 @@ const server=await createServer({root,configFile:workspace?path.join(root,'vite.
   if(pathname==='/auth/status')return ok({logged_in:true,user:{open_id:'fixture-eop',name:'核对人员',role:'admin',level:'L0',modules:['eop_scenarios']},allowed_scopes:['D']});
   if(pathname==='/health')return ok({service:'clipflow_backend',instance_id:'eop-fixture'});
   if((pathname==='/eop-scenarios'||pathname==='/eop-scenarios/s1')&&String(req.url).includes('refresh=1'))refreshes.push(pathname);
+  if(pathname==='/eop-scenarios/card-recipients'){
+   if(req.method==='PUT'){
+    let input='';for await(const chunk of req) input+=chunk;
+    cardDefault=JSON.parse(input).recipient_ids;
+   }
+   return ok({options:cardOptions,recipient_ids:cardDefault,unavailable_count:0});
+  }
   if(pathname==='/eop-scenarios')return ok({items:[{id:'s1',fields:detail.fields,has_steps:true,has_images:true}],updated_at:1});
   if(pathname==='/eop-scenarios/s1'){
    if(req.method==='PUT'){
@@ -44,9 +54,13 @@ const server=await createServer({root,configFile:workspace?path.join(root,'vite.
   }
   if(pathname==='/eop-scenarios/s1/send-card'){
    let input='';for await(const chunk of req) input+=chunk;
-   deliveries.push(JSON.parse(input));
-   const second=deliveries.length>1;
-   return ok({recipients:[{name:'H楼值班账号',sent:true},{name:'李世龙',sent:second,...(!second?{error:'模拟暂未发送'}:{})}]});
+   const request=JSON.parse(input);
+   deliveries.push(request);
+   return ok({recipients:request.recipient_ids.map(id=>{
+    const {name}=cardOptions.find(person=>person.id===id);
+    const failed=deliveries.length===1&&id==='original';
+    return {id,name,sent:!failed,...(failed?{error:'模拟暂未发送'}:{})};
+   })});
   }
   return ok({});
  });
@@ -56,15 +70,24 @@ const server=await createServer({root,configFile:workspace?path.join(root,'vite.
  ${workspace?"import '/src/workspace-v2/theme.ts'; import '/src/global.css'; import '/src/workspace-v2/workspace.css'; import '/src/workspace-v2/softInterface.css'; import '/src/workspace-v2/businessLayout.css'; document.documentElement.classList.add('workspace-v2');":''}
  createApp({setup(){return ()=>h('main',[h(Page)]);}}).mount('#app');
  if(new URLSearchParams(location.search).has('detail')) {
-   const observer=new MutationObserver(()=>{const row=document.querySelector('.eop-list-row');if(row){observer.disconnect();row.click();}});
-   observer.observe(document.getElementById('app'),{childList:true,subtree:true});
+   const showCard=new URLSearchParams(location.search).has('card');
+   function openWhenAvailable(find, then){
+     const observer=new MutationObserver(()=>{
+       const button=find();if(!button)return;
+       observer.disconnect();button.dispatchEvent(new MouseEvent('click'));then?.();
+     });
+     observer.observe(document.getElementById('app'),{childList:true,subtree:true,attributes:true});
+   }
+   openWhenAvailable(()=>document.querySelector('.eop-list-row'),()=>{
+     if(showCard)openWhenAvailable(()=>[...document.querySelectorAll('button')].find(button=>button.textContent.trim()==='发送飞书卡片'&&!button.disabled));
+   });
  }
  </script></body></html>`));});
 }}]});
 await server.listen();
 const url='http://127.0.0.1:'+server.httpServer.address().port+'/__eop_fixture';
 if(previewOnly){
- console.log(url+'?detail=1');
+ console.log(url+'?detail=1&card=1');
  await new Promise(resolve=>server.httpServer.once('close',resolve));
  process.exit(0);
 }
@@ -82,12 +105,42 @@ try{
  assert.equal(await steps.count(),4);
  const send=page.getByRole('button',{name:'发送飞书卡片'});
  await send.click();
+ const dialog=page.locator('.eop-card-dialog');
+ const confirm=dialog.getByRole('button',{name:'确认发送',exact:true});
+ await dialog.getByText('已选 2 / 23 人', {exact:false}).waitFor();
+ assert.equal(deliveries.length,0,'打开接收人弹窗不会发送');
+ await confirm.click();
  await page.getByText(/已送达 H楼值班账号.*李世龙.*模拟暂未发送/).waitFor();
- await send.click();
+ await confirm.click();
  await page.getByText(/飞书卡片已发送给 H楼值班账号、李世龙/).waitFor();
  assert.match(deliveries[0].delivery_id,/^[0-9a-f]{32}$/);
  assert.equal(deliveries[0].revision,detail.revision);
  assert.deepEqual(deliveries[1],deliveries[0]);
+ await send.click();
+ const people=dialog.locator('.n-select');
+ await dialog.getByText('已选 2 / 23 人',{exact:false}).waitFor();
+ await dialog.getByRole('button',{name:'清空',exact:true}).click();
+ assert.equal(await confirm.isDisabled(),true);
+ await people.click();
+ await page.getByText('隔离接收人 · E楼',{exact:true}).last().click();
+ await page.keyboard.press('Escape');
+ await dialog.getByRole('button',{name:'保存为默认',exact:true}).click();
+ await dialog.getByText('默认接收人已保存。',{exact:true}).waitFor();
+ assert.equal(deliveries.length,2,'保存默认接收人不会发送');
+ await dialog.getByRole('button',{name:'取消',exact:true}).click();
+ await send.click();
+ await dialog.getByText('已选 1 / 23 人',{exact:false}).waitFor();
+ await dialog.screenshot({path:path.join(output,workspace?'recipients-workspace.png':'recipients-legacy.png')});
+ await confirm.click();
+ await page.getByText('飞书卡片已发送给 隔离接收人。',{exact:true}).waitFor();
+ assert.deepEqual(deliveries[2].recipient_ids,['new']);
+ await send.click();
+ await dialog.getByRole('button',{name:'全选',exact:true}).click();
+ await dialog.getByText('已选 23 / 23 人',{exact:false}).waitFor();
+ await confirm.click();
+ await page.getByText('飞书卡片已发送给 23 位接收人。',{exact:true}).waitFor();
+ assert.deepEqual(deliveries.slice(3).flatMap(item=>item.recipient_ids),cardOptions.map(person=>person.id));
+ assert.equal(deliveries[3].delivery_id,deliveries[4].delivery_id);
  const timeline=page.locator('.scene-timeline');
  assert.deepEqual(await steps.evaluateAll(items=>items.map(item=>item.dataset.side)),['field','ecc','field','unassigned']);
  assert.equal(await page.locator('.scene-step-card img').count(),3);

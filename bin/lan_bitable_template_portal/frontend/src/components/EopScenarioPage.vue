@@ -91,7 +91,7 @@
             <NButton v-if="unassigned.length" size="small" @click="focusSection(poolHeading)">待分配 {{ unassigned.length }} 张</NButton>
             <NButton v-if="editing" type="primary" secondary :disabled="busy || record.steps.length >= 200" @click="addStep"><Plus :size="16" />添加步骤</NButton>
             <NButton v-if="record.editable && !editing" size="small" :loading="sendingCard" :disabled="cardBlocked"
-              title="发送给 H楼值班账号、李世龙" @click="sendCard">发送飞书卡片</NButton>
+              @click="openCardRecipients">发送飞书卡片</NButton>
           </div>
         </header>
         <NEmpty v-if="!record.steps.length" class="eop-empty" description="原记录暂无步骤" />
@@ -214,6 +214,8 @@
         </div>
       </div>
     </NModal>
+    <EopCardRecipientDialog v-model:open="cardDialog" v-model:selected="selectedCardRecipients" v-bind="cardDialogProps"
+      @reload="loadCardRecipients" @save="saveCardRecipients" @send="sendCard" />
     <NModal :show="!!discardAction" preset="dialog" title="有未保存的更改" content="离开当前记录会丢失本次更改。" positive-text="放弃更改" negative-text="继续编辑"
       @positive-click="discard" @update:show="show => { if (!show) discardAction = undefined; }" />
   </section>
@@ -229,6 +231,7 @@ import { readIdentityVersion } from '../api/readCache';
 import {defaultProfessionView,professionChoices,professionMatches,useProfessionUser} from '../workspace-v2/professionBrowse';
 import { registerNavigationGuard } from '../navigation';
 import EopDisposition from './EopDisposition.vue';
+import EopCardRecipientDialog from './EopCardRecipientDialog.vue';
 import { groupEopDisposition } from './eopDisposition';
 import './eopTimeline.css';
 
@@ -279,7 +282,7 @@ const cardBlocked = computed(() => !record.value?.editable || editing.value || b
 const progress = ref('');
 const error = ref('');
 const message = ref('');
-let cardDelivery: { key:string; deliveryId:string } | undefined;
+let cardDelivery: { key:string; deliveryId:string; recipients:string[] } | undefined;
 const saved = ref('');
 const removedImages = new Set<string>();
 let originalImages = new Set<string>();
@@ -709,39 +712,108 @@ async function save() {
   } catch (value) { if (!disposed && record.value === current) fail(value); }
   finally { saving.value = false; }
 }
-interface CardRecipient { name: string; sent: boolean; error?: string }
-function cardDeliveryId(key: string) {
+interface CardRecipient { id: string; name: string; sent: boolean; error?: string; uncertain?:boolean }
+interface CardDirectory { options:{id:string;name:string;detail:string}[]; recipient_ids:string[]; unavailable_count:number }
+const CARD_SEND_BATCH_SIZE = 20;
+const cardDialog=ref(false),loadingCardRecipients=ref(false),savingCardRecipients=ref(false);
+const cardError=ref(''),cardFeedback=ref(''),cardDirectory=shallowRef<CardDirectory>();
+const selectedCardRecipients=ref<string[]>([]);
+const cardDialogBusy=computed(()=>loadingCardRecipients.value||savingCardRecipients.value||sendingCard.value);
+const cardOptions=computed(()=>(cardDirectory.value?.options??[]).map(person=>({
+  value:person.id,label:person.detail?`${person.name} · ${person.detail}`:person.name,
+})));
+const canSubmitCard=computed(()=>!!cardDirectory.value&&!cardBlocked.value&&!cardDialogBusy.value&&
+  selectedCardRecipients.value.length>0);
+const cardDialogProps=computed(()=>({options:cardOptions.value,
+  unavailableCount:cardDirectory.value?.unavailable_count??0, ready:!!cardDirectory.value, busy:cardDialogBusy.value,
+  loading:loadingCardRecipients.value, saving:savingCardRecipients.value, sending:sendingCard.value,
+  canSubmit:canSubmitCard.value, error:cardError.value, feedback:cardFeedback.value}));
+
+function openCardRecipients(){
+  if(cardBlocked.value)return;
+  cardDialog.value=true;
+  cardDirectory.value=undefined;
+  selectedCardRecipients.value=[];
+  cardFeedback.value='';
+  void loadCardRecipients();
+}
+
+async function loadCardRecipients(){
+  const current=record.value;
+  if(!current||cardDialogBusy.value)return;
+  loadingCardRecipients.value=true;
+  cardError.value='';
+  try{
+    const data=await requestJson(`${api}/card-recipients`,{cache:'no-store'}) as CardDirectory;
+    if(disposed||current!==record.value||recordOwner!==readIdentityVersion())return;
+    cardDirectory.value=data;
+    const previous=cardDelivery?.key===`${recordOwner}:${current.id}@${current.revision}`?cardDelivery.recipients:undefined;
+    const available=new Set(data.options.map(person=>person.id));
+    selectedCardRecipients.value=(previous??data.recipient_ids).filter(id=>available.has(id));
+  }catch(value){cardError.value=value instanceof Error?value.message:'接收人名单暂不可用。';}
+  finally{loadingCardRecipients.value=false;}
+}
+
+async function saveCardRecipients(){
+  const identity=recordOwner;
+  if(!canSubmitCard.value||identity!==readIdentityVersion())return;
+  savingCardRecipients.value=true;
+  cardError.value=cardFeedback.value='';
+  try{
+    const data=await requestJson(`${api}/card-recipients`,{
+      method:'PUT',body:JSON.stringify({recipient_ids:selectedCardRecipients.value}),
+    }) as CardDirectory;
+    if(disposed||identity!==readIdentityVersion())return;
+    cardDirectory.value=data;
+    cardFeedback.value='默认接收人已保存。';
+  }catch(value){cardError.value=value instanceof Error?value.message:'默认接收人保存结果未确认。';}
+  finally{savingCardRecipients.value=false;}
+}
+
+function cardDeliveryId(key: string, recipients: string[]) {
   if (cardDelivery?.key !== key) {
     const bytes = crypto.getRandomValues(new Uint8Array(16));
-    cardDelivery = { key, deliveryId: Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('') };
+    cardDelivery = { key, deliveryId: Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join(''), recipients };
   }
+  cardDelivery.recipients=recipients;
   return cardDelivery.deliveryId;
 }
 async function sendCard() {
   const current = record.value;
-  if (!current || cardBlocked.value) return;
-  const key = current.id + '@' + current.revision;
-  const deliveryId = cardDeliveryId(key);
+  if (!current || !canSubmitCard.value||recordOwner!==readIdentityVersion()) return;
+  const key = `${recordOwner}:${current.id}@${current.revision}`;
+  const recipients = [...selectedCardRecipients.value];
+  const deliveryId = cardDeliveryId(key,recipients);
   sendingCard.value = true;
+  cardError.value = cardFeedback.value = '';
   error.value = message.value = '';
   try {
-    const data = await requestJson(`${api}/${current.id}/send-card`, {
-      method:'POST', timeoutMs:90_000, body:JSON.stringify({ revision:current.revision, delivery_id:deliveryId }),
-    }) as {recipients: CardRecipient[]};
-    if (disposed || record.value !== current) return;
-    if (!Array.isArray(data.recipients) || data.recipients.length !== 2) throw new Error('发送回执不完整。');
-    const sent = data.recipients.filter(item => item.sent).map(item => item.name);
-    const failed = data.recipients.filter(item => !item.sent).map(item => `${item.name}（${item.error || '发送失败'}）`);
+    const receipts:CardRecipient[]=[];
+    for(let index=0;index<recipients.length;index+=CARD_SEND_BATCH_SIZE){
+      const batch=recipients.slice(index,index+CARD_SEND_BATCH_SIZE);
+      const data = await requestJson(`${api}/${current.id}/send-card`, {
+        method:'POST', timeoutMs:180_000, body:JSON.stringify({ revision:current.revision, delivery_id:deliveryId, recipient_ids:batch }),
+      }) as {recipients: CardRecipient[]};
+      if (disposed || record.value !== current || recordOwner!==readIdentityVersion()) return;
+      const acknowledged = new Set(data.recipients?.map(item=>item.id));
+      if (data.recipients?.length !== batch.length||batch.some(id=>!acknowledged.has(id))) throw new Error('发送回执不完整，请重试原请求。');
+      receipts.push(...data.recipients);
+    }
+    const sent = receipts.filter(item => item.sent).map(item => item.name);
+    const failed = receipts.filter(item => !item.sent).map(item => `${item.name}（${item.error || '发送失败'}）`);
+    const sentLabel = sent.length > 6 ? `${sent.length} 位接收人` : sent.join('、');
     if (failed.length) {
-      const delivered = sent.length ? `已送达 ${sent.join('、')}。 ` : '';
-      error.value = `${delivered}${failed.join('、')}。点击「发送飞书卡片」可重试。`;
+      const delivered = sent.length ? `已送达 ${sentLabel}。 ` : '';
+      const next = receipts.some(item=>item.uncertain)?'部分结果待核对，请先核实收件情况。':'可再次点击「确认发送」重试。';
+      cardError.value = `${delivered}${failed.join('、')}。${next}`;
     } else {
       cardDelivery = undefined;
-      message.value = `飞书卡片已发送给 ${sent.join('、')}。`;
+      cardDialog.value = false;
+      message.value = `飞书卡片已发送给 ${sentLabel}。`;
     }
   } catch (value) {
     if (disposed || record.value !== current) return;
-    error.value = value instanceof Error ? value.message : '发送结果未确认，可点击「发送飞书卡片」重试。';
+    cardError.value = value instanceof Error ? value.message : '发送结果未确认，可点击「确认发送」重试。';
   } finally { sendingCard.value = false; }
 }
 function leave(action: () => void) { if (!writing.value) { if (dirty.value) discardAction.value = action; else action(); } }

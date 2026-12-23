@@ -48,7 +48,7 @@
         <select v-if="record.steps.length>1" aria-label="定位步骤" @change="jumpToStep"><option value="">跳到步骤</option><option v-for="(step,i) in record.steps" :key="step.key" :value="step.key">步骤 {{ i+1 }}</option></select>
         <NButton v-if="editing" :disabled="busy || record.steps.length >= 200" @click="addStep">添加步骤</NButton>
         <NButton v-if="record.editable && !editing" size="small" :loading="sendingCard" :disabled="cardBlocked"
-          :title="!record.steps.length ? '暂无步骤，无法发送' : dirty ? '请先保存修改后再发送' : '发送飞书卡片给 H楼值班账号、李世龙'" @click="sendCard">发送飞书卡片</NButton></div></header>
+          :title="!record.steps.length ? '暂无步骤，无法发送' : dirty ? '请先保存修改后再发送' : '选择飞书接收人'" @click="openCardRecipients">发送飞书卡片</NButton></div></header>
       <NEmpty v-if="!record.steps.length" description="暂无处置步骤"/>
       <div v-else class="scene-timeline">
         <div class="scene-timeline-lanes"><span>现场</span><span>ECC（H楼）</span></div>
@@ -111,6 +111,8 @@
       </figcaption>
     </figure>
   </NModal>
+  <EopCardRecipientDialog v-model:open="cardDialog" v-model:selected="selectedCardRecipients" v-bind="cardDialogProps"
+    @reload="loadCardRecipients" @save="saveCardRecipients" @send="sendCard" />
   <NModal :show="!!discardAction" preset="dialog" title="放弃本次修改？" content="场景资料或步骤中有尚未保存的内容。" positive-text="放弃修改" negative-text="继续编辑"
     @positive-click="discard" @negative-click="discardAction=undefined" @update:show="v=>{if(!v)discardAction=undefined}"/>
 </section>

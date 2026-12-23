@@ -377,12 +377,15 @@ class EopPriorityTests(unittest.TestCase):
         current[LINK] = json.dumps({'text_hash': digest(current[STEPS]), 'groups': [['photo1', 'photo2']], 'step_sides': ['field']})
         bot = SimpleNamespace(messenger=SimpleNamespace(upload_file=AsyncMock()))
         runtime = SimpleNamespace(state_store=self.store, auth_manager=SimpleNamespace(is_admin=lambda s: s['admin']),
-                                  feishu_assistant_channel=bot)
+                                  feishu_assistant_channel=bot, service=SimpleNamespace(get_permission_directory_people=lambda: {'items': [
+                                      {'open_id': 'ou_eop_fixture', 'name': '隔离接收人', 'scope_labels': ['E楼'], 'selectable': True},
+                                      {'open_id': 'ou_eop_disabled', 'name': '不可用账号', 'selectable': False},
+                                  ]}))
         app = FastAPI()
         install_eop_scenario_routes(app, controller, runtime)
         client = TestClient(app)
         path = '/api/eop-scenarios/recHigh/send-card'
-        body = {'revision': self.editor.revision(self.cloud.rows['recHigh']), 'delivery_id': 'a' * 32}
+        recipients_path = '/api/eop-scenarios/card-recipients'
         headers = {'Origin': 'http://testserver'}
         previous, delivered, attempted_photos = {}, set(), []
         fail_once = {LI_SHILONG_OPEN_ID}
@@ -432,12 +435,29 @@ class EopPriorityTests(unittest.TestCase):
               patch('upload_event_module.services.robot_webhook.active_bot_matches', return_value=True),
               patch.object(EopEditor, 'media', media_fixture),
               patch('lan_bitable_template_portal.feishu_delivery.send_agent_message', side_effect=send_fake) as send):
+            directory = client.get(recipients_path).json()['data']
+            ids = directory['recipient_ids']
+            custom = directory['options'][-1]['id']
+            self.assertEqual(len(directory['options']), 3)
+            self.assertNotIn('open_id', directory['options'][-1])
+            body = {'revision': self.editor.revision(self.cloud.rows['recHigh']), 'delivery_id': 'a' * 32, 'recipient_ids': ids}
             self.assertEqual(client.post(path, headers={'Origin': 'https://outside.invalid'}, json=body).status_code, 403)
+            self.assertEqual(client.put(recipients_path, headers={'Origin': 'https://outside.invalid'}, json={'recipient_ids': [custom]}).status_code, 403)
             session['admin'] = False
+            self.assertEqual(client.get(recipients_path).status_code, 403)
             self.assertEqual(client.post(path, headers=headers, json=body).status_code, 403)
             session.update(admin=True, impersonation=True)
             self.assertEqual(client.post(path, headers=headers, json=body).status_code, 403)
             session.pop('impersonation')
+            for invalid in ([], [custom, custom], ['ou_unknown'], [digest('ou_eop_disabled')]):
+                self.assertEqual(client.put(recipients_path, headers=headers, json={'recipient_ids': invalid}).status_code, 400)
+                self.assertEqual(client.post(path, headers=headers, json=body | {'recipient_ids': invalid}).status_code, 400)
+            saved = client.put(recipients_path, headers=headers, json={'recipient_ids': [custom]})
+            self.assertEqual(saved.json()['data']['recipient_ids'], [custom])
+            self.assertEqual(client.get(recipients_path).json()['data']['recipient_ids'], [custom])
+            session['user']['open_id'] = 'another-admin'
+            self.assertEqual(client.get(recipients_path).json()['data']['recipient_ids'], ids)
+            session['user']['open_id'] = 'test-user'
             self.assertEqual(client.post(path, headers=headers, json=body | {'revision': 'old'}).status_code, 409)
             send.assert_not_awaited()
             bot.messenger.upload_file.assert_not_awaited()
@@ -448,11 +468,24 @@ class EopPriorityTests(unittest.TestCase):
             response = client.post(path, headers=headers, json=body).json()
             self.assertTrue(response['ok'])
             self.assertEqual(response['data']['recipients'], [
-                {'name': 'H楼值班账号', 'sent': True}, {'name': '李世龙', 'sent': False, 'error': '测试暂未发送'},
+                {'id': ids[0], 'name': 'H楼值班账号', 'sent': True}, {'id': ids[1], 'name': '李世龙', 'sent': False, 'error': '测试暂未发送'},
             ])
             retry = client.post(path, headers=headers, json=body).json()
             self.assertTrue(all(result['sent'] for result in retry['data']['recipients']))
-        self.assertEqual(set(previous), {BUILDING_OPEN_ID_MAP['H'], LI_SHILONG_OPEN_ID})
+            changed = client.post(path, headers=headers, json=body | {'recipient_ids': [custom]}).json()
+            self.assertEqual(changed['data']['recipients'], [{'id': custom, 'name': '隔离接收人', 'sent': True}])
+            extra = [f'ou_eop_extra_{index}' for index in range(20)]
+            directory_source = runtime.service.get_permission_directory_people
+            runtime.service.get_permission_directory_people = lambda: {'items': [*directory_source()['items'], *(
+                {'open_id': open_id, 'name': f'隔离人员 {index}', 'selectable': True} for index, open_id in enumerate(extra, 1)
+            )]}
+            everyone = [option['id'] for option in client.get(recipients_path).json()['data']['options']]
+            self.assertEqual(len(everyone), 23)
+            all_saved = client.put(recipients_path, headers=headers, json={'recipient_ids': everyone})
+            self.assertEqual(all_saved.json()['data']['recipient_ids'], everyone)
+            all_sent = client.post(path, headers=headers, json=body | {'recipient_ids': everyone}).json()['data']['recipients']
+            self.assertEqual([item['id'] for item in all_sent if item['sent']], everyone)
+        self.assertEqual(set(previous), {BUILDING_OPEN_ID_MAP['H'], LI_SHILONG_OPEN_ID, 'ou_eop_fixture', *extra})
         self.assertEqual(delivered, set(previous))
         self.assertCountEqual(attempted_photos, ['red', 'blue', 'blue'])
 
