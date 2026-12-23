@@ -11,6 +11,7 @@
       <small v-if="current.auto_alarm">{{alarmDeliveryLabel(current)}}</small>
     </div>
     <button v-if="current.auto_alarm && !focused && isAlarmEventId(current.event_id)" type="button" :disabled="busy" @click="openOriginal">打开原单</button>
+    <button v-if="current.state==='ended' && current.rollback_token" type="button" :disabled="busy||saving" @click="rollbackError='';rollbackOpen=true">{{current.rollback_pending?'继续核验回退':'回退结束'}}</button>
     <button v-if="options.can_delete" class="evt-delete" type="button" :disabled="busy" @click="deleteOpen=true">删除</button>
   </header>
 
@@ -82,5 +83,10 @@
     </li></ul>
     <p v-if="error" role="alert" class="evt-error">{{error}}</p>
     <template #actions><button :disabled="busy" @click="retryOpen=false">暂不重发</button><button class="evt-primary" :disabled="busy" @click="retry(true)">已核对，确认重发</button></template>
+  </EventDeskDialog>
+  <EventDeskDialog v-if="rollbackOpen" title="回退事件结束" alert :locked="busy" @close="rollbackOpen=false">
+    <strong>{{title}}</strong><p>回退近三天的结束操作，清除原多维记录的结束时间并恢复为进行中。已发群消息及关联检修记录保留。</p>
+    <p v-if="rollbackError" role="alert" class="evt-error">{{rollbackError}}</p>
+    <template #actions><button :disabled="busy" @click="rollbackOpen=false">取消</button><button class="evt-primary" :disabled="busy" @click="rollbackEnd">{{busy?'正在核验…':'确认回退'}}</button></template>
   </EventDeskDialog>
 </component>

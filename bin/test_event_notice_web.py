@@ -115,6 +115,42 @@ class WebEventTests(unittest.TestCase):
         self.enterContext(patch('lan_bitable_template_portal.module_access.allowed_modules',return_value=['event']))
         return app,EventNoticeDelivery(runtime),controller
 
+    def test_rollback_api_preserves_scope_and_returns_active_list_receipt(self):
+        import time
+        import copy
+        from fastapi.testclient import TestClient
+        from lan_bitable_template_portal.event_notice_delivery import NS
+        from upload_event_module.config import EVENT_NOTICE_FIELDS
+        app,manager,_=self.event_app()
+        self.service.clear_target_record_cache=Mock()
+        manager.runtime.clear_payload_cache=Mock()
+        identity='remote_recHistory'
+        row=manager.new(identity,'',['D'])
+        row.update(state='ended',target_record_id='recHistory',text='【事件通告】状态：结束\n【标题】D楼事件',
+                   metadata={'building':'D','specialty':'电气','summary':'D楼事件'},sync_state='synced')
+        manager.store.put_document(NS,identity,row)
+        token=manager.public(row)['rollback_token']
+        end=EVENT_NOTICE_FIELDS['end_time']
+        remote={'fields':{'机楼':'D楼','专业':'电气',end:int(time.time()*1000)}}
+        def write(target,kind,fields):
+            remote['fields'].update(fields)
+            return True,'ok'
+        with TestClient(app) as client, \
+             patch('lan_bitable_template_portal.event_notice_delivery.external_real_write_guard',return_value={'real_write_allowed':True}), \
+             patch('upload_event_module.services.service_registry.query_record_by_id',side_effect=lambda *a:(True,copy.deepcopy(remote))), \
+             patch('upload_event_module.services.service_registry.update_bitable_record_fields',side_effect=write) as update:
+            path='/api/workbench-events/rollback-end'
+            body={'event_id':identity,'rollback_token':token,'scope':'D'}
+            headers={'origin':'http://testserver'}
+            self.assertEqual(client.post(path,json={**body,'scope':'E'},headers=headers).status_code,409)
+            update.assert_not_called()
+            response=client.post(path,json=body,headers=headers)
+            self.assertEqual(response.status_code,200,response.text)
+            self.assertTrue(response.json()['data']['list_visible'])
+            self.assertEqual(response.json()['data']['state'],'active')
+            self.assertEqual(client.post(path,json=body,headers=headers).status_code,200)
+            update.assert_called_once()
+
     def test_local_listing_one_scan_and_batched_receipts_with_scope_and_profession(self):
         from fastapi.testclient import TestClient
         from lan_bitable_template_portal.event_notice_delivery import NS,OPS

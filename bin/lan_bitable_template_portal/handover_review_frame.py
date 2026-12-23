@@ -149,10 +149,10 @@ def render_frame(scope, data, version=None, *, status_code=200):
         if scope in "ABCDE":
             base = API_PREFIX + code
             routes.extend([base, f"{base}/snapshot", f"{base}/status"])
-            auxiliary = {f"{base}/history": {"ok": True},
+            auxiliary = {f"{base}/history": {"ok": True, "history": data.get("native", {}).get("history", {})},
                          f"{base}/inspection-access": {"ok": True, "allowed": False}}
         view_json = json.dumps(
-            {"paths": routes, "data": snapshot(scope, data), "auxiliary": auxiliary}, ensure_ascii=False,
+            {"paths": routes, "data": data.get("native") or snapshot(scope, data), "auxiliary": auxiliary}, ensure_ascii=False,
         ).replace("<", "\\u003c")
         content = f'''
 <link rel="stylesheet" href="{prefix}style.css">
@@ -191,22 +191,34 @@ document.addEventListener("click", event => {{
     event.stopImmediatePropagation();
   }}
 }}, true);
+// Measure the original document instead of assigning the iframe its own
+// scrolling viewport. ResizeObserver also covers asynchronous Vue rendering.
+let lastHeight = 0;
+const reportHeight = () => {{
+  const shell = root.querySelector(".review-shell") || root;
+  const height = Math.ceil(shell.getBoundingClientRect().bottom + window.scrollY + 12);
+  if (height !== lastHeight) {{
+    lastHeight = height;
+    window.parent.postMessage({{type: "lighthouse-handover-height", height}}, "*");
+  }}
+}};
+new ResizeObserver(reportHeight).observe(root);
+window.addEventListener("load", reportHeight);
 try {{
   const {{mountHandoverReviewApp}} = await import("{prefix}handover_review_app.js");
   mountHandoverReviewApp(window.Vue);
 }} catch {{
   root.textContent = "审核页资源未加载，请重新加载。";
 }}
+reportHeight();
 </script>'''
     return HTMLResponse(f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>{escape(title)}</title>
 <style>
-body{{margin:0}} main[role=status]{{padding:24px;font-family:system-ui,sans-serif}}
+html,body{{margin:0;min-height:0!important}} main[role=status]{{padding:24px;font-family:system-ui,sans-serif}}
+#app{{min-height:0!important}}
 .review-shell{{max-width:none!important;margin:0!important}}
 #app .review-header-sticky{{position:static}}
-#app button,#app a[href],#app .review-col-action,#app .review-history-files-section,
-#app .review-meta-row,#app .review-card-subtitle,#app .person-picker-hint,#app .review-current-view-section:has(.review-current-view-fields):first-of-type,
-#app .review-details-columns,#app .station-h-duty-focus-section,#app .station-110-preview-grid>article:first-child,
-#app .person-fill-toolbar,#app input[type=file]{{display:none!important}}
+#app button,#app a[href],#app input[type=file]{{cursor:default}}
 #app textarea{{field-sizing:content;min-height:2em}}
 </style></head><body>{content}</body></html>''', status_code=status_code, headers=security)

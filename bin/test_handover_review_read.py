@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -197,6 +198,7 @@ def test_embedded_review_keeps_public_and_local_building_permissions(auth, monke
                 "tables": [{"title": "工作交接", "columns": ["备注"], "rows": [["</script>本楼内容"]]}]}
 
     monkeypatch.setattr(review, "read_upstream", upstream)
+    monkeypatch.setattr(review, "read_native_review", upstream)
     monkeypatch.setattr(review, "source_version", lambda _: "20261203091500")
     monkeypatch.setattr(frame, "_versioned_asset", lambda *args: b"export const fixture = true;")
     app = FastAPI()
@@ -255,3 +257,37 @@ def test_fixed_transport_does_not_follow_redirect(monkeypatch):
         review.read_upstream("H")
     assert calls == [("192.168.224.157", 18765, 6),
                      ("GET", "/api/handover/review/station-h/status", {"Accept": "application/json"}), "closed"]
+
+
+def test_native_frame_preserves_layout_and_waiting_generation(monkeypatch):
+    payload = {"ok": True, "building": "A楼", "session": {**BATCH, "session_id": "fixture"},
+               "review_context": {**BATCH, "ready": True, "status": "ready"},
+               "document": {"title": "审核页", "fixed_blocks": [{"title": "交班", "fields": [
+                   {"cell": "B2", "label": "交班人员", "value": "甲"},
+                   {"cell": "C2", "label": "密码", "value": "PRIVATE"}]}],
+                   "sections": [{"name": "维修跟进", "columns": [{"key": "A", "label": "说明"}],
+                                 "rows": [{"cells": {"A": "跟进中", "B": "PRIVATE"}}]}],
+                   "footer_blocks": [{"title": "签字", "type": "readonly_grid",
+                                      "rows": [{"cells": [{"column": "A", "value": "签字", "colspan": 4}]}]}]}}
+    history = {"ok": True, "building": "A楼", "history": {"sessions": [
+        {"session_id": "original", "building": "A楼", **BATCH, "has_output_file": True, "output_file": "PRIVATE"},
+        {"session_id": "other", "building": "B楼", **BATCH}
+    ]}}
+    monkeypatch.setattr(review, "read_resource", lambda path, *args, **kwargs: json.dumps(
+        history if "/history?" in path else payload).encode())
+    result = review.read_native_review("A")
+    original = result["native"]["document"]
+    assert original["fixed_blocks"][0]["fields"][0]["cell"] == "B2"
+    assert original["sections"][0]["rows"][0]["cells"] == {"A": "跟进中"}
+    assert original["footer_blocks"][0]["rows"][0]["cells"][0]["colspan"] == 4
+    assert [item["session_id"] for item in result["native"]["history"]["sessions"]] == ["original"]
+    assert "PRIVATE" not in str(result["native"])
+    payload.update(session=None, document={}, review_context={**BATCH, "ready": False,
+                   "status": "waiting_generation", "message": "交接班数据尚未生成"})
+    pending = review.read_native_review("A")
+    assert pending["status"] == "pending"
+    assert pending["native"]["session"] is None
+    assert pending["native"]["review_context"]["message"] == "交接班数据尚未生成"
+    html = frame.render_frame("A", pending, "20261203091500").body.decode()
+    assert "handover_review_app.js" in html and "waiting_generation" in html
+    assert "lighthouse-handover-height" in html

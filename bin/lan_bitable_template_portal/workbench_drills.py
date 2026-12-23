@@ -105,6 +105,7 @@ def project_plan(plan, fields, events, reference):
     event_numbers = Counter(zhihang._first(event, 'eventNumber') for event in events)
     created = zhihang._date(plan.get('createTime'))
     done = set()
+    completed_at = {}
     for event in events:
         event_plan = zhihang._first(event, 'drillId')
         number = zhihang._first(event, 'eventNumber')
@@ -118,7 +119,13 @@ def project_plan(plan, fields, events, reference):
                 and zhihang._text(event.get('drill')) not in {'0', 'false'}):
             event_groups = assignments(event, event=True)
             if len(event_groups) == 1:
-                done.update(event_groups & group_assignments)
+                matched = event_groups & group_assignments
+                done.update(matched)
+                closed = zhihang._date(event.get('closeTime'))
+                if closed and happened <= closed <= reference:
+                    for scope, group in matched:
+                        key = f'{scope}:{group}'
+                        completed_at[key] = max(completed_at.get(key, closed.isoformat()), closed.isoformat())
     return {
         'id': plan_id, 'period': list(zhihang._plan_month(fields)),
         'title': fields['演练场景'], 'specialty': fields['专业'],
@@ -127,6 +134,7 @@ def project_plan(plan, fields, events, reference):
         'scopes': sorted(building_codes(plan)),
         'assigned': sorted(f'{scope}:{group}' for scope, group in group_assignments),
         'completed': sorted(f'{scope}:{group}' for scope, group in done),
+        'completed_at': completed_at,
     }
 
 

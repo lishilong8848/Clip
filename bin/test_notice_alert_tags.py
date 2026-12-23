@@ -503,6 +503,17 @@ class AlertTagsTests(unittest.IsolatedAsyncioTestCase):
             auth_manager=SimpleNamespace(session_scopes=lambda session: scope))
         app = FastAPI()
         install_notice_alert_tag_routes(app, controller, runtime, self.tags.recommend)
+        self.assertIsNone(runtime.notice_alert_tags.get_supervisors)
+        # Previously queued supervisor retries must not resume after this update.
+        runtime.notice_alert_tags.send = self.sender
+        batch = next(row["payload"] for row in self.store.list_documents(NS, key_prefix="batch:"))
+        jobs = [self.store.get_document(NS, "job:" + key) for key in batch["job_ids"]]
+        batch["supervisors_pending"] = True
+        batch["notifications"]["supervisor:old:ou_supervisor"] = {"sent": False}
+        self.sender.reset_mock()
+        self.assertTrue(runtime.notice_alert_tags.notify(batch, jobs))
+        self.sender.assert_not_called()
+        self.assertFalse(batch["supervisors_pending"])
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://testserver') as client:
             url = '/api/notice-alert-tags?target_record_id=recE&work_type=maintenance'
             self.assertIsNone((await client.get(url)).json()['data'])

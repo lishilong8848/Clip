@@ -6,7 +6,7 @@ import json
 import re
 import time
 from datetime import date
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from fastapi import Request
 from starlette.responses import JSONResponse
@@ -260,10 +260,10 @@ def project_review(scope, payload):
             "title": title, "tables": tables, **({"review_stage": review_stage} if review_stage else {})}
 
 
-def read_resource(path, content_types, *, limit=MAX_BYTES):
+def read_resource(path, content_types, *, limit=MAX_BYTES, timeout=TIMEOUT):
     target = urlsplit(ORIGIN)
-    deadline = time.monotonic() + TIMEOUT
-    connection = http.client.HTTPConnection(target.hostname, target.port, timeout=TIMEOUT)
+    deadline = time.monotonic() + timeout
+    connection = http.client.HTTPConnection(target.hostname, target.port, timeout=timeout)
     try:
         connection.request("GET", path, headers={"Accept": ", ".join(sorted(content_types))})
         with connection.getresponse() as response:
@@ -283,6 +283,112 @@ def read_resource(path, content_types, *, limit=MAX_BYTES):
 def read_upstream(scope):
     body = read_resource(API_PREFIX + READ_PATHS[scope], {"application/json"})
     return project_review(scope, json.loads(body))
+
+
+def _review_display_data(value):
+    """Keep review layout metadata and visible values, stripping private material."""
+    if isinstance(value, list):
+        return [_review_display_data(item) for item in value]
+    if not isinstance(value, dict):
+        return _text(value) if isinstance(value, str) else value
+    if PRIVATE_COLUMN.search(str(value.get("label") or "")):
+        return {key: item for key, item in value.items() if key in {"id", "key", "label", "column", "colspan", "rowspan"}}
+    result = {key: _review_display_data(item) for key, item in value.items()
+              if not PRIVATE_COLUMN.search(key)
+              and not re.search(r"(?:^|_)(?:token|secret|password|open_id|file_path|stored_path|url|href|options|people_options)(?:_|$)", key, re.I)}
+    columns = _list(result.get("columns"))
+    if columns:
+        keys = {column.get("key") for column in columns if isinstance(column, dict)
+                and not PRIVATE_COLUMN.search(str(column.get("label") or ""))}
+        result["columns"] = [column for column in columns if isinstance(column, dict) and column.get("key") in keys]
+        for row in _list(result.get("rows")):
+            if isinstance(row, dict) and isinstance(row.get("cells"), dict):
+                row["cells"] = {key: val for key, val in row["cells"].items() if key in keys}
+    return result
+
+
+def read_native_review(scope):
+    raw = json.loads(read_resource(API_PREFIX + READ_PATHS[scope], {"application/json"}))
+    projected = project_review(scope, raw)
+    from .handover_review_frame import snapshot
+
+    if scope in "ABCDE":
+        session = _mapping(raw.get("session"))
+        context = _mapping(raw.get("review_context"))
+        document = _mapping(raw.get("document"))
+        native = {"ok": True, "building": LABELS[scope],
+                  "session": {key: session[key] for key in ("session_id", "building", "duty_date", "duty_shift",
+                              "batch_key", "confirmed", "revision", "document_revision", "updated_at", "created_at",
+                              "has_output_file", "has_capacity_output_file") if key in session} if session else None,
+                  "review_context": _review_display_data(context),
+                  "document": _review_display_data({key: document[key] for key in
+                      ("title", "fixed_blocks", "sections", "footer_blocks", "cooling_pump_pressures",
+                       "capacity_room_inputs") if key in document}),
+                  "document_omitted": bool(raw.get("document_omitted")),
+                  "history": {"sessions": []}}
+        if isinstance(raw.get("review_ui"), dict):
+            native["review_ui"] = _review_display_data(raw["review_ui"])
+        history = _mapping(raw.get("history"))
+        batch = projected.get("batch") or {}
+        if batch:
+            params = urlencode({"duty_date": batch["date"], "duty_shift": batch["shift"], "history_date": batch["date"]})
+            try:
+                history_payload = json.loads(read_resource(
+                    f"{API_PREFIX}{scope.lower()}/history?{params}", {"application/json"}, timeout=2))
+                if (isinstance(history_payload, dict) and history_payload.get("ok") is True and _matches_building(history_payload, scope)
+                        and history_payload.get("building") == LABELS[scope]):
+                    history = _mapping(history_payload.get("history")) or history
+            except (TimeoutError, OSError, ValueError, http.client.HTTPException):
+                pass
+        native["history"] = _review_display_data({
+            key: history[key] for key in ("latest_session_id", "selected_session_id", "selected_is_latest",
+                "selected_in_history_list", "selected_history_excluded_reason", "history_limit", "history_rule")
+            if key in history
+        })
+        native["history"]["sessions"] = [_review_display_data({
+            key: item[key] for key in ("session_id", "building", "duty_date", "duty_shift", "revision",
+                "confirmed", "updated_at", "has_output_file", "has_capacity_output_file", "is_latest", "label")
+            if key in item
+        }) for item in _list(history.get("sessions")) if isinstance(item, dict) and _matches_building(item, scope)]
+        native["shared_blocks"] = {}
+        for key in ("substation_110kv", "outdoor_temperature"):
+            shared = _mapping(_mapping(raw.get("shared_blocks")).get(key))
+            if shared.get("batch_key") == f'{batch.get("date")}|{batch.get("shift")}':
+                native["shared_blocks"][key] = _review_display_data(shared)
+        if projected["status"] == "pending":
+            native["document"] = {}
+            if not projected.get("batch"):
+                native["session"] = None
+    else:
+        native = snapshot(scope, projected)
+        # Use native schema for the station cards while retaining the existing
+        # scope boundary on H's cross-building duty-focus and personnel list.
+        if scope == "H":
+            schemas = _list(raw.get("section_schema"))
+            original_sections = _mapping(raw.get("sections"))
+            native["section_schema"] = _review_display_data(schemas)
+            native["sections"] = {
+                section["name"]: _review_display_data({**section, "rows": _list(original_sections.get(section["name"]))}).get("rows", [])
+                for section in schemas if isinstance(section, dict) and isinstance(section.get("name"), str)
+            }
+            focus = _mapping(raw.get("duty_focus"))
+            if focus.get("date_text") == projected["batch"]["date"] and focus.get("shift") == projected["batch"]["shift"]:
+                native["duty_focus"] = _review_display_data({
+                    key: focus[key] for key in ("date_text", "shift", "check_items", "checks") if key in focus
+                })
+        if scope == "110":
+            upload = _mapping(raw.get("upload"))
+            native["upload"] = _review_display_data({key: upload[key] for key in
+                ("status", "parsed_110kv_rows", "parsed_main_transformer_rows", "cloud_sync") if key in upload})
+    if isinstance(raw.get("display_state"), dict):
+        display_fields = ("mode", "header_badges", "confirm_badge", "lock_state", "history_hint",
+                          "save_state", "download_state", "capacity_download_state", "confirm_state",
+                          "cloud_sheet", "excel_sync", "capacity_sync", "document_state", "defaults_sync",
+                          "status_banners", "actions")
+        native["display_state"] = _review_display_data({
+            key: raw["display_state"][key] for key in display_fields
+            if key in raw["display_state"]})
+    return {**projected, "native": native}
 
 
 def install_handover_review(app, controller, runtime):
@@ -313,12 +419,13 @@ def install_handover_review(app, controller, runtime):
         if not original_url(scope, configured):
             data = {"scope": scope, "status": "unconfigured"}
         else:
-            def load():
-                data = read_upstream(scope)
-                return data, source_version(scope) if frame and data["status"] == "ready" else None
-
             try:
-                data, version = await asyncio.wait_for(asyncio.to_thread(load), timeout=TIMEOUT)
+                if frame:
+                    data, version = await asyncio.wait_for(asyncio.gather(
+                        asyncio.to_thread(read_native_review, scope),
+                        asyncio.to_thread(source_version, scope)), timeout=TIMEOUT)
+                else:
+                    data = await asyncio.wait_for(asyncio.to_thread(read_upstream, scope), timeout=TIMEOUT)
             except (TimeoutError, OSError, ValueError, RecursionError, http.client.HTTPException):
                 data = {"scope": scope, "status": "unavailable"}
             with request_profile_read(None):

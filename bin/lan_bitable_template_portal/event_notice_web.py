@@ -331,6 +331,12 @@ def install_event_notice_web(app,controller,runtime):
                     data=await asyncio.to_thread(manager.save_metadata,identity,actor,scopes,body.get('patch') or {},body.get('base') or {})
                 elif action=='retry':
                     data=await asyncio.to_thread(manager.retry,identity,str(body.get('operation_id') or ''),body.get('confirm_uncertain') is True)
+                elif action=='rollback-end':
+                    from .module_access import session_engineer_professions
+                    professions=await asyncio.to_thread(session_engineer_professions,runtime.auth_manager,session)
+                    data=await asyncio.to_thread(manager.rollback_end,identity,str(body.get('rollback_token') or ''),actor,scopes,
+                        authorized=authorized,professions=professions)
+                    data['list_visible']=list_visible(data,authorized,scopes) if data.get('access_scopes') else False
                 elif action=='delete':
                     from .account_policy import require_notice_delete
                     from .module_access import session_engineer_professions

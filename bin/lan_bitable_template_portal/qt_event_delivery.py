@@ -69,6 +69,9 @@ class QtEventDelivery:
         remove = (self.runtime.execute_local_remove_active_item if local_only
                   else self.runtime.execute_local_delete_active_item)
         with self.lock(event_id or active or record):
+            from .event_notice_delivery import pending_end_rollback
+            if pending_end_rollback(self.store,target):
+                return {"ok":False,"message":"事件回退结果待核验，请先在网页完成原回退。"}
             if self.bound_event(target, active, record) != event_id:
                 return {"ok": False, "message": "活动事件已变化，请刷新列表后核对。"}
             event = self.store.get_document(EVENTS, event_id) if event_id else None
@@ -200,7 +203,7 @@ class QtEventDelivery:
         if prior:
             return self.replay(prior, identity, target)
         event_id = self.bound_event(target, active, record) or target or active or record
-        from .event_notice_delivery import EventNoticeDelivery
+        from .event_notice_delivery import EventNoticeDelivery, pending_end_rollback
         from .alarm_automation import needs_match
         check_auto = action == 'start' and not target and needs_match(self.store, data['text'])
         admission = EventNoticeDelivery(self.runtime).lock('auto-settings') if check_auto else nullcontext()
@@ -223,6 +226,8 @@ class QtEventDelivery:
             if event.get("target_record_id") and target and event["target_record_id"] != target:
                 raise PortalError("所选多维记录与原事件不一致，请核对。")
             target = target or event.get("target_record_id") or ""
+            if pending_end_rollback(self.store,target):
+                raise PortalError("事件回退结果待核验，请先在网页完成原回退。")
             lifecycle = (self.store.get_document(event_priority.NAMESPACE, target) or {}) if target else {}
             reopened = (event.get("state") == "ended" and latest and latest.get("archive_state") == "synced"
                         and lifecycle.get("state") == "active" and not lifecycle.get("qt_event_id"))

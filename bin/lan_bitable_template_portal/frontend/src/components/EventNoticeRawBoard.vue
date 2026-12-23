@@ -37,7 +37,8 @@ const options=ref<Dict>({}),rows=shallowRef<Dict[]>([]),error=ref(''),warning=re
 const openedHistory=ref(new Set<string>()),sourceSettled=ref(false);
 const defaultsOpen=ref(false),defaultsBusy=ref(false),defaultsError=ref(''),selected=ref<string[]>([]);
 const focusedCard=ref<InstanceType<typeof EventNoticeRawCard>>();
-defineExpose({guardNavigation:()=>focusedCard.value?.guardNavigation()!==false});
+const eventBrowser=ref<{guardNavigation:()=>boolean}>();
+defineExpose({guardNavigation:()=>focusedCard.value?.guardNavigation()!==false&&eventBrowser.value?.guardNavigation()!==false});
 let generation=0,timer=0,disposed=false;
 let listRead:AbortController|undefined,sourceRead:AbortController|undefined;
 let lastSourceRead=0,lastLocalRead=0,rapidUntil=0;

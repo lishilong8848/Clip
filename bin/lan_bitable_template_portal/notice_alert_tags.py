@@ -261,9 +261,7 @@ class NoticeAlertTags:
 
 def install_notice_alert_tag_routes(app, controller, runtime, recommend):
     from .server import _send_text_to_open_ids_guarded
-    from .notice_recipients import current_supervisors
-    tagging = NoticeAlertTags(runtime.service, recommend, _send_text_to_open_ids_guarded, store=runtime.state_store,
-        get_supervisors=lambda job: current_supervisors(runtime.auth_manager, job))
+    tagging = NoticeAlertTags(runtime.service, recommend, _send_text_to_open_ids_guarded, store=runtime.state_store)
     runtime.notice_alert_tags = tagging
     worker = None
 

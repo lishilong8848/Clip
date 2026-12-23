@@ -4135,6 +4135,9 @@ def render_workbench_lite(
     function friendlyLiteMessage(message) {{
       const raw = String(message || '').trim();
       if (!raw) return '操作失败';
+      if (/failed to fetch|networkerror|load failed|failed to load resource/i.test(raw)) {{
+        return '连接中断，暂未取得服务器回执，请检查网络后核对办理结果。';
+      }}
       if (/HTTPSConnectionPool|Read timed out|read timeout/i.test(raw)) {{
         return '飞书接口等待超时，通告结果暂不能确认。请刷新核验本条通告，不要重新新增或反复发送。';
       }}
@@ -9871,6 +9874,84 @@ def render_workbench_lite(
       modal.onkeydown = event => {{ if (event.key === 'Escape') {{ event.preventDefault(); dismiss(); }} }};
       close.focus();
     }}
+    const uncertainNotices = new Map();
+    function noticeReceiptKey(payload) {{
+      return JSON.stringify([payload.scope, payload.work_type, payload.action,
+        payload.source_record_id, payload.target_record_id, payload.active_item_id, payload.record_id]);
+    }}
+    async function lookupNoticeReceipt(payload) {{
+      const params = new URLSearchParams({{operation_id:payload.operation_id, work_type:payload.work_type}});
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4500);
+      try {{
+        const response = await fetch('/api/workbench-actions/receipt?' + params, {{
+          cache:'no-store', credentials:'same-origin', signal:controller.signal,
+        }});
+        const data = await response.json();
+        if (response.ok && data.ok === true && typeof data.data?.job_id === 'string') return data.data.job_id;
+      }} catch (error) {{
+        // An unreadable response is different from an authenticated empty lookup.
+      }} finally {{
+        clearTimeout(timer);
+      }}
+      return null;
+    }}
+    async function submitLiteNotice(payload, form) {{
+      const key = noticeReceiptKey(payload);
+      const previous = uncertainNotices.get(key);
+      const recovered = jobId => {{
+        uncertainNotices.delete(key);
+        return {{response:{{ok:true}},data:{{ok:true,job_id:jobId}}}};
+      }};
+      const unknown = '提交结果待核对，填写已保留。连接恢复后再次点击发送，会先核对原任务。';
+      if (previous) {{
+        const jobId = await lookupNoticeReceipt(previous);
+        if (jobId === null) throw new Error(unknown);
+        payload.operation_id = previous.operation_id;
+        payload.patch.operation_id = previous.operation_id;
+        form.dataset.submitOperationId = previous.operation_id;
+        if (jobId) {{
+          const changes = patch => JSON.stringify(patch, (field, value) =>
+            ['actual_action_time','response_time','operation_id'].includes(field) ? undefined : value);
+          if (changes(payload.patch) !== changes(previous.patch)) {{
+            throw new Error('已查到原任务 ' + jobId + '，本次修改未发送。请先核对原通告办理结果。');
+          }}
+          Object.assign(payload, previous);
+          return recovered(jobId);
+        }}
+      }}
+      const body = JSON.stringify(payload);
+      for (let attempt = 0; attempt < 2; attempt++) {{
+        if (!form.isConnected) throw new Error('通告页面已切换，请核对原任务。');
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 20000);
+        try {{
+          const response = await fetch('/api/workbench-actions', {{
+            method:'POST', headers:{{'Content-Type':'application/json'}}, body, signal:controller.signal,
+          }});
+          const data = await response.json().catch(() => null);
+          if (data?.ok === false || (response.status < 500 && response.status !== 408 &&
+              (!response.ok || data?.job_id || data?.data?.job_id))) {{
+            uncertainNotices.delete(key);
+            return {{response,data:data || {{}}}};
+          }}
+        }} catch (error) {{
+          if (!(error instanceof TypeError) && error?.name !== 'AbortError') throw error;
+        }} finally {{
+          clearTimeout(timer);
+        }}
+        uncertainNotices.set(key, payload);
+        setLiteStatus('连接中断，正在核对原任务，请勿重复发送…');
+        let found = null;
+        for (const delay of [0, 400, 1000]) {{
+          if (delay) await sleep(delay);
+          found = await lookupNoticeReceipt(payload);
+          if (found) return recovered(found);
+        }}
+        if (found === null || attempt || !form.isConnected) throw new Error(unknown);
+        setLiteStatus('未查到受理记录，正在按原操作号重试…');
+      }}
+    }}
     async function pollSubmittedJob(jobId, label, payload) {{
       if (!jobId) return false;
       const startedAt = Date.now();
@@ -10116,12 +10197,7 @@ def render_workbench_lite(
         setLiteFormDirty(false);
         clearLiteHtmlCache();
         await nextBrowserTurn();
-        let response = await fetch('/api/workbench-actions', {{
-          method: 'POST',
-          headers: {{ 'Content-Type': 'application/json' }},
-          body: JSON.stringify(payload),
-        }});
-        let data = await response.json().catch(() => ({{}}));
+        let {{response, data}} = await submitLiteNotice(payload, form);
         while (data.error_code === 'confirmation_required' && ['active_events','plan_convergence_unmatched'].includes(data.details?.kind)) {{
           const activeEvents = data.details.kind === 'active_events';
           const key = activeEvents ? 'active_event_confirmation' : 'plan_convergence_confirmation';
@@ -10134,8 +10210,7 @@ def render_workbench_lite(
             setLiteFormDirty(true); setLiteStatus('已取消发送，填写已保留'); return;
           }}
           payload[key] = mark;
-          response = await fetch('/api/workbench-actions', {{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(payload)}});
-          data = await response.json().catch(() => ({{}}));
+          ({{response, data}} = await submitLiteNotice(payload, form));
         }}
         if (handleLiteAuthRequired(response, data)) return;
         if (!response.ok || data.ok === false) throw new Error(data.error || '提交失败');
@@ -10150,7 +10225,8 @@ def render_workbench_lite(
         if (payload) removeOptimisticSubmission(payload);
         const message = error && error.message ? error.message : '提交失败';
         showLiteError(message);
-        setLiteStatus('提交失败：' + friendlyLiteMessage(message));
+        setLiteStatus(uncertainNotices.has(noticeReceiptKey(payload || {{}}))
+          ? message : '提交失败：' + friendlyLiteMessage(message));
       }} finally {{
         if (!accepted) setFormSubmitBusy(form, false);
       }}

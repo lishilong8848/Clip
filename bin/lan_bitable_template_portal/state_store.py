@@ -7865,6 +7865,47 @@ class LanPortalStateStore:
                 )
             conn.commit()
 
+    @staticmethod
+    def _apply_event_end_rollback(item, field_name, confirmed_at):
+        item["end_time"] = ""
+        item["status"] = "已恢复待闭环" if item.get("recover_time") else "处理中"
+        item["_end_rollback_confirmed_at"] = confirmed_at
+        item["_end_rollback_field"] = field_name
+        for key in ("raw_fields", "display_fields"):
+            item[key] = {**(item.get(key) or {}), field_name: None if key == "raw_fields" else ""}
+
+    def patch_event_month_end_rollback(self, record_id: str, field_name: str) -> None:
+        confirmed_at = time.time()
+        with self._lock, closing(self._connect()) as conn:
+            self._ensure_schema_locked(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """SELECT r.snapshot_id,r.source_key,r.payload_json,m.counts_json
+                   FROM event_month_snapshot_manifest m
+                   JOIN event_month_snapshot_records r ON r.snapshot_id=m.snapshot_id
+                   WHERE m.status='active' AND r.source_record_id=?""",
+                (record_id,),
+            ).fetchall()
+            counts_by_snapshot = {}
+            for row in rows:
+                item = self._loads(row["payload_json"], {})
+                old_status = item.get("status") or "未知"
+                self._apply_event_end_rollback(item, field_name, confirmed_at)
+                counts = counts_by_snapshot.setdefault(row["snapshot_id"], self._loads(row["counts_json"], {}))
+                statuses = counts.setdefault("by_status", {})
+                if old_status != item["status"]:
+                    statuses[old_status] = max(0, int(statuses.get(old_status) or 0) - 1)
+                    statuses[item["status"]] = int(statuses.get(item["status"]) or 0) + 1
+                conn.execute(
+                    """UPDATE event_month_snapshot_records SET payload_json=?
+                       WHERE snapshot_id=? AND source_key=? AND source_record_id=?""",
+                    (self._json(item), row["snapshot_id"], row["source_key"], record_id),
+                )
+            for snapshot_id, counts in counts_by_snapshot.items():
+                conn.execute("UPDATE event_month_snapshot_manifest SET counts_json=? WHERE snapshot_id=?",
+                             (self._json(counts), snapshot_id))
+            conn.commit()
+
     def replace_event_month_snapshot(
         self,
         month: str,
@@ -7916,6 +7957,19 @@ class LanPortalStateStore:
                            GROUP BY r.source_record_id""",
                         (fetch_started_at,),
                     ).fetchall())
+                rollbacks = {}
+                if fetch_started_at:
+                    rollbacks = {row["source_record_id"]: (row["field_name"], row["confirmed_at"]) for row in conn.execute(
+                        """SELECT r.source_record_id,
+                                  json_extract(r.payload_json, '$._end_rollback_field') AS field_name,
+                                  MAX(json_extract(r.payload_json, '$._end_rollback_confirmed_at')) AS confirmed_at
+                           FROM event_month_snapshot_manifest m
+                           JOIN event_month_snapshot_records r ON r.snapshot_id=m.snapshot_id
+                           WHERE m.status='active'
+                             AND json_extract(r.payload_json, '$._end_rollback_confirmed_at') > ?
+                           GROUP BY r.source_record_id""",
+                        (fetch_started_at,),
+                    ).fetchall() if row["field_name"]}
                 now = time.time()
                 conn.execute(
                     """
@@ -7955,6 +8009,13 @@ class LanPortalStateStore:
                         ).hexdigest()
                     if source_record_id in transfers:
                         self._apply_event_transfer_to_snapshot(item, transfer_field, transfers[source_record_id])
+                    if source_record_id in rollbacks:
+                        old_status = str(item.get("status") or "未知").strip() or "未知"
+                        self._apply_event_end_rollback(item, *rollbacks[source_record_id])
+                        if old_status != item["status"]:
+                            statuses = counts["by_status"]
+                            statuses[old_status] = max(0, int(statuses.get(old_status) or 0) - 1)
+                            statuses[item["status"]] = int(statuses.get(item["status"]) or 0) + 1
                     conn.execute(
                         """
                         INSERT OR REPLACE INTO event_month_snapshot_records(
@@ -7988,10 +8049,10 @@ class LanPortalStateStore:
                 conn.execute(
                     """
                     UPDATE event_month_snapshot_manifest
-                    SET status = 'active', finished_at = ?, updated_at = ?
+                    SET status = 'active', finished_at = ?, updated_at = ?, counts_json = ?
                     WHERE snapshot_id = ?
                     """,
-                    (now, now, snapshot_id),
+                    (now, now, self._json(counts), snapshot_id),
                 )
                 conn.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
@@ -8782,6 +8843,17 @@ class LanPortalStateStore:
                     """INSERT OR IGNORE INTO runtime_task_queue
                        (queue_name,job_id,status,available_at,lease_until,attempts,last_error,payload_json,created_at,updated_at)
                        VALUES ('qt_action',?,'queued',?,0,0,'','{}',?,?)""", (job_id, now, now, now))
+
+    def find_notice_receipt(self, operation_id: str) -> dict[str, Any] | None:
+        """Read only on recovery when this worker has no copy of the action."""
+        with self._lock, closing(self._connect()) as conn:
+            self._ensure_schema_locked(conn)
+            row = conn.execute(
+                """SELECT payload_json FROM notice_actions
+                   WHERE json_extract(payload_json, '$.operation_id') = ?
+                   ORDER BY updated_at DESC LIMIT 1""", (operation_id,)
+            ).fetchone()
+        return self._loads(row["payload_json"], {}) if row else None
 
     def find_qt_event_wait_job(self, operation_id: str) -> dict[str, Any] | None:
         if not operation_id:

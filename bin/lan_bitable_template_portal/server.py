@@ -5662,6 +5662,11 @@ class PortalRuntime:
                 )
             except PortalError as exc:
                 return self._send_json(400, {"ok": False, "error": str(exc)})
+        if parsed.path == "/api/workbench-actions/receipt":
+            operation_id = (parse_qs(parsed.query).get("operation_id") or [""])[0]
+            job = self.service.notice_job_for_operation(operation_id, session)
+            visible = job and self._job_visible_to_session(job, session)
+            return self._send_json(200, {"ok": True, "data": {"job_id": job["job_id"] if visible else ""}})
         if parsed.path.startswith("/api/jobs/"):
             job_id = parsed.path.rsplit("/", 1)[-1].strip()
             job = self.service.get_job(job_id)

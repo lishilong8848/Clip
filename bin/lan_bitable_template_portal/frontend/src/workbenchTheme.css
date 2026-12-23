@@ -31,6 +31,13 @@
     padding: 10px 12px;
   }
 
+  html.workspace-v2[data-v2-theme] .v2-shell:not(.is-print) .v2-main .evt-desk .evt-bar {
+    padding: 6px 10px;
+  }
+  html.workspace-v2[data-v2-theme] .v2-shell:not(.is-print) .v2-main .evt-desk .evt-bar h1 {
+    font-size: 19px;
+  }
+
   html.workspace-v2[data-v2-theme] .v2-shell:not(.is-print) .v2-main
   :is(.serenity-panel, .evt-index, .evt-record, .evt-pending, .repair-desk-record, .ins-desk .ins-panel,
     .tool-desk :is(.td-panel, .pair-assets), .rd-desk .rd-panel, .ops-desk .ops-panel, .lp-desk .lp-panel, .cab-desk .cab-panel,

@@ -14,7 +14,7 @@ const targets=()=>[
   {channel:'dingtalk',name:'设施协同群',state:'uncertain',reason:'模拟回执未返回，群内需核对'},
 ];
 function row(id,title,specialty,state='active'){
-  return {event_id:id,text:raw(title,state==='ended'?'结束':'更新','已完成现场复核，值班人员跟踪运行状态。'),created_at:Date.now()/1000,created_by:'offline-duty',
+  return {event_id:id,target_record_id:'rec'+id.slice(-12),...(state==='ended'?{rollback_token:'undo-'+id}:{}),text:raw(title,state==='ended'?'结束':'更新','已完成现场复核，值班人员跟踪运行状态。'),created_at:Date.now()/1000,created_by:'offline-duty',
     state,metadata:{summary:title,building:'A',specialty,level:'I3',event_source:'巡检发现',occurrence_time:date('09:15'),recover_time:state==='ended'?date('10:00'):'',transfer_to_overhaul:false},
     metadata_revision:2,sync_state:'synced',missing:[],delivery:{state:'sent',action:'update',operation_id:'fixture-'+id,targets:targets().map(t=>({...t,state:'sent',reason:''}))}};
 }
@@ -65,6 +65,7 @@ export async function fixture(assets,frontend,canDelete=false){
             if(accepted.has(b.operation_id))return ok(accepted.get(b.operation_id));
             if(b.action==='start'&&failCreate){failCreate=false;return fail(503,'模拟受理响应中断，请核验原发送');}
             const item=r||newRow(b.event_id);item.state=b.action==='end'?'ended':'active';item.text=b.text;updateMeta(item,b.metadata_patch);
+            if(b.action==='end')item.rollback_token='undo-'+item.event_id;
             item.delivery={action:b.action,operation_id:b.operation_id,state:'sent',targets:[{channel:'feishu',name:'园区 I3 值班群',state:'sent'},...options.defaults.robot_ids.map(id=>({channel:'dingtalk',state:'sent',name:options.robots.find(robot=>robot.id===id).name}))]};
             rows.set(item.event_id,item);const receipt={...structuredClone(item),list_visible:true};accepted.set(b.operation_id,receipt);return ok(receipt);}
           case 'retry':{
@@ -75,6 +76,10 @@ export async function fixture(assets,frontend,canDelete=false){
             if(!options.can_delete)return fail(403,'当前账号无删除权限');
             if(failDelete){failDelete=false;return fail(503,'模拟删除未完成，记录仍保留');}
             rows.delete(b.event_id);return ok({deleted:true});
+          case 'rollback-end':
+            if(!r||r.state!=='ended'||r.rollback_token!==b.rollback_token)return fail(409,'原事件状态已变化');
+            r.state='active';delete r.rollback_token;r.delivery.state='superseded';
+            return ok({...r,list_visible:true});
           default:return fail(404,'未知模拟接口');
         }
       }

@@ -63,6 +63,7 @@ let initial=props.row?.event_id||'';
 try{if(props.creation)initial=sessionStorage.getItem(pointer)||'';}catch{}
 const cardHeight=ref(600);
 const eventId=ref(initial||'web_'+uuid()),current=ref<Dict>(props.row||{}),text=ref(''),editingAction=ref(''),busy=ref(false),saving=ref(false),error=ref(''),saveError=ref(''),frozen=ref<Dict|null>(null),deleteOpen=ref(false),retryOpen=ref(false),metadataOpen=ref(innerWidth>=850),textBox=ref<HTMLTextAreaElement|null>(null);
+const rollbackOpen=ref(false),rollbackError=ref('');
 const fields:Record<string,string>={summary:'告警描述',building:'楼栋',specialty:'专业',level:'事件等级',event_source:'来源',occurrence_time:'发生时间'};
 const empty=()=>({summary:'',building:'',specialty:'',level:'',event_source:'',occurrence_time:'',recover_time:'',transfer_to_overhaul:false});
 const base=ref<Dict>({...empty(),...(props.row?.metadata||{})}),metadata=ref<Dict>({...base.value});
@@ -113,6 +114,18 @@ const sealScopes=computed(()=>{
 function edit(action:string){
   if(busy.value)return;
   error.value='';editingAction.value=action;composerOpen.value=true;persist();void nextTick(()=>textBox.value?.focus());
+}
+async function rollbackEnd(){
+  if(busy.value||saving.value||!current.value.rollback_token)return;
+  busy.value=true;rollbackError.value='';
+  try{
+    const result=await requestJson('/api/workbench-events/rollback-end?work_type=event',{method:'POST',
+      body:JSON.stringify({scope:props.scope,event_id:eventId.value,rollback_token:current.value.rollback_token})});
+    if(result.event_id!==eventId.value||result.state!=='active')throw new Error('回退结果尚未确认，请重试原操作。');
+    merge(result);editingAction.value='';text.value='';frozen.value=null;persist();
+    rollbackOpen.value=false;emit('changed',result);
+  }catch(e){rollbackError.value=(e as Error).message;}
+  finally{busy.value=false;}
 }
 async function send(){
   if(busy.value||!text.value.trim())return;

@@ -1,6 +1,6 @@
 <div class="evt-board" data-v2-inline-feedback>
   <header v-if="!focusEventId" class="evt-bar">
-    <div><h1>事件通告</h1><small>{{ ['ALL','CAMPUS'].includes(scope)?'授权楼栋':/^[A-EH]$/.test(scope)?scope+'楼':scope }} · 手动 I3 通告发飞书 I3 群，告警自动首报不发飞书</small></div>
+    <div class="evt-bar-identity"><h1>事件通告</h1><small>{{ ['ALL','CAMPUS'].includes(scope)?'授权楼栋':/^[A-EH]$/.test(scope)?scope+'楼':scope }} · 手动 I3 通告发飞书 I3 群，告警自动首报不发飞书</small></div>
     <div class="evt-actions">
       <button type="button" :disabled="!options.user_id || defaultsBusy" @click="openDefaults">默认钉钉机器人 · {{defaultNames}}</button>
       <button type="button" :disabled="loading || !options.user_id" @click="load(true)">{{loading?'读取中…':'刷新'}}</button>
@@ -19,9 +19,9 @@
       <small>{{error?'暂未取得操作权限，请重试读取。':'正在读取权限和默认机器人，完成后即可发送。'}}</small>
     </div>
     <template v-else>
-      <EventNoticeRawCard :key="context+':new'" creation :initial-text="pendingText" :options="options" :scope="scope" @changed="changed" @accepted="accepted" />
-      <EventDeskBrowser :key="context" :ongoing="ongoing" :accepted-id="acceptedId" :history="history" :loading="loading" :failed="!!error" :title-of="historyTitle" :date-of="eventNoticeTimeLabel">
-        <template #record="{row}"><EventNoticeRawCard :row="row" :scope="scope" :options="options" @changed="changed" /></template>
+      <EventDeskBrowser ref="eventBrowser" :key="context" :ongoing="ongoing" :accepted-id="acceptedId" :history="history" :loading="loading" :failed="!!error" :title-of="historyTitle" :date-of="eventNoticeTimeLabel">
+        <template #creation><EventNoticeRawCard :key="context+':new'" creation :initial-text="pendingText" :options="options" :scope="scope" @changed="changed" @accepted="accepted" /></template>
+        <template #record="{row,register}"><EventNoticeRawCard :ref="register" :row="row" :scope="scope" :options="options" @changed="changed" /></template>
       </EventDeskBrowser>
     </template>
   </template>

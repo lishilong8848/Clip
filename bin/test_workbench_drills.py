@@ -75,6 +75,7 @@ def test_overnight_exact_match_and_no_cross_group_or_month():
     store = local_store(plan)
     result = desk.pending_drills(store, roster, 'E', NOW)
     roster.assert_called_once_with(DAY)
+
     assert (result['date'], result['shift'], result['month'], result['valid_until']) == (
         DAY, '夜', '2026-12', '2027-01-01T00:00:00+08:00')
     assert result['items'][0]['groups'] == ['B班']
@@ -93,6 +94,21 @@ def test_overnight_exact_match_and_no_cross_group_or_month():
     assert result['valid_until'] == '2027-01-01T08:00:00+08:00'
     roster.assert_called_once_with(DAY)
 
+
+def test_daily_report_uses_actual_closure_and_today_plan():
+    from lan_bitable_template_portal.daily_report_drills import report_zhihang_drills
+    from lan_bitable_template_portal.portal_service import MaintenancePortalService
+    plan = batch(EVENT | {'closeTime': DAY + ' 23:15:00'})
+    assert plan['completed_at'] == {'E:A': DAY + 'T23:15:00+08:00'}
+    service = object.__new__(MaintenancePortalService)
+    service._state_store = local_store(plan)
+    rows = report_zhihang_drills(service, 'E', NOW - dt.timedelta(days=1), NOW)
+    assert {row['action_summary']: row['status_tone'] for row in rows} == {
+        '智航·A班关闭': 'completed', '智航·B班计划': 'ongoing'
+    }
+    service._state_store = local_store(batch(EVENT))
+    rows = report_zhihang_drills(service, 'E', NOW - dt.timedelta(days=1), NOW)
+    assert [row['action_summary'] for row in rows] == ['智航·B班计划']
 
 def test_missing_or_fully_completed_plans_skip_roster_but_unavailable_sources_raise():
     roster = Mock(return_value={'date': DAY, 'complete': True, 'people': [CREW]})

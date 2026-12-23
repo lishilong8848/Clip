@@ -7212,6 +7212,20 @@ class FastAPIPortalController:
             except Exception as exc:
                 return self._portal_error_response(exc, default_status=403)
 
+        @app.get("/api/workbench-actions/receipt")
+        async def workbench_receipt(request: Request, operation_id: str):
+            session = self._current_session(request)
+            if session is None:
+                return self._auth_required_response()
+            job = await asyncio.to_thread(
+                PortalRuntime.service.notice_job_for_operation, operation_id, session
+            )
+            visible = job and self._job_visible_to_session(job, session)
+            return JSONResponse(
+                {"ok": True, "data": {"job_id": job["job_id"] if visible else ""}},
+                headers={"Cache-Control": "private, no-store"},
+            )
+
         @app.post("/api/maintenance-actions")
         @app.post("/api/workbench-actions")
         async def workbench_actions(request: Request):

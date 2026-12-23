@@ -25843,6 +25843,8 @@ class MaintenancePortalService(RepairOperationsMixin):
         text = str(status or "").strip()
         if re.search(r"失败|异常|超时|错误", text):
             return "error"
+        if re.search(r"未完成|未结束|未闭环|未恢复", text):
+            return "warning"
         if re.search(r"待处理|待闭环|待跟进|未开始|待签|待上传", text):
             return "warning"
         if re.search(r"结束|完成|闭环|已上传|已录入", text):
@@ -27857,6 +27859,8 @@ class MaintenancePortalService(RepairOperationsMixin):
             "repair": "检修",
             "mop": "维护单",
             "water": "水耗",
+            "drill": "演练",
+            "training": "培训",
         }
         groups: list[dict[str, Any]] = []
         for category, label in labels.items():
@@ -27918,6 +27922,18 @@ class MaintenancePortalService(RepairOperationsMixin):
             window_start=window_start,
             window_end=window_end,
         )
+        try:
+            from .daily_report_drills import report_drill_tasks
+            tasks.extend(report_drill_tasks(self, scope, window_start, window_end))
+        except Exception:
+            logging.getLogger(__name__).warning("每日工作汇总读取演练失败", exc_info=True)
+            warnings.append("演练数据暂未核对")
+        try:
+            from .daily_report_drills import report_zhihang_drills
+            tasks.extend(report_zhihang_drills(self, self._normalize_scope(scope), window_start, window_end))
+        except Exception:
+            logging.getLogger(__name__).warning("每日工作汇总读取智航演练失败", exc_info=True)
+            warnings.append("智航演练数据暂未核对")
         existing_event_titles = {
             re.sub(r"\s+", "", str(item.get("title") or ""))
             for item in tasks
@@ -28210,13 +28226,16 @@ class MaintenancePortalService(RepairOperationsMixin):
         type_labels = {
             WORK_TYPE_MAINTENANCE: "维保",
             WORK_TYPE_CHANGE: "变更",
-            WORK_TYPE_REPAIR: "检修",
+            WORK_TYPE_REPAIR: "检修通告",
             WORK_TYPE_POLLING: "轮巡",
             WORK_TYPE_ADJUST: "调整",
             WORK_TYPE_POWER: "上下电",
             "event": "事件",
-            "repair_project": "检修",
-            "mop": "维护单",
+            "repair_project": "维修",
+            "drill": "演练",
+            "training": "培训",
+            "learning": "培训",
+            "mop": "维护",
             "water": "水耗",
         }
 
@@ -28230,7 +28249,12 @@ class MaintenancePortalService(RepairOperationsMixin):
             ]
 
         def task_type(task: dict[str, Any]) -> str:
-            key = str(task.get("type_key") or task.get("category") or "")
+            category = str(task.get("category") or "")
+            if category == "repair":
+                return "维修"
+            if category in {"drill", "training", "learning", "mop"}:
+                return type_labels[category]
+            key = str(task.get("type_key") or category)
             return type_labels.get(
                 key,
                 self._daily_report_markdown(
@@ -28283,19 +28307,13 @@ class MaintenancePortalService(RepairOperationsMixin):
                 details.append(specialty)
             return "，".join(details)
 
-        def task_line(task: dict[str, Any]) -> str:
-            detail = task_detail(task)
-            return (
-                f"【{task_type(task)}】"
-                f"{self._daily_report_markdown(task.get('title'), limit=96)}"
-                + (f"　{detail}" if detail else "")
-            )
-
         focus_entries: list[tuple[bool, str]] = []
         work_entries: list[tuple[str, dict[str, Any]]] = []
-        ongoing_entries: list[tuple[str, dict[str, Any]]] = []
-        focused_event_tasks: set[str] = set()
-        legacy_event_titles: set[tuple[str, str]] = set()
+        grouped = {"未完成": {}, "已完成": {}}
+        event_details = {}
+        alert_events = []
+        category_order = ("演练", "维修", "变更", "事件", "培训", "维保", "维护", "检修通告", "轮巡", "调整", "上下电", "水耗")
+
 
         def collect(
             tasks: list[dict[str, Any]],
@@ -28303,7 +28321,6 @@ class MaintenancePortalService(RepairOperationsMixin):
             *,
             section_label: str = "",
         ) -> None:
-            prefix = f"【{section_label}】" if section_label else ""
             work_entries.extend((section_label, task) for task in tasks)
             for event in events:
                 raw_title = event.get("title") or "未命名事件"
@@ -28317,12 +28334,6 @@ class MaintenancePortalService(RepairOperationsMixin):
                 updates_after_end = event.get("updates_after_end") or []
                 if not late_rows and not isinstance(pending, dict) and not updates_after_end:
                     continue
-                if "task_ids" in event:
-                    focused_event_tasks.update(event["task_ids"] or [])
-                else:
-                    legacy_event_titles.add(
-                        (section_label, self._morning_meeting_normalized_title(raw_title))
-                    )
                 details = []
                 level = self._daily_report_markdown(event.get("level"), limit=30)
                 if level:
@@ -28355,60 +28366,62 @@ class MaintenancePortalService(RepairOperationsMixin):
                         f"结束后有 {len(updates_after_end)} 条更新时间待核对"
                         f"（最近 {latest[5:16]}）"
                     )
-                focus_entries.append(
-                    (
-                        bool(late_rows),
-                        f"{'🔴' if late_rows else '🟠'} "
-                        f"**{prefix}【事件】{title}**　" + "，".join(details),
-                    )
-                )
+                rendered = "，".join(details)
+                focus_entries.append((bool(late_rows), rendered))
+                alert_events.append((section_label, event, rendered))
+                for task_id in event.get("task_ids") or []:
+                    event_details[("id", str(task_id))] = (bool(late_rows), rendered, section_label)
+                if not event.get("task_ids"):
+                    event_details[(section_label, self._morning_meeting_normalized_title(raw_title))] = (bool(late_rows), rendered, section_label)
 
         if is_full_report:
             for section in building_sections:
-                collect(
-                    list(section.get("tasks") or []),
-                    list((section.get("event_sla") or {}).get("events") or []),
-                    section_label=self._daily_report_markdown(
-                        section.get("label"), limit=30
-                    ),
-                )
+                collect(list(section.get("tasks") or []), list((section.get("event_sla") or {}).get("events") or []),
+                        section_label=self._daily_report_markdown(section.get("label"), limit=30))
         else:
-            collect(
-                report_tasks(report.get("categories")),
-                list(event_sla.get("events") or []),
-            )
+            collect(list(report.get("tasks") or report_tasks(report.get("categories"))),
+                    list(event_sla.get("events") or []))
 
-        for section_label, task in work_entries:
-            if task.get("category") == "event":
-                if (
-                    str(task.get("task_id") or "") in focused_event_tasks
-                    or (
-                        legacy_event_titles
-                        and (section_label, self._morning_meeting_normalized_title(task.get("title")))
-                        in legacy_event_titles
-                    )
-                ):
-                    continue
-            tone = str(task.get("status_tone") or "")
-            if tone in {"warning", "error"}:
-                prefix = f"【{section_label}】" if section_label else ""
-                title = self._daily_report_markdown(task.get("title"), limit=96)
-                detail = task_detail(task) or self._daily_report_markdown(
-                    task.get("status"), limit=30
-                )
-                focus_entries.append(
-                    (
-                        tone == "error",
-                        f"{'🔴' if tone == 'error' else '🟠'} "
-                        f"**{prefix}【{task_type(task)}】{title}**"
-                        + (f"　{detail}" if detail else ""),
-                    )
-                )
-            elif tone == "ongoing":
-                ongoing_entries.append((section_label, task))
-
-        focus_entries.sort(key=lambda entry: not entry[0])
         has_error = any(urgent for urgent, _ in focus_entries)
+        known_ids = {str(task.get("task_id") or "") for _, task in work_entries}
+        known_titles = {(label, self._morning_meeting_normalized_title(task.get("title")))
+                        for label, task in work_entries if task.get("category") == "event"}
+        for label, event, _detail in alert_events:
+            ids = event.get("task_ids") or [self._daily_task_id("event", event.get("event_key") or event.get("title"))]
+            if known_ids.intersection(ids) or (not event.get("task_ids") and
+                    (label, self._morning_meeting_normalized_title(event.get("title"))) in known_titles):
+                continue
+            task_id = ids[0]
+            known_ids.add(task_id)
+            work_entries.append((label, {"task_id": task_id, "category": "event", "type_key": "event",
+                "title": event.get("title"), "status": event.get("status") or "进行中",
+                "status_tone": self._daily_task_status_tone(event.get("status") or "进行中")}))
+        for section_label, task in work_entries:
+            tone = str(task.get("status_tone") or self._daily_task_status_tone(task.get("status")))
+            state = "已完成" if tone == "completed" else "未完成"
+            category = task_type(task)
+            detail = task_detail(task)
+            if tone != "completed":
+                status = self._daily_report_markdown(task.get("status"), limit=24) or "待处理"
+                detail = "，".join(filter(None, (status, detail)))
+            flag = tone in {"warning", "error"}
+            has_error = has_error or tone == "error"
+            if task.get("category") == "event":
+                sla = event_details.get(("id", str(task.get("task_id") or ""))) or event_details.get(
+                    (section_label, self._morning_meeting_normalized_title(task.get("title"))))
+                if sla:
+                    flag = True
+                    detail = "，".join(filter(None, (detail, sla[1])))
+                    section_label = sla[2] or section_label
+            title = self._daily_report_markdown(task.get("title"), limit=80) or "未命名事项"
+            prefix = f"【{section_label}】" if section_label else ""
+            line = ("🔴 " if tone == "error" else "🟠 " if flag else "• ") + prefix + title
+            if detail:
+                line += f"　{detail}"
+            priority = 0 if tone == "error" else 1 if flag else 2
+            grouped[state].setdefault(category, []).append((priority, line))
+
+        counts = {state: sum(len(rows) for rows in groups.values()) for state, groups in grouped.items()}
         tomorrow_due = report.get("tomorrow_due") or []
         warnings = [
             self._daily_report_markdown(item, limit=120)
@@ -28426,11 +28439,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             value[5:] if re.match(r"\d{4}-\d{2}-\d{2}", value) else value
             for value in period if value
         ]
-        summary = (
-            f"**需关注 {len(focus_entries)}**　进行中 {len(ongoing_entries)}"
-            if focus_entries or ongoing_entries or tomorrow_due or warnings
-            else "本时段暂无待办或进行中事项。"
-        )
+        summary = f"**未完成 {counts['未完成']} 项**　**已完成 {counts['已完成']} 项**"
         if tomorrow_due:
             summary += f"　明日到期 {len(tomorrow_due)}"
         overview = [" 至 ".join(period)] if period else []
@@ -28442,41 +28451,40 @@ class MaintenancePortalService(RepairOperationsMixin):
             overview.append(warning_summary)
         elements = [markdown("\n".join(overview))]
 
-        def task_previews(entries: list[tuple[str, dict[str, Any]]], limit: int) -> list[str]:
-            lines = []
-            previous_building = ""
-            for building, task in entries[:limit]:
-                prefix = f"**{building}**\n" if building and building != previous_building else ""
-                lines.append(prefix + task_line(task))
-                previous_building = building
-            return lines
-
-        def add_section(title: str, entries: list[str], total_entries: int, more: str = "，详见每日任务") -> None:
-            if not entries:
+        def add_status_section(state):
+            groups = grouped[state]
+            elements.extend([{"tag": "hr"}, markdown(
+                f"{'🟠' if state == '未完成' else '✅'} **{state} · {counts[state]} 项**"
+            )])
+            if not groups:
+                elements.append(markdown("暂无事项"))
                 return
-            lines = [f"**{title}**", *entries]
-            if total_entries > len(entries):
-                lines.append(f"另有 {total_entries - len(entries)} 项{more}")
-            elements.extend([{"tag": "hr"}, markdown("\n".join(lines))])
+            ordered = sorted(groups, key=lambda label: (category_order.index(label) if label in category_order else len(category_order), label))
+            # Include every populated category and its total, even for busy buildings.
+            remaining = 30
+            for index, label in enumerate(ordered):
+                rows = sorted(groups[label], key=lambda row: row[0])
+                limit = min(len(rows), max(1, remaining - (len(ordered) - index - 1)))
+                lines = [f"**{label} · {len(rows)} 项**", *(line for _, line in rows[:limit])]
+                if len(rows) > limit:
+                    lines.append(f"另有 {len(rows) - limit} 项，详见灯塔")
+                elements.append(markdown("\n".join(lines)))
+                remaining -= limit
 
-        add_section("异常与待办", [text for _, text in focus_entries[:6]], len(focus_entries))
+        add_status_section("未完成")
+        add_status_section("已完成")
         if tomorrow_due:
             day = dt.date.fromisoformat(tomorrow_due[0]["end"][:10])
-            lines = []
+            lines = [f"**明日到期 · {day.month}月{day.day}日**"]
             for item in tomorrow_due[:6]:
                 kind = type_labels.get(item["kind"], "任务")
                 title = self._daily_report_markdown(item["title"], limit=96)
-                building = (
-                    f"【{self._building_label_from_codes(item['scopes'])}】"
-                    if is_full_report else ""
-                )
+                building = f"【{self._building_label_from_codes(item['scopes'])}】" if is_full_report else ""
                 specialty = self._daily_report_markdown(item.get("specialty"), limit=20)
-                lines.append(
-                    f"{building}【{kind}】{title}　{item['end'][11:16]}截止"
-                    + (f"，{specialty}" if specialty else "")
-                )
-            add_section(f"明日到期 · {day.month}月{day.day}日", lines, len(tomorrow_due), "")
-        add_section("进行中事项", task_previews(ongoing_entries, 5), len(ongoing_entries))
+                lines.append(f"{building}【{kind}】{title}　{item['end'][11:16]}截止" + (f"，{specialty}" if specialty else ""))
+            if len(tomorrow_due) > 6:
+                lines.append(f"另有 {len(tomorrow_due) - 6} 项")
+            elements.extend([{"tag": "hr"}, markdown("\n".join(lines))])
         if public_base is None:
             public_base = self._critical_guard_public_base_url()
         if public_base:
@@ -28510,7 +28518,7 @@ class MaintenancePortalService(RepairOperationsMixin):
                     "red"
                     if has_error
                     else "orange"
-                    if focus_entries or ongoing_entries or tomorrow_due or warnings
+                    if counts["未完成"] or focus_entries or tomorrow_due or warnings
                     else "blue"
                 ),
                 "title": {
@@ -46266,6 +46274,27 @@ class MaintenancePortalService(RepairOperationsMixin):
             request = latest.get("request") or latest.get("retry_request") or {}
             fields = {"title", "building", "building_codes", "specialty", "maintenance_cycle", "execution_party", "level", "start_time", "end_time", "location", "content", "reason", "impact", "progress", "repair_device", "repair_fault", "fault_type", "repair_mode", "discovery", "symptom", "solution", "spare_parts", "device", "cabinet", "quantity", "notice_type"}
             return {key: copy.deepcopy(request[key]) for key in fields if key in request}
+
+    def notice_job_for_operation(self, operation_id: str, session: dict) -> dict | None:
+        """Resolve a lost admission response without submitting another command."""
+        from .notice_actions import trusted_notice_request
+
+        operation_id = str(operation_id or "").strip()
+        owner = str((session.get("user") or {}).get("open_id") or "")
+        if not operation_id or not owner:
+            return None
+        actor = trusted_notice_request({"_auth_open_id": owner})
+        with self._jobs_lock:
+            job = next((j for j in reversed(self._jobs.values())
+                        if j.get("operation_id") == operation_id), None)
+        if not job:
+            job = self._state_store.find_notice_receipt(operation_id)
+        request = (job or {}).get("request") or {}
+        if (request.get("_auth_open_id") == owner
+                and request.get("_admin_impersonation_id") == actor.get("_admin_impersonation_id")
+                and request.get("action") in {"start", "update", "end"}):
+            return {"job_id": job["job_id"], "request": request}
+        return None
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         job_id = str(job_id or "").strip()

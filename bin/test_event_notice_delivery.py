@@ -62,6 +62,80 @@ class EventDeliveryTests(unittest.TestCase):
         create.assert_not_called()
         self.assertEqual(len(self.calls),2)
 
+    def test_history_end_rollback_reuses_original_record_and_does_not_resend(self):
+        from upload_event_module.config import EVENT_NOTICE_FIELDS
+        self.accept();self.process()
+        for action,text in [('update','【事件通告】状态：更新\n【标题】D楼I2测试\n跟进中'),
+                            ('end','【事件通告】状态：结束\n【标题】D楼I2测试')]:
+            self.accept(action,text=text)
+            for robot in self.robots:self.store.put_document('dingtalk_notices','rate:'+robot['id'],{'next_at':0})
+            self.process()
+        row=self.manager.get(self.event)
+        end=EVENT_NOTICE_FIELDS['end_time']
+        row.update(target_record_id='recBound',sync_state='synced',metadata={'summary':'测试','building':'D','specialty':'电气'})
+        self.store.put_document(NS,self.event,row)
+        self.manager.project_qt(row)
+        token=self.manager.public(row)['rollback_token']
+        remote={'fields':{'机楼':'D楼','专业':'电气',end:int(row['ended_at']*1000)}}
+        from datetime import datetime
+        month=datetime.now().strftime('%Y-%m')
+        snapshot_row={'record_id':'recBound','status':'已结束','end_time':'结束时间',
+                      'building_codes':['D'],'raw_fields':{end:remote['fields'][end]},'display_fields':{end:'结束时间'}}
+        self.store.replace_event_month_snapshot(month,[snapshot_row])
+        import time
+        fetch_started=time.time()
+        calls=len(self.calls)
+        def write(target,kind,fields):
+            self.assertEqual((target,kind,fields),('recBound','事件通告',{end:None}))
+            remote['fields'].update(fields)
+            return False,'模拟响应丢失'
+        with patch('upload_event_module.services.service_registry.query_record_by_id',side_effect=lambda *a:(True,copy.deepcopy(remote))), \
+             patch('upload_event_module.services.service_registry.update_bitable_record_fields',side_effect=write) as update:
+            with self.assertRaisesRegex(PortalError,'待核验'):
+                self.manager.rollback_end(self.event,token,'user',['D'],authorized=lambda r:True)
+            result=self.manager.rollback_end(self.event,token,'user',['D'],authorized=lambda r:True)
+            again=self.manager.rollback_end(self.event,token,'user',['D'],authorized=lambda r:True)
+            self.assertEqual(result['state'],'active')
+            self.assertEqual(again['state'],'active')
+            self.assertIn('跟进中',result['text'])
+            self.assertEqual(update.call_count,1)
+        self.assertEqual(len(self.calls),calls)
+        self.assertEqual(self.store.get_document(OPS,'3'*32)['state'],'superseded')
+        self.assertEqual([item['payload']['target_record_id'] for item in self.store.list_visible_qt_active_items()],['recBound'])
+        self.assertEqual(self.store.get_document(NAMESPACE,'recBound')['state'],'active')
+        self.assertEqual(self.store.get_event_month_snapshot(month)['records'][0]['status'],'处理中')
+        self.store.replace_event_month_snapshot(month,[snapshot_row],fetch_started_at=fetch_started)
+        self.assertEqual(self.store.get_event_month_snapshot(month)['records'][0]['end_time'],'')
+        self.accept('update',operation='4'*32)
+
+    def test_imported_history_rollback_checks_remote_scope_and_preserves_id(self):
+        import time
+        from upload_event_module.config import EVENT_NOTICE_FIELDS
+        identity='remote_recOld'
+        row=self.manager.new(identity,'',['D'])
+        row.update(target_record_id='recOld',state='ended',sync_state='synced',
+                   text='【事件通告】状态：结束\n【标题】D楼历史事件',
+                   metadata={'summary':'历史事件','building':'D','specialty':'电气'})
+        self.store.put_document(NS,identity,row)
+        token=self.manager.public(row)['rollback_token']
+        end=EVENT_NOTICE_FIELDS['end_time']
+        remote={'fields':{'机楼':'E楼','专业':'电气',end:int(time.time()*1000)}}
+        def write(target,kind,fields):
+            remote['fields'].update(fields)
+            return True,'ok'
+        with patch('upload_event_module.services.service_registry.query_record_by_id',side_effect=lambda *a:(True,copy.deepcopy(remote))), \
+             patch('upload_event_module.services.service_registry.update_bitable_record_fields',side_effect=write) as update:
+            with self.assertRaisesRegex(PortalError,'楼栋或专业'):
+                self.manager.rollback_end(identity,token,'user',['D'],authorized=lambda r:True)
+            update.assert_not_called()
+            remote['fields']['机楼']='D楼'
+            result=self.manager.rollback_end(identity,token,'user',['D'],authorized=lambda r:True)
+        self.assertEqual(result['target_record_id'],'recOld')
+        self.assertEqual(result['state'],'active')
+        self.assertIn('状态：更新',result['text'])
+        self.assertEqual([item['payload']['target_record_id'] for item in self.store.list_visible_qt_active_items()],['recOld'])
+        self.assertEqual(self.calls,[])
+
     def test_delete_recovers_after_remote_success_without_redeleting_or_reviving(self):
         from lan_bitable_template_portal import server
         from lan_bitable_template_portal.server import PortalRuntime

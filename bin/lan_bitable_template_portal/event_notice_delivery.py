@@ -26,6 +26,11 @@ SCOPES=('110','A','B','C','D','E','H')
 def missing(metadata):
     return [label for key,label in FIELD_NAMES.items() if not metadata.get(key)]
 
+def pending_end_rollback(store,target):
+    if not target:return False
+    return any((store.get_document(NS,key) or {}).get('end_rollback',{}).get('state')=='pending'
+               for key in [*store.web_event_owners(target),'remote_'+target])
+
 
 def scan_event_id(code,text):
     content=json.dumps([code,text],ensure_ascii=False,separators=(',',':')).encode()
@@ -75,7 +80,9 @@ class EventNoticeDelivery:
         return self.store.web_event_dependencies((),[target])[2].get(target) if target else None
 
     def _closed_for_delivery(self, row, operation=None, *, dependencies=None):
-        if row.get('delete_requested'):
+        if row.get('delete_requested') or (row.get('end_rollback') or {}).get('state')=='pending':
+            return True
+        if operation and operation.get('state')=='superseded':
             return True
         target=row.get('target_record_id')
         if target and dependencies is None:
@@ -170,6 +177,8 @@ class EventNoticeDelivery:
                 raise PortalError('无权修改该事件资料。')
             if row.get('state')=='deleted' or row.get('delete_requested') or self._delete_status(row):
                 raise PortalError('该事件已删除或正在删除，未覆盖资料。')
+            if (row.get('end_rollback') or {}).get('state')=='pending':
+                raise PortalError('事件回退结果待核验，请先完成原回退。')
             self._apply_metadata(row,scopes,patch,base)
             self.store.put_document(NS,event_id,row)
             return self.public(row)
@@ -277,7 +286,113 @@ class EventNoticeDelivery:
         op=(dependencies[0].get(row['operations'][-1]) if dependencies is not None else self.store.get_document(OPS,row['operations'][-1])) if row.get('operations') else None
         value['delivery']={'operation_id':op['operation_id'],'state':op['state'],'action':op['intent']['action'],
             'targets':[{'channel':target['channel'],'name':target.get('name') or '飞书I3群',**(op['receipts'].get(target['channel']+':'+target['id']) or {'state':'pending'})} for target in op['targets']]} if op else None
+        rollback=row.get('end_rollback') or {}
+        if rollback.get('state')=='pending':
+            value['rollback_token']=rollback['token']
+            value['rollback_pending']=True
+        elif value['state']=='ended' and row.get('event_id') and row.get('target_record_id') and (not op or op.get('state') not in ('pending','posting')):
+            value['rollback_token']=self._end_rollback_token(row,lifecycle,op)
         return value
+
+    @staticmethod
+    def _end_rollback_token(row,lifecycle,op):
+        return hashlib.sha256(json.dumps([row['event_id'],row.get('target_record_id'),
+            row.get('ended_at'),(op or {}).get('operation_id'),
+            lifecycle.get('updated_at') if lifecycle.get('qt_event_id') else None],
+            ensure_ascii=False).encode()).hexdigest()
+
+    def rollback_end(self,event_id,token,actor,scopes,*,authorized,professions=None):
+        """Reopen the original verified record without replaying any group message."""
+        from .event_priority import STATE_LOCK
+        from .module_access import profession_visible
+        from .notice_history import ledger_timestamp
+        from .qt_event_delivery import QtEventDelivery, EVENTS
+        from upload_event_module.services.service_registry import query_record_by_id,update_bitable_record_fields
+        if not external_real_write_guard().get('real_write_allowed'):
+            raise PortalError('当前运行环境禁止修改正式记录。')
+        end_field=EVENT_NOTICE_FIELDS['end_time']
+        with self.lock('lane:'+event_id,300),self.lock('sync:'+event_id,300),self.lock('event:'+event_id,300):
+            row=self.get(event_id)
+            if not row or not authorized(row) or not set(row['access_scopes'])<=set(scopes):
+                raise PortalError('无权回退该事件。')
+            previous=row.get('end_rollback') or {}
+            if previous.get('token')==token and previous.get('state')=='completed':
+                return self.public(row)
+            target=row.get('target_record_id')
+            if not target or not re.fullmatch(r'rec[A-Za-z0-9_-]+',target) or row.get('delete_requested'):
+                raise PortalError('原事件多维记录未核实，暂不能回退。')
+            if any(owner!=event_id for owner in self.store.web_event_owners(target)):
+                raise PortalError('原多维记录已关联其他事件，请刷新核对。')
+            qt=QtEventDelivery(self.runtime)
+            qt_id=qt.bound_event(target) or target
+            with qt.lock(qt_id),self.lock(target,target_lock=True):
+                qt_event=self.store.get_document(EVENTS,qt_id) or {}
+                latest_qt=qt.operation(qt_event['latest']) if qt_event.get('latest') else {}
+                archive_qt=qt.operation(qt_event['last_archive_operation']) if qt_event.get('last_archive_operation') else {}
+                if (latest_qt or {}).get('delivery_state')=='pending' or archive_qt and archive_qt.get('archive_state')!='synced':
+                    raise PortalError('Qt原事件仍在发送或归档，请等待同步完成后回退。')
+                public=self.public(row)
+                if public.get('state')!='ended' or not token or public.get('rollback_token')!=token:
+                    raise PortalError('原事件状态已变化，请刷新后核对。')
+                operations=[self.store.get_document(OPS,key) or {} for key in row['operations']]
+                if any(op.get('state') in ('pending','posting') for op in operations):
+                    raise PortalError('群消息仍在处理，请等待原任务结束。')
+                if operations and operations[-1].get('intent',{}).get('action')=='end' and any(
+                        receipt.get('state') in ('posting','uncertain') for receipt in operations[-1].get('receipts',{}).values()):
+                    raise PortalError('结束通告仍有群消息回执待核对，请先核对原发送。')
+                ok,remote=query_record_by_id(target,'事件通告')
+                if not ok or not isinstance(remote,dict):
+                    raise PortalError('原多维记录暂未读回，请稍后重试。')
+                fields=remote.get('fields') or {}
+                service=self.runtime.service
+                codes=service._target_record_building_codes(fields,EVENT_NOTICE_FIELDS)
+                if not codes or set(codes)!=set(row['access_scopes']) or not set(codes)<=set(scopes) or not profession_visible(professions,fields.get(EVENT_NOTICE_FIELDS['specialty'])):
+                    raise PortalError('原记录楼栋或专业已变化，请刷新核对。')
+                end=fields.get(end_field)
+                if previous.get('state')=='pending':
+                    if previous.get('token')!=token or previous.get('target')!=target or (end and end!=previous['end_value']):
+                        raise PortalError('原回退记录已变化，请人工核对。')
+                else:
+                    if not end:
+                        raise PortalError('原记录结束时间已变化，请刷新核对。')
+                    timestamp=ledger_timestamp(type(service),end)
+                    if not timestamp or not 0<=time.time()-timestamp/1000<=3*86400:
+                        raise PortalError('仅支持近三天已结束的事件回退。')
+                    # Keep the original remote value as a durable retry checkpoint.
+                    previous={'token':token,'target':target,'end_value':end,'actor':actor,'state':'pending'}
+                    row['end_rollback']=previous
+                    self.store.put_document(NS,event_id,row)
+                if end:
+                    ok,_=update_bitable_record_fields(target,'事件通告',{end_field:None})
+                    if not ok:raise PortalError('结束时间清除待核验，请重试原回退。')
+                    ok,remote=query_record_by_id(target,'事件通告')
+                    if not ok or not isinstance(remote,dict) or (remote.get('fields') or {}).get(end_field):
+                        raise PortalError('结束时间清除待回读核验，请重试原回退。')
+                self.store.patch_event_month_end_rollback(target,end_field)
+                prior=next((op for op in reversed(operations) if op.get('intent',{}).get('action') in ('start','update')
+                            and any(receipt.get('state')=='sent' for receipt in op.get('receipts',{}).values())),{})
+                qt_prior=(qt.operation(latest_qt['previous_archive_operation']) or {}) if latest_qt and latest_qt.get('action')=='end' and latest_qt.get('previous_archive_operation') else {}
+                qt_text=((qt_prior.get('command') or {}).get('data_dict') or {}).get('text') if qt_prior.get('event_id')==qt_id and qt_prior.get('action') in ('start','update') else ''
+                text=qt_text or prior.get('intent',{}).get('text') or row.get('scan_original_text') or row['text']
+                text=re.sub(r'(【事件通告】\s*状态\s*[:：]\s*)结束',r'\g<1>更新',text,count=1)
+                row.update(state='active',text=text,updated_at=time.time(),qt_projection=None,
+                           metadata_revision=row['metadata_revision']+1)
+                row.pop('ended_at',None)
+                row['auto_dirty']=[name for name in row.get('auto_dirty',[]) if name!=end_field]
+                row['synced_fields']={**(row.get('synced_fields') or {}),end_field:None}
+                row['end_rollback']={**previous,'state':'completed','sequence':row.get('lifecycle_sequence',0)}
+                if row.get('sync_state')=='synced':row['sync_revision']=row['metadata_revision']
+                documents={(NS,event_id):row}
+                latest=operations[-1] if operations else None
+                if latest and latest.get('intent',{}).get('action')=='end':
+                    documents[(OPS,latest['operation_id'])]={**latest,'state':'superseded'}
+                with STATE_LOCK:
+                    documents.update(self._priority_documents(row,time.time()))
+                    self.store.put_documents_atomic(documents)
+        self._repair_qt_projection(row)
+        self.runtime.service.clear_target_record_cache()
+        self.runtime.clear_payload_cache()
+        return self.public(row)
 
     @staticmethod
     def _automatic_status(row,op):
@@ -342,7 +457,10 @@ class EventNoticeDelivery:
         text = row.get('scan_original_text') or row.get('text') or ''
         sequence = row.get('lifecycle_sequence', 0)
         operations = row.get('operations') or []
-        if 0 < sequence <= len(operations):
+        rolled_back=(row.get('end_rollback') or {}).get('state')=='completed' and row.get('state')=='active' and (row.get('end_rollback') or {}).get('sequence')==sequence
+        if rolled_back:
+            text=row.get('text') or text
+        elif 0 < sequence <= len(operations):
             operation = self.store.get_document(OPS, operations[sequence - 1]) or {}
             intent = operation.get('intent') or {}
             if operation.get('sequence') == sequence and intent.get('event_id') == row['event_id']:
@@ -517,6 +635,8 @@ class EventNoticeDelivery:
             if not row:raise PortalError('事件不存在。')
             if authorized is not None and not authorized(row):raise PortalError('无权删除该事件。')
             if row['state']=='deleted':return {'deleted':True,'event_id':event_id}
+            if (row.get('end_rollback') or {}).get('state')=='pending':
+                raise PortalError('事件回退结果待核验，请先完成原回退。')
             identities=row.get('operations') or []
             operations,_,deletions=self.store.web_event_dependencies(identities,[row.get('target_record_id')])
             for identity in identities:
@@ -588,7 +708,9 @@ class EventNoticeDelivery:
             return
         scan_ready=candidate.get('scan_registered_at') and candidate.get('sync_revision',0)>0
         auto_ready=candidate.get('auto_alarm') and candidate.get('sync_revision',0)>0
-        if (not target or not (candidate.get('lifecycle_sequence') or scan_ready or auto_ready) or candidate['state'] not in ('active','ended')
+        rollback=candidate.get('end_rollback') or {}
+        rollback_ready=rollback.get('state')=='completed' and candidate.get('state')=='active' and rollback.get('sequence')==candidate.get('lifecycle_sequence')
+        if (not target or not (candidate.get('lifecycle_sequence') or scan_ready or auto_ready or rollback_ready) or candidate['state'] not in ('active','ended')
                 or candidate.get('qt_projection')==self._projection_version(candidate)):
             return
         with self.lock('event:'+candidate['event_id']),self.lock(target,target_lock=True):
@@ -599,7 +721,11 @@ class EventNoticeDelivery:
             seq=row['lifecycle_sequence']
             op_id=row['operations'][seq-1] if seq else ''
             receipts,cycles,deletes=self.store.web_event_dependencies([op_id],[target])
-            if seq:
+            rollback=row.get('end_rollback') or {}
+            rolled_back=rollback.get('state')=='completed' and row.get('state')=='active' and rollback.get('sequence')==seq
+            if rolled_back:
+                action,text,created='update',row['text'],row['updated_at']
+            elif seq:
                 op=receipts.get(op_id) or {}
                 if op.get('sequence')!=seq or op.get('intent',{}).get('event_id')!=row['event_id']:
                     return
@@ -704,7 +830,7 @@ class EventNoticeDelivery:
         for item in sorted(self.store.list_documents(NS),key=lambda item:item['payload'].get('last_sync_attempt',0)):
             row=item['payload']
             self._repair_qt_projection(row)
-            if not writable or row.get('delete_requested'):continue
+            if not writable or row.get('delete_requested') or (row.get('end_rollback') or {}).get('state')=='pending':continue
             if row.get('state')=='deleted' or row.get('sync_state') not in ('pending','retry') or row.get('sync_next_at',0)>time.time():continue
             if not (row.get('operations') or row.get('target_record_id') or row.get('scan_registered_at')):continue
             if not row.get('target_record_id') and not (row.get('first_delivery_at') or row.get('scan_registered_at') or row.get('auto_alarm')):continue
@@ -715,6 +841,7 @@ class EventNoticeDelivery:
                     with self.lock('event:'+row['event_id']):
                         row=self.get(row['event_id'])
                         if (row.get('state')=='deleted' or row.get('delete_requested') or self._delete_status(row)
+                                or (row.get('end_rollback') or {}).get('state')=='pending'
                                 or row.get('sync_state') not in ('pending','retry')):continue
                         snapshot=row
                         if snapshot.get('auto_alarm'):
