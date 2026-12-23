@@ -135,10 +135,11 @@ class ZhihangSyncTests(unittest.TestCase):
         details = {}
         for number in range(1, 6):
             key = f'order:Z-{number}'
-            rows[key] = {'工单号': f'Z-{number}', '标题': f'D楼隔离变更{number}', '提交人': '隔离提交人',
+            building = 'ABC楼' if number == 1 else 'D楼'
+            rows[key] = {'工单号': f'Z-{number}', '标题': f'{building}隔离变更{number}', '提交人': '隔离提交人',
                          '计划开始时间': start.isoformat(), '计划结束时间': end.isoformat(),
                          '实际开始时间': '', '实际结束时间': '', '状态': '实施中'}
-            entries[key] = {'order_id': str(number), 'buildings': 'D楼', 'submitter': '隔离提交人'}
+            entries[key] = {'order_id': str(number), 'buildings': building, 'submitter': '隔离提交人'}
             details[str(number)] = {'orderCode': f'Z-{number}', 'planEndTime': end.isoformat(), 'status': '2'}
         self.cloud.rows.clear()
         list_all = self.cloud.list_all
@@ -161,10 +162,18 @@ class ZhihangSyncTests(unittest.TestCase):
         details['3'].update(implementEndTime='null', actualEndTime=end.isoformat())
         details['4']['status'] = '8'
         details['5']['planEndTime'] = (end + dt.timedelta(hours=1)).isoformat()
-        people = [{'open_id': 'ou_fixture_submitter', 'name': '隔离提交人', 'selectable': True}]
+        people = [
+            {'open_id': 'ou_fixture_submitter', 'name': '隔离提交人', 'selectable': True,
+             'position': '运维主管', 'scopes': ['B']},
+            {'open_id': 'ou_fixture_supervisor_a', 'selectable': True, 'position': '设施运维主管', 'scopes': ['A']},
+            {'open_id': 'ou_fixture_other_supervisor', 'selectable': True, 'position': '运维主管', 'scopes': ['D', 'H']},
+            {'open_id': 'ou_fixture_unavailable', 'selectable': False, 'position': '运维主管', 'scopes': ['C']},
+            {'open_id': 'ou_fixture_shift_leader', 'selectable': True, 'position': '值班长', 'scopes': ['A']},
+        ]
         portal = SimpleNamespace(get_permission_directory_people=lambda: {'items': people})
         calls, sent = [], set()
-        failed_once = {'ou_fixture_D'}
+        failed_recipient = 'ou_fixture_supervisor_a'
+        failed_once = {failed_recipient}
 
         def send_card(card, recipients, *, message_uuid):
             recipient, = recipients
@@ -179,33 +188,45 @@ class ZhihangSyncTests(unittest.TestCase):
         current = end - dt.timedelta(minutes=31)
         read_details = Mock(side_effect=lambda ids: {key: details[key] for key in ids})
         job_args = {'clock': lambda: current, 'read_details': read_details}
-        with patch('lan_bitable_template_portal.zhihang_change_deadlines.BUILDING_OPEN_ID_MAP', {'D': 'ou_fixture_D', 'H': 'ou_fixture_H'}):
+        duty_accounts = {scope: f'ou_fixture_{scope}' for scope in 'ABCDH'}
+        expected_targets = {duty_accounts[scope] for scope in 'ABCH'} | {
+            'ou_fixture_submitter', 'ou_fixture_supervisor_a', 'ou_fixture_supervisor_c',
+        }
+        with patch('lan_bitable_template_portal.zhihang_change_deadlines.BUILDING_OPEN_ID_MAP', duty_accounts):
             job = ZhihangChangeDeadlines(self.worker, portal, send_card, **job_args)
             job.tick()
             read_details.assert_not_called()
             current = end - dt.timedelta(minutes=30)
             job.tick()
-            self.assertEqual(len(calls), 3)
-            self.assertEqual(len(sent), 2)
+            self.assertEqual(len(calls), 6)
+            self.assertEqual(len(sent), 5)
+            people.append({'open_id': 'ou_fixture_supervisor_c', 'selectable': True,
+                           'position': '运维主管', 'scopes': ['C']})
             current += dt.timedelta(minutes=1)
             job = ZhihangChangeDeadlines(self.worker, portal, send_card, **job_args)
             job.tick()
-            self.assertEqual(calls[-1], next(call for call in calls if call[1] == 'ou_fixture_D'))
-            self.assertEqual(len(sent), 3)
+            rejected, retried = [call for call in calls if call[1] == failed_recipient]
+            self.assertEqual(rejected, retried)
+            self.assertEqual(len(sent), 7)
             current = end - dt.timedelta(minutes=10)
             job.tick()
             job.tick()
-            self.assertEqual(len(sent), 6)
-            self.assertEqual({call[1] for call in calls}, {'ou_fixture_D', 'ou_fixture_H', 'ou_fixture_submitter'})
+            self.assertEqual(len(sent), 14)
+            self.assertEqual({call[1] for call in calls[:8]}, expected_targets)
+            self.assertEqual({call[1] for call in calls[8:]}, expected_targets)
             for card, _, _ in calls:
-                self.assertIn('工单：Z-1 ·', card['elements'][0]['text']['content'])
+                elements = card['body']['elements']
+                self.assertEqual(card['schema'], '2.0')
+                self.assertEqual(elements[0], {'tag': 'markdown', 'text_size': 'heading',
+                                               'content': '**工单：Z-1 · ABC楼隔离变更1**'})
+                self.assertEqual(elements[2]['content'], f'计划结束：{end:%Y-%m-%d} **{end:%H:%M}** （北京时间）')
                 self.assertNotIn('://', json.dumps(card))
-            self.assertEqual([card['header']['template'] for card, _, _ in calls], ['orange'] * 4 + ['red'] * 3)
+            self.assertEqual([card['header']['template'] for card, _, _ in calls], ['orange'] * 8 + ['red'] * 7)
             self.assertIn('截止前10分钟升级', calls[-1][0]['header']['title']['content'])
-            self.assertIn('请立即核对', calls[-1][0]['elements'][-1]['text']['content'])
+            self.assertIn('请立即核对', calls[-1][0]['body']['elements'][-1]['text']['content'])
             current = end
             job.tick()
-            self.assertEqual(len(calls), 7)
+            self.assertEqual(len(calls), 15)
         self.assertTrue(all(set(args.args[0]) <= {'1', '3', '4', '5'} for args in read_details.call_args_list))
 
     def test_panorama_tasks_still_sync_after_upgrade_without_sending_cards(self):

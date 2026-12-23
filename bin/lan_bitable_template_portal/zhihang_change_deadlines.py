@@ -3,11 +3,13 @@
 import datetime as dt
 import hashlib
 import logging
+import re
 import uuid
 from collections import defaultdict
 
 from upload_event_module.building_normalizer import extract_building_codes
 
+from .account_policy import categorize_position
 from .portal_service import BUILDING_OPEN_ID_MAP
 from .zhihang_data_sources import (
     CHANGE_ACTUAL_END, CHANGE_ACTUAL_START, _change_basic, _change_buildings, _date, _first, _text,
@@ -58,23 +60,25 @@ def change_deadline_card(fields, submitter, buildings, end, stage):
     escalating = stage == 10
     label = '截止前10分钟升级' if escalating else '截止前30分钟提醒'
     building_label = '、'.join('110站' if code == '110' else code + '楼' for code in buildings)
-    order = '\n'.join([
-        f'工单：{_first(fields, "工单号")} · {_first(fields, "标题")[:200]}',
+    order = f'工单：{_first(fields, "工单号")} · {_first(fields, "标题")[:200]}'
+    order = re.sub(r'([\\`*_\[\]<>~])', r'\\\1', ' '.join(order.split()))
+    schedule = '\n'.join([
         f'楼栋：{building_label or "待核对"}　提交人：{submitter or "待核对"}',
         f'计划开始：{start:%Y-%m-%d %H:%M}' if start else '计划开始：未填写',
-        f'计划结束：{end:%Y-%m-%d %H:%M}（北京时间）',
     ])
     action = ('实际开始和实际结束均未填写。请立即核对现场状态，按实际情况办理。' if escalating
               else '实际开始和实际结束均未填写。请核对现场状态，按实际情况办理。')
     return {
-        'config': {'wide_screen_mode': True},
+        'schema': '2.0',
         'header': {'template': 'red' if escalating else 'orange',
                    'title': {'tag': 'plain_text', 'content': f'智航变更{label}'}},
-        'elements': [
-            {'tag': 'div', 'text': {'tag': 'plain_text', 'content': order}},
+        'body': {'elements': [
+            {'tag': 'markdown', 'text_size': 'heading', 'content': f'**{order}**'},
+            {'tag': 'div', 'text': {'tag': 'plain_text', 'content': schedule}},
+            {'tag': 'markdown', 'content': f'计划结束：{end:%Y-%m-%d} **{end:%H:%M}** （北京时间）'},
             {'tag': 'hr'},
             {'tag': 'div', 'text': {'tag': 'plain_text', 'content': action}},
-        ],
+        ]},
     }
 
 
@@ -105,7 +109,7 @@ class ZhihangChangeDeadlines:
             return
 
         client = self.sync.cloud(self.sync.tasks['change'][2][0])
-        submitters = None
+        directory = None
         for offset in range(0, len(due), UPLOAD_BATCH_SIZE):
             batch = due[offset:offset + UPLOAD_BATCH_SIZE]
             remote = self.sync.read_upload_rows(client, [item[1]['record_id'] for item in batch])
@@ -129,29 +133,38 @@ class ZhihangChangeDeadlines:
                              or extract_building_codes(_change_buildings(fields))
                              or extract_building_codes(order.get('buildings'))
                              or extract_building_codes(_first(fields, '标题')))
-                if submitters is None:
-                    submitters = self.submitter_index()
-                self.deliver(fields, submitter, buildings, submitters, end, stage, receipt_key, state)
+                if directory is None:
+                    directory = self.recipient_indexes()
+                self.deliver(fields, submitter, buildings, directory, end, stage, receipt_key, state)
 
     @staticmethod
     def matches_open_order(fields, key, end):
         return (identity('change_basic', fields) == key and _date(fields.get('计划结束时间')) == end
                 and not has_execution(fields) and not any(word in _first(fields, '状态') for word in TERMINAL))
 
-    def submitter_index(self):
-        names = defaultdict(set)
+    def recipient_indexes(self):
+        submitters, supervisors = defaultdict(set), defaultdict(set)
         try:
-            for person in self.portal_service.get_permission_directory_people().get('items', []):
-                open_id = str(person.get('open_id') or '')
-                if person.get('selectable') and open_id.startswith('ou_') and (name := name_key(person.get('name'))):
-                    names[name].add(open_id)
+            people = self.portal_service.get_permission_directory_people().get('items', [])
         except Exception as exc:
-            LOG.warning('智航变更提醒提交人目录暂不可用: %s', type(exc).__name__)
-            return {}
-        return names
+            LOG.warning('智航变更提醒人员目录暂不可用: %s', type(exc).__name__)
+            people = []
+        for person in people:
+            open_id = str(person.get('open_id') or '').strip()
+            if not person.get('selectable') or not open_id.startswith('ou_'):
+                continue
+            if name := name_key(person.get('name')):
+                submitters[name].add(open_id)
+            if categorize_position(person.get('position')) == 'supervisor':
+                for scope in person.get('scopes') or ():
+                    supervisors[scope].add(open_id)
+        return submitters, supervisors
 
-    def deliver(self, fields, submitter, buildings, submitters, end, stage, key, state):
+    def deliver(self, fields, submitter, buildings, directory, end, stage, key, state):
+        submitters, supervisors = directory
         targets = {BUILDING_OPEN_ID_MAP[scope] for scope in (*buildings, 'H') if BUILDING_OPEN_ID_MAP.get(scope)}
+        for scope in buildings:
+            targets.update(supervisors.get(scope, ()))
         matched = submitters.get(name_key(submitter), set())
         if len(matched) == 1:
             targets.update(matched)
@@ -172,5 +185,6 @@ class ZhihangChangeDeadlines:
                 receipt = next((entry for entry in details or [] if entry.get('open_id') == recipient), {})
                 sent[recipient] = str(receipt.get('message_id') or '')
                 self.store.put_document(RECEIPTS, key, state)
-        state['complete'] = bool(buildings and len(matched) == 1 and targets <= sent.keys())
+        state['complete'] = bool(buildings and all(supervisors.get(scope) for scope in buildings)
+                                 and len(matched) == 1 and targets <= sent.keys())
         self.store.put_document(RECEIPTS, key, state)
