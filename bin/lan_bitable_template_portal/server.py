@@ -2011,15 +2011,20 @@ class PortalRuntime:
             remove = payload.get("remove") is True
             discard = payload.get("discard_progress") is True
             manage = kind == WORK_TYPE_POLLING
+            append_only = payload.get("append_only") is True
             if remove and not manage:
                 raise PortalError("仅支持解除轮巡工单关联。")
+            if append_only and (not manage or remove or discard):
+                raise PortalError("新增轮巡工单时须保留原工单及其进度。")
             fingerprint_data = [group_id, user.get("open_id"), slot]
             original_fingerprint = hashlib.sha256(json.dumps(fingerprint_data, sort_keys=True).encode()).hexdigest()
             if manage:
                 fingerprint_data.extend([remove, discard])
+            if append_only:
+                fingerprint_data.append("append")
             fingerprint = hashlib.sha256(json.dumps(fingerprint_data, sort_keys=True).encode()).hexdigest()
             if current.get("binding_id") == operation:
-                if current.get("binding_request") != fingerprint and (remove or discard or current.get("binding_request") != original_fingerprint):
+                if current.get("binding_request") != fingerprint and (remove or discard or append_only or current.get("binding_request") != original_fingerprint):
                     raise PortalConflictError("重新绑定内容已变化，请刷新后再办理。")
                 return {"state": current["state"], "sop_name": current["sop_name"], "binding_id": operation, **manager.management_status(current)}
             lifecycle = cls.service._target_record_lifecycle(work_type=kind, notice_type=notice_type,
@@ -2041,13 +2046,19 @@ class PortalRuntime:
                     next_group = manager.remove_binding(group_id, binding_id=operation, expected_binding=expected,
                         expected_version=version, binding_request=fingerprint, discard_progress=discard)
                 return {"state": next_group["state"], "sop_name": next_group["sop_name"], "binding_id": operation, **manager.management_status(next_group)}
-            if manage and current.get("state") in {"active", "upload_pending", "completed"}:
-                status = manager.management_status(current)
-                old_pairs = [(run.get("from_unit"), run.get("to_unit")) for run in status["runs"]]
+            if manage:
+                existing = current.get("state") in {"active", "upload_pending", "completed"}
+                status = manager.management_status(current) if existing else {}
+                old_pairs = [(run.get("from_unit"), run.get("to_unit")) for run in status.get("runs", [])]
                 new_pairs = [(run.get("from_unit"), run.get("to_unit")) for run in slot.get("polling_runs") or [] if isinstance(run, dict)]
-                if (status["sop_id"] == slot.get("polling_sop_id") and status["sop_version"] == slot.get("polling_sop_version")
-                        and status["operator_record_ids"] == slot.get("polling_operator_record_ids")
-                        and status["reviewer_record_id"] == slot.get("polling_reviewer_record_id") and old_pairs == new_pairs):
+                same_settings = (existing and status["sop_id"] == slot.get("polling_sop_id")
+                                 and status["sop_version"] == slot.get("polling_sop_version")
+                                 and status["operator_record_ids"] == slot.get("polling_operator_record_ids")
+                                 and status["reviewer_record_id"] == slot.get("polling_reviewer_record_id"))
+                if append_only and (new_pairs[:-1] != old_pairs or len(new_pairs) != len(old_pairs) + 1
+                                    or existing and not same_settings):
+                    raise PortalConflictError("新增入口只能追加一份轮巡工单。请保留原工单、SOP 和办理人员，刷新后重试。")
+                if same_settings and old_pairs == new_pairs:
                     return {"unchanged": True, "state": current["state"], "sop_name": current["sop_name"],
                             "binding_id": current.get("binding_id", ""), **status}
             prepared = manager.prepare_start({**slot, "scope": scope, "work_type": kind, "action": "start",

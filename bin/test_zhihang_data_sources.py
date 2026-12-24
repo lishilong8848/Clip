@@ -148,7 +148,8 @@ class ZhihangSourcesTests(unittest.TestCase):
             self.assertEqual(payload, {"orderId": "1234", "userId": "18871"})
             return {"code": "200", "success": True, "data": {
                 "title": "工单基础详情", "type": "2", "leadTime": "I2级提前通知", "progress": "61", "status": "0",
-                "actual_start_time": "2026-11-13 10:00:00",
+                "actual_start_time": "2026-11-13 10:00:00", "planDelayEndTime": "—",
+                "delayed_end_time": "2026-11-14 23:00:00",
             }}
 
         rows = self.pull("change", respond, include_change_reminders=True)
@@ -159,6 +160,7 @@ class ZhihangSourcesTests(unittest.TestCase):
         self.assertEqual((order["状态"], order["变更类别"]), ("实施成功", "预防问题"))
         self.assertEqual((detail["工单号"], detail["变更等级"], detail["当前节点"], detail["状态"]),
                          ("C-001", "I2级", "交付机房经理审批", "草稿"))
+        self.assertEqual(detail['计划延时结束时间'], '2026-11-14 23:00:00')
         self.assertEqual(rows['change_reminder_index']['order:C-001'],
                          {'order_id': '1234', 'buildings': '', 'submitter': '隔离提交人'})
         self.assertEqual(sources.identity("change_basic", {"工单号": [{"text": "C-001", "type": "text"}]}), "order:C-001")

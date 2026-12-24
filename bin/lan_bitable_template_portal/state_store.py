@@ -10594,6 +10594,38 @@ class LanPortalStateStore:
                     found.update(row[0] for row in rows)
         return found
 
+    def zhihang_change_notice_targets(self, app_token: str, table_id: str, source_ids: list[str]) -> dict[str, set[str]]:
+        """Resolve both direct Zhihang bindings and notices also bound to a local plan."""
+        if not source_ids or not self.db_path.exists():
+            return {}
+        targets: dict[str, set[str]] = {}
+        source_ids = list(dict.fromkeys(source_ids))
+        with self._lock, closing(self._connect()) as conn:
+            self._ensure_schema_locked(conn)
+            for start in range(0, len(source_ids), 400):
+                batch = source_ids[start:start + 400]
+                requested = set(batch)
+                placeholders = ','.join('?' for _ in batch)
+                rows = conn.execute(f"""
+                    SELECT source_record_id, source_app_token, source_table_id, target_record_id,
+                           json_extract(payload_json, '$.zhihang_record_id') AS zhihang_id,
+                           json_extract(payload_json, '$.zhihang_source_app_token') AS zhihang_app,
+                           json_extract(payload_json, '$.zhihang_source_table_id') AS zhihang_table
+                    FROM notice_identity_map
+                    WHERE work_type = 'change' AND deleted_at IS NULL AND target_record_id <> ''
+                      AND (source_record_id IN ({placeholders})
+                           OR json_extract(payload_json, '$.zhihang_record_id') IN ({placeholders}))
+                """, (*batch, *batch))
+                for row in rows:
+                    source, app, table = ((row['zhihang_id'], row['zhihang_app'], row['zhihang_table'])
+                                          if row['zhihang_id'] else
+                                          (row['source_record_id'], row['source_app_token'], row['source_table_id']))
+                    target = row['target_record_id']
+                    if (source in requested and app in (None, '', app_token) and table in (None, '', table_id)
+                            and source != target and not is_local_record_id(target)):
+                        targets.setdefault(source, set()).add(target)
+        return targets
+
     def historical_plan_bindings(self, work_type: str) -> list[dict[str, Any]]:
         """Only persisted source-to-target links are evidence of a planned notice."""
         if not self.db_path.exists():

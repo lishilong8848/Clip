@@ -158,16 +158,19 @@
             </NAlert>
             <p v-if="!form.groupId" class="v2-notice-hint">当前通告未关联轮巡工单。</p>
             <div v-if="canManagePolling&&sopStatus?.state!=='cancelled'" class="v2-notice-tools">
-              <NTag v-for="(run,index) in sopStatus?.runs||[]" :key="index" :type="run.completed_steps===run.step_count?'success':run.started?'warning':'default'">{{ run.from_unit }} → {{ run.to_unit }} · {{ run.completed_steps }}/{{ run.step_count }} 步</NTag>
+              <NTag v-for="(run,index) in sopStatus?.runs||[]" :key="index" :type="run.completed_steps===run.step_count?'success':run.started?'warning':'default'">工单 {{ index+1 }} · {{ run.from_unit }} → {{ run.to_unit }} · {{ run.completed_steps }}/{{ run.step_count }} 步</NTag>
             </div>
             <div class="v2-notice-tools">
               <NButton v-for="link in sopStatus?.state==='binding_pending'?[]:form.sopLinks" :key="link.url" tag="a" :href="workspaceUrl(link.url)" target="_blank" rel="noopener noreferrer">{{ link.label }}</NButton>
+              <NButton v-if="canRebindSop&&canManagePolling" type="primary" secondary :disabled="locked||pollingAtCapacity" @click="openRebind('append')"><Plus :size="16" />新增轮巡工单</NButton>
+              <NButton v-if="canRebindSop&&hasBoundPolling" :disabled="locked" @click="openRebind('edit')">修改现有工单</NButton>
+              <NButton v-if="canRebindSop&&!canManagePolling" :disabled="locked" @click="openRebind('replace')">更换工单</NButton>
+              <NButton v-if="hasBoundPolling" :disabled="locked" type="error" secondary @click="openRebind('remove')">解除工单关联</NButton>
               <NButton v-if="form.groupId" :disabled="locked" @click="refreshSopStatus">刷新工单状态</NButton>
-              <NButton v-if="canRebindSop" :disabled="locked" @click="openRebind()">{{ canManagePolling?(form.groupId&&sopStatus?.state!=='cancelled'?'修改 / 新增工单':'新增工单'):'更换工单' }}</NButton>
-              <NButton v-if="canManagePolling&&form.groupId&&['active','completed','upload_pending'].includes(sopStatus?.state)" :disabled="locked" type="error" secondary @click="openRebind(true)">解除工单关联</NButton>
               <NButton v-if="form.groupId&&!['binding_pending','cancelled','stopped'].includes(sopStatus?.state)" :disabled="locked" @click="resendSopLinks">重发操作人及审核人链接</NButton>
               <NButton v-if="sopStatus?.state==='upload_pending'" :disabled="locked" @click="retrySopUpload">重试上传工单表格</NButton>
             </div>
+            <p v-if="canRebindSop&&pollingAtCapacity" class="v2-notice-hint">每条轮巡通告最多关联 2 份工单。</p>
           </section>
           <div v-if="form.photoRequired||aliRequired" class="v2-notice-photo-columns">
           <section v-if="form.photoRequired" class="v2-notice-field-section" data-notice-section="photos"><h2>现场照片<span>{{ Number(form.values.site_photo_count||0) }} 张已上传</span></h2><editorUi.NoticePhotoUpload ref="siteUpload" :form="form" v-model="photos" :locked="locked" @busy="uploadBusy" @update:model-value="persistAfterUpload"><figure v-for="photo in form.photos" :key="photo.local_image_id||photo.file_token"><editorUi.NImage v-if="safePhoto(photo)" :src="safePhoto(photo)" :alt="photo.file_name||'已上传现场照片'" width="108" /><span>{{ photo.file_name || '已有现场照片' }}</span><small>已保存到通告</small></figure></editorUi.NoticePhotoUpload></section>
@@ -194,17 +197,18 @@
       </NCard>
       </div>
     </component>
-    <NModal v-model:show="rebindOpen" preset="card" class="v2-notice-confirm desk-dialog" :title="rebindRemove?'解除轮巡工单关联':canManagePolling?'管理轮巡工单':'更换关联工单'"
+    <NModal v-model:show="rebindOpen" preset="card" class="v2-notice-confirm desk-dialog" :title="rebindLabels[rebindMode].title"
       :mask-closable="false" :close-on-esc="!busy" :closable="!busy">
-      <NAlert type="warning" :bordered="false" data-v2-inline-feedback>{{ rebindRemove?'解除关联后，旧工单归档，核对完成后可按无工单通告办理结束。':canManagePolling?'未修改的轮巡工单保留办理进度及照片。保存后旧链接失效，系统向有待办理步骤的人员发送新链接。':'确认后，旧工单链接和办理进度将作废。新链接会发送给操作人及现场审核人。' }}</NAlert>
+      <NAlert :type="rebindMode==='append'?'info':'warning'" :bordered="false" data-v2-inline-feedback>{{ rebindExplanation }}</NAlert>
       <NAlert v-if="rebindError" type="error" role="alert" data-v2-inline-feedback>{{ rebindError }}</NAlert>
-      <LighthouseNoticeSop v-if="!rebindRemove" id="v2-notice-rebind" :field="sopField" v-model="rebindSop" require-work-order :manage-runs="canManagePolling"
+      <LighthouseNoticeSop v-if="rebindMode!=='remove'" id="v2-notice-rebind" :field="sopField" v-model="rebindSop" require-work-order
+        :manage-runs="rebindMode==='edit'||rebindMode==='append'?rebindMode:undefined" :preserved-run-count="rebindPreservedRuns"
         :disabled="busy" @load-options="loadSops($event.q)" />
-      <label v-if="canManagePolling&&sopStatus?.runs?.some((run:Dict)=>run.started)&&sopStatus.state!=='cancelled'"><input v-model="rebindDiscard" type="checkbox" :disabled="busy" /> 确认将被删除或修改的已办理工单归档，相关步骤需重新办理</label>
+      <label v-if="rebindNeedsArchive"><input v-model="rebindDiscard" type="checkbox" :disabled="busy" /> 确认归档受影响工单的原进度</label>
       <template #footer><div class="v2-dialog-actions">
         <NButton :disabled="busy" @click="rebindOpen=false">取消</NButton>
-        <NButton :type="rebindRemove?'error':'primary'" :loading="busy" :disabled="!rebindRemove&&(!rebindSop.sop_id||!rebindSop.operator_record_ids?.length||!rebindSop.reviewer_record_id)"
-          @click="replaceSop">{{ rebindRemove?'确认解除关联':canManagePolling?'保存工单并通知':'确认更换并通知' }}</NButton>
+        <NButton :type="rebindMode==='remove'?'error':'primary'" :loading="busy" :disabled="!rebindReady"
+          @click="replaceSop">{{ rebindLabels[rebindMode].submit }}</NButton>
       </div></template>
     </NModal>
     <NModal :show="!!startIntent&&!planPickerOpen" preset="card" class="v2-notice-confirm desk-dialog" title="选择通告办理方式"
@@ -512,7 +516,36 @@ function confirmSuggestedSource(){
 }
 const sopStatus=ref<Dict|null>(null);
 const rebindOpen=ref(false),rebindError=ref(''),rebindSop=ref<Dict>({});
-const rebindRemove=ref(false),rebindDiscard=ref(false);
+const rebindLabels={
+  append:{title:'新增轮巡工单',submit:'确认新增工单',accepted:'新增工单已受理，核验完成后通知待办理人员。'},
+  edit:{title:'修改现有轮巡工单',submit:'保存工单修改',accepted:'工单修改已受理，核验完成后通知待办理人员。'},
+  remove:{title:'解除轮巡工单关联',submit:'确认解除关联',accepted:'解除关联已受理，请刷新状态核对。'},
+  replace:{title:'更换关联工单',submit:'确认更换并通知',accepted:'工单更换已受理，核验完成后通知待办理人员。'},
+};
+type RebindMode=keyof typeof rebindLabels;
+const rebindMode=ref<RebindMode>('replace'),rebindDiscard=ref(false),rebindPreservedRuns=ref(0);
+const rebindExplanation=computed(()=>({
+  append:rebindPreservedRuns.value
+    ?'新增工单沿用当前 SOP、操作人和审核人。原工单及进度保留，待办理人员会收到更新后的链接。'
+    :'新增一份工单关联到当前通告，核验后向操作人和审核人发送办理链接。',
+  edit:'可修改或移除现有工单。未改动的工单保留进度和照片。保存后系统会更新办理链接。',
+  remove:'解除关联后，旧工单归档，核对完成后可按无工单通告办理结束。',
+  replace:'确认后，旧工单链接和办理进度将作废。新链接会发送给操作人及现场审核人。',
+})[rebindMode.value]);
+const rebindNeedsArchive=computed(()=>{
+  const status=sopStatus.value, selected=rebindSop.value;
+  if(!status||!['edit','remove'].includes(rebindMode.value))return false;
+  return (status.runs||[]).some((run:Dict)=>run.started&&(
+    rebindMode.value==='remove'||selected.sop_id!==status.sop_id||selected.sop_version!==status.sop_version
+    ||!selected.runs?.some((item:Dict)=>item.from_unit===run.from_unit&&item.to_unit===run.to_unit)));
+});
+const rebindReady=computed(()=>{
+  if(rebindNeedsArchive.value&&!rebindDiscard.value)return false;
+  if(rebindMode.value==='remove')return true;
+  const selected=rebindSop.value;
+  if(!selected.sop_id||!selected.operator_record_ids?.length||!selected.reviewer_record_id)return false;
+  return rebindMode.value==='replace'||(!!selected.runs?.length&&selected.runs.every((run:Dict)=>run.from_unit&&run.to_unit));
+});
 let rebindAttempt:{key:string;id:string}|undefined;
 let bindingPollTimer=0;
 function scheduleBindingRefresh(){
@@ -530,7 +563,10 @@ const canManagePolling=computed(()=>!props.user.impersonation&&form.value?.value
 const canRebindSop=computed(()=>!props.user.impersonation&&!!form.value?.values?.target_record_id
   && !!form.value?.actions.includes('update') && (['active','upload_pending','completed'].includes(sopStatus.value?.state)
   ||canManagePolling.value&&(!form.value?.groupId||sopStatus.value?.state==='cancelled'&&sopStatus.value?.cancel_reason==='manual_unbound')));
-const workOrderStatusLabel=computed(()=>({binding_pending:sopStatus.value?.cancel_reason==='manual_unbound'?'工单解除关联待同步，旧链接已作废':'新工单待同步，旧链接已作废',completed:'工单已完成',
+const hasBoundPolling=computed(()=>canManagePolling.value&&!!form.value?.groupId
+  &&['active','upload_pending','completed'].includes(sopStatus.value?.state));
+const pollingAtCapacity=computed(()=>hasBoundPolling.value&&(sopStatus.value?.runs?.length||0)>=2);
+const workOrderStatusLabel=computed(()=>({binding_pending:sopStatus.value?.cancel_reason==='manual_unbound'?'工单解除关联待同步，旧链接已作废':canManagePolling.value?'工单待同步，同步后可获取有效链接':'新工单待同步，旧链接已作废',completed:'工单已完成',
   upload_pending:'步骤已全部完成，工单表格正在上传',cancelled:sopStatus.value?.cancel_reason==='manual_unbound'?'工单已解除关联':'工单已停止',stopped:'工单已停止'} as Dict)[sopStatus.value?.state]||'工单执行中');
 const sopScope=computed(()=>form.value?.values.building_codes?.length===1?String(form.value.values.building_codes[0]):'');
 const selectedBuildingLabel=computed(()=>(form.value?.values.building_codes||[]).map((v:string)=>v==='110'?'110站':v+'楼').join('、')||'未选择楼栋');
@@ -1141,21 +1177,24 @@ async function refreshSopStatus(){
     }
   }catch(e){detailError.value=(e as Error).message;}finally{busy.value=false;}
 }
-function openRebind(remove=false){
-  if(!canRebindSop.value||locked.value)return;
-  rebindRemove.value=remove;rebindDiscard.value=false;
+function openRebind(mode:RebindMode){
+  if(!canRebindSop.value||locked.value||mode==='append'&&pollingAtCapacity.value)return;
+  rebindMode.value=mode;rebindDiscard.value=false;
   const status=sopStatus.value;
-  rebindSop.value=canManagePolling.value&&status&&status.state!=='cancelled'?{scope:sopScope.value,
+  const runs=hasBoundPolling.value?(status?.runs||[]).map((run:Dict)=>({from_unit:run.from_unit,to_unit:run.to_unit,other_unit:run.other_unit})):[];
+  rebindPreservedRuns.value=mode==='append'?runs.length:0;
+  if(mode==='append')runs.push({from_unit:'',to_unit:'',other_unit:''});
+  rebindSop.value=hasBoundPolling.value&&status?{scope:sopScope.value,
     sop_id:status.sop_id,sop_version:status.sop_version,operator_record_ids:[...(status.operator_record_ids||[])],
-    reviewer_record_id:status.reviewer_record_id,runs:(status.runs||[]).map((run:Dict)=>({from_unit:run.from_unit,to_unit:run.to_unit,other_unit:run.other_unit}))}
-    :{scope:sopScope.value,sop_version:0};
+    reviewer_record_id:status.reviewer_record_id,runs}:{scope:sopScope.value,sop_version:0,runs};
   rebindError.value='';rebindAttempt=undefined;rebindOpen.value=true;
 }
 async function replaceSop(){
-  const current=form.value, selected=rebindSop.value;
-  if(!current?.values.target_record_id||!canRebindSop.value||busy.value||(!rebindRemove.value&&(!selected.sop_id||!selected.operator_record_ids?.length||!selected.reviewer_record_id)))return;
+  const current=form.value, selected=rebindSop.value, mode=rebindMode.value;
+  if(!current?.values.target_record_id||!canRebindSop.value||busy.value||!rebindReady.value)return;
   const payload={binding_id:sopStatus.value?.binding_id||'',version:sopStatus.value?.version||0,work_type:current.values.work_type,scope:sopScope.value,
-    remove:rebindRemove.value,discard_progress:rebindDiscard.value,polling_sop_id:selected.sop_id,polling_sop_version:selected.sop_version,
+    remove:mode==='remove',discard_progress:rebindNeedsArchive.value&&rebindDiscard.value,...(mode==='append'?{append_only:true}:{}),
+    polling_sop_id:selected.sop_id,polling_sop_version:selected.sop_version,
     polling_operator_record_ids:selected.operator_record_ids,polling_reviewer_record_id:selected.reviewer_record_id,
     polling_runs:selected.runs||[],polling_run_count:selected.runs?.length||1};
   const key=JSON.stringify(payload);
@@ -1170,7 +1209,7 @@ async function replaceSop(){
     current.sopLinks=[];
     sopStatus.value=result;
     rebindOpen.value=false;
-    message.success(rebindRemove.value?'解除关联已受理，请刷新状态核对。':'工单修改已受理，核验完成后通知待办理人员。');
+    message.success(rebindLabels[mode].accepted);
   }catch(e){rebindError.value=(e as Error).message;}finally{busy.value=false;}
 }
 async function retrySopUpload(){if(!form.value?.groupId||busy.value)return;busy.value=true;try{await requestJson('/api/polling-work-orders/'+encodeURIComponent(form.value.groupId)+'/retry-upload',{method:'POST',body:'{}'});busy.value=false;await refreshSopStatus();}catch(e){detailError.value=(e as Error).message;}finally{busy.value=false;}}

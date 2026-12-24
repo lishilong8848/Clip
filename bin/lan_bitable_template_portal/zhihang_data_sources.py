@@ -566,6 +566,7 @@ _CHANGE_PROGRESS = {str(i * 10): label for i, label in enumerate(
 _CHANGE_PROGRESS.update({"61": "交付机房经理审批", "62": "交付高级经理审批", "63": "交付区域负责人审批"})
 CHANGE_ACTUAL_START = "implementStartTime implement_start_time actualStartTime actual_start_time"
 CHANGE_ACTUAL_END = "implementEndTime implement_end_time actualEndTime actual_end_time"
+CHANGE_DELAY_END = ("planDelayEndTime", "plan_delay_end_time", "delayedEndTime", "delayed_end_time")
 
 
 def _change_buildings(row):
@@ -591,8 +592,8 @@ def _change_basic(row, *, list_buildings=""):
         "计划开始时间": "planStartTime plan_start_time", "计划结束时间": "planEndTime plan_end_time",
         "实际开始时间": CHANGE_ACTUAL_START, "实际结束时间": CHANGE_ACTUAL_END,
         "计划延时开始时间": "planDelayStartTime plan_delay_start_time delayedStartTime delayed_start_time",
-        "计划延时结束时间": "planDelayEndTime plan_delay_end_time delayedEndTime delayed_end_time",
     })
+    fields["计划延时结束时间"] = next((value for key in CHANGE_DELAY_END if _date(value := _first(row, key))), "")
     level = _first(row, "level", "changeLevel", "change_level")
     fields["标题"] = canonical_notice_title(fields["标题"], _change_buildings(row) or list_buildings)
     level_map = {"1": "I1级", "2": "I1级", "3": "I1级", "4": "I1级", "5": "I2级", "6": "I2级",

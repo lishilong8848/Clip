@@ -54,6 +54,8 @@ const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQ
 const layouts=layoutApiFixture();
 let failLogout = true;
 const rebindRequests=[];
+let pollingStatus={state:'active',sop_name:'隔离轮巡模板',sop_id:'sop-old',sop_version:1,version:7,
+  operator_record_ids:['opA'],reviewer_record_id:'reviewA',runs:[{from_unit:'1#',to_unit:'2#',other_unit:'3#',started:true,step_count:3,completed_steps:3}]};
 try {
   const context = await browser.newContext({ viewport: rebindOnly||pollingManage?{width:402,height:874}:{width:1440,height:1000} });
   await context.route('**/*', async route => {
@@ -74,13 +76,16 @@ try {
     if (url.pathname === '/api/workbench/dingtalk-options') return ok({robots:[{id:'fixture-robot',name:'隔离测试机器人',types:[],scopes:[]}],selected_robot_ids:[]});
     if (url.pathname === '/api/workbench') return ok(data.payload);
     if(rebindOnly&&url.pathname==='/api/workbench/polling-delay-status')return ok({state:'active',sop_name:'旧模板'});
-    if(pollingManage&&url.pathname==='/api/workbench/polling-delay-status')return ok({state:'active',sop_name:'隔离轮巡模板',sop_id:'sop-old',sop_version:1,version:7,
-      operator_record_ids:['opA'],reviewer_record_id:'reviewA',runs:[{from_unit:'1#',to_unit:'2#',other_unit:'3#',started:true,step_count:3,completed_steps:3}]});
+    if(pollingManage&&url.pathname==='/api/workbench/polling-delay-status')return ok(pollingStatus);
     if(pollingManage&&url.pathname==='/api/polling-sops')return ok({items:[{sop_id:'sop-old',name:'隔离轮巡模板',scope:'A',version:1,steps:[]}]});
     if(pollingManage&&url.pathname==='/api/signatures/people')return ok({people:[{record_id:'opA',name:'隔离操作人'},{record_id:'reviewA',name:'隔离审核人'}]});
     if(pollingManage&&url.pathname==='/api/polling-work-orders/rec-polling-0/rebind'){
-      rebindRequests.push(req.postDataJSON());
-      return rebindRequests.length===1?route.fulfill({status:503,json:{ok:false,error:'结果待核验'}}):ok({state:'binding_pending',sop_name:'隔离轮巡模板'});
+      const request=req.postDataJSON();
+      rebindRequests.push(request);
+      if(rebindRequests.length===1)return route.fulfill({status:503,json:{ok:false,error:'结果待核验'}});
+      pollingStatus={...pollingStatus,binding_id:request.operation_id,version:8,
+        runs:[...pollingStatus.runs,{...request.polling_runs[1],started:false,step_count:3,completed_steps:0}]};
+      return ok({...pollingStatus,state:'binding_pending'});
     }
     if(rebindOnly&&url.pathname==='/api/polling-sops')return ok({items:[{sop_id:'sop-new',name:'隔离新模板',version:2,scope:'A',steps:[]}]});
     if(rebindOnly&&url.pathname==='/api/signatures/people')return ok({people:[{record_id:'opA',name:'隔离操作人'},{record_id:'reviewA',name:'隔离审核人'}]});
@@ -126,37 +131,56 @@ try {
   if(pollingManage){
     await page.locator('.desk-switch').getByRole('button',{name:/进行中/}).click();
     await ongoingLane.locator('.desk-record').first().click();
-    await editor.getByRole('button',{name:'修改 / 新增工单',exact:true}).click();
-    const modal=page.locator('.v2-notice-confirm').filter({hasText:'管理轮巡工单'});
-    await modal.getByLabel('第1次起点',{exact:true}).waitFor();
-    const firstRun=modal.locator('.lhs-run').first();
+    const choose=async (control,label)=>{
+      await control.click();
+      const options=page.locator('.n-base-select-option:visible');
+      await options.getByText(label,{exact:true}).click();
+      await options.first().waitFor({state:'hidden'});
+      assert.equal((await control.innerText()).trim(),label);
+    };
+    await editor.getByRole('button',{name:'修改现有工单',exact:true}).click();
+    const edit=page.locator('.v2-notice-confirm').filter({hasText:'修改现有轮巡工单'});
+    await edit.getByLabel('第1次起点',{exact:true}).waitFor();
+    const firstRun=edit.locator('.lhs-run').first();
     assert.equal((await firstRun.locator('.n-select').nth(0).innerText()).trim(),'1#');
     assert.equal((await firstRun.locator('.n-select').nth(1).innerText()).trim(),'2#');
-    const choose=async (control,label)=>{
-      await control.scrollIntoViewIfNeeded();
-      await control.click();
-      const option=page.locator('.n-base-select-option:visible').getByText(label,{exact:true}).last();
-      await option.waitFor();
-      await option.click({force:true});
-    };
-    await choose(modal.locator('.lhs-runs-count .n-select'),'2');
+    assert.equal(await edit.getByLabel('第2次起点',{exact:true}).count(),0);
+    await choose(firstRun.locator('.n-select').nth(1),'3#');
+    await edit.getByLabel('确认归档受影响工单的原进度').waitFor();
+    assert.equal(await edit.getByRole('button',{name:'保存工单修改',exact:true}).isDisabled(),true);
+    await edit.getByRole('button',{name:'取消',exact:true}).click();
+    await editor.getByRole('button',{name:'新增轮巡工单',exact:true}).click();
+    const modal=page.locator('.v2-notice-confirm').filter({hasText:'新增轮巡工单'});
+    await modal.getByLabel('第2次起点',{exact:true}).waitFor();
+    assert.equal(await modal.getByLabel('第1次起点',{exact:true}).count(),0);
+    assert.equal(await modal.getByLabel('工单SOP',{exact:true}).count(),0);
+    assert.equal(await modal.getByText('1# → 2#',{exact:true}).count(),1);
+    assert.equal(await modal.getByText('新增工单 2',{exact:true}).count(),1);
+    const submit=modal.getByRole('button',{name:'确认新增工单',exact:true});
+    assert.equal(await submit.isDisabled(),true);
     await choose(modal.locator('.lhs-run').nth(1).locator('.n-select').nth(0),'4#');
     await choose(modal.locator('.lhs-run').nth(1).locator('.n-select').nth(1),'5#');
     await page.screenshot({path:path.join(output,'polling-manage-mobile.png'),animations:'disabled'});
     await page.setViewportSize({width:1440,height:900});
     await page.screenshot({path:path.join(output,'polling-manage-desktop.png'),animations:'disabled'});
-    const submit=modal.getByRole('button',{name:'保存工单并通知',exact:true});
     await submit.click();
     await modal.getByText('结果待核验',{exact:true}).waitFor();
     await submit.click();
-    await editor.getByText('新工单待同步，旧链接已作废',{exact:true}).waitFor();
+    await editor.getByText('工单待同步，同步后可获取有效链接',{exact:true}).waitFor();
     assert.equal(rebindRequests.length,2);
     assert.deepEqual(rebindRequests[0],rebindRequests[1]);
+    assert.equal(rebindRequests[0].append_only,true);
+    assert.equal(rebindRequests[0].discard_progress,false);
     assert.equal(rebindRequests[0].version,7);
     assert.equal(rebindRequests[0].polling_runs.length,2);
     assert.deepEqual(rebindRequests[0].polling_runs.map(run=>[run.from_unit,run.to_unit]),[['1#','2#'],['4#','5#']]);
+    await editor.getByRole('button',{name:'刷新工单状态',exact:true}).click();
+    await editor.getByText('每条轮巡通告最多关联 2 份工单。',{exact:true}).waitFor();
+    assert.equal(await editor.getByRole('button',{name:'新增轮巡工单',exact:true}).isDisabled(),true);
+    await editor.getByText('工单 1 · 1# → 2# · 3/3 步',{exact:true}).waitFor();
+    await editor.getByText('工单 2 · 4# → 5# · 0/3 步',{exact:true}).waitFor();
     assert.deepEqual(errors,[]);
-    console.log('PASS: edit existing polling run, add second run, retry unchanged operation and invalidate old link.');
+    console.log('PASS: distinct edit and append dialogs, unchanged first run, stable retry, and two-order limit.');
     await browser.close();await server.close();process.exit(0);
   }
   if(rebindOnly){

@@ -39,6 +39,9 @@ class Store:
     def delete_document(self, ns, key):
         self.data.pop((ns, key), None)
 
+    def zhihang_change_notice_targets(self, app_token, table_id, source_ids):
+        return {}
+
 
 class Cloud:
     def __init__(self):
@@ -228,6 +231,153 @@ class ZhihangSyncTests(unittest.TestCase):
             job.tick()
             self.assertEqual(len(calls), 15)
         self.assertTrue(all(set(args.args[0]) <= {'1', '3', '4', '5'} for args in read_details.call_args_list))
+
+    def test_change_delay_replaces_planned_reminders_even_when_added_after_sync(self):
+        from lan_bitable_template_portal.zhihang_change_deadlines import ZhihangChangeDeadlines, save_verified_snapshot
+        from lan_bitable_template_portal.zhihang_data_sync import CHANGE_REMINDER_SNAPSHOT
+
+        reference = dt.datetime(2026, 12, 23, 18, tzinfo=TZ)
+        planned_end = reference + dt.timedelta(hours=4)
+        delayed_end = planned_end + dt.timedelta(hours=1)
+        rows, record_ids, index, details = {}, {}, {}, {}
+        self.cloud.rows.clear()
+        for number in range(1, 5):
+            key, record_id = f'order:DELAY-{number}', f'recDelay{number}'
+            rows[key] = {'工单号': f'DELAY-{number}', '标题': 'D楼隔离变更', '提交人': '隔离主管',
+                         '计划结束时间': planned_end.isoformat(), '实际开始时间': '—', '实际结束时间': '', '状态': '实施中'}
+            record_ids[key] = record_id
+            index[key] = {'order_id': str(number), 'buildings': 'D楼', 'submitter': '隔离主管'}
+            details[str(number)] = {'orderCode': f'DELAY-{number}', 'status': '2', 'planEndTime': planned_end.isoformat()}
+            if number in {1, 3}:
+                rows[key]['计划延时结束时间'] = delayed_end.isoformat()
+            if number in {1, 2, 3}:
+                details[str(number)]['planDelayEndTime'] = delayed_end.isoformat()
+            self.cloud.rows[record_id] = rows[key].copy()
+
+        # This mirror has newer delay data for order 4, but Zhihang has not confirmed it.
+        self.cloud.rows['recDelay4']['计划延时结束时间'] = delayed_end.isoformat()
+        self.cloud.rows['recDelay3']['实际开始时间'] = reference.isoformat()
+        self.worker.configure('change', {'confirmed': True, 'enabled': True})
+        save_verified_snapshot(self.worker, rows, record_ids, index, reference)
+        snapshot = lambda: self.worker.read(CHANGE_REMINDER_SNAPSHOT)['orders']
+        self.assertEqual(snapshot()['order:DELAY-1']['end'], delayed_end.isoformat())
+        self.assertEqual(snapshot()['order:DELAY-2']['end'], planned_end.isoformat())
+
+        current = planned_end - dt.timedelta(minutes=30)
+        send = Mock(return_value=(True, 'ok', []))
+        portal = SimpleNamespace(get_permission_directory_people=lambda: {'items': [
+            {'open_id': 'ou_fixture_supervisor', 'name': '隔离主管', 'selectable': True,
+             'position': '运维主管', 'scopes': ['D']},
+        ]})
+        job = ZhihangChangeDeadlines(self.worker, portal, send, clock=lambda: current,
+                                     read_details=lambda orders: {key: details[key] for key in orders})
+        with patch('lan_bitable_template_portal.zhihang_change_deadlines.BUILDING_OPEN_ID_MAP', {'D': 'ou_fixture_D', 'H': 'ou_fixture_H'}):
+            job.tick()
+            send.assert_not_called()
+            self.assertEqual(snapshot()['order:DELAY-2']['end'], delayed_end.isoformat())
+            save_verified_snapshot(self.worker, rows, record_ids, index, current - dt.timedelta(minutes=1))
+            self.assertEqual(snapshot()['order:DELAY-2']['end'], delayed_end.isoformat())
+
+            current = planned_end - dt.timedelta(minutes=10)
+            job.tick()
+            send.assert_not_called()
+            current = delayed_end - dt.timedelta(minutes=30)
+            job.tick()
+            job.tick()
+            self.assertEqual(send.call_count, 6)
+            details['1']['actual_end_time'] = current.isoformat()
+            current = delayed_end - dt.timedelta(minutes=10)
+            job.tick()
+            job.tick()
+            self.assertEqual(send.call_count, 9)
+
+        calls = send.call_args_list
+        self.assertEqual(len({call.kwargs['message_uuid'] for call in calls}), 9)
+        for call in calls:
+            card = call.args[0]
+            self.assertEqual(card['body']['elements'][2]['content'], '计划延时结束：2026-12-23 **23:00** （北京时间）')
+            self.assertIn('延时截止前', card['header']['title']['content'])
+        self.assertTrue(all('DELAY-2' in call.args[0]['body']['elements'][0]['content'] for call in calls[6:]))
+
+    def test_linked_change_notice_escalates_at_30_minutes_until_notice_ends(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from lan_bitable_template_portal.portal_service import MaintenancePortalService, NOTICE_TYPE_CHANGE
+        from lan_bitable_template_portal.state_store import LanPortalStateStore
+        from lan_bitable_template_portal.zhihang_change_deadlines import ZhihangChangeDeadlines, save_verified_snapshot
+        from lan_bitable_template_portal.zhihang_data_sync import BASE
+
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = self.worker.store = LanPortalStateStore(Path(tmp.name) / 'reminders.sqlite3')
+        self.worker.configure('change', {'confirmed': True, 'enabled': True})
+        service = object.__new__(MaintenancePortalService)
+        service.get_permission_directory_people = lambda: {'items': [
+            {'open_id': 'ou_fixture_manager', 'name': '隔离主管', 'selectable': True, 'position': '运维主管', 'scopes': ['D']},
+        ]}
+        table_id = self.worker.tasks['change'][2][0]
+        planned_end = dt.datetime(2026, 12, 23, 22, tzinfo=TZ)
+        delayed_end = planned_end + dt.timedelta(hours=1)
+        start = planned_end - dt.timedelta(hours=2)
+        rows, record_ids, index, details = {}, {}, {}, {}
+        self.cloud.rows.clear()
+        for number in range(1, 6):
+            key, source, target = f'order:NOTICE-{number}', f'recSource{number}', f'recTarget{number}'
+            rows[key] = {'工单号': f'NOTICE-{number}', '标题': '同名隔离变更', '提交人': '隔离主管',
+                         '计划结束时间': planned_end.isoformat(), '计划延时结束时间': delayed_end.isoformat(),
+                         '实际开始时间': start.isoformat() if number in {1, 2, 5} else '', '状态': '实施中'}
+            record_ids[key] = source
+            index[key] = {'order_id': str(number), 'buildings': 'D楼', 'submitter': '隔离主管'}
+            details[str(number)] = {'orderCode': f'NOTICE-{number}', 'status': '2', 'planEndTime': planned_end.isoformat(),
+                                    'planDelayEndTime': delayed_end.isoformat(), 'actualStartTime': rows[key]['实际开始时间']}
+            self.cloud.rows[source] = rows[key]
+            link = {'work_type': 'change', 'notice_type': NOTICE_TYPE_CHANGE, 'title': '同名隔离变更',
+                    'target_record_id': target, 'status': '进行中'}
+            if number == 2:
+                link.update(source_record_id='recLocalPlan', zhihang_record_id=source,
+                            zhihang_source_app_token=BASE, zhihang_source_table_id=table_id)
+            else:
+                link.update(source_record_id=source, source_app_token=BASE,
+                            source_table_id=table_id if number != 5 else 'tblOther')
+            store.upsert_notice_identity(link)
+
+        status = {'recTarget1': '开始', 'recTarget2': '更新', 'recTarget3': '结束'}
+
+        def read_notice(target, notice_type):
+            self.assertEqual(notice_type, NOTICE_TYPE_CHANGE)
+            if target not in status:
+                return False, '隔离读取失败'
+            # Some legacy active notices have a planned time in the actual-end column.
+            return True, {'record_id': target, 'fields': {'变更状态': status[target], '变更结束时间': planned_end.isoformat()}}
+
+        save_verified_snapshot(self.worker, rows, record_ids, index, start)
+        current = planned_end - dt.timedelta(minutes=30)
+        send = Mock(return_value=(True, 'ok', []))
+        job = ZhihangChangeDeadlines(self.worker, service, send, clock=lambda: current,
+                                     read_details=lambda orders: {key: details[key] for key in orders})
+        with patch('lan_bitable_template_portal.zhihang_change_deadlines.query_record_by_id', side_effect=read_notice) as query, \
+             patch('lan_bitable_template_portal.zhihang_change_deadlines.BUILDING_OPEN_ID_MAP', {'D': 'ou_fixture_D', 'H': 'ou_fixture_H'}):
+            job.tick()
+            send.assert_not_called()
+            query.assert_not_called()
+            current = delayed_end - dt.timedelta(minutes=30)
+            job.tick()
+            job.tick()
+            self.assertEqual(send.call_count, 6)
+            self.assertEqual({call.args[0] for call in query.call_args_list},
+                             {'recTarget1', 'recTarget2', 'recTarget3', 'recTarget4'})
+            status['recTarget1'] = '结束'
+            current = delayed_end - dt.timedelta(minutes=10)
+            job.tick()
+            self.assertEqual(send.call_count, 9)
+
+        for call in send.call_args_list[:6]:
+            card = call.args[0]
+            self.assertEqual(card['header']['template'], 'red')
+            self.assertIn('延时截止前30分钟升级', card['header']['title']['content'])
+            self.assertIn('发送结束通告', card['body']['elements'][-1]['text']['content'])
+        self.assertTrue(all('NOTICE-2' in call.args[0]['body']['elements'][0]['content'] for call in send.call_args_list[6:]))
 
     def test_panorama_tasks_still_sync_after_upgrade_without_sending_cards(self):
         for kind, fields in (("risk", {"楼栋": "A楼", "风险编号": "R1"}),

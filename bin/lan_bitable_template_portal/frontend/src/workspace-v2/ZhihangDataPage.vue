@@ -504,7 +504,7 @@ onBeforeUnmount(() => {
               <dt>下次定时</dt><dd>{{ selectedTask.enabled ? dateText(selectedTask.next_at) : '定时未启用' }}</dd>
               <dt>卡片通知</dt><dd>{{ selectedTask.notification_owner === 'panorama' ? panoramaNotice : selectedTask.notify ? '已启用' : '已关闭' }}<span v-if="selectedTask.notification_targets?.length"> · {{ targetText(selectedTask.notification_targets) }}</span><span v-if="activeDigest"> · {{ activeDigest.label }}</span></dd>
               <template v-if="selectedTask.kind === 'change'">
-                <dt>截止提醒</dt><dd>{{ !selectedTask.enabled || !selectedTask.confirmed ? '已关闭' : selectedTask.deadline_reminders_ready ? '已启用' : '等待首次同步核验' }}<span> · 实际开始和结束均为空时，提前 30 分钟提醒、10 分钟升级</span></dd>
+                <dt>截止提醒</dt><dd>{{ !selectedTask.enabled || !selectedTask.confirmed ? '已关闭' : selectedTask.deadline_reminders_ready ? '已启用' : '等待首次同步核验' }}<span> · 有延时按延时截止。关联通告进行中时，提前 30 分钟升级，提前 10 分钟复核。未关联通告时，两项实际时间均为空才提醒。</span></dd>
               </template>
             </dl>
             <div class="zh-actions zh-task-actions">

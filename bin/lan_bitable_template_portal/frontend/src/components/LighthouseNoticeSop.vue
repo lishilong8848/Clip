@@ -1,12 +1,12 @@
 <template>
-  <div class="lhs" :class="{ disabled }" :aria-busy="!!field.directory_loading">
+  <div class="lhs" :class="{ disabled }" :aria-busy="!preservedRunCount&&!!field.directory_loading">
     <label v-if="!requireWorkOrder" class="lhs-exempt"><input type="checkbox" :checked="local.exempt" :disabled="disabled" :aria-label="exemptLabel" @change="onExempt" /><span>{{ exemptLabel }}</span></label>
     <p v-if="!local.exempt && !validScope" class="lhs-error" role="alert">请在上方通告中仅选择一栋楼</p>
     <template v-if="!local.exempt && validScope">
-      <p v-if="field.directory_loading" class="lhs-loading" role="status"><Loader2 :size="15" class="lhs-spin" />正在读取工单和人员…</p>
-      <p v-else-if="field.directory_error" class="lhs-error" role="alert">{{ field.directory_error }}</p>
-      <section v-if="directoryReady" class="lhs-grid">
-        <section class="lhs-block lhs-sop" aria-label="工单SOP">
+      <p v-if="!preservedRunCount&&field.directory_loading" class="lhs-loading" role="status"><Loader2 :size="15" class="lhs-spin" />正在读取工单和人员…</p>
+      <p v-else-if="!preservedRunCount&&field.directory_error" class="lhs-error" role="alert">{{ field.directory_error }}</p>
+      <section v-if="directoryReady||preservedRunCount" class="lhs-grid">
+        <section v-if="!preservedRunCount" class="lhs-block lhs-sop" aria-label="工单SOP">
           <div class="lhs-h">
             <label class="lhs-label" :for="id + '-sop'">工单SOP<span class="lhs-req" aria-hidden="true">*</span></label>
             <button type="button" class="lhs-icon-btn" :disabled="disabled" aria-label="重新加载目录" title="重新加载目录" @click="refreshOptions"><RefreshCw :size="15" aria-hidden="true" /></button>
@@ -33,7 +33,7 @@
           </div>
         </section>
 
-        <section class="lhs-block lhs-people" aria-label="人员">
+        <section v-if="!preservedRunCount" class="lhs-block lhs-people" aria-label="人员">
           <div class="lhs-h">
             <span class="lhs-label">人员<span class="lhs-req" aria-hidden="true">*</span></span>
             <div class="lhs-query">
@@ -60,11 +60,15 @@
 
         <section v-if="showRuns" class="lhs-block lhs-runs" aria-label="轮巡/制冷">
           <template v-if="isPolling">
-            <div class="lhs-runs-count"><label class="lhs-label" :for="id + '-run-count'">轮巡次数</label><select :id="id + '-run-count'" class="lhs-input" :value="runCount" :disabled="disabled" required @change="onRunCount"><option :value="1">1</option><option :value="2">2</option></select></div>
-            <div v-for="(run, i) in displayRuns" :key="i" class="lhs-run">
+            <div v-if="!manageRuns" class="lhs-runs-count"><label class="lhs-label" :for="id + '-run-count'">轮巡次数</label><select :id="id + '-run-count'" class="lhs-input" :value="runCount" :disabled="disabled" required @change="onRunCount"><option :value="1">1</option><option :value="2">2</option></select></div>
+            <div v-for="(run, i) in displayRuns" :key="i" class="lhs-run" :class="{'lhs-managed-run':manageRuns}">
+              <div v-if="i<(preservedRunCount||0)" class="lhs-run-heading"><span>保留工单 {{ i + 1 }}</span><strong>{{ run.from_unit }} → {{ run.to_unit }}</strong></div>
+              <template v-else>
+              <div v-if="manageRuns" class="lhs-run-heading">{{ manageRuns==='append'?'新增工单':'现有工单' }} {{ i + 1 }}</div>
               <div class="lhs-run-field"><label class="lhs-label" :for="id + '-run-' + i + '-from'">第{{ i + 1 }}次起点</label><select :id="id + '-run-' + i + '-from'" class="lhs-input" :value="String(run.from_unit || '')" :disabled="disabled" required @change="onPollingFrom(i, $event)"><option value="">请选择</option><option v-for="u in fromOptions(i)" :key="u" :value="u">{{ u }}</option></select></div>
               <div class="lhs-run-field"><label class="lhs-label" :for="id + '-run-' + i + '-to'">第{{ i + 1 }}次终点</label><select :id="id + '-run-' + i + '-to'" class="lhs-input" :value="String(run.to_unit || '')" :disabled="disabled" required @change="onPollingTo(i, $event)"><option value="">请选择</option><option v-for="u in toOptions(i)" :key="u" :value="u">{{ u }}</option></select></div>
-              <button v-if="manageRuns && runs.length > 1" type="button" class="lhs-quick" :disabled="disabled" @click="update({runs: runs.filter((_, index) => index !== i)})">移除第{{ i + 1 }}次工单</button>
+              <button v-if="manageRuns==='edit'&&runs.length>1" type="button" class="lhs-quick" :disabled="disabled" @click="update({runs: runs.filter((_, index) => index !== i)})">移除第{{ i + 1 }}次工单</button>
+              </template>
             </div>
           </template>
           <template v-else-if="isCooling">
@@ -89,7 +93,7 @@ import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { ChevronDown, ChevronUp, Clock3, Info, Loader2, RefreshCw, Search } from "lucide-vue-next";
 import VnetSelect from "./VnetSelect.vue";
 
-const props = defineProps<{ field: Record<string, any>; modelValue?: any; disabled?: boolean; id: string; requireWorkOrder?: boolean; manageRuns?: boolean }>();
+const props = defineProps<{ field: Record<string, any>; modelValue?: any; disabled?: boolean; id: string; requireWorkOrder?: boolean; manageRuns?: 'edit' | 'append'; preservedRunCount?: number }>();
 const emit = defineEmits<{ (e: "update:modelValue", value: any): void; (e: "load-options", payload: { scope: string; q?: string }): void }>();
 
 const POLL_GROUPS: string[][] = [["1#", "2#", "3#"], ["4#", "5#", "6#"]];
@@ -129,7 +133,7 @@ function requestOnce(scope: string): void {
 }
 function maybeEmitLoad(): void {
   const scope = effectiveScope.value;
-  if (!scope || props.disabled) return;
+  if (!scope || props.disabled || props.preservedRunCount) return;
   if (String(props.field?.directory_scope || "") !== scope) requestOnce(scope);
 }
 function refreshOptions(): void {
@@ -350,6 +354,10 @@ onMounted(() => {
 .lhs-input:disabled { background: var(--lh-surface-subtle, #f3f6fa); color: var(--lh-muted, #8a99ac); cursor: not-allowed; }
 .lhs-input.lhs-invalid { border-color: var(--lh-danger, #d03030); }
 .lhs-run, .lhs-cool-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; min-width: 0; }
+.lhs-managed-run { border: 1px solid var(--lh-border, #dbe5f1); border-radius: 8px; padding: 9px; }
+.lhs-run-heading { grid-column: 1 / -1; display:flex; flex-wrap:wrap; gap:5px 12px; align-items:baseline; font-weight:600; }
+.lhs-run-heading strong { color: var(--lh-charcoal, #183353); }
+.lhs-managed-run .lhs-quick { justify-self:start; grid-column: 1 / -1; }
 .lhs-cool-block { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
 .lhs-cool-row { grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start; }
 .lhs-run-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }

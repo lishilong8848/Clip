@@ -215,7 +215,14 @@ class WorkOrderUndoTests(unittest.TestCase):
              patch('lan_bitable_template_portal.server.update_bitable_record_fields', side_effect=write), \
              patch.object(self.orders, 'prepare_start', side_effect=prepare), \
              patch.object(self.service, '_load_signature_people', return_value=[]):
-            add = request('isolated-polling-add-0001', [first, second])
+            with self.assertRaisesRegex(PortalConflictError, '只能追加一份轮巡工单'):
+                PortalRuntime.replace_polling_work_order(target, request('isolated-polling-wrong-add', [second], append_only=True), user=user)
+            with self.assertRaisesRegex(PortalConflictError, '只能追加一份轮巡工单'):
+                wrong_roles = request('isolated-polling-wrong-roles', [first, second], append_only=True,
+                                      polling_operator_record_ids=['op2'])
+                PortalRuntime.replace_polling_work_order(target, wrong_roles, user=user)
+            self.assertEqual(self.orders.get_group(target), before)
+            add = request('isolated-polling-add-0001', [first, second], append_only=True)
             added = PortalRuntime.replace_polling_work_order(target, add, user=user)
             self.assertEqual(added, PortalRuntime.replace_polling_work_order(target, add, user=user))
             self.assertTrue(PortalRuntime._work_order_end_error(target_record_id=target, work_type='polling', fields=remote))
@@ -247,7 +254,7 @@ class WorkOrderUndoTests(unittest.TestCase):
             self.assertTrue(remote['是否涉及重要操作'])
             self.assertFalse(self.orders.get_group(target)['steps'][0]['operator_confirmation'])
             # An already-started notice that originally had no work order can add one, too.
-            initial = request('isolated-polling-first-0007', [second])
+            initial = request('isolated-polling-first-0007', [second], append_only=True)
             target = 'rec-initially-exempt'
             remote.update({'是否涉及重要操作': False, '操作人': '', '现场复核人': ''})
             initial.update(binding_id='', version=0)
