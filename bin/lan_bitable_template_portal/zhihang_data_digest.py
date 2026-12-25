@@ -8,8 +8,11 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta
 
+import httpx
+
 from . import zhihang_data_cards as cards
 from . import zhihang_data_sources as sources
+from .feishu_delivery import FeishuDeliveryError
 from .learning_daily_report import REPORT_TIME
 from .zhihang_data_sync import NS, TASKS, SyncError, describe_error
 
@@ -19,6 +22,9 @@ DIGESTS = {
 }
 RETRY_DELAY = timedelta(minutes=10)
 DELIVERY_WINDOW = timedelta(hours=1)
+VPN_REMINDER_DELAY = timedelta(minutes=30)
+VPN_REMINDER_KEY = 'digest-vpn-reminder'
+FOLLOWUP_PREFIX = 'digest-followup:'
 TERMINAL = {"sent", "delivery_unknown", "cancelled"}
 log = logging.getLogger(__name__)
 
@@ -93,8 +99,8 @@ def _daily_section(kind, rows, reference):
                                            for label, items in groups.items()], "条")}
 
 
-def _build_card(kind, members, data, reference):
-    title = DIGESTS[kind][0]
+def _build_card(kind, members, data, reference, *, followup=False):
+    title = DIGESTS[kind][0] + ('补报' if followup else '')
     important = any(item.get("important") for item in data.values())
     warning = any(item.get("warning") or item.get("error") for item in data.values())
     sections = []
@@ -124,13 +130,33 @@ def _deliver(card, chat_id, identity):
     return result
 
 
+def _notify_vpn(text, identity):
+    from clipflow_backend.runtime_helpers import send_text_to_open_ids_guarded
+    from .portal_service import BUILDING_OPEN_ID_MAP, external_real_write_guard
+
+    target = BUILDING_OPEN_ID_MAP.get('H')
+    if target and external_real_write_guard().get('real_write_allowed'):
+        ok, _, _ = send_text_to_open_ids_guarded(text, [target], message_uuid=identity)
+        if not ok:
+            log.warning('飞书未确认接收 H 楼智航 VPN 提醒。')
+
+
+def _prepared(item):
+    return bool(item and item.get('lines') and not item.get('error'))
+
+
 class ZhihangDigests:
-    def __init__(self, sync, *, group_chat="", pull=None, deliver=None, clock=None):
+    def __init__(self, sync, *, group_chat="", group_app_id=None, pull=None, deliver=None, deliver_followup=None,
+                 check_vpn=None, notify_vpn=None, clock=None):
         self.sync = sync
         self.store = sync.store
         self.group_chat = group_chat
+        self.group_app_id = group_app_id
         self.pull = pull or _pull
         self.deliver = deliver or _deliver
+        self.deliver_followup = deliver_followup
+        self.check_vpn = check_vpn
+        self.notify_vpn = notify_vpn or _notify_vpn
         self.clock = clock or (lambda: datetime.now(cards.BEIJING))
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ZhihangDigests")
         self.closing = threading.Event()
@@ -160,7 +186,7 @@ class ZhihangDigests:
     def times(self, kind):
         return [REPORT_TIME.strftime("%H:%M")] if self.joins_group(kind) else _times()
 
-    def group_report(self, now, *, waiting):
+    def group_report(self, now):
         members = self.members(DAILY) if self.joins_group() else []
         if not members:
             return None
@@ -171,18 +197,14 @@ class ZhihangDigests:
         if state.get("status") in TERMINAL | {"sending"} or state.get("uncertain_at"):
             return None
         prepared = state.get("data", {})
-        if waiting and (not state.get("group_ready") or not all(member in prepared for member in members)):
-            raise SyncError("智航昨日汇总尚未准备完成")
+        if not all(_prepared(prepared.get(member)) for member in members):
+            return {'date': date, 'pending_members': members}
         sections = []
         for member in members:
-            item = prepared.get(member) or {"error": "昨日数据尚未准备完成"}
-            error = item.get("error")
-            if not (error or item.get("important") or item.get("warning")):
-                continue
+            item = prepared[member]
             section = {"kind": member, "title": TASKS[member][0], "url": cards._table_url(member)}
-            if error:
-                section["error"] = cards._plain(error)
-            elif layout := item.get("group_layout"):
+            layout = item.get("group_layout") or {}
+            if layout.get('counts'):
                 section.update(layout)
             else:
                 # An overnight snapshot prepared by the old version can still be used.
@@ -192,18 +214,30 @@ class ZhihangDigests:
                 total = sum(map(int, re.findall(r"(\d+) [项张条]", summary)))
                 section.update(text="\n".join([summary, *details]), hidden=max(0, total - len(details)))
             sections.append(section)
-        return {"date": date, "sections": sections} if sections else None
+        return {"date": date, "sections": sections}
 
     def group_receipt(self, day):
         receipt = self.store.get_document(NS, "digest-group-receipt:" + DAILY) or {}
         return receipt if str(receipt.get("slot", "")).split("T", 1)[0] == day else None
 
-    def record_group_receipt(self, day, message_id):
+    def record_group_receipt(self, day, message_id, *, followup=None, app_id=''):
         slot = f"{day}T{REPORT_TIME.isoformat()}+08:00"
-        self.store.put_documents(NS, {"digest-group-receipt:" + DAILY: {
+        documents = {"digest-group-receipt:" + DAILY: {
             "slot": slot, "status": "sent", "message_id": message_id,
             "message": "飞书已确认随灯塔运维与学练汇总发送。",
-        }})
+        }}
+        if followup:
+            date = followup['date']
+            key = FOLLOWUP_PREFIX + date
+            documents['digest-group-receipt:' + DAILY].update(
+                status='waiting_source', message='主卡已发，智航数据取齐后单独补报。')
+            if not self.store.get_document(NS, key):
+                prepared = (self.store.get_document(NS, f'digest:{DAILY}:{date}') or {}).get('data', {})
+                documents[key] = {'kind': DAILY, 'slot': slot, 'date': date, 'followup': True,
+                    'app_id': app_id, 'target': {'chat_id': self.group_chat}, 'members': followup['pending_members'],
+                    'status': 'waiting_source', 'message': '智航数据取齐后单独补报。', 'data': prepared}
+                documents['digest-latest:' + DAILY] = {label: documents[key][label] for label in ('slot', 'status', 'message')}
+        self.store.put_documents(NS, documents)
 
     def status(self):
         result = []
@@ -214,7 +248,8 @@ class ZhihangDigests:
             grouped = self.joins_group(kind)
             if grouped:
                 receipt = self.store.get_document(NS, "digest-group-receipt:" + kind) or {}
-                if receipt.get("slot", "") >= latest.get("slot", "") and receipt:
+                if receipt and (receipt.get('slot', '') > latest.get('slot', '') or (
+                        receipt.get('slot') == latest.get('slot') and receipt.get('status') == 'sent')):
                     latest = receipt
             result.append({"kind": kind, "label": title + (" · 随运维与学练汇总发送" if grouped else ""),
                            "times": self.times(kind),
@@ -225,18 +260,27 @@ class ZhihangDigests:
         return result
 
     def _save(self, key, state):
-        documents = {key: state, "digest-latest:" + state["kind"]: {
-            label: state.get(label, "") for label in ("slot", "status", "message")
-        }}
+        documents = {key: state}
+        latest_key = 'digest-latest:' + state['kind']
+        latest = self.store.get_document(NS, latest_key) or {}
+        if state.get('slot', '') >= latest.get('slot', ''):
+            documents[latest_key] = {label: state.get(label, '') for label in ('slot', 'status', 'message')}
         self.store.put_documents(NS, documents)
 
     def run(self):
+        try:
+            self._check_vpn_connection()
+        except Exception:
+            log.exception('智航连接检查任务异常')
         for kind in DIGESTS:
             if self.closing.is_set():
                 return
             try:
                 if members := self.members(kind):
-                    self._run(kind, members, self.clock())
+                    now = self.clock()
+                    self._run(kind, members, now)
+                    if self.joins_group(kind):
+                        self._run_group_followup(members, now)
             except Exception:
                 log.exception("智航汇总任务异常 kind=%s", kind)
 
@@ -252,7 +296,7 @@ class ZhihangDigests:
             return
         state = self.store.get_document(NS, key) or {"kind": kind, "slot": slot.isoformat(), "data": {}}
         if state.get("status") in TERMINAL or (state.get("group_ready") and
-                (not grouped or all(member in state["data"] for member in members))):
+                (not grouped or all(_prepared(state["data"].get(member)) for member in members))):
             return
         if grouped and (state.get("uncertain_at") or state.get("status") == "sending"):
             state.update(status="delivery_unknown", message="原智航群卡回执待核对，未再次发送。")
@@ -267,11 +311,11 @@ class ZhihangDigests:
                          message="通知范围已变化，已停止本张汇总卡片的补发。")
             self._save(key, state)
             return
-        if (not grouped or now < slot) and now < (sources._date(state.get("next_attempt")) or slot.replace(hour=0, minute=0)):
+        if now < (sources._date(state.get("next_attempt")) or slot.replace(hour=0, minute=0)):
             return
         if not state.get("card"):
             due = now >= slot
-            if not grouped and not due and all(state["data"].get(member) and not state["data"][member].get("error") for member in members):
+            if not grouped and not due and all(_prepared(state["data"].get(member)) for member in members):
                 return
             if not due and state.get("prepare_attempts", 0) >= 3:
                 return
@@ -280,6 +324,8 @@ class ZhihangDigests:
                 return
             data = {member: state["data"][member] for member in members}
             errors = [f"{TASKS[member][0]} · {data[member]['error']}" for member in members if data[member].get("error")]
+            if due:
+                self._remind_vpn(data)
             state["prepare_attempts"] = state.get("prepare_attempts", 0) + 1
             if not due and (not grouped or errors):
                 state.update(status="failed" if errors else "prepared", message="；".join(errors) or "已准备，等候发送。",
@@ -287,10 +333,9 @@ class ZhihangDigests:
                 self._save(key, state)
                 return
             if grouped:
-                has_content = any(item.get("important") or item.get("warning") or item.get("error")
-                                  for item in data.values())
-                state.update(group_ready=True, status="prepared" if has_content else "skipped", members=members,
-                             message="已准备，将随灯塔运维与学练汇总发送。" if has_content else "昨日无异常，本次省略智航栏目。")
+                state.update(group_ready=not errors, status='failed' if errors else 'prepared', members=members,
+                             message='智航数据尚未取齐，恢复后补报。' if errors else '已准备，将随灯塔运维与学练汇总发送。',
+                             next_attempt=(now + RETRY_DELAY).isoformat())
                 self._save(key, state)
                 return
             state.update(card=_build_card(kind, members, data, reference), target=_target(kind), members=members,
@@ -301,7 +346,7 @@ class ZhihangDigests:
         for member in members:
             if self.closing.is_set():
                 return
-            if state["data"].get(member) and not state["data"][member].get("error"):
+            if _prepared(state['data'].get(member)):
                 continue
             try:
                 rows = self.pull(member, reference)
@@ -310,11 +355,83 @@ class ZhihangDigests:
                 state["data"][member] = _daily_section(member, rows.values(), reference)
             except Exception as exc:
                 state["data"][member] = {"error": describe_error(exc)}
+                if isinstance(exc, sources.ZhihangSourceError) and exc.code in {'auth_required', 'source_unavailable'}:
+                    state['data'][member]['connection_error'] = True
+
+    def _check_vpn_connection(self):
+        if not self.check_vpn or self.closing.is_set():
+            return
+        state = self.store.get_document(NS, VPN_REMINDER_KEY) or {}
+        now = self.clock()
+        if any(checked and now - checked < VPN_REMINDER_DELAY for checked in (
+                sources._date(state.get('checked_at')), sources._date(state.get('attempted_at')))):
+            return
+        if not any(settings.get('enabled') and settings.get('confirmed')
+                   for settings in map(self.sync.settings, TASKS)):
+            return
+        self.store.put_documents(NS, {VPN_REMINDER_KEY: {**state, 'checked_at': now.isoformat()}})
+        try:
+            self.check_vpn()
+        except (httpx.HTTPError, OSError, ValueError):
+            self._remind_vpn()
+
+    def _remind_vpn(self, data=None):
+        failed = ['智航连接'] if data is None else [
+            TASKS[member][0] for member, item in data.items() if item.get('connection_error')]
+        if not failed or self.closing.is_set():
+            return
+        now = self.clock()
+        last = self.store.get_document(NS, VPN_REMINDER_KEY) or {}
+        attempted = sources._date(last.get('attempted_at'))
+        if attempted and now - attempted < VPN_REMINDER_DELAY:
+            return
+        identity = str(uuid.uuid5(uuid.NAMESPACE_URL, f'lighthouse:zhihang:vpn:{int(now.timestamp()) // 1800}'))
+        self.store.put_documents(NS, {VPN_REMINDER_KEY: {**last, 'attempted_at': now.isoformat(), 'message_uuid': identity}})
+        text = ('【智航 VPN 登录提醒】\n' + '、'.join(failed) + '暂不可用。'
+                '请在灯塔运行主机检查并登录智航 VPN，确认智航可以访问。')
+        try:
+            self.notify_vpn(text, identity)
+        except Exception:
+            log.warning('智航 VPN 提醒投递结果待核对。')
+
+    def _run_group_followup(self, members, now):
+        for document in self.store.list_documents(NS, key_prefix=FOLLOWUP_PREFIX):
+            key, state = document['key'], document['payload']
+            if state.get('status') in TERMINAL or not self._followup_allowed(state, members):
+                continue
+            next_attempt = sources._date(state.get('next_attempt'))
+            if next_attempt and now < next_attempt:
+                continue
+            slot = sources._date(state['slot'])
+            if not state.get('card'):
+                reference = _at(slot, '00:00') - timedelta(microseconds=1)
+                cached = (self.store.get_document(NS, f"digest:{DAILY}:{state['date']}") or {}).get('data', {})
+                for member in members:
+                    if not _prepared(state['data'].get(member)) and _prepared(cached.get(member)):
+                        state['data'][member] = cached[member]
+                self._prepare(members, reference, state)
+                if self.closing.is_set():
+                    return
+                data = {member: state['data'][member] for member in members}
+                if not all(_prepared(item) for item in data.values()):
+                    state.update(status='waiting_source', next_attempt=(now + RETRY_DELAY).isoformat())
+                    self._save(key, state)
+                    self._remind_vpn(data)
+                    continue
+                state.update(card=_build_card(DAILY, members, data, reference, followup=True), data_errors=[])
+            self._send(key, state, members, slot, state['date'])
+
+    def _followup_allowed(self, state, members):
+        return (self.joins_group() and state.get('target', {}).get('chat_id') == self.group_chat
+                and state.get('members') == members
+                and (self.group_app_id is None or self.group_app_id() == state.get('app_id')))
 
     def _send(self, key, state, members, slot, identity):
         kind = state["kind"]
         now = self.clock()
-        if self.closing.is_set() or self.members(kind) != members or now.date() != slot.date():
+        followup = state.get('followup', False)
+        if (self.closing.is_set() or self.members(kind) != members
+                or (not self._followup_allowed(state, members) if followup else now.date() != slot.date())):
             return
         uncertain = sources._date(state.get("uncertain_at"))
         attempts = state.get("attempts", 0)
@@ -333,18 +450,26 @@ class ZhihangDigests:
             return
         if self.closing.is_set() or self.members(kind) != members:
             return
+        channel = 'group-followup' if followup else kind
         request_uuid = state.get("message_uuid") or str(uuid.uuid5(
-            uuid.NAMESPACE_URL, f"lighthouse:zhihang:digest:{kind}:{identity}:{chat_id}",
+            uuid.NAMESPACE_URL, f"lighthouse:zhihang:digest:{channel}:{identity}:{chat_id}",
         ))
         state.update(status="sending", message="正在等待飞书投递回执。", chat_id=chat_id, message_uuid=request_uuid,
                      uncertain_at=(uncertain or now).isoformat())
         self._save(key, state)
         try:
-            result = self.deliver(state["card"], chat_id, request_uuid)
+            if followup and self.deliver_followup:
+                result = {**self.deliver_followup(state['card'], chat_id, request_uuid, state['app_id']), 'ok': True}
+            else:
+                result = self.deliver(state['card'], chat_id, request_uuid)
+        except FeishuDeliveryError as exc:
+            result = {'failure_kind': 'uncertain' if exc.uncertain else 'not_sent'}
         except Exception:
             result = {"failure_kind": "uncertain"}
-        if result.get("ok") and result.get("message_id") and result.get("chat_id") == chat_id:
-            message = "飞书已确认发送。"
+        if (result.get('ok') and result.get('message_id') and result.get('chat_id') == chat_id
+                and (not followup or not self.deliver_followup or (
+                    result.get('sender_app_id') == state.get('app_id') and result.get('message_uuid') == request_uuid))):
+            message = '飞书已确认补报。' if followup else '飞书已确认发送。'
             if state["data_errors"]:
                 message += " 卡片包含待核对的数据。"
             state.update(status="sent", message=message, message_id=result["message_id"], uncertain_at="")

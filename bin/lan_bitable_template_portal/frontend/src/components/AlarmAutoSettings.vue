@@ -2,8 +2,9 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { RefreshCw, Plus, ToggleLeft, ToggleRight } from 'lucide-vue-next';
 import { ApiError, requestJson } from '../api/client';
-import { registerNavigationGuard } from '../navigation';
+import { navigate, registerNavigationGuard } from '../navigation';
 import { warnBeforeUnload } from '../pageResources';
+import { alarmEventUrl, isAlarmEventId } from '../alarmEvent';
 import {
   alarmLevels, alarmTime, autoSignature, availableRobots, building, cleanRule, devicePairing, fields, modes,
   newRule, newTemplate, recovered, recoverModes, ruleIssue, sampleExpired, sampleFormat, templateIssue,
@@ -34,6 +35,12 @@ const signed = computed(() => status.value?.bridge_ready === true && !pairingErr
 const revokeBlocked = computed(() => status.value?.enabled !== false || draft.value?.enabled !== false);
 const pairDisabled = computed(() => loading.value || writing.value || simulating.value || !!readError.value || pairingError.value);
 const readError = ref(''), error = ref(''), success = ref('');
+type ManualPreview = { text: string; dingtalk: string[]; feishu: string; confirmation: string };
+type AlarmSwitch = 'enabled' | 'auto_send' | 'auto_feishu';
+const manual = ref<{ key: string; revision: number; level: string; specialty: string; event_source: string; feishu: boolean }>();
+const manualPreview = ref<ManualPreview>();
+const manualForm = ref<HTMLFormElement>();
+const manualError = ref('');
 const ruleId = ref(''), templateId = ref(''), sampleKey = ref('');
 const scopeFilter = ref(''), copyTarget = ref(''), hint = ref('');
 const visibleRules = computed(() => draft.value?.rules.filter(r => !scopeFilter.value || r.scopes.includes(scopeFilter.value)) || []);
@@ -98,14 +105,16 @@ function adopt(data: AlarmStatus, reset: boolean) {
     throw new Error('告警配置返回不完整，请重新读取。');
   }
   now.value = Date.now()/1000;
+  data.auto_send ??= true;
+  data.auto_feishu ??= false;
   data.pairing = devicePairing(data.pairing);
   pairingError.value = false;
   data.rules = data.rules.map(item => ({ ...item, recover_mode: item.recover_mode ?? 'active' }));
   status.value = data;
   readError.value = '';
   if (!reset && (dirty.value || confirmation.value)) return;
-  const { revision, enabled, routes, rules, templates } = data;
-  saved.value = JSON.stringify({ revision, enabled, routes, rules, templates });
+  const { revision, enabled, auto_send, auto_feishu, routes, rules, templates } = data;
+  saved.value = JSON.stringify({ revision, enabled, auto_send, auto_feishu, routes, rules, templates });
   draft.value = JSON.parse(saved.value);
   approved.clear();
   filterByScope(scopeFilter.value);
@@ -270,43 +279,45 @@ function routeChange(scope: string, id: string, checked: boolean) {
   const list = routes[scope] || [];
   routes[scope] = checked ? [...list, id] : list.filter(value => value !== id);
 }
-const policy = '自动首报发钉钉群，同步多维表和 Qt，不发飞书群。试运行和模拟均不发送。';
+const policy = '首报发往楼栋配置的钉钉群，并同步多维表和 Qt。飞书群按发送选项投递。';
 function describe(item: AlarmRule) {
   return (item.name || '未命名规则')+' · '+(item.scopes.map(s => building(s)+' → '+routeNames(s)).join('，') || '未选楼栋');
 }
-function toggleMaster() {
+function toggleSwitch(key: AlarmSwitch) {
   const current = status.value;
   if (!current || writing.value || loading.value) return;
-  if (current.enabled) { void saveMaster(false); return; }
-  if (!signed.value) return;
+  if (current[key]) { void saveSwitch(key, false); return; }
+  if (key==='enabled' && !signed.value) return;
   const automatic = current.rules.filter(item => item.mode === 'auto');
-  ask('开启自动通报总开关？', '确认后开始接收外网端告警，首次只记录基线。'+policy
-    +(dirty.value ? '本次按已保存的规则启用，当前编辑仍保留。' : ''),
-    '确认开启', () => void saveMaster(true), automatic.length
-      ? automatic.map(item => item.name+' · '+item.scopes.map(building).join('、'))
-      : ['暂无自动规则，可以先接收告警样本，并逐条启用规则。']);
+  const titles = {enabled:'开启告警接收？',auto_send:'开启自动发送？',auto_feishu:'自动发送同时发飞书群？'};
+  const messages = {enabled:'开始接收外网端告警，首批只记录基线。',auto_send:'接收开启后，命中自动规则的新告警才会自动发送。现有告警记录为基线。',
+    auto_feishu:'开启后，自动首报会同时发到按事件等级配置的飞书事件群。'};
+  ask(titles[key], messages[key]+(dirty.value ? '本次使用已保存的规则，当前编辑仍保留。' : ''),
+    '确认开启', () => void saveSwitch(key, true), key==='auto_send' ? automatic.map(item => item.name) : []);
 }
-async function saveMaster(enabled: boolean) {
+async function saveSwitch(key: AlarmSwitch, enabled: boolean) {
   const before = status.value;
-  if (!before || writing.value || loading.value || before.enabled === enabled || signal.aborted) return;
+  if (!before || writing.value || loading.value || before[key] === enabled || signal.aborted) return;
   const edits = dirty.value ? draft.value : undefined;
   error.value = success.value = '';
   saving.value = true;
   try {
     const data = await requestJson('/api/alarm-auto/switch', {
       method: 'POST', signal, timeoutMs: 25000,
-      body: JSON.stringify({ revision: before.revision, enabled, confirm_auto: enabled }),
+      body: JSON.stringify({ revision: before.revision, [key]: enabled, confirm_auto: enabled }),
     }) as AlarmStatus;
     if (signal.aborted) return;
-    if (data.enabled !== enabled) throw new Error('总开关状态未确认，请刷新后核对。');
+    if (data[key] !== enabled) throw new Error('开关状态未确认，请刷新后核对。');
     adopt(data, true);
+    manual.value = undefined;
     if (edits) {
       const sameSettings = edits.revision === before.revision && data.revision === before.revision + 1;
-      draft.value = { ...edits, revision: sameSettings ? data.revision : edits.revision, enabled: data.enabled };
+      draft.value = { ...edits, revision: sameSettings ? data.revision : edits.revision,
+        enabled: data.enabled, auto_send: data.auto_send, auto_feishu: data.auto_feishu };
       filterByScope(scopeFilter.value);
     }
     await nextTick();
-    if (!signal.aborted) success.value = enabled ? '已开启告警接收与识别' : '总开关已关闭';
+    if (!signal.aborted) success.value = ({enabled:'告警接收',auto_send:'自动发送',auto_feishu:'自动发送飞书群'})[key]+(enabled ? '已开启' : '已关闭');
   } catch (cause) {
     if (!signal.aborted) error.value = failure(cause);
   } finally { saving.value = false; }
@@ -316,7 +327,7 @@ function setMode(value: AlarmRule['mode']) {
   if (item.mode === value) return;
   if (value !== 'auto') { item.mode = value; approved.delete(item.id); return; }
   if (item.recover_mode !== 'active' || !signed.value) return;
-  ask('将这条规则设为自动？', '请先模拟命中并核对首报。保存且总开关开启后生效。'+policy, '确认设为自动', () => {
+  ask('将这条规则设为自动？', '请先模拟命中并核对首报。保存后，告警接收和自动发送均开启时生效。'+policy, '确认设为自动', () => {
     item.mode = value;
     approved.set(item.id,autoSignature(draft.value!,item));
   }, [describe(item)]);
@@ -334,7 +345,7 @@ function checkSave() {
     let issue = ruleIssue(cleanRule(item), cfg.templates.find(t => t.id === item.template_id));
     if (!issue && item.mode === 'auto') {
       if (item.recover_mode !== 'active') issue = '自动规则只允许未恢复告警，请切回试运行后核对恢复状态。';
-      else if (cfg.enabled) {
+      else if (cfg.enabled && cfg.auto_send) {
         const missing = item.scopes.find(s => !cfg.routes[s]?.length || missingRobots(s).length);
         if (missing) issue = building(missing)+'需配置可用的钉钉投递群。';
         else if (!signed.value) issue = '签名未就绪，禁止自动发送。';
@@ -375,6 +386,45 @@ function useSample(row: AlarmRecord) {
   sampleKey.value = row.key;
   tab.value = 'rules';
 }
+async function chooseManual(row: AlarmRecord) {
+  const current = status.value;
+  if (!current?.enabled || current.auto_send || !signed.value) return;
+  if (manual.value?.key===row.key) { manual.value = undefined; return; }
+  const match = row.reason==='同优先级规则冲突' ? undefined : current.rules.find(item=>item.id===row.rule_id);
+  manual.value = {key:row.key, revision:current.revision, level:match?.level || '', specialty:match?.specialty || '',
+    event_source:match?.event_source || '', feishu:false};
+  manualError.value = '';
+  manualPreview.value = undefined;
+  await nextTick();
+  manualForm.value?.scrollIntoView({block:'nearest'});
+}
+async function submitManual(row: AlarmRecord, preview: boolean) {
+  const form = manual.value;
+  if (!form || form.key!==row.key || writing.value || (!preview && !manualPreview.value)) return;
+  const { key, revision, feishu, ...details } = form;
+  saving.value = true;
+  manualError.value = '';
+  let eventId = '';
+  try {
+    const result = await requestJson('/api/alarm-auto/manual', {method:'POST', signal, timeoutMs:25000,
+      body:JSON.stringify({key, revision, details, preview, send_feishu:feishu, confirmation:manualPreview.value?.confirmation})
+    }) as (ManualPreview & {status:'preview'}) | {status:'existing'|'accepted';event_id:string};
+    if (signal.aborted) return;
+    if (result.status==='preview') {
+      manualPreview.value = result;
+      await nextTick();
+      manualForm.value?.querySelector('button[type=submit]')?.scrollIntoView({block:'nearest'});
+      return;
+    }
+    if (!isAlarmEventId(result.event_id)) throw new Error('事件编号未确认，请刷新后打开原单。');
+    eventId = result.event_id;
+    manual.value = undefined;
+    success.value = result.status==='accepted' ? '首报已受理，投递结果可在事件通告中查看' : '已找到关联事件';
+  } catch (cause) {
+    if (!signal.aborted) { manualError.value = failure(cause); manualPreview.value = undefined; }
+  } finally { saving.value = false; }
+  if (eventId && !signal.aborted) navigate(alarmEventUrl(row.scope,eventId));
+}
 const previewBody = computed(() => rule.value && linkedTemplate.value && selectedSample.value
   ? JSON.stringify({ rule: cleanRule(rule.value), template: linkedTemplate.value, key: selectedSample.value.key }) : '');
 const result = ref<{ matched: boolean; reason: string; text: string }>();
@@ -387,7 +437,7 @@ const forecast = computed(() => {
   const sample = status.value?.samples.find(group => group.scope === row.scope);
   if (sampleExpired(sample?.sampled_at,now.value)) return '无（采集超时）';
   if (!rule.value?.scopes.includes(row.scope)) return '无（不在规则楼栋范围内）';
-  return building(row.scope)+' → '+routeNames(row.scope);
+  return building(row.scope)+' → '+routeNames(row.scope)+(status.value?.auto_feishu ? ' · 飞书事件群' : '');
 });
 const previewError = ref('');
 watch(previewBody, () => { result.value = undefined; previewError.value = ''; });
@@ -446,15 +496,27 @@ onBeforeUnmount(() => {
   <section class="alarm-auto" aria-label="告警自动通报" data-v2-inline-feedback>
     <header class="aa-row aa-top">
       <template v-if="status && draft">
-        <button type="button" role="switch" aria-label="自动通报总开关" :aria-checked="status.enabled" :disabled="loading || writing || (!status.enabled && !signed)" @click="toggleMaster">
-          <ToggleRight v-if="status.enabled" :size="20" /><ToggleLeft v-else :size="20" />
-          总开关 · {{ status.enabled ? '开启' : '关闭' }}
-        </button>
-        <small v-if="signed">签名已就绪</small>
-        <small v-else class="aa-alert">签名未就绪，禁止自动发送</small>
+        <div class="aa-switches">
+          <div class="aa-switch-group">
+            <button type="button" role="switch" aria-label="自动通报总开关" :aria-checked="status.enabled" :disabled="loading || writing || (!status.enabled && !signed)" @click="toggleSwitch('enabled')">
+              <ToggleRight v-if="status.enabled" :size="20" /><ToggleLeft v-else :size="20" />
+              总开关 · {{ status.enabled ? '开启' : '关闭' }}
+            </button>
+            <small>{{ status.enabled ? '正在接收外网端告警' : '已停止接收和识别外网端告警' }}</small>
+          </div>
+          <div class="aa-switch-group">
+            <button type="button" role="switch" aria-label="自动发送" :aria-checked="status.auto_send" :disabled="loading || writing" @click="toggleSwitch('auto_send')">
+              <ToggleRight v-if="status.auto_send" :size="20" /><ToggleLeft v-else :size="20" /> 自动发送 · {{ status.auto_send ? '开启' : '关闭' }}
+            </button>
+            <button type="button" role="switch" aria-label="自动发送飞书群" :aria-checked="status.auto_feishu" :disabled="loading || writing" @click="toggleSwitch('auto_feishu')">
+              <ToggleRight v-if="status.auto_feishu" :size="20" /><ToggleLeft v-else :size="20" /> 同时发飞书群 · {{ status.auto_feishu ? '开启' : '关闭' }}
+            </button>
+            <small>{{ status.auto_send ? '总开关开启后按规则发送' : '在实时告警中逐条选择发送' }}</small>
+          </div>
+        </div>
+        <small v-if="!signed" class="aa-alert">请先核实告警联动设备</small>
         <small v-if="pairing?.mode==='manual'">沿用原配置，无需配对</small>
         <small v-else-if="pairing?.mode==='invalid'" class="aa-alert">接入配置异常，请核对外网端配置</small>
-        <small>{{ status.enabled ? '正在接收外网端告警' : '已停止接收和识别外网端告警' }}</small>
       </template>
       <span class="aa-spacer"></span>
       <small v-if="dirty">有未保存的修改</small><span v-if="success" role="status">{{ success }}</span>
@@ -506,7 +568,30 @@ onBeforeUnmount(() => {
         <button v-for="code in status.scopes" :key="code" type="button" :aria-pressed="scopeFilter===code" @click="filterByScope(code)">{{ building(code) }}</button>
         <small>{{ tab==='rules'?'含跨楼规则':'含通用模板' }} · 保存设置将提交全部修改</small>
       </div>
-      <AlarmAutoRecords v-if="tab==='live' || tab==='history'" :status="status" :live="tab==='live'" :samples="samples" :now="now" @sample="useSample" @create="addRule" />
+      <AlarmAutoRecords v-if="tab==='live' || tab==='history'" :status="status" :live="tab==='live'" :samples="samples" :now="now"
+        :manual-key="manual?.key" @sample="useSample" @create="addRule" @manual="chooseManual">
+        <template #manual="{ row }">
+          <form v-if="manual" ref="manualForm" class="aa-pane aa-manual-form" aria-label="手动首报" @submit.prevent="submitManual(row,!manualPreview)" @change="manualPreview=undefined">
+            <div class="aa-row"><h3>手动首报</h3><small>{{ building(row.scope) }} · {{ row.id }}</small></div>
+            <div class="aa-manual-fields">
+              <label>事件等级<select v-model="manual.level" aria-label="事件等级" data-native-select required><option value="" disabled>请选择</option><option v-for="item in status.levels" :key="item">{{ item }}</option></select></label>
+              <label>专业<select v-model="manual.specialty" aria-label="专业" data-native-select required><option value="" disabled>请选择</option><option v-for="item in status.specialties" :key="item">{{ item }}</option></select></label>
+              <label>来源<select v-model="manual.event_source" aria-label="来源" data-native-select required><option value="" disabled>请选择</option><option v-for="item in status.sources" :key="item">{{ item }}</option></select></label>
+            </div>
+            <label class="aa-row"><input v-model="manual.feishu" type="checkbox" />本次同时发送飞书群</label>
+            <template v-if="manualPreview">
+              <small>钉钉 · {{ manualPreview.dingtalk.join('、') }}<template v-if="manualPreview.feishu">　飞书 · {{ manualPreview.feishu }}</template></small>
+              <pre>{{ manualPreview.text }}</pre>
+            </template>
+            <p v-if="manualError" class="aa-alert" role="alert">{{ manualError }}</p>
+            <div class="aa-row">
+              <button type="button" @click="manual=undefined">取消</button>
+              <button type="submit" class="aa-primary" :disabled="!status.enabled || status.auto_send || !signed || manual.revision!==status.revision">{{ manualPreview ? '确认发送' : '预览首报' }}</button>
+              <small v-if="manual.revision!==status.revision">配置已更新，请重新选择这条告警。</small>
+            </div>
+          </form>
+        </template>
+      </AlarmAutoRecords>
       <template v-else-if="tab==='rules'">
         <details class="aa-pane aa-routes">
           <summary>钉钉投递群 <small>已配置 {{ status.scopes.filter(s=>draft?.routes[s]?.length).length }} / {{ status.scopes.length }} 栋 · 可多选</small></summary>
@@ -685,6 +770,12 @@ onBeforeUnmount(() => {
 .alarm-auto .aa-row {display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;min-width:0}
 .alarm-auto .aa-spacer {flex:1}
 .alarm-auto .aa-top {padding-top:4px}
+.alarm-auto .aa-switches {display:flex;flex-wrap:wrap;gap:8px}
+.alarm-auto .aa-switch-group {display:flex;flex-wrap:wrap;align-items:center;gap:6px 9px;padding:6px 8px;border:1px solid var(--aa-edge);border-radius:8px}
+.alarm-auto .aa-manual-form {background:var(--aa-tint);scroll-margin-bottom:64px}
+.alarm-auto .aa-manual-form button[type=submit] {scroll-margin-bottom:64px}
+.alarm-auto .aa-manual-fields {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,135px),1fr));gap:8px}
+.alarm-auto .aa-manual-fields label {display:grid;gap:4px}
 .alarm-auto .aa-devices {display:grid;gap:5px;min-width:0;padding:8px 12px;border:1px solid var(--aa-edge);border-radius:8px;background:var(--aa-face);font-size:13px}
 .alarm-auto .aa-device {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px}
 .alarm-auto .aa-device>div {display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;min-width:0}

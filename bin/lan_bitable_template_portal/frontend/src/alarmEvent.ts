@@ -18,6 +18,6 @@ export function alarmSyncLabel(state?: string) {
 }
 
 export function alarmDeliveryLabel(row: Dict) {
-  return ['告警自动通报', row.auto_count != null ? row.auto_count + ' 次' : '',
+  return [row.alarm_trigger === 'manual' ? '告警手动首报' : '告警自动通报', row.auto_count != null ? row.auto_count + ' 次' : '',
     row.auto_delivery || '投递待核对', alarmSyncLabel(row.sync_state)].filter(Boolean).join(' · ');
 }

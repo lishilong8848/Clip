@@ -27,6 +27,20 @@ def digest_key(day):
     return 'group-digest:' + day
 
 
+def send_digest_card(runtime, chat_id, card, message_uuid, app_id):
+    sender = getattr(runtime, 'feishu_public_sender', None)
+    loop = getattr(sender, 'loop', None)
+    if not loop or not loop.is_running():
+        raise RuntimeError('飞书智能体发送器尚未就绪')
+    future = asyncio.run_coroutine_threadsafe(send_agent_message(runtime, chat_id, card,
+        receive_id_type='chat_id', message_uuid=message_uuid, expected_app_id=app_id), loop)
+    try:
+        return future.result(timeout=15)
+    finally:
+        if not future.done():
+            future.cancel()
+
+
 def monthly_issue_report(current, conn):
     from .learning_completion import date_of
     end = (current.date().replace(day=1) - dt.timedelta(days=1))
@@ -202,8 +216,7 @@ class GroupDigest:
         from .learning_shift_storage import current_directory
         service, runtime = self.service, self.runtime
         waiting = current.timestamp() - job['waiting_since'] < 600
-        if self.zhihang and (report := self.zhihang.group_report(current, waiting=waiting)):
-            job['zhihang'] = report
+        self.collect_zhihang(job, current)
         weekly_enabled = weekly_due and settings['weekly_report_enabled']
         monthly_enabled = current.day == 1 and settings['weekly_report_enabled']
         if not service._restored and waiting and (settings['enabled'] or weekly_enabled or monthly_enabled):
@@ -268,6 +281,28 @@ class GroupDigest:
                     if report:
                         job['sharing'] = report
 
+    def collect_zhihang(self, job, current):
+        job.pop('zhihang', None)
+        job['zhihang_followup'] = None
+        if self.zhihang and (report := self.zhihang.group_report(current)):
+            if report.get('pending_members'):
+                job['zhihang_followup'] = report
+            else:
+                job['zhihang'] = report
+
+    def recover_legacy_zhihang_followup(self, job, current):
+        if not self.zhihang or 'zhihang_followup' in job or job.get('zhihang'):
+            return
+        receipt = job.get('receipt') or {}
+        if (receipt.get('chat_id') != WEEKLY_CHAT_ID or not job.get('message_id')
+                or receipt.get('message_id') != job['message_id'] or receipt.get('sender_app_id') != job.get('app_id')
+                or self.runtime.auth_manager.current_feishu_app_id() != job.get('app_id')):
+            return
+        if report := self.zhihang.group_report(current):
+            members = report.get('pending_members') or [item['kind'] for item in report['sections']]
+            self.zhihang.record_group_receipt(job['date'], job['message_id'],
+                followup={'date': report['date'], 'pending_members': members}, app_id=job['app_id'])
+
     def persist(self, job, *, reserve=False):
         service = self.service
         with service.transaction() as conn:
@@ -299,17 +334,7 @@ class GroupDigest:
         return True
 
     def deliver(self, job):
-        sender = getattr(self.runtime, 'feishu_public_sender', None)
-        loop = getattr(sender, 'loop', None)
-        if not loop or not loop.is_running():
-            raise RuntimeError('飞书智能体发送器尚未就绪')
-        future = asyncio.run_coroutine_threadsafe(send_agent_message(self.runtime, WEEKLY_CHAT_ID, job['card'],
-            receive_id_type='chat_id', message_uuid=job['uuid'], expected_app_id=job['app_id']), loop)
-        try:
-            return future.result(timeout=15)
-        finally:
-            if not future.done():
-                future.cancel()
+        return send_digest_card(self.runtime, WEEKLY_CHAT_ID, job['card'], job['uuid'], job['app_id'])
 
     def tick(self, current):
         from .portal_service import external_real_write_guard
@@ -325,7 +350,13 @@ class GroupDigest:
         identity = digest_key(day)
         checked = current.timestamp()
         job = service._get('local', identity) or {}
-        if job.get('status') in {'sent', 'needs_review'} or job.get('due_at', 0) > checked:
+        if job.get('status') == 'sent':
+            try:
+                self.recover_legacy_zhihang_followup(job, current)
+            except Exception as exc:
+                LOG.warning('原群卡智航补报登记待重试: %s', type(exc).__name__)
+            return
+        if job.get('status') == 'needs_review' or job.get('due_at', 0) > checked:
             return
         waiting_since = job.get('waiting_since', checked)
         try:
@@ -334,7 +365,8 @@ class GroupDigest:
             remove_maintenance = len(overdue) != len(snapshot)
             remove_weekly = not weekly_due and ('weekly' in job or 'sharing' in job)
             remove_monthly = current.day != 1 and 'monthly_issues' in job
-            if job.get('card') and (remove_maintenance or remove_weekly or remove_monthly):
+            stale_zhihang = any(item.get('error') for item in (job.get('zhihang') or {}).get('sections', []))
+            if job.get('card') and (remove_maintenance or remove_weekly or remove_monthly or stale_zhihang):
                 # The sender saves its route before posting, so only an unclaimed payload can change safely.
                 if self.delivery_status(job['uuid']) is not None:
                     job.update(status='needs_review', error='旧群卡含不符合本次发送条件的内容，请核对原回执；已停止重试。')
@@ -345,6 +377,8 @@ class GroupDigest:
                     job.pop('sharing', None)
                 if remove_monthly:
                     job.pop('monthly_issues', None)
+                if stale_zhihang:
+                    self.collect_zhihang(job, current)
                 if remove_maintenance:
                     if overdue:
                         maintenance = job['maintenance']
@@ -389,8 +423,9 @@ class GroupDigest:
             if (not receipt.get('message_id') or receipt.get('chat_id') != WEEKLY_CHAT_ID
                     or receipt.get('sender_app_id') != job['app_id'] or receipt.get('message_uuid') != job['uuid']):
                 raise ValueError('群卡回执与原任务不一致')
-            if job.get('zhihang'):
-                self.zhihang.record_group_receipt(day, receipt['message_id'])
+            if self.zhihang and (job.get('zhihang') or job.get('zhihang_followup')):
+                self.zhihang.record_group_receipt(day, receipt['message_id'],
+                    followup=job.get('zhihang_followup'), app_id=job['app_id'])
             job.update(status='sent', sent_at=current.isoformat(timespec='seconds'), error='',
                        message_id=receipt['message_id'], receipt=receipt)
             self.persist(job)

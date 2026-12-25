@@ -64,7 +64,7 @@ class AlarmAutomationTests(unittest.TestCase):
         self.rule=dict(id='rule1234',name='测试',template_id=rules.DEFAULT['id'],scopes=['B'],point_mode='contains',
             point='泵',content_mode='contains',content='温度高',exclude=['演练'],alarm_levels=[5],specialty='暖通',
             event_source='BMS系统',level='I3',priority=10,mode='auto')
-        self.settings=dict(revision=0,enabled=True,rules=[self.rule],templates=[rules.DEFAULT],
+        self.settings=dict(revision=0,enabled=True,auto_send=True,rules=[self.rule],templates=[rules.DEFAULT],
                            routes={'B':[self.robot]},confirm_auto=True)
         self.now=time.time()-10
 
@@ -540,6 +540,91 @@ class AlarmAutomationTests(unittest.TestCase):
         self.assertEqual(self.ingest(self.row('while-paused')),0)
         self.assertEqual(self.ingest(self.row('only-after-resume')),1)
         self.assertEqual(len(self.store.list_documents(NS)),1)
+
+    def test_manual_mode_receives_and_only_sends_selected_confirmed_alarm(self):
+        from upload_event_module.services import robot_webhook
+        self.enable({**self.settings,'auto_send':False})
+        current = aa.config(self.store)
+        with_feishu = self.row('manual-i2',point='B区/冷却泵2')
+        no_feishu = self.row('manual-i3')
+        fallback = self.row('unmatched',point='B区/传感器',content='信号异常')
+        self.assertEqual(self.ingest(with_feishu,no_feishu,fallback),0)
+        self.assertEqual(len(self.logic.status()['samples'][0]['rows']),3)
+        self.assertFalse(self.store.list_documents(OPS))
+        keys = {row['id']:row['key'] for row in self.logic.status()['samples'][0]['rows']}
+        app = FastAPI()
+        controller = SimpleNamespace(_require_admin_response=lambda req:(None,{'user':{'open_id':'manual-admin'}}))
+        install_alarm_auto(app,controller,self.runtime)
+        route = '/api/alarm-auto/manual'
+        origin = {'Origin':'http://testserver'}
+        with TestClient(app) as client, patch('lan_bitable_template_portal.alarm_auto_routes.dispatch') as dispatch, \
+                patch.object(robot_webhook.config,'group_name_event_i2','隔离变更群'), \
+                patch.object(robot_webhook,'_find_chat_id_by_name',return_value=('oc_fixture',None)) as find, \
+                patch.object(robot_webhook,'_deliver_many',return_value=(True,'',[{}])) as feishu:
+            payload = dict(key=keys['manual-i2'],preview=True,revision=current['revision'],send_feishu=True,
+                           details={'level':'I2'})
+            self.assertEqual(client.post(route,json=payload).status_code,403)
+            preview = client.post(route,json=payload,headers=origin).json()['data']
+            self.assertEqual(preview['feishu'],'隔离变更群')
+            self.assertIn('I2级',preview['text'])
+            self.assertEqual(client.post(route,json={**payload,'preview':False},headers=origin).status_code,400)
+            confirmed = {**payload,'preview':False,'confirmation':preview['confirmation']}
+            sent = client.post(route,json=confirmed,headers=origin).json()['data']
+            replay = client.post(route,json=confirmed,headers=origin).json()['data']
+            self.assertEqual(sent['status'],'accepted')
+            self.assertEqual(replay,{'status':'existing','event_id':sent['event_id']})
+            dispatch.assert_called_once()
+            self.events.process_messages()
+            self.send.assert_called_once()
+            find.assert_called_once_with('隔离变更群')
+            feishu.assert_called_once()
+            original = self.events.get(sent['event_id'])
+            self.assertEqual((original['auto_alarm']['trigger'],original['created_by']),('manual','manual-admin'))
+
+            for key,details in [('manual-i3',{}),('unmatched',{'level':'I3','specialty':'暖通','event_source':'BMS系统'})]:
+                payload = dict(key=keys[key],preview=True,revision=current['revision'],send_feishu=False,details=details)
+                preview = self.logic.manual_send(payload,'manual-admin')
+                self.assertEqual(preview['feishu'],'')
+                accepted = self.logic.manual_send({**payload,'preview':False,'confirmation':preview['confirmation']},'manual-admin')
+                self.assertEqual(accepted['status'],'accepted')
+                self.store.put_document('dingtalk_notices','rate:'+self.robot,{'next_at':0})
+                self.events.process_messages()
+            self.assertEqual(self.send.call_count,3)
+            feishu.assert_called_once()
+            self.assertEqual(len(self.store.list_documents(OPS)),3)
+
+    def test_automatic_mode_restarts_baseline_and_can_disable_queued_feishu_only(self):
+        from upload_event_module.services import robot_webhook
+        self.enable({**self.settings,'auto_send':False})
+        old = self.row('old')
+        self.ingest(old)
+        with patch.object(robot_webhook.config,'group_name_event_i3','隔离事件群'), \
+                patch.object(robot_webhook,'_find_chat_id_by_name',return_value=('oc_fixture',None)), \
+                patch.object(robot_webhook,'_deliver_many',return_value=(True,'',[{}])) as feishu:
+            current = aa.config(self.store)
+            self.logic.set_enabled(dict(revision=current['revision'],auto_send=True,auto_feishu=True,confirm_auto=True),'user')
+            self.assertEqual(self.ingest(old),0)
+            self.assertEqual(self.ingest(self.row('first')),1)
+            self.events.process_messages()
+            self.send.assert_called_once()
+            feishu.assert_called_once()
+
+            self.assertEqual(self.ingest(self.row('second',point='B区/冷却泵2')),1)
+            current = aa.config(self.store)
+            with patch.object(aa,'ensure_columns',side_effect=AssertionError('关闭飞书仅需写本地配置')):
+                self.logic.set_enabled(dict(revision=current['revision'],auto_feishu=False),'user')
+            self.store.put_document('dingtalk_notices','rate:'+self.robot,{'next_at':0})
+            self.events.process_messages()
+            self.assertEqual(self.send.call_count,2)
+            feishu.assert_called_once()
+
+            self.assertEqual(self.ingest(self.row('third',point='B区/冷却泵3')),1)
+            current = aa.config(self.store)
+            self.logic.set_enabled(dict(revision=current['revision'],auto_send=False),'user')
+            self.events.process_messages()
+            self.assertEqual(self.send.call_count,2)
+            self.assertEqual(self.ingest(self.row('new-manual')),0)
+            self.assertTrue(self.logic.status()['enabled'])
 
     def test_machine_ingress_validates_signature_and_admin_checks(self):
         from starlette.responses import JSONResponse

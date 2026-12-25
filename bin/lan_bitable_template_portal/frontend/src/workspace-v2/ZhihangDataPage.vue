@@ -142,7 +142,7 @@ const statuses: Record<string, string> = {
   verifying: '正在核验', pending_verify: '待核验', pending_verification: '待核验', verification_pending: '待核验', awaiting_verification: '待核验',
   success: '成功', succeeded: '成功', completed: '成功', ready: '预览就绪', preview_ready: '预览就绪',
   failed: '失败', error: '失败', cancelled: '已取消', interrupted: '已中断', blocked: '已暂停',
-  prepared: '已准备', sending: '投递中', delivery_unknown: '投递待核对',
+  prepared: '已准备', sending: '投递中', delivery_unknown: '投递待核对', waiting_source: '等待智航恢复',
   paused: '已暂停', skipped: '已跳过', sent: '已发送', partial: '部分成功', disabled: '已关闭', not_requested: '未发送',
 };
 function statusText(status?: string) {

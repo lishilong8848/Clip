@@ -98,6 +98,12 @@ def install_alarm_auto(app, controller, runtime):
                 result=await asyncio.to_thread(decide,manager,body,session['user']['open_id'])
             elif request.url.path.endswith('/switch'):
                 result=await asyncio.to_thread(manager.set_enabled,body,session['user']['open_id'])
+            elif request.url.path.endswith('/manual'):
+                result=await asyncio.to_thread(manager.manual_send,body,session['user']['open_id'])
+                response=respond(result)
+                if result['status']=='accepted':
+                    response.background=BackgroundTask(dispatch,runtime)
+                return response
             elif request.url.path.endswith('/preview'):
                 result=await asyncio.to_thread(manager.preview,body,session['user']['open_id'])
             elif request.url.path.endswith('/replay'):
@@ -115,5 +121,5 @@ def install_alarm_auto(app, controller, runtime):
             logging.getLogger(__name__).warning('告警配置核验失败 %s',type(exc).__name__)
             return respond('暂时无法核验告警配置，请稍后重试。',503)
 
-    for action in ('status','preview','settings','switch','pair','replay','firsts'):
+    for action in ('status','preview','settings','switch','pair','replay','firsts','manual'):
         app.add_api_route('/api/alarm-auto/'+action,admin,methods=['GET' if action in ('status','firsts') else 'POST'])

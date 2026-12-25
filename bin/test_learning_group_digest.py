@@ -76,19 +76,20 @@ class GroupDigestTests(unittest.TestCase):
         sync = SimpleNamespace(store=self.plans.store,
                                settings=lambda _: {'enabled': True, 'confirmed': True, 'notify': True})
         self.old_zhihang_send = Mock(side_effect=AssertionError('合并后不单发智航日报'))
+        self.vpn_send = Mock()
         service = zhihang.ZhihangDigests(sync, group_chat=group.WEEKLY_CHAT_ID, pull=pull,
-                                        deliver=self.old_zhihang_send, clock=lambda: self.plans.current)
+                                        deliver=self.old_zhihang_send, notify_vpn=self.vpn_send, clock=lambda: self.plans.current)
         self.addCleanup(service.close)
         self.digest.zhihang = service
         patcher = patch.object(zhihang, '_target', return_value={'chat_id': group.WEEKLY_CHAT_ID})
         patcher.start(); self.addCleanup(patcher.stop)
         return service
 
-    def test_zhihang_joins_same_group_and_keeps_original_receipt(self):
+    def test_zhihang_outage_omits_main_section_and_sends_one_same_group_followup_after_recovery(self):
         self.add_content()
         rows = {'inspection': {'normal': {'工单状态': '已完成', '巡检结果': '总:40 正常:40 异常:0',
                                          '计划区间': '2026/12/06 09:00-2026/12/06 12:00', '提交时间': '2026-12-06 10:00'}},
-                'change': RuntimeError('模拟变更取数失败'),
+                'change': zhihang.sources.ZhihangSourceError('auth_required', '模拟变更登录失效'),
                 'event': {'one': {'事件标题': '昨日样例', '发生时间': '2026-12-06 20:30', '当前等级': 'I2'},
                           'today': {'事件标题': '今日不计入', '发生时间': '2026-12-07 00:00', '当前等级': 'I2'}}}
 
@@ -108,35 +109,170 @@ class GroupDigestTests(unittest.TestCase):
         self.send.side_effect = TimeoutError
         first = self.tick()
         self.assertEqual(first['status'], 'pending')
-        self.assertEqual(service.status()[0]['latest']['status'], 'prepared')
+        self.assertIsNone(service.group_receipt(first['date']))
+        self.old_zhihang_send.assert_not_called()
         self.plans.advance()
         self.digest = group.GroupDigest(self.runtime, self.service, zhihang=service)
         self.send.side_effect = self.receipt
         self.digest.deliver = self.send
         sent = self.tick()
         self.assertEqual((sent['uuid'], sent['card']), (first['uuid'], first['card']))
-        self.assertEqual(service.status()[0]['latest']['status'], 'sent')
+        self.assertEqual(service.status()[0]['latest']['status'], 'waiting_source')
         self.assertEqual(service.status()[0]['times'], ['09:00'])
         card = json.dumps(sent['card'], ensure_ascii=False)
-        for included in ('智航数据同步', '昨日样例', '数据待核对', '查看原表', '每周学练汇总', '本周发布分享会'):
+        for included in ('每周学练汇总', '本周发布分享会'):
             self.assertIn(included, card)
-        for absent in ('异常工单 0 张', '今日不计入'):
+        for absent in ('智航数据同步', '昨日样例', '数据待核对', '今日不计入'):
             self.assertNotIn(absent, card)
-        self.tick()
         service.run()
+        self.vpn_send.assert_called_once()
+        self.assertIn('智航 VPN', self.vpn_send.call_args.args[0])
+        self.old_zhihang_send.assert_not_called()
+        self.plans.advance(10)
+        rows['change'] = {'sample': {'标题': '恢复后变更', '当前节点': '客服审核'}}
+        self.old_zhihang_send.side_effect = None
+        self.old_zhihang_send.return_value = {'ok': False, 'failure_kind': 'uncertain'}
         with patch.object(zhihang, '_target', return_value={'chat_id': 'oc_other'}):
             service.run()
+        self.old_zhihang_send.assert_not_called()
+        service.run()
+        again = zhihang.ZhihangDigests(service.sync, group_chat=group.WEEKLY_CHAT_ID, pull=service.pull,
+                                      deliver=self.old_zhihang_send, notify_vpn=self.vpn_send, clock=lambda: self.plans.current)
+        self.addCleanup(again.close)
+        self.old_zhihang_send.return_value = {'ok': True, 'chat_id': group.WEEKLY_CHAT_ID, 'message_id': 'om_followup'}
+        self.plans.advance(10)
+        again.run()
+        again.run()
+        first_followup, second_followup = self.old_zhihang_send.call_args_list
+        self.assertEqual(first_followup, second_followup)
+        payload, chat, identity = first_followup.args
+        self.assertNotEqual(identity, sent['uuid'])
+        self.assertEqual(chat, group.WEEKLY_CHAT_ID)
+        raw = json.dumps(payload, ensure_ascii=False)
+        for present in ('智航数据同步补报', '2026-12-06', '异常工单 0 张', '恢复后变更', '昨日样例'):
+            self.assertIn(present, raw)
+        for absent in ('昨日学练汇总', '数据待核对', '今日不计入'):
+            self.assertNotIn(absent, raw)
+        self.assertEqual(again.status()[0]['latest']['status'], 'sent')
         self.assertEqual(self.send.call_count, 2)
+        self.vpn_send.assert_called_once()
+        self.assertEqual([call.args[0] for call in service.pull.call_args_list].count('inspection'), 1)
+
+    def test_existing_same_day_main_card_without_zhihang_gets_one_app_bound_followup(self):
+        service = self.connect_zhihang(lambda member, _: {} if member == 'event' else {
+            'one': {'状态': '关闭', '工单状态': '已完成', '巡检结果': '总:40 正常:40 异常:0'}})
+        service.run()
+        day = self.plans.current.date().isoformat()
+        self.put('local', {'id': group.digest_key(day), 'date': day, 'status': 'sent', 'app_id': 'cli_fixture',
+                          'message_id': 'om_previous', 'receipt': {'chat_id': group.WEEKLY_CHAT_ID,
+                                                                  'message_id': 'om_previous', 'sender_app_id': 'cli_fixture'}})
+        self.tick()
+        self.tick()
+        service.group_app_id = lambda: 'cli_different'
+        service.deliver_followup = Mock(side_effect=lambda card, chat, msg_uuid, app: {
+            'chat_id': chat, 'message_uuid': msg_uuid, 'sender_app_id': app, 'message_id': 'om_followup'})
+        service.run()
+        service.deliver_followup.assert_not_called()
+        service.group_app_id = lambda: 'cli_fixture'
+        service.run()
+        service.run()
+        service.deliver_followup.assert_called_once()
+        self.assertEqual(service.deliver_followup.call_args.args[3], 'cli_fixture')
+        self.send.assert_not_called()
+        self.vpn_send.assert_not_called()
+
+    def test_vpn_reminder_throttles_across_restart_and_original_report_follows_up_next_day(self):
+        self.add_content()
+        connected = False
+
+        def pull(member, reference):
+            self.assertEqual(reference.date().isoformat(), '2026-12-06')
+            if not connected:
+                raise zhihang.sources.ZhihangSourceError('source_unavailable', '隔离 VPN 断开')
+            return {} if member == 'event' else {'one': {'状态': '关闭', '工单状态': '已完成'}}
+
+        service = self.connect_zhihang(pull)
+        service.run()
+        self.vpn_send.assert_called_once()
+        self.assertEqual(self.tick()['status'], 'sent')
+        restarted = zhihang.ZhihangDigests(service.sync, group_chat=group.WEEKLY_CHAT_ID, pull=pull,
+                                           deliver=self.old_zhihang_send, notify_vpn=self.vpn_send, clock=lambda: self.plans.current)
+        self.addCleanup(restarted.close)
+        self.plans.advance(10)
+        restarted.run()
+        self.plans.advance(10)
+        restarted.run()
+        self.vpn_send.assert_called_once()
+        self.plans.advance(10)
+        restarted.run()
+        restarted.run()
+        self.assertEqual(self.vpn_send.call_count, 2)
+        self.assertNotEqual(self.vpn_send.call_args_list[0].args[1], self.vpn_send.call_args_list[1].args[1])
         self.old_zhihang_send.assert_not_called()
 
-    def test_zhihang_all_normal_or_prior_standalone_does_not_add_group_card(self):
+        connected = True
+        self.plans.current = self.plans.current.replace(day=8, hour=0, minute=5)
+        self.old_zhihang_send.side_effect = None
+        self.old_zhihang_send.return_value = {'ok': True, 'chat_id': group.WEEKLY_CHAT_ID, 'message_id': 'om_late'}
+        restarted.run()
+        restarted.run()
+        self.old_zhihang_send.assert_called_once()
+        self.assertIn('2026-12-06', json.dumps(self.old_zhihang_send.call_args.args[0], ensure_ascii=False))
+        self.assertIsNone(restarted.group_receipt('2026-12-08'))
+        self.assertEqual(self.vpn_send.call_count, 2)
+
+    def test_vpn_reminder_uses_only_h_duty_private_channel(self):
+        from lan_bitable_template_portal.portal_service import BUILDING_OPEN_ID_MAP
+
+        with patch('clipflow_backend.runtime_helpers.send_text_to_open_ids_guarded', return_value=(True, '', [])) as send:
+            zhihang._notify_vpn('隔离 VPN 提醒', 'vpn-fixture')
+        send.assert_called_once_with('隔离 VPN 提醒', [BUILDING_OPEN_ID_MAP['H']], message_uuid='vpn-fixture')
+
+    def test_vpn_check_runs_after_main_delivery_and_stops_reminding_on_recovery(self):
+        self.add_content()
+        service = self.connect_zhihang(lambda member, _: {} if member == 'event' else {
+            'one': {'状态': '关闭', '工单状态': '已完成', '巡检结果': '总:40 正常:40 异常:0'}})
+        service.run()
+        self.assertEqual(self.tick()['status'], 'sent')
+
+        probe = Mock(side_effect=OSError('模拟 VPN 断开'))
+        service.check_vpn = probe
+        self.plans.advance(120)
+        service.run()
+        self.vpn_send.assert_called_once()
+        probe.assert_called_once()
+
+        self.plans.advance(29)
+        service.run()
+        self.vpn_send.assert_called_once()
+        probe.assert_called_once()
+        self.plans.advance(1)
+        service.run()
+        self.assertEqual(self.vpn_send.call_count, 2)
+
+        probe.side_effect = None
+        probe.return_value = {'connected': True}
+        self.plans.advance(30)
+        service.run()
+        self.assertEqual(probe.call_count, 3)
+        self.assertEqual(self.vpn_send.call_count, 2)
+        self.old_zhihang_send.assert_not_called()
+
+    def test_zhihang_all_normal_shows_verified_counts_without_queuing_a_followup(self):
         service = self.connect_zhihang(lambda member, _: {} if member == 'event' else {
             'one': {'状态': '关闭', '工单状态': '已完成', '巡检结果': '总:40 正常:40 异常:0',
                     '计划区间': '2026/12/06 09:00-2026/12/06 12:00', '提交时间': '2026-12-06 10:00'}})
         service.run()
-        self.assertEqual(service.status()[0]['latest']['status'], 'skipped')
-        self.assertNotIn('card', self.tick())
-        self.plans.advance()
+        self.assertEqual(service.status()[0]['latest']['status'], 'prepared')
+        sent = self.tick()
+        self.assertEqual(sent['status'], 'sent')
+        self.assertFalse(sent['zhihang_followup'])
+        self.assertEqual([item['kind'] for item in sent['zhihang']['sections']], ['inspection', 'change', 'event'])
+        self.assertIn('异常工单 0 张', json.dumps(sent['card'], ensure_ascii=False))
+        self.old_zhihang_send.assert_not_called()
+
+    def test_prior_standalone_receipt_never_queues_a_group_followup(self):
+        service = self.connect_zhihang(Mock(side_effect=AssertionError('应保留原投递记录')))
         key = 'digest:daily:2026-12-06'
         for legacy in ({'status': 'sent'}, {'status': 'pending', 'uncertain_at': '2026-12-07T08:00:00+08:00'}):
             self.plans.store.put_document(zhihang.NS, key, {'kind': zhihang.DAILY, **legacy})

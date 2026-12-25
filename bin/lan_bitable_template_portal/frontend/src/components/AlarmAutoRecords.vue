@@ -4,8 +4,8 @@ import { navigate } from '../navigation';
 import { alarmEventUrl, alarmSyncLabel, isAlarmEventId } from '../alarmEvent';
 import { alarmLevels, alarmTime, building, recovered, sampleExpired, type AlarmRecord, type AlarmStatus } from '../alarmAuto';
 
-const props = defineProps<{ status: AlarmStatus; live: boolean; samples: AlarmRecord[]; now: number }>();
-const emit = defineEmits<{ sample: [row: AlarmRecord]; create: [row: AlarmRecord] }>();
+const props = defineProps<{ status: AlarmStatus; live: boolean; samples: AlarmRecord[]; now: number; manualKey?: string }>();
+const emit = defineEmits<{ sample: [row: AlarmRecord]; create: [row: AlarmRecord]; manual: [row: AlarmRecord] }>();
 const scope = ref('');
 const groups = computed(() => {
   if (!props.live) return [{ title: '处理记录', sampled: 0,
@@ -60,9 +60,12 @@ const ruleNames = computed(() => new Map(props.status.rules.map(item => [item.id
         </div>
         <div class="aa-row">
           <button v-if="isAlarmEventId(row.event_id)" type="button" @click="navigate(alarmEventUrl(row.scope,row.event_id))">打开原单</button>
+          <button v-if="live && status.enabled && status.bridge_ready && !status.auto_send && !row.event_id && !recovered(row) && !row.recovery_mismatch && !sampleExpired(group.sampled,now)"
+            type="button" class="aa-primary" :aria-expanded="manualKey===row.key" @click="emit('manual',row)">手动发送</button>
           <button type="button" @click="emit('sample',row)">选作样本</button>
           <button type="button" class="aa-create" @click="emit('create',row)">用此告警建规则</button>
         </div>
+        <div v-if="live && manualKey===row.key" class="aa-manual"><slot name="manual" :row="row" /></div>
       </article>
     </section>
   </div>
@@ -77,6 +80,7 @@ const ruleNames = computed(() => new Map(props.status.rules.map(item => [item.id
 .aa-description>small {display:inline;margin-left:8px}
 .aa-record details[open] {flex-basis:100%;min-width:0}
 .aa-record>.aa-row {justify-content:flex-end}
+.aa-manual {grid-column:1/-1}
 .aa-record summary {color:var(--aa-accent);font-size:12px;cursor:pointer}
 @container alarm-auto (max-width:850px) {
   .aa-record {grid-template-columns:8em minmax(0,1fr) minmax(0,1fr)}

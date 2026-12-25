@@ -50,6 +50,14 @@ def feishu_destination(text,info=None):
     return {'id':'i3','name':str(config.group_name_event_i3 or '')}
 
 
+def alarm_feishu_destination(level, *, required=True):
+    group = 'i3' if level == 'I3' else 'i2'
+    name = str(getattr(config,'group_name_event_'+group) or '').strip()
+    if required and not name:
+        raise ValueError(f'请先配置飞书{group.upper()}事件群。')
+    return {'id':group,'name':name}
+
+
 class EventNoticeDelivery:
     def __init__(self,runtime):
         self.runtime=runtime;self.store=runtime.state_store
@@ -245,7 +253,7 @@ class EventNoticeDelivery:
                     except DingTalkError as exc:
                         target={'id':identity,'name':robots.get(identity,{}).get('name','已失效机器人'),'invalid':str(exc)}
                 targets.append({'channel':'dingtalk',**target})
-            feishu=None if automatic else feishu_destination(text,info)
+            feishu=automatic.get('feishu') if automatic else feishu_destination(text,info)
             if feishu is not None:targets.append({'channel':'feishu',**feishu})
             if not targets:raise PortalError('非I3事件不发飞书群，请先在右上角设置默认钉钉机器人。')
             row['sequence']+=1
@@ -282,10 +290,11 @@ class EventNoticeDelivery:
                 value['state']='deleted'
         value['missing']=missing(row.get('metadata') or {})
         if row.get('auto_alarm'):
-            value.update(auto_alarm=True,auto_delivery=row['auto_delivery'],auto_count=row['auto_count'])
+            value.update(auto_alarm=True,auto_delivery=row['auto_delivery'],auto_count=row['auto_count'],
+                         alarm_trigger=row['auto_alarm'].get('trigger','auto'))
         op=(dependencies[0].get(row['operations'][-1]) if dependencies is not None else self.store.get_document(OPS,row['operations'][-1])) if row.get('operations') else None
         value['delivery']={'operation_id':op['operation_id'],'state':op['state'],'action':op['intent']['action'],
-            'targets':[{'channel':target['channel'],'name':target.get('name') or '飞书I3群',**(op['receipts'].get(target['channel']+':'+target['id']) or {'state':'pending'})} for target in op['targets']]} if op else None
+            'targets':[{'channel':target['channel'],'name':target.get('name') or f"飞书{target['id'].upper()}事件群",**(op['receipts'].get(target['channel']+':'+target['id']) or {'state':'pending'})} for target in op['targets']]} if op else None
         rollback=row.get('end_rollback') or {}
         if rollback.get('state')=='pending':
             value['rollback_token']=rollback['token']
@@ -499,7 +508,7 @@ class EventNoticeDelivery:
             return
         from upload_event_module.services import robot_webhook as bot
         if not target.get('name'):
-            save(target,{'state':'failed','reason':'Qt尚未配置飞书I3事件群。'});return
+            save(target,{'state':'failed','reason':f"尚未配置飞书{target['id'].upper()}事件群。"});return
         chat_id=previous.get('chat_id')
         if previous.get('state')=='posting' and chat_id:
             from .feishu_delivery import PublicFeishuSender
@@ -511,7 +520,7 @@ class EventNoticeDelivery:
                 save(target,{'state':'uncertain','reason':'上次群消息结果未确认，请先核对群消息。'});return
         if not chat_id:
             chat_id,error=bot._find_chat_id_by_name(target['name'])
-            if error:save(target,{'state':'pending','reason':'飞书I3群暂未就绪，后台将重试。'});return
+            if error:save(target,{'state':'pending','reason':'飞书事件群暂未就绪，后台将重试。'});return
         save(target,{'state':'posting','chat_id':chat_id})
         identity=str(uuid.uuid5(uuid.NAMESPACE_URL,'web-event:'+op['operation_id']+':feishu:'+chat_id+':'+str(target.get('attempt',0))))
         ok,_,results=bot._deliver_many('text',{'text':op['intent']['text']},[chat_id],'chat_id',identity)
@@ -547,15 +556,20 @@ class EventNoticeDelivery:
                         return
                 if not external_real_write_guard().get('real_write_allowed'):
                     self.store.mark_outbox_event(task['id'],'deferred',error='当前运行环境禁止真实消息发送',count_attempt=False);return
-                if row.get('auto_alarm') and op['sequence']==1 and not op.get('manual_retry'):
-                    from .alarm_automation import pending_block_reason
+                alarm = row.get('auto_alarm') or {}
+                if alarm and alarm.get('trigger')!='manual' and op['sequence']==1 and not op.get('manual_retry'):
+                    from .alarm_automation import config as alarm_config, pending_block_reason
                     with self.lock('auto-settings'):
                         reason=pending_block_reason(self.store,row)
-                    if reason:
-                        for target in op['targets']:
-                            if op['receipts'].get('dingtalk:'+target['id'],{}).get('state') not in ('sent','failed','uncertain'):
-                                self._receipt(op,target,{'state':'failed','reason':reason})
-                        op=self.store.get_document(OPS,op['operation_id'])
+                        feishu_enabled=alarm_config(self.store)['auto_feishu']
+                    for target in op['targets']:
+                        key=target['channel']+':'+target['id']
+                        status=op['receipts'].get(key,{}).get('state')
+                        blocked=reason or ('已关闭自动发送飞书群，请核对原单。'
+                                           if target['channel']=='feishu' and not feishu_enabled else '')
+                        if blocked and status not in ('sent','failed','uncertain'):
+                            self._receipt(op,target,{'state':'uncertain' if status=='posting' else 'failed','reason':blocked})
+                    op=self.store.get_document(OPS,op['operation_id'])
                 actual=[target for target in op['targets'] if target['channel']=='dingtalk']
                 selected=op.get('dingtalk_selection')
                 if selected is not None and not self.ding.selection_matches({'request':{'dingtalk_robot_ids':selected},'result':{'dingtalk_targets':actual}}):
@@ -619,7 +633,8 @@ class EventNoticeDelivery:
                         documents[('dingtalk_notices','delivery:'+delivery_id)]=delivery
                 else:
                     if receipt.get('state') in ('posting','uncertain'):target['attempt']=target.get('attempt',0)+1
-                    if not target.get('name'):target['name']=str(config.group_name_event_i3 or '')
+                    if not target.get('name'):
+                        target['name']=alarm_feishu_destination('I3' if target['id']=='i3' else 'I2',required=False)['name']
                 op['receipts'][key]={'state':'pending',**({'chat_id':receipt['chat_id']} if receipt.get('chat_id') else {})}
             op['state']='pending';documents[(OPS,operation_id)]=op
             if row.get('auto_alarm') and op['sequence']==1:
@@ -744,7 +759,8 @@ class EventNoticeDelivery:
             active=binding.get('active_item_id') or target
             data=self._qt_payload(row,active,text)
             if row.get('auto_alarm'):
-                data.update(auto_alarm=True,auto_delivery=row['auto_delivery'],auto_count=row['auto_count'])
+                data.update(auto_alarm=True,auto_delivery=row['auto_delivery'],auto_count=row['auto_count'],
+                            alarm_trigger=row['auto_alarm'].get('trigger','auto'))
             status={'start':'新增','update':'更新','end':'结束'}[action]
             data.update(status=status,action=action,ui_only=True,
                         _is_placeholder_record=False,_upload_in_progress=False,_has_unuploaded_changes=False)

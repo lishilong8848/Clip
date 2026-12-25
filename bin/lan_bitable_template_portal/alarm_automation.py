@@ -8,7 +8,7 @@ from datetime import datetime
 
 from . import alarm_auto_rules as rules
 from .alarm_pairing import bridge_secret, pair_status
-from .event_notice_delivery import EventNoticeDelivery, NS
+from .event_notice_delivery import EventNoticeDelivery, NS, alarm_feishu_destination
 from .portal_service import MaintenancePortalService, PortalError, external_real_write_guard
 
 AUTO = 'alarm_auto'
@@ -77,7 +77,7 @@ def find_source_record(service, source_key):
 
 
 def delivery_label(op):
-    states = [(op['receipts'].get('dingtalk:'+t['id']) or {}).get('state') for t in op['targets']]
+    states = [(op['receipts'].get(t['channel']+':'+t['id']) or {}).get('state') for t in op['targets']]
     if 'uncertain' in states or 'posting' in states:
         return '回执待核对'
     if 'failed' in states:
@@ -165,13 +165,16 @@ def manual_start(runtime,text,scopes,documents,web_id=''):
 
 
 def config(store):
-    return store.get_document(AUTO,'settings') or {
-        'revision':0, 'enabled':False, 'routes':{}, 'rules':[], 'templates':[rules.DEFAULT]}
+    saved = store.get_document(AUTO,'settings')
+    if saved:
+        return {'auto_send':True, 'auto_feishu':False, **saved}
+    return {'revision':0, 'enabled':False, 'auto_send':False, 'auto_feishu':False,
+            'routes':{}, 'rules':[], 'templates':[rules.DEFAULT]}
 
 
 def rule_version(cfg, rule, scope):
     tpl = next(t for t in cfg['templates'] if t['id']==rule['template_id'])
-    return rules.digest(cfg['enabled'],rule,tpl,cfg['routes'].get(scope),cfg.get('activation',{}).get(rule['id']))
+    return rules.digest(cfg['enabled'] and cfg['auto_send'],rule,tpl,cfg['routes'].get(scope),cfg.get('activation',{}).get(rule['id']))
 
 
 def approved_delivery(rule, template, routes):
@@ -187,7 +190,7 @@ def pending_block_reason(store, row):
     auto = row['auto_alarm']
     cfg = config(store)
     r = next((r for r in cfg['rules'] if r['id']==auto['rule_id']),None)
-    if not cfg['enabled'] or not r or r['mode']!='auto' or rule_version(cfg,r,auto['scope']) != auto['rule_version']:
+    if not (cfg['enabled'] and cfg['auto_send']) or not r or r['mode']!='auto' or rule_version(cfg,r,auto['scope']) != auto['rule_version']:
         return '自动发送配置已停用或发生变化，请核对原单。'
     if not pair_status(store)['bridge_ready']:
         return '告警联动设备未核实，请核对原单。'
@@ -212,21 +215,19 @@ class AlarmAutomation:
         self.store = self.events.store
 
     def set_enabled(self, payload, actor):
-        if type(payload.get('enabled')) is not bool or type(payload.get('revision')) is not int:
+        switches = {key:payload[key] for key in ('enabled','auto_send','auto_feishu') if key in payload}
+        if not switches or any(type(value) is not bool for value in switches.values()) or type(payload.get('revision')) is not int:
             raise ValueError('开关值或版本无效。')
         before = config(self.store)
         if payload['revision'] != before['revision']:
             raise PortalError('配置已被其他管理员修改，请刷新。')
-        if before['enabled'] == payload['enabled']:
+        if all(before[key] == value for key,value in switches.items()):
             return self.status()
-        return self.settings({
-            'enabled':payload['enabled'], 'revision':before['revision'],
-            'routes':before['routes'], 'rules':before['rules'], 'templates':before['templates'],
-            'confirm_auto':payload.get('confirm_auto'),
-        }, actor)
+        return self.settings({**before, **switches, 'confirm_auto':payload.get('confirm_auto')}, actor)
 
     def settings(self, payload, actor):
-        if not isinstance(payload,dict) or type(payload.get('enabled')) is not bool:
+        if (not isinstance(payload,dict) or type(payload.get('enabled')) is not bool or any(
+                key in payload and type(payload[key]) is not bool for key in ('auto_send','auto_feishu'))):
             raise ValueError('开关值无效。')
         if not all(isinstance(payload.get(k),list) and len(payload[k]) <= 200 for k in ('templates','rules')):
             raise ValueError('请核对规则和模板列表。')
@@ -244,15 +245,19 @@ class AlarmAutomation:
         for scope, selected in routes.items():
             if not isinstance(selected,list) or len(selected)>20 or len(set(selected))!=len(selected) or not all(isinstance(s,str) and s for s in selected):
                 raise ValueError('钉钉群选择无效。')
-        active = [r for r in items if r['mode']=='auto'] if payload['enabled'] else []
         with self.events.lock('auto-settings',120):
             before = config(self.store)
             if type(payload.get('revision')) is not int or before['revision']!=payload['revision']:
                 raise PortalError('配置已被其他管理员修改，请刷新。')
-            if payload['enabled'] and not pair_status(self.store)['bridge_ready']:
-                raise ValueError('告警联动设备尚未核实，暂不能开启自动发送。')
+            auto_send = payload.get('auto_send',before['auto_send'])
+            auto_feishu = payload.get('auto_feishu',before['auto_feishu'])
+            starting = payload['enabled'] and (not before['enabled'] or auto_send and not before['auto_send'])
+            if starting and not pair_status(self.store)['bridge_ready']:
+                raise ValueError('告警联动设备尚未核实，暂不能开启接收或自动发送。')
+            active = [r for r in items if r['mode']=='auto'] if payload['enabled'] and auto_send else []
             version = before['revision']+1
             cfg = dict(revision=version, enabled=payload['enabled'], routes=routes,rules=items,templates=templates,
+                       auto_send=auto_send,auto_feishu=auto_feishu,
                        updated_by=actor,updated_at=time.time(),activation={},
                        was_active=bool(active or before.get('was_active') or before.get('activation')))
             previous_templates = {t['id']:t for t in before['templates']}
@@ -267,12 +272,14 @@ class AlarmAutomation:
             }
             for r in active:
                 old = next((v for v in before['rules'] if v['id']==r['id']), None)
-                changed = not before['enabled'] or r['id'] not in before.get('activation',{}) or old!=r or any(
+                changed = not (before['enabled'] and before['auto_send']) or r['id'] not in before.get('activation',{}) or old!=r or any(
                     before['routes'].get(s)!=routes.get(s) for s in r['scopes'])
                 changed |= next((t for t in templates if t['id']==r['template_id']),None) not in before['templates']
                 if changed and payload.get('confirm_auto') is not True:
                     raise ValueError('请明确确认本次自动发送规则及投递群。')
                 template = next(t for t in templates if t['id']==r['template_id'])
+                if auto_feishu:
+                    alarm_feishu_destination(r['level'])
                 if (changed and r['id'] not in cfg['approved_delivery']
                         and not self.store.get_document(AUTO,review_key(actor,r,template))):
                     raise ValueError(f'请先为“{r["name"]}”选择告警样本，模拟命中并核对首报，再开启自动发送。')
@@ -284,7 +291,8 @@ class AlarmAutomation:
                         raise ValueError(f'{scope} 尚未配置钉钉投递群。')
                     self.events.ding.snapshot('事件通告', {'buildings':[scope], 'dingtalk_robot_ids':selected})
             if active:
-                cfg['table'] = ensure_columns(self.runtime.service)
+                cfg['table'] = (ensure_columns(self.runtime.service) if version in cfg['activation'].values()
+                                else before.get('table') or ensure_columns(self.runtime.service))
             self.store.put_documents_atomic({(AUTO,'settings'):cfg, (AUTO,'revision:'+str(version)):cfg})
         return self.status()
 
@@ -356,7 +364,7 @@ class AlarmAutomation:
         return {'rows':sorted(results, key=lambda r:r['time'], reverse=True), 'revision':cfg['revision']}
 
     def status(self):
-        result = {k:v for k,v in config(self.store).items() if k in ('revision','enabled','routes','rules','templates')}
+        result = {k:v for k,v in config(self.store).items() if k in ('revision','enabled','auto_send','auto_feishu','routes','rules','templates')}
         result.update(**pair_status(self.store),scopes=list(rules.SCOPES),levels=list(rules.LEVELS),
                       specialties=list(rules.SPECIALTIES),sources=list(rules.SOURCES),samples=[], history=[],
                       robots=[{k:r.get(k) for k in ('id','name','scopes')} for r in self.events.ding.config()['robots']
@@ -433,7 +441,7 @@ class AlarmAutomation:
                 return mark('已恢复','告警已恢复')
             return mark('未命中','没有匹配的启用规则')
         # Trial rules cannot override a live rule.
-        live = [r for r in hits if r['mode']=='auto' and cfg['enabled']]
+        live = [r for r in hits if r['mode']=='auto']
         templates = {t['id']:t for t in cfg['templates']}
         r, conflict = rules.winning_rule(live or hits, templates)
         item['rule_id'] = r['id']
@@ -446,6 +454,8 @@ class AlarmAutomation:
             return mark('待核对',str(exc))
         if item['is_recover']:
             return mark('已恢复','告警已恢复')
+        if not cfg['auto_send']:
+            return mark('待手动发送','可核对首报后手动发送')
         if not live:
             return mark('试运行','仅预览，尚未开启自动发送')
         if previous.get('versions',{}).get(r['id']) != rule_version(cfg,r,scope) or old:
@@ -456,12 +466,93 @@ class AlarmAutomation:
             return mark('待核对','当前实例未启用正式写入')
         if cfg.get('table') != rules.digest(*self.runtime.service._event_source_config()[:2]):
             return mark('待核对','事件表配置已变化，请重新核验')
+        previous_event = self._reuse_event(item, now)
+        if previous_event:
+            return mark(*previous_event)
+        feishu = alarm_feishu_destination(r['level'], required=False) if cfg['auto_feishu'] else None
+        self._accept_alarm(item, cfg, r, actor='alarm-automation', table=cfg['table'], feishu=feishu)
+        item.update(state='已受理',reason='自动首条')
+        return 1
+
+    def manual_send(self, payload, actor):
+        key, preview = payload.get('key'), payload.get('preview')
+        if (not isinstance(key,str) or not re.fullmatch(r'[a-f0-9]{64}',key) or type(preview) is not bool
+                or type(payload.get('send_feishu')) is not bool or type(payload.get('revision')) is not int):
+            raise ValueError('请选择一条告警并核对发送选项。')
+        with self.events.lock('auto-settings'):
+            cfg = config(self.store)
+            if not cfg['enabled'] or cfg['auto_send'] or not pair_status(self.store)['bridge_ready']:
+                raise ValueError('请开启告警接收并关闭自动发送，再手动办理。')
+            if payload['revision'] != cfg['revision']:
+                raise ValueError('配置已更新，请刷新告警后重新核对首报。')
+            if link := self.store.get_document(AUTO,'id:'+key):
+                return {'status':'existing','event_id':link['event_id']}
+            now = time.time()
+            for scope in rules.SCOPES:
+                name = 'scope:'+scope
+                state = self.store.get_document(AUTO,name) or {}
+                item = next((row for row in state.get('rows',[]) if row['key']==key),None)
+                if item is not None:
+                    break
+            if item is None or state['sampled_at'] < now-60 or item['time'] > now:
+                raise ValueError('告警采样已过期，请刷新后选择最新告警。')
+            if item['is_recover'] or item.get('recovery_mismatch'):
+                raise ValueError('告警已恢复或状态待核对，无法发送新增通告。')
+            if item.get('event_id'):
+                return {'status':'existing','event_id':item['event_id']}
+
+            templates = {t['id']:t for t in cfg['templates']}
+            hits = [r for r in cfg['rules'] if r['mode']!='off' and rules.matches(r,item)]
+            rule, conflict = rules.winning_rule([r for r in hits if r['mode']=='auto'] or hits, templates) if hits else ({},False)
+            if conflict:
+                rule = {}
+            template = templates.get(rule.get('template_id'),rules.DEFAULT)
+            details = payload.get('details',{})
+            choices = {'level':rules.LEVELS,'specialty':rules.SPECIALTIES,'event_source':rules.SOURCES}
+            if not isinstance(details,dict) or details.keys()-choices.keys():
+                raise ValueError('事件资料格式无效。')
+            rule = {**rule,**details}
+            if any(rule.get(field) not in values for field,values in choices.items()):
+                raise ValueError('请选择事件等级、专业和来源。')
+            item['text'] = rules.render(rule,template,item)
+            selected = cfg['routes'].get(scope)
+            if not selected:
+                raise ValueError(f'{scope} 尚未配置钉钉投递群。')
+            targets = self.events.ding.snapshot('事件通告',{'buildings':[scope],'dingtalk_robot_ids':selected})
+            feishu = alarm_feishu_destination(rule['level']) if payload['send_feishu'] else None
+            confirmation = rules.digest(cfg['revision'],key,item['text'],[(target['id'],target['revision']) for target in targets],feishu)
+            if preview:
+                return {'status':'preview','text':item['text'],'dingtalk':[target['name'] for target in targets],
+                        'feishu':feishu['name'] if feishu else '', 'confirmation':confirmation}
+            if payload.get('confirmation') != confirmation:
+                raise ValueError('首报内容或投递群已变化，请重新预览后发送。')
+            if not external_real_write_guard().get('real_write_allowed'):
+                raise ValueError('当前实例未启用正式写入。')
+
+            reused = self._reuse_event(item,now)
+            if reused:
+                if not item.get('event_id'):
+                    raise ValueError(reused[1])
+                item.update(state=reused[0],reason=reused[1])
+                self.store.put_document(AUTO,'id:'+key,{'event_id':item['event_id']})
+            else:
+                table = rules.digest(*self.runtime.service._event_source_config()[:2])
+                if cfg.get('table') != table:
+                    table = ensure_columns(self.runtime.service)
+                self._accept_alarm(item,cfg,rule,actor=actor,table=table,feishu=feishu,manual=True)
+                item.update(state='已受理',reason='手动首报')
+            state['history'] = [item,*(row for row in state['history'] if row['key']!=key)][:100]
+            self.store.put_document(AUTO,name,state)
+            return {'status':'existing' if reused else 'accepted','event_id':item['event_id']}
+
+    def _reuse_event(self, item, now):
+        key = item['key']
         manual=[self.store.get_document(AUTO,'manual:'+signature) for signature in signatures(item)]
         manual=[m for m in manual if m and now - m['time'] < MAX_AGE]
         if manual:
             if len(manual)==1 and manual[0].get('web_id'):
                 item['event_id']=manual[0]['web_id']
-            return mark('待核对','已有相同的人工首报，请查看原单')
+            return '待核对','已有相同的人工首报，请查看原单'
         fingerprint = phenomenon(item)
         pointer = self.store.get_document(AUTO, 'open:'+fingerprint) or {}
         identity = pointer.get('event_id','')
@@ -475,19 +566,22 @@ class AlarmAutomation:
                     self.store.put_documents_atomic({(NS,identity):original,(AUTO,'id:'+key):pointer,
                         **legacy_links(self.store,item,identity)})
                     item['event_id'] = identity
-                    return mark('已合并','原事件仍在办理')
+                    return '已合并','原事件仍在办理'
+
+    def _accept_alarm(self, item, cfg, rule, *, actor, table, feishu, manual=False):
+        key, scope = item['key'], item['scope']
         identity = 'web_'+rules.digest('alarm',key)[:32]
         operation = rules.digest('alarm-start',key)[:32]
-        item['event_id'] = identity
-        auto = {**item,'rule_version':rule_version(cfg,r,scope),'table_key':cfg['table']}
-        metadata = dict(building=scope,level=r['level'],specialty=r['specialty'],event_source=r['event_source'],
+        auto = {**item,'event_id':identity,'table_key':table,'trigger':'manual' if manual else 'auto',
+                'rule_version':'' if manual else rule_version(cfg,rule,scope)}
+        metadata = dict(building=scope,level=rule['level'],specialty=rule['specialty'],event_source=rule['event_source'],
                         occurrence_time=datetime.fromtimestamp(item['time'], rules.LOCAL).strftime('%Y-%m-%d %H:%M'),
                         summary=item['text'].split('【概述】',1)[1].split('【影响】',1)[0].strip())
-        self.events.accept(identity,operation,'alarm-automation',[scope],'start',item['text'],
+        self.events.accept(identity,operation,actor,[scope],'start',item['text'],
                            mention_buildings=[scope],automatic={'source':auto,'routes':cfg['routes'][scope],
-                           'metadata':metadata,'fingerprint':fingerprint})
-        mark('已受理','自动首条')
-        return 1
+                           'metadata':metadata,'fingerprint':phenomenon(item),'feishu':feishu})
+        item['event_id'] = identity
+        return identity
 
     def find_existing(self,scope,text,identity=None):
         def existing(event_id):
@@ -533,7 +627,7 @@ class AlarmAutomation:
                 return match
             # Do not race an enabled automatic rule when a new code is scanned before polling.
             cfg=config(self.store)
-            if identity and cfg['enabled'] and 0<=time.time()-identity['time']<=25:
+            if identity and cfg['enabled'] and cfg['auto_send'] and 0<=time.time()-identity['time']<=25:
                 state=self.store.get_document(AUTO,'scope:'+scope) or {}
                 if state.get('sampled_at',0)<identity['time'] and self._awaiting_sample(scope,identity,text,cfg):
                     return {'status':'review','message':'新告警正在等待灯塔核对自动规则，请稍后重新扫码查看原单。'}

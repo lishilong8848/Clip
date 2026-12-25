@@ -17,12 +17,12 @@ export type ReplayRow = Pick<AlarmRecord,'key'|'scope'|'point'|'content'|'time'>
 export const matchModes = {contains:'包含', exact:'完全相等', any:'任一关键词', all:'全部关键词'};
 export type AlarmRecord = {
   key: string; scope: string; time: number; point: string; content: string; state: string; reason: string;
-  id?: string; level?: number; is_recover?: boolean; recover_time?: number | null; trigger_value?: string | number;
+  id?: string; level?: number; is_recover?: boolean; recovery_mismatch?: boolean; recover_time?: number | null; trigger_value?: string | number;
   rule_id?: string; text?: string; event_id?: string; target_record_id?: string;
   sync_state?: string; delivery?: string; count?: number;
 };
 export type AlarmConfig = {
-  revision: number; enabled: boolean; routes: Record<string, string[]>;
+  revision: number; enabled: boolean; auto_send: boolean; auto_feishu: boolean; routes: Record<string, string[]>;
   rules: AlarmRule[]; templates: AlarmTemplate[];
 };
 export type AlarmDevice = { fingerprint: string; address: string };

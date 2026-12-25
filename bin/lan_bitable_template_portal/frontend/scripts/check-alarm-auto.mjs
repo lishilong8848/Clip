@@ -20,7 +20,7 @@ function sample(scope, i) {
 }
 function fixture() {
   return {
-    revision:8, enabled:false, bridge_ready:true, routes:{}, rules:[],
+    revision:8, enabled:false, auto_send:true, auto_feishu:false, bridge_ready:true, routes:{}, rules:[],
     scopes:['A','B','110'], specialties:['电气','暖通'], levels:['I3','I2'], sources:['动环','现场'],
     robots:[{id:'bot-a',name:'甲组',scopes:['A']},{id:'bot-b',name:'乙组',scopes:['B']},{id:'bot-all',name:'通用组',scopes:[]}],
     templates:[{id:'test_tpl',name:'初始模板',body}],
@@ -95,7 +95,7 @@ async function run(v2, browser) {
         if(path.startsWith('/api/alarm-auto/'))unexpected.push(path);
         return ok({items:[],records:[],stats:{},scope_options:scopes,scope:'B',total:0});
       }
-      if(req.method()!=='POST'||!['/api/alarm-auto/pair','/api/alarm-auto/preview','/api/alarm-auto/replay','/api/alarm-auto/settings','/api/alarm-auto/switch','/api/workbench-events/retry','/api/workbench-events/send'].includes(path)){
+      if(req.method()!=='POST'||!['/api/alarm-auto/pair','/api/alarm-auto/preview','/api/alarm-auto/replay','/api/alarm-auto/settings','/api/alarm-auto/switch','/api/alarm-auto/manual','/api/workbench-events/retry','/api/workbench-events/send'].includes(path)){
         unexpected.push(req.method()+' '+path);return route.abort();
       }
       const payload=req.postDataJSON();
@@ -115,8 +115,17 @@ async function run(v2, browser) {
         ({...sample('B',i),scope:'B',matched:i!==0,reason:i===0?'命中排除词':i===1?'同优先级规则冲突':''}))});
       if(path==='/api/alarm-auto/switch'){
         assert.equal(payload.revision,status.revision);
-        status={...status,enabled:payload.enabled,revision:status.revision+1};
+        const {confirm_auto,...changes}=payload;
+        status={...status,...changes,revision:status.revision+1};
         return ok(status);
+      }
+      if(path==='/api/alarm-auto/manual'){
+        assert.equal(payload.key,'B8');
+        assert.equal(payload.send_feishu,true);
+        assert.deepEqual(payload.details,{level:'I2',specialty:'暖通',event_source:'动环'});
+        if(payload.preview)return ok({status:'preview',text:'隔离首报预览',dingtalk:['乙组'],feishu:'隔离事件群',confirmation:'fixture-preview'});
+        assert.equal(payload.confirmation,'fixture-preview');
+        return ok({status:'accepted',event_id:eventId});
       }
       if(path==='/api/alarm-auto/settings'){
         if(reject)return fail('版本不匹配');
@@ -204,12 +213,12 @@ async function run(v2, browser) {
     await field(section,'告警样本').selectOption('B10');
     await click('模拟预览');await section.getByText('预计发送群 · B楼 → 乙组',{exact:true}).waitFor();
     await click('保存设置');await section.getByText('设置已保存').waitFor();
-    assert.deepEqual(pending()[0].payload,{revision:8,enabled:false,routes:{B:['bot-b']},rules:[payload.rule],templates:[payload.template],confirm_auto:false});
+    assert.deepEqual(pending()[0].payload,{revision:8,enabled:false,auto_send:true,auto_feishu:false,routes:{B:['bot-b']},rules:[payload.rule],templates:[payload.template],confirm_auto:false});
     await click('自动');await page.getByRole('dialog').getByText(/请先模拟命中并核对首报/).waitFor();await confirm('取消');
     assert.equal(await button(section,'试运行').getAttribute('aria-pressed'),'true');
     await click('自动');await confirm('确认设为自动');
     await master.click();await page.getByRole('dialog').getByText(/当前编辑仍保留/).waitFor();await confirm('确认开启');
-    await section.getByText('已开启告警接收与识别').waitFor();
+    await section.getByText('告警接收已开启').waitFor();
     assert.equal(writes.at(-1).path,'/api/alarm-auto/switch');
     assert.equal(await master.getAttribute('aria-checked'),'true');
     assert.equal(pending().length,1);
@@ -219,7 +228,7 @@ async function run(v2, browser) {
     assert.equal(await master.getAttribute('aria-checked'),'false');
     assert.equal(pending().length,1);
     await master.click();await confirm('确认开启');
-    await section.getByText('已开启告警接收与识别').waitFor();
+    await section.getByText('告警接收已开启').waitFor();
     await click('保存设置');await confirm('确认并保存');await section.getByText('设置已保存').waitFor();
     assert.equal(pending()[1].payload.enabled,true);assert.equal(pending()[1].payload.confirm_auto,true);
     assert.equal(pending()[1].payload.rules[0].mode,'auto');
@@ -371,11 +380,11 @@ async function run(v2, browser) {
     assert.deepEqual(pairWrites().at(-1),{action:'revoke',fingerprint:devices[1].fingerprint});
     assert.equal(await name.inputValue(),'配对期间保留此草稿');
     assert.equal(pending().length,settingsBefore);
-    assert(await master.isDisabled());await section.getByText('签名未就绪，禁止自动发送').waitFor();
+    assert(await master.isDisabled());await section.getByText('请先核实告警联动设备').waitFor();
     Object.assign(status,{enabled:true,bridge_ready:true,pairing:{mode:'auto',paired:devices[0]}});
     await click('刷新');await confirm('放弃修改并刷新');await revoke.waitFor();
     assert(await revoke.isDisabled());
-    await master.click();await section.getByText('总开关已关闭',{exact:true}).waitFor();
+    await master.click();await section.getByText('告警接收已关闭',{exact:true}).waitFor();
     assert(await revoke.isEnabled());assert.equal(pairWrites().length,3);
     assert.deepEqual(Object.keys(writes.at(-1).payload).sort(),['confirm_auto','enabled','revision']);
     Object.assign(status,{enabled:false,bridge_ready:false,pairing:{mode:'auto',paired:devices[0],host_changed:true}});
@@ -452,6 +461,34 @@ async function run(v2, browser) {
     assert.equal(await section.locator('.aa-list>button').count(),1);
     assert.equal(status.templates[0].body,body);
     console.log(shell+' 样本建规则、按楼筛选、批量选择、关键词、跨楼复制、只读回放、历史提取及行业范例通过');
+    status={...fixture(),enabled:true,routes:{B:['bot-b']}};
+    await go(admin);await click('B楼');
+    const auto=section.getByRole('switch',{name:'自动发送',exact:true});
+    const autoFeishu=section.getByRole('switch',{name:'自动发送飞书群',exact:true});
+    await autoFeishu.click();await confirm('确认开启');
+    await section.getByText('自动发送飞书群已开启',{exact:true}).waitFor();
+    await auto.click();await section.getByText('自动发送已关闭',{exact:true}).waitFor();
+    assert.equal(await master.getAttribute('aria-checked'),'true');
+    const selected=section.locator('.aa-record').filter({hasText:'隔离告警8'});
+    await button(selected,'手动发送').click();
+    const form=section.getByRole('form',{name:'手动首报'});
+    await field(form,'事件等级').selectOption('I2');
+    await field(form,'专业').selectOption('暖通');
+    await field(form,'来源').selectOption('动环');
+    assert.equal(await field(form,'本次同时发送飞书群').isChecked(),false);
+    await field(form,'本次同时发送飞书群').check();
+    await button(form,'预览首报').click();
+    await form.getByText('隔离首报预览',{exact:true}).waitFor();
+    await form.getByText(/钉钉 · 乙组.*飞书 · 隔离事件群/).waitFor();
+    for(const width of [1440,768,375]){
+      await page.setViewportSize({width,height:900});
+      assert(await form.evaluate(el=>el.scrollWidth<=el.clientWidth+1 && el.getBoundingClientRect().right<=innerWidth+1));
+    }
+    await button(form,'确认发送').click();
+    await page.waitForURL(url=>url.searchParams.get('alarm_event_id')===eventId);
+    await page.getByText(original.text,{exact:true}).first().waitFor();
+    console.log(shell+' 接收与发送独立、单次飞书选择、三种宽度、首报受理后跳转到事件通过');
+    await page.setViewportSize({width:1440,height:960});
     const before=reads.filter(u=>u.pathname.startsWith('/api/alarm-auto/')).length;
     for(const adminRole of [false,true]){
       role=adminRole?'admin':'building';grants=adminRole?['event']:['alarm_scan_status','event'];
