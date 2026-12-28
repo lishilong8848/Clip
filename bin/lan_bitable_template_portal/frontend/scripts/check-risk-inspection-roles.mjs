@@ -49,6 +49,7 @@ async function mock(context, s) {
     const req = route.request(), url = new URL(req.url());
     if (url.origin !== base) { s.calls.push('BLOCKED ' + url.origin); return route.abort(); }
     if (!url.pathname.startsWith('/api/')) return route.continue();
+    if (url.pathname === '/api/usage/events' && req.method() === 'POST') return route.fulfill({ json: { ok: true, data: { accepted: req.postDataJSON().events.length } } });
     if (url.pathname === '/api/health') return route.continue();
     const ok = data => route.fulfill({json: {ok: true, data}}), fail = (status, error) => route.fulfill({status, json: {ok: false, error}});
     s.calls.push(req.method() + ' ' + url.pathname + url.search);

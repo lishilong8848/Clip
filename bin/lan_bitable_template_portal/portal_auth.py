@@ -350,6 +350,7 @@ class PortalAuthManager:
         self._last_persistent_cleanup = 0.0
         self._permissions_cache: dict[str, Any] | None = None
         self._permissions_cache_until = 0.0
+        self._identity_reads = threading.local()
         self._cleanup_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="PortalAuthCleanup")
         self._permission_path = Path(get_data_file_path("lan_portal_auth.json"))
         self._permission_path.parent.mkdir(parents=True, exist_ok=True)
@@ -589,19 +590,17 @@ class PortalAuthManager:
 
     def scopes_for_open_id(self, open_id: str) -> list[str]:
         open_id = str(open_id or "").strip()
-        if self.directory_block_reason(open_id):
+        if not open_id:
             return []
-        user_cfg = self._permission_user(open_id)
-        if not user_cfg or (user_cfg.get("enabled") is False and open_id != LI_SHILONG_OPEN_ID):
-            return []
-        return self.account_profile(open_id)["scope_rules"]
+        profile = self.account_profile(open_id)
+        return list(profile.get("scope_rules") or []) if profile.get("enabled") else []
 
     def role_for_open_id(self, open_id: str) -> str:
         open_id = str(open_id or "").strip()
-        if self.directory_block_reason(open_id):
+        if not open_id:
             return "building"
         profile = self.account_profile(open_id)
-        return profile.get("role", "admin" if profile["level"] in {"L0", "L1"} and profile["can_manage_accounts"] else "building")
+        return (profile.get("role") or "building") if profile.get("enabled") else "building"
 
     def _account_read_state(self):
         read = _ACCOUNT_READ.get()
@@ -611,6 +610,10 @@ class PortalAuthManager:
     def account_listing_read(self, snapshot=None):
         # Only list rendering reuses these reads; mutation/session checks stay live.
         if snapshot is None:
+            read = self._account_read_state()
+            if read is not None:
+                yield read["permissions"]
+                return
             provider = getattr(self, "_account_directory_provider", None)
             snapshot = provider() if provider else {}
         with self._lock:
@@ -749,6 +752,8 @@ class PortalAuthManager:
             "open_id": open_id,
             "is_fixed_superuser": fixed_superuser,
             "enabled": enabled,
+            "feishu_external": bool(cfg.get("feishu_external") and not person and not duty
+                                    and open_id not in REQUIRED_ADMIN_USERS),
             "category": category,
             "specialties": person.get("specialties") or [
                 specialty for specialty in ("电气", "暖通", "消防", "弱电")
@@ -846,6 +851,20 @@ class PortalAuthManager:
         snapshot = read['snapshot'] if read is not None else provider() if provider else {}
         return snapshot.get("removed_identities", {}).get(open_id, "")
 
+    @contextmanager
+    def identity_read_batch(self):
+        """Reuse a read-only handle during synchronous checks, never the authorization result."""
+        if hasattr(self._identity_reads, 'batch'):
+            yield
+            return
+        batch = self._identity_reads.batch = {}
+        try:
+            yield
+        finally:
+            del self._identity_reads.batch
+            if 'connection' in batch:
+                batch['connection'].close()
+
     def _identity_quarantined(self, open_id: str) -> bool:
         if not open_id:
             return False
@@ -856,9 +875,12 @@ class PortalAuthManager:
                 if open_id not in read['quarantined']:
                     read['quarantined'][open_id] = is_identity_quarantined(read['connection'], open_id)
                 return read['quarantined'][open_id]
-            with closing(sqlite3.connect(self._state_store.db_path.absolute().as_uri() + "?mode=ro",
-                                         uri=True, timeout=1.0)) as connection:
-                return is_identity_quarantined(connection, open_id)
+            with self.identity_read_batch():
+                batch = self._identity_reads.batch
+                if 'connection' not in batch:
+                    batch['connection'] = sqlite3.connect(self._state_store.db_path.absolute().as_uri() + "?mode=ro",
+                                                         uri=True, timeout=1.0)
+                return is_identity_quarantined(batch['connection'], open_id)
         except Exception as exc:
             logging.warning("Identity quarantine verification unavailable: %s", type(exc).__name__)
             raise PortalAuthUnavailableError("身份暂不可验证，请稍后重试。") from None
@@ -932,6 +954,8 @@ class PortalAuthManager:
                                  "modules": derived,
                                  "module_access_version": 1,
                                  "denied_scopes": [], "locked": False}
+                following.pop("feishu_external", None)
+                following.pop("feishu_employee_no", None)
                 if previous != following:
                     users[identity] = following
                     changed = True
@@ -1213,8 +1237,7 @@ class PortalAuthManager:
         )
 
     def admin_open_ids(self) -> list[str]:
-        with self._lock:
-            payload = self._load_permissions_locked()
+        with self.account_listing_read() as payload:
             users = payload.get("users") if isinstance(payload.get("users"), dict) else {}
             recipients = list(REQUIRED_ADMIN_USERS.keys())
             for open_id, user_cfg in users.items():
@@ -1296,13 +1319,11 @@ class PortalAuthManager:
             'blocked_reason': self.directory_block_reason(applicant_id)}, 'edit')
 
     def permission_approver_ids(self, applicant_id):
-        with self._lock:
-            read = self._account_read_state()
-            permissions = read['permissions'] if read is not None else self._load_permissions_locked()
-        return [oid for oid, row in permissions.get('users', {}).items()
-                if isinstance(row, dict) and row.get('enabled') is not False
-                and self.account_profile(oid)['can_manage_accounts']
-                and self.can_review_permission_request(applicant_id, oid)]
+        with self.account_listing_read() as permissions:
+            return [oid for oid, row in permissions.get('users', {}).items()
+                    if isinstance(row, dict) and row.get('enabled') is not False
+                    and self.account_profile(oid)['can_manage_accounts']
+                    and self.can_review_permission_request(applicant_id, oid)]
 
     @staticmethod
     def _access_snapshot(profile):
@@ -1479,9 +1500,9 @@ class PortalAuthManager:
                 permissions = self.get_permissions_payload()
                 payload['approved_scopes'] = desired['scopes']
             elif actor_profile["level"] in {"L0", "L1"} and actor_profile["can_manage_accounts"] and open_id not in BUILDING_OPEN_ID_MAP.values() and open_id not in REQUIRED_ADMIN_USERS:
-                if not self.directory_person(open_id) or self.directory_block_reason(open_id) or self._open_id_explicitly_disabled(open_id):
-                    raise PortalError("申请人的有效人员身份已变化，请先在账号管理中核对。")
                 target_profile = self.account_profile(open_id)
+                if (not self.directory_person(open_id) and not target_profile["feishu_external"]) or self._open_id_explicitly_disabled(open_id):
+                    raise PortalError("申请人的有效人员身份已变化，请先在账号管理中核对。")
                 resolved = resolve_access_change(actor_profile, target_profile, scopes=merged_scopes)
                 permissions = copy.deepcopy(self._load_permissions_locked())
                 users = permissions.setdefault("users", {})
@@ -1949,8 +1970,8 @@ class PortalAuthManager:
         app_id = str(config.app_id or "").strip()
         provider_open_id = open_id
         loader = getattr(self, "_account_directory_loader", None)
+        directory_ready = False
         if loader:
-            directory_ready = False
             try:
                 loader()
                 directory_ready = True
@@ -1990,13 +2011,21 @@ class PortalAuthManager:
         }
         with self._lock:
             self._cleanup_expired_locked(now)
+            # Only verified OAuth callbacks can create local external accounts.
+            # A failed directory refresh must not relabel a known personnel account.
+            previous = self._permission_user(open_id)
+            external = (open_id.startswith("ou_") and open_id not in REQUIRED_ADMIN_USERS
+                        and open_id not in BUILDING_OPEN_ID_MAP.values() and not self.directory_person(open_id)
+                        and (directory_ready or not previous or bool(previous.get("feishu_external"))))
+            try:
+                self._state_store.put_auth_session(self._secret_hash(session_id), session, external_feishu=external)
+            except PermissionError as exc:
+                raise PortalError("当前账号已停用或人员身份待核对，请联系管理员。") from exc
+            if external:
+                self._permissions_cache = None
+            self._state_store.put_document("account_last_login", open_id, {"at": now, "method": "feishu"})
             self._sessions[session_id] = session
             self._trim_by_expiry_locked(self._sessions, AUTH_MAX_SESSIONS)
-            self._state_store.put_auth_session(
-                self._secret_hash(session_id),
-                session,
-            )
-            self._state_store.put_document("account_last_login", open_id, {"at": now, "method": "feishu"})
         return session_id, self._normalize_next_path(str(state_payload.get("next") or "/"))
 
     def get_session(self, session_id: str) -> dict[str, Any] | None:
@@ -2016,7 +2045,7 @@ class PortalAuthManager:
         return self._read_session(session_id)
 
     def _read_session(self, session_id: str) -> dict[str, Any] | None:
-        with self._lock:
+        with self._lock, self.identity_read_batch():
             now = time.time()
             self._cleanup_expired_locked(now)
             session = self._sessions.get(session_id)
@@ -2049,8 +2078,8 @@ class PortalAuthManager:
                 # Read both from the same trusted account profile. Each standalone
                 # lookup also verifies the directory and rebuilds the profile.
                 profile = self._session_profile(open_id)
-                session["allowed_scopes"] = list(profile["scope_rules"]) if profile["enabled"] else []
-                session["role"] = profile["role"]
+                session["allowed_scopes"] = list(profile.get("scope_rules") or []) if profile.get("enabled") else []
+                session["role"] = (profile.get("role") or "building") if profile.get("enabled") else "building"
                 if open_id == STATION_DUTY_OPEN_ID:
                     session["user"]["name"] = STATION_DUTY_ACCOUNT_NAME
             if session.get("source") == "personnel_password":

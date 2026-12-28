@@ -36,7 +36,7 @@ INVALID_TYPES = ([], {}, 0, False)
 INEXACT_IDS = (
     'GET /api/cabinet-power', 'GET /api/cabinet-power/batches',
     'GET /api/cabinet-power/rooms/{room_id}', 'GET /api/cabinet-power/rooms/110/layout',
-    'GET /api/workbench', 'GET /api/events/monthly', 'GET /api/learning/completion',
+    'GET /api/workbench', 'GET /api/events/monthly', 'GET /api/learning/completion/extra',
     'POST /api/cabinet-power/racks', 'PUT /api/cabinet-power/racks',
     'PATCH /api/cabinet-power/racks/1', 'DELETE /api/cabinet-power/racks/1',
     'POST /api/cabinet-power/overview', 'PUT /api/cabinet-power/rooms',
@@ -96,6 +96,14 @@ class SourceFieldContractTests(unittest.TestCase):
                 self.assertEqual(contract['count_unit'], '机柜')
                 self.assertEqual(contract['state_labels'], NATIVE_LABELS)
                 self.assertNotEqual(contract, source_field_contract(api_id='GET /api/cabinet-power/racks'))
+
+    def test_learning_completion_has_its_own_contract_even_with_local_inventory_hint(self):
+        for source_kind in ('',LOCAL_KIND):
+            contract=source_field_contract(api_id='GET /api/learning/completion',source_kind=source_kind)
+            self.assertEqual(contract['subject'],'人员排班日学练完成情况')
+            self.assertEqual(contract['count_unit'],'人员日记录')
+            self.assertIn('items[].status',contract['state_fields'])
+            self.assertNotIn('racks[].state',contract['state_fields'])
 
     def test_inexact_identity_and_invalid_api_id_types_are_rejected(self):
         # Absent/invalid/nonexact identities never resolve natively nor via the local kind,

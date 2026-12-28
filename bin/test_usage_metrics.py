@@ -1,3 +1,5 @@
+import asyncio
+import httpx
 import sqlite3
 import tempfile
 import threading
@@ -105,6 +107,68 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(usage.sync_usage(self.root,sink),1)
         self.assertEqual(sink.upsert.call_args.args[0]["record_id"],"record")
         self.assertEqual(self.read()[0][2:],(2,2,"record"))
+
+    def test_burst_and_cancelled_client_keep_one_writer_and_one_count_per_visit(self):
+        app = FastAPI()
+        async def read(request, **kwargs):
+            return await request.json()
+        controller = SimpleNamespace(_request_base_url=lambda req: str(req.base_url),
+                                     _current_session=lambda req: {"role": "building"}, _read_json_request=read)
+        install_usage_routes(app, controller, SimpleNamespace(state_store=SimpleNamespace(db_path=self.root/"portal.db")))
+        entered, resume, overlap = threading.Event(), threading.Event(), threading.Event()
+        guard = threading.Lock()
+        def store(*args, **kwargs):
+            if not guard.acquire(blocking=False):
+                overlap.set()
+                raise AssertionError("second writer")
+            try:
+                entered.set()
+                self.assertTrue(resume.wait(4))
+                return usage.record_usage_events(*args, **kwargs)
+            finally:
+                guard.release()
+
+        async def exercise():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+                                         headers={"Origin":"http://testserver"}) as client:
+                visits = [self.event() for _ in range(8)]
+                def submit(event):
+                    return client.post("/api/usage/events", json={"events":[event]})
+                first = asyncio.create_task(submit(visits[0]))
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 3))
+                    first.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await first
+                    pending = asyncio.gather(*(submit(event) for event in visits + visits[:2]))
+                    await asyncio.sleep(.06)
+                    self.assertFalse(overlap.is_set())
+                finally:
+                    resume.set()
+                self.assertEqual([reply.status_code for reply in await pending], [200]*10)
+        with patch("lan_bitable_template_portal.usage_routes.record_usage_events", side_effect=store):
+            asyncio.run(exercise())
+        self.assertEqual(self.read()[0][2], 8)
+
+    def test_busy_database_not_acknowledged_and_retry_counts_once(self):
+        app = FastAPI()
+        async def read(request, **kwargs):
+            return await request.json()
+        controller = SimpleNamespace(_request_base_url=lambda req: str(req.base_url),
+                                     _current_session=lambda req: {"role": "building"}, _read_json_request=read)
+        install_usage_routes(app, controller, SimpleNamespace(state_store=SimpleNamespace(db_path=self.root/"portal.db")))
+        data = {"events": [self.event()]}
+        with TestClient(app) as client:
+            def submit():
+                return client.post("/api/usage/events", json=data, headers={"Origin": "http://testserver"})
+            with patch("lan_bitable_template_portal.usage_routes.record_usage_events",
+                       side_effect=sqlite3.OperationalError("busy")):
+                failure = submit()
+                self.assertEqual(failure.status_code, 503)
+                self.assertFalse(failure.json()["ok"])
+            for _ in range(2):
+                self.assertEqual(submit().json()["data"]["accepted"], 1)
+            self.assertEqual(self.read()[0][2], 1)
 
     def test_route_validation_and_deduplication(self):
         class Controller:

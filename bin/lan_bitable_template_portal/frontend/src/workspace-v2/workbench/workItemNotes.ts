@@ -1,4 +1,4 @@
-import { computed, ref, watch, type Ref } from 'vue';
+import { computed, onScopeDispose, ref, watch, type Ref } from 'vue';
 import { requestJson } from '../client';
 import { readCacheGeneration } from '../../api/readCache';
 import type { WorkItem } from './sources';
@@ -12,35 +12,48 @@ export function workItemNoteLocator(item: WorkItem) {
 export function useWorkItemNotePreviews(rows: Ref<WorkItem[]>, identity: Ref<string>) {
   const previews = ref<Record<string,string>>({});
   const locators = computed(() => JSON.stringify(rows.value.map(workItemNoteLocator)));
-  const savedDuringLoad = new Set<string>();
-  // Partitions finish at different times. Reuse verified rows only during the same short loading burst.
+  type Locator = ReturnType<typeof workItemNoteLocator>;
+  // A different month or building can reuse a row key. Share a request only
+  // when its full locator stays visible as more workbench groups arrive.
+  const visible = new Map<string, string>();
   const checked = new Map<string, number>();
+  const loading = new Set<string>();
+  const savedDuringLoad = new Set<string>();
+  let pending: Locator[] = [];
+  let timer: number | undefined;
+  let controller = new AbortController();
+  let workers = 0;
   let generation = readCacheGeneration();
-  watch(identity, () => { previews.value = {}; savedDuringLoad.clear(); checked.clear(); }, {flush:'sync'});
-  watch([locators,identity], ([encoded], _old, onCleanup) => {
-    const visible = JSON.parse(encoded) as ReturnType<typeof workItemNoteLocator>[];
-    const stamp = readCacheGeneration();
-    if (stamp !== generation) { generation=stamp; checked.clear(); }
-    const keys = new Set(visible.map(item => JSON.stringify(item)));
-    for (const key of checked.keys()) if (!keys.has(key)) checked.delete(key);
-    const items = visible.filter(item => Date.now() - (checked.get(JSON.stringify(item)) ?? 0) > 5000);
-    if (!items.length) return;
-    const controller = new AbortController();
-    savedDuringLoad.clear();
-    let cursor=0;
-    async function readBatches() {
-      while (cursor<items.length && !controller.signal.aborted) {
-        const batch = items.slice(cursor,cursor+120);
-        cursor+=batch.length;
+  function cancelReads() {
+    clearTimeout(timer);
+    controller.abort();
+    controller = new AbortController();
+    workers = 0;
+    pending = [];
+    loading.clear(); savedDuringLoad.clear();
+  }
+  function reset() {
+    cancelReads();
+    visible.clear(); checked.clear();
+    previews.value = {};
+  }
+  onScopeDispose(cancelReads);
+  watch(identity, reset, {flush:'sync'});
+  async function readBatches(signal: AbortSignal) {
+    workers++;
+    try {
+      while (pending.length && !signal.aborted) {
+        const batch = pending.splice(0,120);
+        for (const item of batch) loading.add(item.key);
         try {
           const data=await requestJson('/api/workbench/item-note/previews',{
-            method:'POST',body:JSON.stringify(batch),signal:controller.signal,timeoutMs:5000});
-          if (controller.signal.aborted) return;
-          if (!Array.isArray(data.notes)) return;
+            method:'POST',body:JSON.stringify(batch),signal,timeoutMs:5000});
+          if (signal.aborted) return;
+          if (!Array.isArray(data.notes) || generation !== readCacheGeneration()) continue;
           const next={...previews.value};
           for (const item of batch) {
             if (!savedDuringLoad.has(item.key)) delete next[item.key];
-            if (stamp===readCacheGeneration()) checked.set(JSON.stringify(item),Date.now());
+            checked.set(item.key,Date.now());
           }
           for (const note of data.notes) {
             const item=batch[note.index];
@@ -48,23 +61,53 @@ export function useWorkItemNotePreviews(rows: Ref<WorkItem[]>, identity: Ref<str
           }
           previews.value=next;
         } catch (error) {
-          if (!controller.signal.aborted && [401,403].includes((error as {status?:number})?.status||0)) {
-            controller.abort();
-            previews.value={};checked.clear();
-          }
+          if (!signal.aborted && [401,403].includes((error as {status?:number})?.status||0)) reset();
           return;
+        } finally {
+          if (!signal.aborted) for (const item of batch) {
+            loading.delete(item.key);
+            savedDuringLoad.delete(item.key);
+          }
         }
       }
+    } finally {
+      if (!signal.aborted) workers--;
     }
-    // Keep the server's 120-row limit. Overlap at most two reads on large desks.
-    const timer = window.setTimeout(() => {
-      void readBatches();
-      if(items.length>120)void readBatches();
-    }, items.length>120?0:50);
-    onCleanup(() => {clearTimeout(timer);controller.abort();});
+  }
+  watch([locators,identity], ([encoded]) => {
+    clearTimeout(timer);
+    const items = new Map<string, Locator>();
+    for (const item of JSON.parse(encoded) as Locator[]) items.set(item.key,item);
+    const stamp = readCacheGeneration();
+    if (stamp !== generation) {
+      cancelReads();
+      checked.clear();
+      generation=stamp;
+    }
+    for (const [key, previous] of visible) {
+      if (previous === JSON.stringify(items.get(key))) continue;
+      if (loading.has(key)) cancelReads();
+      visible.delete(key);
+      checked.delete(key);
+      delete previews.value[key];
+    }
+    const now = Date.now();
+    pending = [];
+    for (const item of items.values()) {
+      visible.set(item.key, JSON.stringify(item));
+      if (!loading.has(item.key) && now - (checked.get(item.key) ?? 0) > 5000) pending.push(item);
+    }
+    if (!pending.length) return;
+    timer = window.setTimeout(() => {
+      const slots = Math.min(2 - workers, Math.ceil(pending.length / 120));
+      for (let i=0; i<slots; i++) void readBatches(controller.signal);
+    }, pending.length>120?0:50);
   }, {immediate:true});
   function updatePreview(key:string,text:string) {
-    savedDuringLoad.add(key);
+    if (!visible.has(key)) return;
+    if (loading.has(key)) savedDuringLoad.add(key);
+    pending = pending.filter(item => item.key !== key);
+    checked.set(key, Date.now());
     const next={...previews.value};
     const preview=text.trim();
     if (preview) next[key]=preview;

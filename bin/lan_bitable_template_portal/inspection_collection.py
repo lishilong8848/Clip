@@ -10,7 +10,7 @@ import uuid
 from ipaddress import ip_address
 from urllib.parse import urlsplit
 
-import requests
+import httpx
 
 from .risk_inspection import RiskError
 
@@ -80,13 +80,11 @@ class InspectionCollection:
             return self.transport(method, path, payload)
         if not lan_origin(config['url']):
             raise RiskError('请在表格设置中改用外网端的局域网地址。', 403)
-        with requests.Session() as session:
-            session.trust_env = False
-            response = session.request(method, config['url'] + '/api/scheduler/inspection-data-upload/live' + path,
-                json=payload, timeout=(3, 5), allow_redirects=False)
+        response = httpx.request(method, config['url'] + '/api/scheduler/inspection-data-upload/live' + path,
+            json=payload, timeout=httpx.Timeout(5, connect=3), trust_env=False, follow_redirects=False)
         if response.status_code in (401, 403):
             raise RiskError('外网端暂未允许巡检联动，请检查局域网地址和启用状态。', 403)
-        if response.status_code >= 400 or 300 <= response.status_code < 400:
+        if not 200 <= response.status_code < 300:
             raise RiskError('外网端暂未接受巡检采集，稍后可重试。', 503)
         return response.json()
 
@@ -122,7 +120,7 @@ class InspectionCollection:
                     None if pending.get('accepted') else {k: pending[k] for k in ('request_id', 'building', 'not_before')})
                 if (not isinstance(result, dict) or result.get('ok') is not True
                         or result.get('request_id') != pending['request_id'] or result.get('building') != scope + '楼'
-                        or result.get('state') not in {'pending', 'running', 'uploaded', 'failed'}):
+                        or result.get('state') not in ('pending', 'running', 'uploaded', 'failed')):
                     raise RiskError('采集回执与本楼请求不一致，尚未锁定巡检数据。', 503)
                 state = result['state']
                 if state == 'uploaded':
@@ -142,7 +140,7 @@ class InspectionCollection:
                 pending.update(error=str(error), next_check_at=now + 5000)
                 if error.status == 403:
                     pending['state'] = 'failed'
-            except (requests.RequestException, ValueError, KeyError):
+            except (httpx.RequestError, ValueError, KeyError):
                 pending.update(error='本楼采集暂未核实，稍后继续核对原请求。', next_check_at=now + 5000)
             self.store.put_document(NS, key, pending)
             return pending

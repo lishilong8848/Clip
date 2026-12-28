@@ -352,6 +352,52 @@ class NoticeDeliverySourceRecoveryTests(unittest.TestCase):
             record_id='rec-source', fields={'实际开始时间': started, '实际结束时间': ended},
         )
 
+    def early_maintenance(self, title='空调系统点检维护', day=21, planned=22,
+                          start='09:11:08.845', end='16:39:00'):
+        payload, remote, _ = self.maintenance_actual_times_source()
+        ms = self.service._repair_management_datetime_ms
+        started = ms(f'2026-12-{day:02d} {start}')
+        ended = ms(f'2026-12-{day:02d} {end}')
+        remote.update({'楼栋': '110站', '维护项目': title, '维护周期': '每月', '计划维护月份': '12月',
+                       '计划开始维护时间': ms(f'2026-12-{planned} 00:00'), '实际开始时间': started})
+        payload.update(scope='110', _source_period=self.service.notice_source_period_snapshot(
+            payload, source_fields=remote))
+        target = {'楼栋': ['110站'], '名称': 'EA118_C01机房' + title, '维保周期': '每月',
+                  '实际开始时间': started, '实际结束时间': ended, '维保状态': '结束'}
+        return payload, remote, target
+
+    def test_early_maintenance_only_backfills_verified_end_and_waits_for_formula(self):
+        for args in ((), ('避雷器动作次数、泄漏电流抄录', 7, 15, '08:21:15.119', '15:45:00')):
+            with self.subTest(args=args):
+                payload, remote, target = self.early_maintenance(*args)
+                projected = self.runtime._source_end_payload(payload, target, '维保通告')
+                with self.assertRaises(portal.NoticeSourcePending):
+                    self.service.sync_notice_source_ended_fields(projected)
+                with self.assertRaises(portal.NoticeSourcePending):
+                    self.service.sync_notice_source_ended_fields(projected, read_only=True)
+                remote['维护实施状态'] = '正常结束'
+                self.assertTrue(self.service.sync_notice_source_ended_fields(projected, read_only=True))
+                self.assertTrue(self.service.sync_notice_source_ended_fields(projected))
+                self.service._patch_record_fields.assert_called_once_with(
+                    app_token=portal.DEFAULT_APP_TOKEN, table_id=portal.DEFAULT_TABLE_ID,
+                    record_id='rec-source', fields={'实际结束时间': target['实际结束时间']})
+
+    def test_early_maintenance_does_not_close_another_plan_or_replace_existing_times(self):
+        payload, remote, target = self.early_maintenance()
+        started = target['实际开始时间']
+        for source_edit, target_edit in (
+            ({'实际开始时间': None}, {}), ({}, {'实际开始时间': None}),
+            ({'实际开始时间': started + 1}, {}), ({}, {'实际结束时间': started}),
+            ({'计划开始维护时间': '2027-12-22'}, {}), ({'计划开始维护时间': '2027-01-01'}, {}),
+            ({'实际结束时间': started + 60000}, {}), ({'实际结束时间': '待核实'}, {}),
+            ({}, {'楼栋': ['A楼']}), ({}, {'名称': 'EA118_C01机房其他维护'}),
+            ({}, {'维保周期': '每年'}), ({}, {'维保周期': ''}),
+        ):
+            with self.subTest(source_edit=source_edit, target_edit=target_edit), patch.dict(remote, source_edit):
+                projected = self.runtime._source_end_payload(payload, {**target, **target_edit}, '维保通告')
+                self.assertFalse(self.service.sync_notice_source_ended_fields(projected))
+                self.service._patch_record_fields.assert_not_called()
+
     def test_start_never_overwrites_a_different_existing_date_or_another_source_table(self):
         payload, remote, started = self.maintenance_actual_times_source()
         self.store.upsert_notice_identity({**payload, 'status': '开始'}, origin='test')

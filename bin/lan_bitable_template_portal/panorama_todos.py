@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import re
 import secrets
 import time
@@ -18,7 +19,7 @@ from fastapi.responses import JSONResponse
 from .cabinet_guest import is_cabinet_guest
 from .personnel_source import TABLE_ID
 
-from .panorama_peer import KEY_PATH, ORIGIN, PeerKey, automatic, panorama_tls_context, signing_key
+from .panorama_peer import KEY_PATH, ORIGIN, PeerKey, automatic, panorama_tls_context, signing_key, transient_read_error
 
 ENDPOINT = ORIGIN + "/api/lighthouse/personal-todos"
 SCOPES = frozenset([*"ABCDEH", "110"])
@@ -149,14 +150,40 @@ def install_panorama_todos(app, controller, runtime):
         key = manual or await peer.get()
         try:
             return await fetch_tasks(key, rid, scopes)
-        except httpx.HTTPStatusError as exc:
-            # The other server may have restarted. Only retry this read, with a fresh nonce.
-            if manual or exc.response.status_code != 403:
+        except httpx.HTTPError as exc:
+            if transient_read_error(exc):
+                await asyncio.sleep(.15)
+            elif not manual and isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 403:
+                new_key = await peer.get(old=key)
+                if key == new_key:
+                    raise
+                key = new_key
+            else:
                 raise
-            new_key = await peer.get(old=key)
-            if key == new_key:
-                raise
-            return await fetch_tasks(new_key, rid, scopes)
+            # Generate a new nonce, within the same five-second total budget.
+            if manual != signing_key() or (not manual and not automatic(controller)):
+                raise PermissionError
+            return await fetch_tasks(key, rid, scopes)
+
+    pending = {}
+
+    async def read_once(key, owner):
+        # Only simultaneous identical reads share the upstream call. Each
+        # caller must independently recheck its own session after the await.
+        token = (asyncio.get_running_loop(), owner, key)
+        task = pending.get(token)
+        if task is None or task.done():
+            task = asyncio.create_task(asyncio.wait_for(read(key, owner[1], owner[2]), timeout=5))
+            pending[token] = task
+
+            def retire(done):
+                if pending.get(token) is done:
+                    del pending[token]
+                if not done.cancelled():
+                    done.exception()  # The last browser tab may already have closed.
+
+            task.add_done_callback(retire)
+        return await asyncio.shield(task)
 
     def respond(data, status=200):
         result = {"ok": True, "data": data} if status == 200 else {"ok": False, "error": data}
@@ -167,6 +194,8 @@ def install_panorama_todos(app, controller, runtime):
         scope = request.query_params.get("scope", "")
         if len(request.query_params.multi_items()) != 1 or scope not in SCOPES | {"ALL", "CAMPUS"}:
             return respond("请选择工作台楼栋。", 400)
+        started = time.monotonic()
+        stage = "viewer"
         try:
             args = controller, runtime.auth_manager, request, scope
             owner = await asyncio.to_thread(viewer, *args)
@@ -175,12 +204,18 @@ def install_panorama_todos(app, controller, runtime):
             key = signing_key()
             if not key and not automatic(controller):
                 return respond("全景待办未启用。", 403)
-            data = await asyncio.wait_for(read(key, owner[1], owner[2]), timeout=5)
+            stage = "upstream"
+            data = await read_once(key, owner)
+            stage = "recheck"
             if (signing_key() != key or (not key and not automatic(controller))
                     or await asyncio.to_thread(recheck, *args) != owner):
                 raise PermissionError
             return respond(data)
         except PermissionError:
             return respond("当前账号不可读取此范围的全景待办。", 403)
-        except (TimeoutError, httpx.HTTPError, TypeError, ValueError, OverflowError):
+        except (TimeoutError, httpx.HTTPError, TypeError, ValueError, OverflowError) as exc:
+            logging.getLogger(__name__).warning(
+                "全景待办读取失败 stage=%s error=%s status=%s ms=%d",
+                stage, type(exc).__name__, getattr(getattr(exc, "response", None), "status_code", None),
+                (time.monotonic() - started) * 1000)
             return respond("全景待办暂未核实，请稍后重试。", 503)

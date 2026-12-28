@@ -59,9 +59,9 @@ try{
   permissions:'账号与权限',status:'后台状态',handover:'交接班链接配置',mop:'MOP 配置',
   feishu:'飞书智能体',dingtalk:'钉钉推送',development:'开发问题与更新记录',pressure:'高级诊断'
  };
- const entries=await settingsPanel.getByRole('button').evaluateAll(nodes=>nodes.map(el=>el.dataset.navEntry));
+ const entries=await settingsPanel.getByRole('button').evaluateAll(nodes=>nodes.filter(el=>!el.disabled).map(el=>el.dataset.navEntry));
  assert.deepEqual(entries.sort(),[...Object.keys(settings).filter(key=>!['handover','status','pressure'].includes(key)).map(key=>'settings:'+key),'signatures','usage_statistics','zhihang_data'].sort(),
-  'first open shows every granted administration entry and excludes ungranted history');
+  'first open enables every granted administration entry and keeps other actions unavailable');
  assert(await settingsPanel.evaluate(panel=>{
   const heading=panel.querySelector('.topnav-subtitle'),entry=panel.querySelector('button[data-nav-entry]');
   return heading?.tabIndex===-1&&entry?.firstElementChild?.tagName==='SPAN'&&
@@ -121,7 +121,11 @@ try{
  }
  await page.setViewportSize({width:1440,height:900});user={...user,open_id:'member-rail',name:'普通人员',role:'building',level:'L4',category:'operator',can_manage_accounts:false,modules:['learning']};await page.goto(entry+'?view=my');await page.getByRole('heading',{name:user.name,exact:true}).waitFor();
  assert.equal(await page.locator('html').getAttribute('data-v2-theme'),'light');
- assert.equal(await page.locator('html').getAttribute('data-v2-palette'),'panorama');await openRail();assert.equal(await group.count(),0,'member has no platform administration menu');await page.getByRole('button',{name:'账户菜单：'+user.name}).click();assert.equal(await page.locator('.n-dropdown-menu').getByText('系统设置',{exact:true}).count(),0);
+ assert.equal(await page.locator('html').getAttribute('data-v2-palette'),'panorama');await openRail();
+ await group.click();await settingsPanel.waitFor();
+ assert.equal(await settingsPanel.locator('button[data-nav-entry^="settings:"]:enabled').count(),0,'ordinary members cannot open administrator settings');
+ await page.keyboard.press('Escape');
+ await page.getByRole('button',{name:'账户菜单：'+user.name}).click();assert.equal(await page.locator('.n-dropdown-menu').getByText('系统设置',{exact:true}).count(),0);
  await page.locator('.n-dropdown-menu').getByText('切换账号',{exact:true}).click();await page.getByRole('button',{name:'取消',exact:true}).click();assert(!writes.includes('/api/auth/logout'));
  await account('切换账号');await page.getByRole('button',{name:'继续',exact:true}).click();await page.locator('#personnel-name-select').waitFor();assert.equal(writes.filter(v=>v==='/api/auth/logout').length,1);
  await page.clock.install();logged=true;user={...user,open_id:'admin-again',name:'管理员',role:'admin',level:'L1',category:'manager',can_manage_accounts:false,modules:['critical_guard']};await page.goto(entry+'?__page=/critical-guard&mode=admin');

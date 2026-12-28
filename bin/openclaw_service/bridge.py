@@ -110,6 +110,9 @@ class PortalBridge:
     def cached(self, kind, scopes, allowed):
         return self.call('cached', {'kind': kind, 'scopes': scopes, 'allowed': allowed})
 
+    async def monthly_progress(self, query, scopes):
+        return await self.acall('monthly_progress', {**query, 'scopes': list(scopes)})
+
 
 class RemoteCatalog(PortalAPICatalog):
     """Reuse descriptors/UI helpers, validate and execute with the real portal."""

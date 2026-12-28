@@ -207,6 +207,46 @@ def test_route_requires_login_module_and_building_scope(monkeypatch):
     roster.assert_called_once()
 
 
+def test_partitions_share_only_this_requests_sources_and_filter_each_building(monkeypatch):
+    from clipflow_backend.main import FastAPIPortalController, PortalRuntime
+
+    controller = FastAPIPortalController(host='127.0.0.1', port=18766)
+    auth = PortalRuntime.auth_manager
+    session = {'user': {'open_id': 'ou_night'}, 'role': 'admin'}
+    monkeypatch.setattr(controller, '_current_session', lambda *_: session)
+    monkeypatch.setattr(controller, '_with_auth_context', lambda payload, *_: payload)
+    monkeypatch.setattr(auth, 'account_profile', lambda *_: {'role': 'admin', 'modules': ['drills']})
+    monkeypatch.setattr(auth, 'scope_allowed', lambda _, scope: scope in ('D', 'E'))
+    now = dt.datetime.now(TZ)
+    (day, shift), _ = desk.handover_shifts(now)
+    store = local_store(batch() | {'period': [now.year, now.month], 'scopes': ['D', 'E'],
+                                    'assigned': ['D:B', 'E:A'], 'completed': []}, now)
+    scans = Mock(wraps=store.list_documents)
+    monkeypatch.setattr(store, 'list_documents', scans)
+    monkeypatch.setattr(PortalRuntime.service, '_state_store', store)
+    roster = Mock(return_value={'date': day.isoformat(), 'complete': True, 'people': [
+        CREW | {'shift': shift}, CREW | {'shift': shift, 'scope': 'D', 'group': 'B班', 'open_id': 'ou_other'}]})
+    monkeypatch.setattr('lan_bitable_template_portal.personnel_source.daily_roster', roster)
+    client = TestClient(controller._build_app())
+    url = '/api/drills/workbench?scope=D&desk_scopes=D,E,A&note_permissions=1'
+    parts = client.get(url).json()['data']['partitions']
+    assert parts['A'] == {'status': 403}
+    assert parts['D']['data']['items'][0]['groups'] == ['B班']
+    assert parts['D']['data']['items'][0]['can_handle'] is False
+    assert parts['E']['data']['items'][0]['groups'] == ['A班']
+    assert parts['E']['data']['items'][0]['can_handle'] is True
+    assert scans.call_count == roster.call_count == 1
+    roster.side_effect = TimeoutError()
+    parts = client.get(url).json()['data']['partitions']
+    assert parts == {'A': {'status': 403}, 'D': {'status': 503}, 'E': {'status': 503}}
+    assert scans.call_count == roster.call_count == 2
+    store.delete_document(NS, WORKBENCH_DRILL_KEY + 'r1')
+    parts = client.get(url).json()['data']['partitions']
+    assert parts['E']['data']['items'] == parts['D']['data']['items'] == []
+    assert scans.call_count == 3 and roster.call_count == 2
+    client.close()
+
+
 def test_private_projection_is_preserved_on_preview_reuse_without_exporting_fields():
     plan = batch(EVENT)
     fields = {'计划ID': 'p1', '演练月份': '12月'}

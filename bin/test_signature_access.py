@@ -386,15 +386,19 @@ class SignatureAccessTests(unittest.TestCase):
         self.sender.assert_not_called()
         self.assertEqual(self.store.list_documents('signature_management_request'), [])
 
-    def test_http_collection_without_module_keeps_login_and_image_guards(self):
+    def test_http_collection_requires_module_and_keeps_login_and_image_guards(self):
         from fastapi.testclient import TestClient
         from clipflow_backend.main import FastAPIPortalController, PortalRuntime
+        from lan_bitable_template_portal import signature_usage_cards as cards
         self.profiles['operatorE'].update(modules=[], scope_rules=[])
         controller = FastAPIPortalController(host='127.0.0.1', port=18766)
         with (patch.object(PortalRuntime.service, '_signature_management', self.manager, create=True),
+              patch.object(PortalRuntime.service, '_state_store', self.store),
+              patch.object(cards, 'resume_deliveries'),
               patch.object(controller, '_current_session') as session,
               patch.object(PortalRuntime.auth_manager, 'account_profile', side_effect=self.auth.account_profile),
               patch.object(PortalRuntime.auth_manager, 'directory_block_reason', return_value=''),
+              patch('lan_bitable_template_portal.server._send_text_to_open_ids_guarded', self.sender),
               patch('clipflow_backend.main._send_text_to_open_ids_guarded', self.sender)):
             client = TestClient(controller._build_app())
             self.addCleanup(client.close)
@@ -404,17 +408,44 @@ class SignatureAccessTests(unittest.TestCase):
             self.assertEqual(client.get(endpoint + 'people').status_code, 401)
             self.assertEqual(client.post(endpoint + 'requests', json=payload).status_code, 401)
             session.return_value = {'user': {'open_id': 'operatorE'}, 'role': 'building'}
+            for denied in (client.get(endpoint + 'people'), client.get(endpoint + 'account'),
+                           client.post(endpoint + 'requests', json=payload)):
+                self.assertEqual(denied.status_code, 403)
+                self.assertEqual(denied.json()['error_code'], 'module_access_denied')
+            self.sender.assert_not_called()
+            self.assertEqual(self.store.list_documents('signature_management_request'), [])
+            # A module grant opens collection but does not allow reading another building's ink.
+            self.profiles['operatorE'].update(modules=['signatures'], scope_rules=['E'])
             rows = client.get(endpoint + 'people')
             self.assertEqual(rows.status_code, 200, rows.text)
-            self.assertTrue(all(row['can_request'] and not row['can_preview'] for row in rows.json()['data']['people']))
+            people = rows.json()['data']['people']
+            self.assertEqual({row['record_id'] for row in people}, set(self.service.staff))
+            self.assertTrue(all(row['can_request'] for row in people))
+            self.assertEqual([row['record_id'] for row in people if row['can_preview']], ['recoperatorE'])
             response = client.post(endpoint + 'requests', json=payload)
-            self.assertEqual(response.status_code, 200, response.text)
-            self.assertEqual(response.json()['data']['status'], 'sent')
-            self.assertEqual(client.post(endpoint + 'requests', json=payload).status_code, 200)
+            self.assertEqual(response.status_code, 202, response.text)
+            self.assertEqual(response.json()['data']['status'], 'queued')
+            delivery = response.json()['data']['delivery_id']
+            self.assertEqual(client.post(endpoint + 'requests', json=payload).json()['data']['delivery_id'], delivery)
+            self.assertEqual(len(self.store.list_documents(cards.DELIVERY_NS)), 1)
+            job = self.store.get_document(cards.DELIVERY_NS, delivery)
+            self.profiles['operatorE']['modules'] = []
+            cards._run_management_delivery(PortalRuntime.service, job)
+            self.assertEqual(job['status'], 'failed')
+            self.sender.assert_not_called()
+            self.profiles['operatorE']['modules'] = ['signatures']
+            cards._run_management_delivery(PortalRuntime.service, job)
+            self.assertEqual(job['status'], 'completed')
+            self.assertEqual(job['result']['status'], 'sent')
+            self.store.put_document(cards.DELIVERY_NS, delivery, job)
+            receipt = client.get('/api/signatures/usage-confirmations/' + delivery)
+            self.assertEqual(receipt.json()['data']['result']['status'], 'sent')
+            self.assertEqual(client.post(endpoint + 'requests', json=payload).json()['data']['status'], 'completed')
             self.sender.assert_called_once()
             self.assertEqual(client.get(endpoint + 'preview', params=payload).status_code, 403)
+            self.assertEqual(client.get(endpoint + 'account').status_code, 200)
+            self.profiles['operatorE']['modules'] = []
             self.assertEqual(client.get(endpoint + 'account').status_code, 403)
-            self.profiles['operatorE']['enabled'] = False
             self.assertEqual(client.post(endpoint + 'requests', json=payload).status_code, 403)
             self.sender.assert_called_once()
 
@@ -641,7 +672,7 @@ class MopSignatureInvitationTests(unittest.TestCase):
         from lan_bitable_template_portal.module_access import required_modules
         for operation in ('mop-people', 'mop-list', 'mop-invite'):
             self.assertEqual(required_modules('/api/signatures/management/' + operation), {'engineer_mop'})
-        self.assertEqual(required_modules('/api/signatures/management/temporary'), frozenset())
+        self.assertEqual(required_modules('/api/signatures/management/temporary', method='POST'), {'signatures'})
         self.assertEqual(required_modules('/api/signatures/management/preview'), {'signatures'})
 
     def test_failed_request_can_resume_after_restart_without_creating_another_person(self):

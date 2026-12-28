@@ -115,7 +115,7 @@ class NoticeTargetAutoBindGuardTests(unittest.TestCase):
         )
         self.assertEqual(self.bind(), "")
 
-    def test_card_shows_date_for_cross_day_update_and_hides_ended_notice(self):
+    def test_card_shows_date_for_cross_day_update_and_separates_ended_notice(self):
         report = {
             "window_start": "2026-11-08 17:50",
             "window_end": "2026-11-09 17:50",
@@ -169,7 +169,10 @@ class NoticeTargetAutoBindGuardTests(unittest.TestCase):
         )
         blob = json.dumps(card, ensure_ascii=False)
         self.assertIn("11-08 17:52更新，电气", blob)
-        self.assertNotIn("制冷单元运行模式调整通告", blob)
+        self.assertEqual(blob.count("制冷单元运行模式调整通告"), 1)
+        self.assertLess(blob.index("未完成"), blob.index("11-08 17:52更新，电气"))
+        self.assertLess(blob.index("11-08 17:52更新，电气"), blob.rindex("已完成"))
+        self.assertLess(blob.rindex("已完成"), blob.index("制冷单元运行模式调整通告"))
 
 
 if __name__ == "__main__":

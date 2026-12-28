@@ -127,6 +127,31 @@ class DailyInspectionLiveConfigTests(unittest.TestCase):
         self.assertEqual(synced['active'].get('review_version', 0), 0)
         self.assertEqual(synced['active']['live_fp']['batch'], ok_stamp)
 
+    def test_current_state_reads_once_and_only_copies_changed_source(self):
+        sample = int(self.service.round_cutoff(DAY, 1).timestamp() * 1000) - 120_000
+        for row in self.cloud.tables[self.source_table]:
+            row['fields'].update({'源文件时间': sample, '上传日期': sample})
+        batches = self.service.capture(['D'])
+        state = {'active': None, 'history': []}
+        active = self.service.new_round(state, DAY, 1, batches, SYSTEM_INSPECTION_ACTOR, dt.datetime.now(CN))
+        state['active'] = active
+        cached = self.service.cached_source('D')['batch']
+        active['live_fp'] = {k: cached.get(k) for k in ('batch', 'config_fp')}
+        self.store.put_document('daily_de_inspection', 'building:D', state)
+        future = dt.datetime.now(CN) + dt.timedelta(hours=1)
+        with (patch.object(self.service, 'round_cutoff', return_value=future),
+              patch.object(self.service, 'load', wraps=self.service.load) as read,
+              patch.object(copy, 'deepcopy', wraps=copy.deepcopy) as clone):
+            current = self.service.current_state('D')['active']
+            read.assert_called_once_with('D')
+            self.assertFalse(any(call.args[0] is cached for call in clone.call_args_list))
+            self.assertEqual(current['live_fp'], active['live_fp'])
+            cached['config_fp'] = 'updated'
+            current = self.service.current_state('D')['active']
+            self.assertEqual(current['live_fp']['config_fp'], 'updated')
+            self.assertIsNot(current['batches']['D']['devices'], cached['devices'])
+            self.assertEqual(self.service.load('D')['active']['live_fp'], current['live_fp'])
+
     def test_start_locks_prepared_round_and_keeps_reference_after_restart(self):
         sample = int(self.service.round_cutoff(DAY, 1).timestamp() * 1000) - 120_000
         for row in self.cloud.tables[self.source_table]:

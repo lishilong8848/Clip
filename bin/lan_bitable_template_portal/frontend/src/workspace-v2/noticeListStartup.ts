@@ -1,4 +1,5 @@
 import type { Dict } from './client';
+import { portalFetch } from '../api/transport';
 import { NOTICE_IDS, noticeListFilters, noticeListInitialQuery, noticeListPath } from './noticeListQuery';
 import { defaultNoticeScope, moduleScope, readScopeMemory } from './scopeMemory';
 
@@ -33,7 +34,7 @@ export function startInitialNoticeRead(url: URL, auth: Promise<Response | null>,
     const timer = window.setTimeout(abort, 3500);
     try {
       if (signal.aborted) return null;
-      const response = await fetch(path, { credentials: 'same-origin', cache: 'no-store', signal: controller.signal });
+      const response = await portalFetch(path, { mode:'same-origin', redirect:'error', cache:'no-store', signal:controller.signal });
       if (!response.ok || response.redirected) return null;
       const payload = await response.json();
       const data = payload.ok === true && payload.data;

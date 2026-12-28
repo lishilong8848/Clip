@@ -60,7 +60,7 @@ export async function startDocumentLibraryPreview({ port = 0 } = {}) {
     try {
       if (url.pathname === '/api/auth/status' && request.method === 'GET') {
         fixture.authReads++;
-        return json({ logged_in: true, user: { open_id: 'ou_fixtureDoc', name: '隔离资料管理员', role: fixture.canConfigure ? 'admin' : 'building', level: fixture.canConfigure ? 'L1' : 'L4', home_scope: 'A', modules: ['knowledge'] }, scope_options: scopes });
+        return json({ logged_in: true, user: { open_id: 'ou_fixtureDoc', name: '隔离资料管理员', role: fixture.canConfigure ? 'admin' : 'building', level: fixture.canConfigure ? 'L1' : 'L4', home_scope: 'A', modules: ['documents'] }, scope_options: scopes });
       }
       if (url.pathname === '/api/health') {
         response.setHeader('Content-Type', 'application/json'); response.end(JSON.stringify({ ok: true, service: 'clipflow_backend', instance_id: 'isolated-documents' })); return;

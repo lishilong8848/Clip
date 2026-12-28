@@ -39,6 +39,17 @@ const api={name:'isolated-responsive-fixtures',configurePreviewServer(host){host
     const text=Buffer.concat(chunks).toString();
     const body=text&&req.headers['content-type']?.includes('application/json')?JSON.parse(text):{};
     if(url.pathname==='/api/usage/events' && req.method==='POST' && Array.isArray(body.events))return ok({accepted:body.events.length});
+    if(process.env.RESPONSIVE_EXTERNAL_USER==='1'&&url.pathname==='/api/auth/status'){
+      return ok({logged_in:true,user:{open_id:'ou_external_fixture',name:'外部演示账号',role:'building',level:'L4',
+        enabled:true,login_method:'feishu',feishu_external:true,modules:[],scope_rules:[]},scope_options:[]});
+    }
+    if(url.pathname==='/api/personal-calendar'&&url.searchParams.get('view')==='shifts'){
+      const month=url.searchParams.get('month');
+      const day=new Date(Date.now()+8*3600000).toISOString().slice(0,10);
+      const shifts={'白':{teams:['甲班'],count:4},'夜':{teams:['乙班'],count:3}};
+      const byFloor=Object.fromEntries(['A','B','C','D','E','H','110'].map(code=>[code,shifts]));
+      return ok({month,status:'ready',days:month===day.slice(0,7)?{[day]:byFloor}:{}});
+    }
     if(url.pathname==='/api/workbench/item-note/previews' && req.method==='POST' && Array.isArray(body))return ok({notes:[]});
     if(url.pathname==='/api/usage/summary')return ok({start:'2026-12-01',end:'2026-12-07',rows:[]});
     if(url.pathname==='/api/notice-timeline')return ok({items:[],total:0,page:1,page_size:20,scope_options:scopes,profession_options:[],types:[],warnings:[]});

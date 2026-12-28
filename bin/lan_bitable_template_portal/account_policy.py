@@ -208,6 +208,9 @@ def resolve_access_change(actor, target, *, level=None, category=None, scopes=No
             resolved_scopes = list(target.get("scope_rules") or [])
             if not resolved_scopes and target_home and add_modules is None:
                 resolved_scopes = [target_home]
+    elif target.get("feishu_external") and resolved_level == "L4" and scopes == [] and modules == []:
+        # Restore the read-only calendar without disabling an external login.
+        resolved_scopes = []
     else:
         if not isinstance(scopes, list) or not scopes:
             raise PolicyViolation("请选择至少一个可访问楼栋。", 400)

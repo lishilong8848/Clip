@@ -244,6 +244,7 @@ export function useWorkbenchReads(context: Ref<string>, sources: Ref<Source[]>, 
   }
   function refresh(ids?:SourceId[]) {
     for (const id of ids||wanted) if (wanted.has(id)) {
+      completed.delete(id);
       dirty.add(id);
       active.get(id)?.abort();
       active.delete(id);

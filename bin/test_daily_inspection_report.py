@@ -733,6 +733,37 @@ class InspectionAccessTests(unittest.TestCase):
             self.assertNotIn('original_templates',report.json()['data'])
             roster.assert_not_called()
 
+    def test_engineer_layout_reuse_tracks_profession_and_shift_sheet_reassignment(self):
+        from lan_bitable_template_portal.daily_inspection import NS, default_sheet_groups, sheet_group_key
+        self.profile = {'level': 'L2', 'category': 'engineer', 'specialties': ['暖通']}
+        layout = self.client.get('/api/daily-inspection/templates?scope=D').json()['data']
+        status = self.client.get('/api/daily-inspection?view_scope=D').json()['data']
+        self.assertEqual(status['template_version'], layout['version'])
+        body = {'scope': 'D', 'date': DAY['date'], 'drafts': {}, 'form_only': True,
+                'archive_mode': 'local', 'template_version': layout['version']}
+        def report():
+            response = self.post('day-sheet', body)
+            self.assertEqual(response.status_code, 200)
+            return response.json()['data']
+        warm = report()
+        self.assertNotIn('original_templates', warm)
+        self.assertEqual(warm['template_version'], layout['version'])
+        electrical = next(k for k, p in default_sheet_groups('D').items() if p == '电气')
+        self.store.put_document(NS, sheet_group_key(DAY), {'groups': {electrical: '暖通'}})
+        expanded = report()
+        self.assertNotEqual(expanded['template_version'], layout['version'])
+        self.assertGreater(sum(len(t['sheets']) for t in expanded['original_templates']),
+                           sum(len(t['sheets']) for t in layout['templates']))
+        body['template_version'] = expanded['template_version']
+        self.assertNotIn('original_templates', report())
+        self.store.put_document(NS, sheet_group_key(DAY), {'groups': {}})
+        self.assertEqual(report()['original_templates'], layout['templates'])
+        self.profile['specialties'] = ['电气']
+        body['template_version'] = layout['version']
+        changed = report()
+        self.assertNotEqual(changed['template_version'], layout['version'])
+        self.assertEqual({t['profession'] for t in changed['original_templates']}, {'电气'})
+
     def test_home_building_can_inspect_without_daily_module_or_roster(self):
         page = self.client.get('/api/daily-inspection').json()['data']
         self.assertEqual(page['history_scopes'], ['D'])

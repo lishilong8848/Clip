@@ -57,6 +57,9 @@ else app=createApp({render:()=>h(NConfigProvider,{themeOverrides:theme,locale:zh
       const endpoint=url.pathname.slice('/api/risk-inspections'.length),method=req.method;
       const chunks=[];if(method!=='GET')for await(const chunk of req)chunks.push(chunk);
       const raw=Buffer.concat(chunks),body=endpoint==='/base-templates/import-file'?null:raw.length?JSON.parse(raw.toString()):{};
+      if(url.pathname==='/api/usage/events'&&method==='POST'){
+        res.setHeader('Content-Type','application/json');res.end(JSON.stringify({ok:true,data:{accepted:body.events.length}}));return;
+      }
       requests.push({endpoint,method,query:url.search});if(method!=='GET')writes.push({endpoint,method,body});let data;
       if(url.pathname==='/api/auth/status')data={logged_in:true,user:{open_id:'offline-'+actor,name:actor,level:actor==='admin'?'L0':'L4',role:actor==='admin'?'admin':'building',home_scope:'A',scope_rules:[],modules:['risk_inspection'],risk_inspection_assigned:assigned},scope_options:actor==='admin'?[{value:'A',label:'A楼'},{value:'B',label:'B楼'}]:[],default_scope:''};
       else if(url.pathname==='/api/health'){res.setHeader('Content-Type','application/json');res.end(JSON.stringify({ok:true,service:'clipflow_backend',instance_id:'risk-fixture'}));return;}

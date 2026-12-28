@@ -3073,15 +3073,15 @@ class PortalRuntime:
         return cls.runtime_limits()
 
     @classmethod
-    def runtime_pressure(cls) -> dict:
+    def runtime_pressure(cls, *, runtime_counts=None) -> dict:
         message_queue_size = 0
         qt_queue_size = 0
         upload_wait_size = 0
-        runtime_counts = {}
-        try:
-            runtime_counts = cls.state_store.runtime_queue_details()
-        except Exception:
-            runtime_counts = {}
+        if runtime_counts is None:
+            try:
+                runtime_counts = cls.state_store.runtime_queue_details()
+            except Exception:
+                runtime_counts = {}
         queued_due = 0
         processing_active = 0
         for details in (runtime_counts or {}).values():
@@ -3787,6 +3787,8 @@ class PortalRuntime:
         # Preserve the precise source timestamp: dropping milliseconds makes
         # the later exact readback check reject an otherwise matching record.
         return {**payload, "ended_at": dt.datetime.fromtimestamp(ended_ms / 1000).isoformat(sep=" ", timespec="milliseconds"),
+                '_target_maintenance_key': cls.service._maintenance_binding_key(fields)
+                if payload.get('work_type') == WORK_TYPE_MAINTENANCE else None,
                 '_target_actual_start_ms': cls.service._target_record_actual_started_ms(
                     notice_type=notice_type, target_record={'raw_fields': fields})}
 
@@ -3805,7 +3807,7 @@ class PortalRuntime:
             ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         allowed = ('scope', 'work_type', 'notice_type', 'source_record_id', 'target_record_id',
                    'record_id', 'active_item_id', 'source_work_type', 'source_app_token',
-                   'source_table_id', '_source_period', 'status', 'ended_at', 'title', 'start_time', 'end_time')
+                   'source_table_id', '_source_period', '_target_actual_start_ms', 'status', 'ended_at', 'title', 'start_time', 'end_time')
         saved = {name: copy.deepcopy(payload[name]) for name in allowed if name in payload}
         document = {'operation_id': uuid.uuid4().hex, 'fingerprint': fingerprint, 'actor': actor,
                     'payload': saved, 'state': 'pending', 'reason': '等待飞书引用表同步。',
@@ -3876,7 +3878,12 @@ class PortalRuntime:
                     codes = validation['target_building_codes']
                     payload = {**payload, 'building_codes': codes, 'building': cls.service._building_label_from_codes(codes)}
                 if document.get('state') in {'pending', 'attention_required'}:
-                    if not cls.service.sync_notice_source_ended_fields(payload, read_only=True):
+                    started = validation.get('target_actual_start_ms')
+                    if kind == WORK_TYPE_MAINTENANCE and payload.get('_target_actual_start_ms', started) != started:
+                        raise NoticeSourceSuperseded('目标通告实际开始时间已变化，请重新核对。')
+                    verified = {**payload, '_target_actual_start_ms': started,
+                                '_target_maintenance_key': validation.get('_target_maintenance_key')}
+                    if not cls.service.sync_notice_source_ended_fields(verified, read_only=True):
                         raise NoticeSourceSuperseded('计划周期或源记录已变化，不能继续绑定。')
                     # Check authorization and the target again immediately before commit.
                     if (not cls.auth_manager.scope_allowed(session, scope)
@@ -3889,6 +3896,9 @@ class PortalRuntime:
                         active_item_id=str(payload.get('active_item_id') or ''), allow_finished=True,
                         allow_unscoped_target=cls.auth_manager.is_admin(session), fresh_target=True)
                     if (not fresh.get('target_finished') or fresh.get('_source_period') != payload.get('_source_period')
+                            or kind == WORK_TYPE_MAINTENANCE and (
+                                fresh.get('target_actual_start_ms') != started
+                                or fresh.get('_target_maintenance_key') != validation.get('_target_maintenance_key'))
                             or cls.service._repair_management_datetime_ms(fresh.get('target_ended_at')) != expected):
                         raise NoticeSourceSuperseded('目标通告或计划周期已变化。')
                     if not cls.state_store.commit_manual_notice_binding(key, op, payload):

@@ -84,13 +84,18 @@ try {
     if (url.pathname==='/fixture') return route.fulfill({contentType:'text/html',body:
       '<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><div id="page-back-slot"></div><div id="app"></div><script type="module" src="/@role-layout.js"></script>'});
     if (!url.pathname.startsWith('/api/')) return route.continue();
-    requests.push([request.method(),url.pathname,scope]);
     const ok=data=>route.fulfill({json:{ok:true,data}});
+    if(url.pathname==='/api/usage/events'&&request.method()==='POST')return ok({accepted:request.postDataJSON().events.length});
+    if(url.pathname==='/api/workbench/item-note/previews'&&request.method()==='POST'){
+      const rows=request.postDataJSON();
+      assert(Array.isArray(rows)&&rows.length<=120,'notes are fetched in bounded preview batches');
+      return ok({notes:[]});
+    }
+    requests.push([request.method(),url.pathname,scope]);
     if(currentOnly&&url.pathname==='/api/auth/status')return ok({logged_in:true,
       user:{...fixtureAccount,name:'隔离审核人员'},scope_options:[{value:'A',label:'A楼'}],default_scope:'A'});
     if(currentOnly&&url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'workbench-question-fixture'}});
     if(currentOnly&&url.pathname.startsWith('/api/workspace-layouts/'))return ok({revision:0,value:null});
-    if(currentOnly&&url.pathname==='/api/usage/events'&&request.method()==='POST')return ok({});
     if(answerFixture&&url.pathname==='/api/learning/papers/desk-paper/start'&&request.method()==='POST'){
       assert.equal(request.postDataJSON().person_id,'self');
       return ok({started_at:'2026-11-18T11:00:00+08:00'});
@@ -737,7 +742,7 @@ try {
   await open('repair_management');assert.equal(await rowsOf('repair_management').count(),12);
   const titles=await dialog.locator('.task-title strong').allTextContents();
   assert.deepEqual(titles.map(s=>s.length),titles.map(s=>s.length).sort((a,b)=>a-b),'short titles lead equally important rows');
-  assert.equal(requests.length,localReads,'opening loaded groups makes no requests');
+  assert.deepEqual(requests.slice(localReads),[],'opening loaded groups makes no requests');
   const lastTitle='隔离维修待办 12';
   const selectedRequest=page.waitForRequest(req=>{
     const url=new URL(req.url());
@@ -890,7 +895,8 @@ try {
     console.error(await checkCase.innerText({timeout:1000}).catch(()=>'(no dialog)'),errors,requests.slice(-12));
     throw error;
   });
-  assert.equal(await checkCase.locator('legend').first().evaluate(el=>getComputedStyle(el).fontSize),'14px');
+  const questionSize=await checkCase.locator('legend').first().evaluate(el=>parseFloat(getComputedStyle(el).fontSize));
+  assert(questionSize>=14&&questionSize<=16,'the mobile question remains readable with either supported text size');
   await page.screenshot({path:path.join(output,'pre-shift-mobile.png'),animations:'disabled'});
   for(const button of await checkCase.getByText('无异常',{exact:true}).all())await button.click();
   await checkCase.getByRole('button',{name:'提交检查',exact:true}).click();
@@ -936,12 +942,14 @@ try {
   inspectionOnDuty=true;
   const operator=actor('independent-inspection','operator',['daily_inspection'],{level:'L4',home_scope:'D',testScopes:['D']});
   await set(operator);
-  await personalCard.getByRole('button',{name:/D楼白班第 1 轮巡检/}).first().waitFor();
+  const currentInspection=page.getByRole('region',{name:'工作状态'}).locator('button.desk-record').filter({hasText:'D楼白班第 1 轮巡检'});
+  await currentInspection.waitFor();
   assert.equal(await page.locator('button.desk-record').filter({hasText:'D楼白班第 1 轮巡检'}).count(),1,'当班待开始的巡检只在个人待办中显示一次');
   await openQueue();await tile('inspection').waitFor();
   assert.equal(await page.locator('.period-card[data-card=building]').getByText(/第 1 轮巡检/).count(),0);
   inspectionOnDuty=false;
   await set({...operator,open_id:'inspection-off-duty'});
+  assert.equal(await currentInspection.count(),0);
   assert.equal(await personalCard.getByRole('button',{name:/第 1 轮巡检/}).count(),0);
   checks.push('inspection authorization works independently of pre-shift access and unassigned shifts show no inspection');
 

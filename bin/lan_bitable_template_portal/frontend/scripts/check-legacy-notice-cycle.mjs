@@ -27,11 +27,13 @@ try {
     const availability=html.match(/function updateActionAvailability\(form\) \{[\s\S]*?(?=\s*window.setInterval)/)?.[0];
     assert(logic);
     assert(availability);
+    const aliRule=html.match(/function requiresAliConfirmation\(form, panel\) \{[\s\S]*?(?=\s*function aliConfirmationPayload)/)?.[0];
+    assert(aliRule);
     await page.setContent(html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ''));
     await page.addScriptTag({ content: `function previewValue(form,key){return String(form.querySelector('[name="'+key+'"]')?.value||'');}
     function setActionReason(text){window.cycleReason=text;}function titleIssue(){return '';}function manualBindingIssue(){return '';}
     function missingRequiredFields(){return [];}function noticeDurationIssue(){return '';}function updatePollingSelectionSummary(){}function schedulePlanMatch(){}
-    ${logic}\n${availability}` });
+    ${logic}\n${aliRule}\n${availability}` });
     const result = await page.evaluate(kind => {
       const form = document.querySelector('#lite-notice-form');
       if (!form) throw new Error('Fixture notice form missing');

@@ -3,6 +3,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -16,6 +17,101 @@ from lan_bitable_template_portal.state_store import LanPortalStateStore  # noqa:
 
 
 class StateStoreLightweightMetaTests(unittest.TestCase):
+    def test_recovered_source_clears_only_its_own_warning_and_keeps_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LanPortalStateStore(Path(tmp) / 'alerts.sqlite')
+            with patch('lan_bitable_template_portal.state_store.time.time', return_value=100):
+                store.record_failed_source_table_snapshot('change', error='change failed')
+            with patch('lan_bitable_template_portal.state_store.time.time', return_value=200):
+                store.record_failed_source_table_snapshot('maintenance', error='read timed out')
+            with patch('lan_bitable_template_portal.state_store.time.time', return_value=300):
+                store.replace_source_table_snapshot('maintenance', {'A': []},
+                    meta={'source_status': {'status': 'success', 'refreshed_at': 190}})
+                self.assertEqual(store.source_snapshot_stats()['last_failed']['error'], 'read timed out')
+                store.replace_source_table_snapshot('maintenance', {'A': []},
+                    meta={'source_status': {'status': 'success', 'refreshed_at': 290}})
+                self.assertEqual(store.source_snapshot_stats()['last_failed']['source_key'], 'change')
+                store.replace_source_table_snapshot('change', {'A': []})
+                self.assertEqual(store.source_snapshot_stats()['last_failed'], {})
+            with closing(store._connect()) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM source_table_snapshot_manifest "
+                                            "WHERE status='failed'").fetchone()[0], 2)
+            store.shutdown_write_worker()
+
+    def test_batch_snapshot_matches_single_source_order_and_isolates_scopes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LanPortalStateStore(Path(tmp) / 'batch.sqlite')
+            self.assertFalse(any(x['exists'] for x in store.get_active_source_table_snapshots('D').values()))
+            self.assertFalse(store.db_path.exists())
+            for source in store.SOURCE_TABLE_KEYS:
+                store.replace_source_table_snapshot(source, {
+                    'D': [{'record_id': source + n} for n in ('3', '1', '2')],
+                    'E': [{'record_id': source + 'E'}],
+                })
+            with patch.object(store, '_connect', wraps=store._connect) as opened:
+                rows = store.get_active_source_table_snapshots('D')
+                self.assertEqual(opened.call_count, 1)
+            self.assertEqual(list(rows), list(store.SOURCE_TABLE_KEYS))
+            for source, entry in rows.items():
+                self.assertEqual(entry, store.get_source_table_scope_snapshot(source, 'D'))
+                self.assertEqual([r['record_id'] for r in entry['records']], [source + n for n in ('3', '1', '2')])
+            empty = store.get_source_scope_snapshot('H')
+            self.assertTrue(empty['exists'])
+            self.assertEqual(empty['records'], [])
+            self.assertEqual(empty['zhihang_records'], [])
+            self.assertEqual([r['record_id'] for r in store.get_source_scope_snapshot('E')['zhihang_records']],
+                             ['zhihang_changeE'])
+
+    def test_batch_snapshot_keeps_pointer_and_rows_together_during_refresh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LanPortalStateStore(Path(tmp) / 'race.sqlite')
+            old = store.replace_source_table_snapshot('change', {'D': [{'record_id': 'before'}]})
+            writer = LanPortalStateStore(store.db_path)
+            published = []
+            def refresh(sql):
+                if 'FROM source_table_snapshot_records' in sql and not published:
+                    published.append(writer.replace_source_table_snapshot('change', {'D': [{'record_id': 'after'}]}))
+                    with closing(writer._connect()) as conn, conn:
+                        conn.execute('DELETE FROM source_table_snapshot_records WHERE snapshot_id=?', (old['snapshot_id'],))
+
+            with store.keep_wal_open():
+                with store._operation_connection() as conn:
+                    conn.set_trace_callback(refresh)
+                first = store.get_active_source_table_snapshots('D')['change']
+                self.assertFalse(conn.in_transaction)
+                self.assertEqual(first['snapshot_id'], old['snapshot_id'])
+                self.assertEqual([r['record_id'] for r in first['records']], ['before'])
+                self.assertEqual(len(published), 1)
+                latest = store.get_active_source_table_snapshots('D')['change']
+                self.assertEqual(latest['snapshot_id'], published[0]['snapshot_id'])
+                self.assertEqual([r['record_id'] for r in latest['records']], ['after'])
+
+    def test_document_and_metadata_prefixes_are_literal_and_case_sensitive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store=LanPortalStateStore(Path(tmp)/'prefix.sqlite3')
+            keys=['ou_ab:1','ouXab:2','ou_Ab:3','a%:4','abc:5','楼[*?]:6','楼7:8','楼[:9']
+            for namespace in ('fixture','notice_memory'):
+                store.put_documents(namespace, {key:{'id':key} for key in keys})
+                for prefix in ('ou_ab:', 'ou_', 'a%', '楼[*?]', '楼[', ''):
+                    expected=sorted(key for key in keys if key.startswith(prefix))
+                    for read in (store.list_documents,store.list_document_meta):
+                        with self.subTest(namespace=namespace, method=read.__name__, prefix=prefix):
+                            self.assertEqual([r['key'] for r in read(namespace,key_prefix=prefix)], expected)
+                with self.assertRaises(ValueError):
+                    store.list_documents(namespace,key_prefix='ou_\0ab:')
+
+    def test_prefix_does_not_migrate_an_unrelated_legacy_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store=LanPortalStateStore(Path(tmp)/'legacy.sqlite3')
+            store.put_document('notice_memory','other',{'id':0})
+            with sqlite3.connect(store.db_path) as db:
+                db.executemany("INSERT INTO json_documents(namespace,key,payload_json,updated_at) VALUES ('notice_memory',?,'{}',1)",
+                               [('ou_ab:one',),('ouXab:two',)])
+            db.close()
+            docs=store.list_documents('notice_memory',key_prefix='ou_ab:')
+            self.assertEqual([d['key'] for d in docs],['ou_ab:one'])
+            self.assertEqual([d['key'] for d in store.list_document_meta('notice_memory')],['other','ou_ab:one'])
+
     def test_idle_wal_connection_does_not_block_commits_and_closes(self):
         with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=1) as executor:
             store = LanPortalStateStore(Path(tmp) / "state.sqlite3")

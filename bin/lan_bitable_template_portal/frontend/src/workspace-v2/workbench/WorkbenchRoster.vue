@@ -199,6 +199,11 @@ function chatLink(person:RosterPerson) {
 .roster-compact .roster-head svg{color:var(--desk-blue)}
 .roster-compact .roster-head h3{margin-inline-end:auto;font-size:16px}
 .roster-compact .roster-all{border:0;background:transparent;padding-inline:0}
+@media (min-width:768px) and (max-width:1050px) {
+  /* Keep the details action next to the heading, clear of the floating assistant. */
+  .roster-compact .roster-head h3{margin-inline-end:4px}
+  .roster-compact .roster-all{padding-inline:6px}
+}
 .roster-compact .roster-grid{padding:0;gap:0;container:roster-grid / inline-size}
 .roster-compact .roster-row{grid-template-columns:52px repeat(2,minmax(0,1fr));min-height:32px;gap:0 16px;border-bottom:1px solid var(--desk-line)}
 .roster-compact .roster-columns{min-height:29px;border-radius:5px;background:var(--desk-well);color:var(--desk-muted);font-weight:600}

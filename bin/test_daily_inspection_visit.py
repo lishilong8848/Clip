@@ -28,7 +28,7 @@ class InspectionVisitTests(unittest.TestCase):
         self.roster = {'date':DAY['date'], 'complete':True, 'people':[
             {'scope':'D','shift':'白','name':'当班甲','open_id':'operator-test'}]}
         self.enterContext(patch.object(di, 'duty_period', return_value=(DAY['date'], DAY['shift'])))
-        self.enterContext(patch.object(di.DailyInspection, 'rollover_due', return_value=None))
+        self.enterContext(patch.object(di.DailyInspection, 'rollover_due', lambda svc, scope: svc.load(scope)))
         self.enterContext(patch.object(di, 'RiskCloud', return_value=self.cloud))
         self.enterContext(patch('lan_bitable_template_portal.personnel_source.daily_roster', return_value=self.roster))
         self.enterContext(patch.object(di, 'allowed_modules', side_effect=lambda *_: self.grants))
@@ -88,6 +88,29 @@ class InspectionVisitTests(unittest.TestCase):
         self.assertEqual(result['active']['sheet_positions'], [['t','s',['B6'],['E6']]])
         self.assertNotIn('secret-device', str(result))
         self.assertNotIn('reviews',result['active'])
+
+    def test_cached_layout_bytes_keep_encoding_scope_and_session_checks(self):
+        self.get(self.lan)
+        self.get(self.public)
+        url = VISIT_PATH + '/templates?scope=D'
+        di._template_body.cache_clear()
+        self.addCleanup(di._template_body.cache_clear)
+        packed = self.lan.get(url, headers={'Accept-Encoding': 'gzip'})
+        self.assertEqual(packed.headers['content-encoding'], 'gzip')
+        self.assertIn('Accept-Encoding', packed.headers['vary'])
+        self.assertNotIn('set-cookie', packed.headers)
+        repeat = self.public.get(url, headers={'Accept-Encoding': 'gzip'})
+        self.assertEqual(repeat.content, packed.content)
+        self.assertEqual(di._template_body.cache_info().hits, 1)
+        plain = self.lan.get(url, headers={'Accept-Encoding': 'gzip;q=0, identity'})
+        self.assertNotIn('content-encoding', plain.headers)
+        self.assertEqual(plain.content, packed.content)
+        other = self.lan.get(VISIT_PATH + '/templates?scope=E').json()['data']
+        self.assertEqual({t['scope'] for t in other['templates']}, {'E'})
+        self.assertEqual({t['scope'] for t in packed.json()['data']['templates']}, {'D'})
+        self.session = {'user': {'open_id': 'operator-test'}}
+        self.assertEqual(self.lan.get(url).status_code, 403)
+        self.assertEqual(di._template_body.cache_info().hits, 1)
 
     def test_anonymous_lan_to_public_and_signed_in_workbench(self):
         initial=self.start(self.lan)

@@ -403,6 +403,10 @@ class KnowledgeSourceACLTests(LibraryFixture):
         listed = self.kb.list(a, {})
         self.assertEqual(listed['items'], [])
         identity = self.source_items(a)[0]['id']
+        with patch.object(self.kb, '_acl_sql', side_effect=AssertionError('detail must not scan all source ACLs')):
+            detail = self.kb.document(a, identity, {})
+            self.assertTrue(self.kb.result_current(a, detail))
+            self.assertFalse(self.kb.result_current(b, detail))
         found = self.kb.search(a, 'Alpha policy')['items']
         self.assertTrue(found)
         profile = {'endpoint': 'https://company.example/v1'}
@@ -421,6 +425,7 @@ class KnowledgeSourceACLTests(LibraryFixture):
         self.service.refresh_actor = lambda prior: {**prior, 'modules': []}
         self.assertFalse(self.kb.evidence_current(found, profile, actor=a))
         self.assertFalse(self.kb.result_current(a, listed))
+        self.assertFalse(self.kb.result_current(a, detail))
 
     def test_shared_documents_keep_visibility_and_do_not_merge_with_source_hash(self):
         uploaded = self.kb.upload(actor(), 'shared.txt', b'Alpha policy service steps')

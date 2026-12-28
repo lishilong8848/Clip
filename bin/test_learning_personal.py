@@ -40,6 +40,24 @@ class PersonalLearningTests(unittest.TestCase):
         self.service._restored = True
         self.service.publish(DAY)
 
+    def test_admin_problem_count_matches_question_filter_without_materializing_bank(self):
+        self.prepare(count=40)
+        with self.service.transaction() as conn:
+            for index, value in enumerate([None, '', [], {}, False, 0, '0', ['缺选项'], {'note': 1}, True]):
+                for status in ('draft', 'deleted'):
+                    self.service._put('question', f'fixture-{index}-{status}',
+                                      {'problems': value, 'status': status}, conn, dirty=False)
+        expected = sum(bool(q.get('problems')) and q.get('status') != 'deleted'
+                       for q in self.service._all('question'))
+        original = self.service._all
+        def limited(kind, *args, **kwargs):
+            self.assertNotEqual(kind, 'question')
+            return original(kind, *args, **kwargs)
+        with patch.object(self.service, '_all', side_effect=limited):
+            self.assertEqual(self.service.bootstrap('', ADMIN)['question_problem_count'], expected)
+        with patch.object(self.service, '_question_problem_count', side_effect=AssertionError):
+            self.assertEqual(self.service.bootstrap('A', self.duty('A'))['question_problem_count'], 0)
+
     def test_bootstrap_uses_same_summary_for_all_roles_without_loading_all_attempts(self):
         self.prepare()
         self.answer(self.claim())

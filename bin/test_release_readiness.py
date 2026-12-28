@@ -45,6 +45,41 @@ class ReleaseReadinessTests(unittest.TestCase):
         ok, offenders = readiness.check_frontend_api_client()
         self.assertTrue(ok, '\n'.join(offenders))
 
+    def test_bootstrap_transport_cannot_be_used_by_business_pages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            src = root / 'lan_bitable_template_portal/frontend/src'
+            (src / 'api').mkdir(parents=True)
+            (src / 'api/transport.ts').write_text('export const portalFetch = () => fetch("/")')
+            (src / 'api/client.ts').write_text('portalFetch(path, options)')
+            page = src / 'Board.vue'
+            with patch.object(readiness, 'BIN_DIR', root), patch.object(readiness, 'PROJECT_ROOT', root):
+                for code in ('fetch ("/api/list")', 'portalFetch("/api/list")', 'requestJson("/api/list")'):
+                    page.write_text(code)
+                    ok, offenders = readiness.check_frontend_api_client()
+                    self.assertEqual(ok, code.startswith('requestJson'), offenders)
+
+    def test_dist_syntax_batch_parses_modules_without_evaluating_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            good, bad = [Path(directory) / name for name in ('valid.mjs', 'broken.mjs')]
+            good.write_text("export const a = 1; throw new Error('must not execute');")
+            bad.write_text("export const = ;")
+            failures = readiness._check_dist_javascript([good, bad])
+            self.assertEqual(len(failures), 1)
+            self.assertIn('broken.mjs', failures[0])
+
+    def test_notice_cleanup_guard_rejects_inherited_photos(self):
+        original = Path.read_text
+        def missing_cleanup(path, *args, **kwargs):
+            source = original(path, *args, **kwargs)
+            if path.name == 'portal_service.py':
+                return source.replace('expanded.pop(stale_image_key, None)', 'pass')
+            return source
+        with patch.object(Path, 'read_text', missing_cleanup):
+            ok, errors = readiness.check_notice_site_photo_payload_not_reused()
+        self.assertFalse(ok)
+        self.assertIn('stale_image_key', str(errors))
+
     def test_business_and_tests_use_unified_http(self):
         ok, offenders = readiness.check_requests_usage()
         self.assertTrue(ok, '\n'.join(offenders))
@@ -442,7 +477,7 @@ class ReleaseReadinessTests(unittest.TestCase):
         )
         self.assertTrue(dist_index.is_file(), "Vue dist/index.html must exist")
         asset_names = readiness.re.findall(
-            r"/assets/([^\"'>]+)", dist_index.read_text(encoding="utf-8", errors="ignore")
+            r"/assets/([^\"'<>?#\s]+)", dist_index.read_text(encoding="utf-8", errors="ignore")
         )
         self.assertTrue(asset_names, "Vue dist/index.html must reference assets")
         for name in asset_names:

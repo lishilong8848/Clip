@@ -50,6 +50,7 @@ class DrillBackendIntegrationTests(unittest.TestCase):
             {"drill_id": "restricted-drill", "status": "published", "assigned_scopes": ["A"]},
         ]
         drills = Mock()
+        drills._execution_status_rows.return_value = []
         drills.list_definitions.return_value = definitions
         drills.pending_counts.return_value = {"A": 1, "E": 1}
         drills.get_definition.side_effect = lambda drill_id: next(
@@ -98,7 +99,9 @@ class DrillBackendIntegrationTests(unittest.TestCase):
                     headers={"Cookie": f"{AUTH_COOKIE_NAME}=drill-user"},
                 )
                 people_loader.assert_called_once_with(force=True)
-                drills.pending_counts.assert_called_once_with(definitions, ["E"])
+                drills._execution_status_rows.assert_called_once_with()
+                drills.list_definitions.assert_called_once_with("2026-08", include_archived=False, execution_rows=[])
+                drills.pending_counts.assert_called_once_with(definitions, ["E"], execution_rows=[])
                 other_building = client.get(
                     "/api/drills/bootstrap?scope=A&month=2026-08",
                     headers={"Cookie": f"{AUTH_COOKIE_NAME}=drill-user"},

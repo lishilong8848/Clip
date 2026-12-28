@@ -218,6 +218,8 @@ class ResidentArtifactTests(unittest.TestCase):
                     and '__pycache__' not in path.parts and path.suffix not in {'.pyc', '.pyo'}
                     and not path.relative_to(ROOT).is_relative_to(package_portable.IMPORTED_SKILLS_DIR)}
                 required.update({'启动程序.bat', 'bin/refactored_main.py'})
+                required.update({'bin/lan_bitable_template_portal/assistant_monthly.py',
+                                 'bin/openclaw_service/assistant/lighthouse_monthly.py'})
                 required.add((package_portable.IMPORTED_SKILLS_DIR.parent / 'workbuddy.zip').as_posix())
                 self.assertEqual(required - names, set())
                 rules = 'bin/openclaw_service/assistant/openclaw/skills/alert-tagging/references/rules.md'

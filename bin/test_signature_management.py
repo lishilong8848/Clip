@@ -177,6 +177,21 @@ def signature_bytes(blank=False):
 
 
 class SignatureManagementTests(unittest.TestCase):
+    def test_cold_directory_loads_tables_together_and_reuses_warm_entries(self):
+        rendezvous = threading.Barrier(2, timeout=3)
+        def joined(load):
+            def read(*, force):
+                rendezvous.wait()
+                return load(force=force)
+            return read
+        with patch.object(self.s, "_load_signature_people", joined(self.s._load_signature_people)), \
+                patch.object(self.s, "_load_external_signature_people", joined(self.s._load_external_signature_people)):
+            cold = self.m.directory()
+        self.assertTrue(all(info["ok"] for info in cold["sources"].values()))
+        with patch("lan_bitable_template_portal.signature_management.ThreadPoolExecutor",
+                   side_effect=AssertionError("warm reads should not start another thread")):
+            self.assertEqual(self.m.directory()["people"], cold["people"])
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

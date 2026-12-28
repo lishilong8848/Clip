@@ -27,7 +27,8 @@ import unicodedata
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from upload_event_module.services.process_lifetime import lower_current_thread_priority
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from functools import lru_cache
 from contextvars import copy_context
 from collections import deque
 from pathlib import Path
@@ -190,6 +191,7 @@ from lan_bitable_template_portal.portal_service import (
     SCOPE_OPTIONS,
     WATER_CONSUMPTION_NON_ADMIN_EDIT_LIMIT,
     WATER_CONSUMPTION_SCOPE_CODES,
+    WORK_TYPE_MAINTENANCE,
     WORK_TYPE_REPAIR,
     WORK_TYPE_BY_NOTICE_TYPE,
     ZHIHANG_CHANGE_APP_TOKEN,
@@ -249,6 +251,19 @@ MAX_NOTICE_ATTACHMENT_PENDING_BYTES = int(
 
 def _current_month_label() -> str:
     return f"{dt.datetime.now().month}月"
+
+
+@contextmanager
+def _workbench_connections():
+    # The runtime and service can wrap the same file in different stores.
+    # Reuse each worker's idle connection, never a transaction across lookups.
+    with ExitStack() as stack:
+        runtime_store = PortalRuntime.state_store
+        stack.enter_context(runtime_store.keep_wal_open())
+        source_store = getattr(PortalRuntime.service, "_state_store", None)
+        if source_store is not runtime_store and isinstance(source_store, LanPortalStateStore):
+            stack.enter_context(source_store.keep_wal_open())
+        yield
 
 
 def _queue_stats() -> dict:
@@ -325,7 +340,7 @@ def _queue_stats() -> dict:
         "change_refresh_inflight": change_refresh_inflight,
         "payload_cache_entries": len(PortalRuntime.payload_cache),
         "runtime_limits": PortalRuntime.runtime_limits(),
-        "runtime_pressure": PortalRuntime.runtime_pressure(),
+        "runtime_pressure": PortalRuntime.runtime_pressure(runtime_counts=runtime_queue_details),
         "sqlite_write_worker": PortalRuntime.state_store.get_write_worker_stats(),
         "runtime_queue_counts": PortalRuntime.state_store.runtime_queue_counts(),
         "runtime_queue_details": runtime_queue_details,
@@ -1621,6 +1636,10 @@ class FastAPIPortalController:
                     {"ok": False, "error": "只有管理员可以查看后端状态。"},
                     status_code=403,
                 )
+            with PortalRuntime.state_store.keep_wal_open():
+                return read_backend_stats()
+
+        def read_backend_stats():
             service = PortalRuntime.service
             last_loaded_at = ""
             last_loaded_ts = 0.0
@@ -1656,20 +1675,27 @@ class FastAPIPortalController:
             upload_attachment_stats: dict = {}
             signature_crypto_stats: dict = {}
             slow_jobs: list[dict] = []
-            with suppress(Exception):
-                sqlite_stats = PortalRuntime.state_store.get_database_stats()
-            with suppress(Exception):
-                source_snapshot_stats = PortalRuntime.state_store.source_snapshot_stats()
+            try:
+                runtime_health = PortalRuntime.state_store.runtime_health_report()
+                sqlite_stats = runtime_health["database"]
+                source_snapshot_stats = runtime_health["source_snapshot"]
+                repair_snapshot_stats = runtime_health["repair_snapshot"]
+                schema_status = runtime_health["schema"]
+            except Exception:
+                # Preserve independent diagnostics if any one source is unavailable.
+                runtime_health = {}
+                with suppress(Exception):
+                    sqlite_stats = PortalRuntime.state_store.get_database_stats()
+                with suppress(Exception):
+                    source_snapshot_stats = PortalRuntime.state_store.source_snapshot_stats()
+                with suppress(Exception):
+                    repair_snapshot_stats = PortalRuntime.state_store.repair_snapshot_stats()
+                with suppress(Exception):
+                    schema_status = PortalRuntime.state_store.schema_health()
             with suppress(Exception):
                 event_snapshot_stats = PortalRuntime.state_store.event_month_snapshot_stats()
             with suppress(Exception):
-                repair_snapshot_stats = PortalRuntime.state_store.repair_snapshot_stats()
-            with suppress(Exception):
                 source_type_stats = PortalRuntime.state_store.source_snapshot_work_type_stats()
-            with suppress(Exception):
-                schema_status = PortalRuntime.state_store.schema_health()
-            with suppress(Exception):
-                runtime_health = PortalRuntime.state_store.runtime_health_report()
             with suppress(Exception):
                 upload_attachment_stats = PortalRuntime.state_store.notice_upload_attachment_stats()
                 upload_attachment_stats["max_pending_bytes"] = MAX_NOTICE_ATTACHMENT_PENDING_BYTES
@@ -1799,6 +1825,10 @@ class FastAPIPortalController:
             admin_response, _session = self._require_admin_response(request)
             if admin_response is not None:
                 return admin_response
+            with PortalRuntime.state_store.keep_wal_open():
+                return read_backend_queues()
+
+        def read_backend_queues():
             service = PortalRuntime.service
             job_phase_counts: dict[str, int] = {}
             with suppress(Exception):
@@ -1827,6 +1857,10 @@ class FastAPIPortalController:
             admin_response, _session = self._require_admin_response(request)
             if admin_response is not None:
                 return admin_response
+            with PortalRuntime.state_store.keep_wal_open():
+                return read_backend_perf()
+
+        def read_backend_perf():
             qt_bridge = PortalRuntime.state_store.get_backend_runtime("qt_bridge") or {}
             qt_bridge_payload = dict(qt_bridge) if isinstance(qt_bridge, dict) else {}
             return {
@@ -2443,11 +2477,10 @@ class FastAPIPortalController:
 
         @app.get("/api/scope-overview")
         async def scope_overview(request: Request):
-            session = self._current_session(request)
+            session = await asyncio.to_thread(self._current_session, request)
             if session is None:
                 return self._auth_required_response()
             try:
-                self._ensure_source_snapshot_background()
                 requested_scope = request.query_params.get("scope")
                 if requested_scope:
                     try:
@@ -2469,26 +2502,24 @@ class FastAPIPortalController:
                 ]
                 # Overview uses identifiers, counts and titles only. Keep attachment
                 # loading in the detail and submission paths.
-                ongoing = await asyncio.to_thread(self._get_ongoing, scope, include_images=False)
-                await asyncio.to_thread(self._reconcile_orphan_started_items, scope, ongoing)
                 open_id = str((session.get("user") or {}).get("open_id") or "")
                 professional_scope = profession_query(PortalRuntime.auth_manager, session)
-                data = await asyncio.to_thread(
-                    self._cached_service_payload,
-                    (
-                        "scope-overview",
-                        open_id,
-                        professional_scope.get('professions'),
-                        tuple(sorted(allowed_scopes)),
-                        PortalRuntime._ongoing_items_marker(ongoing),
-                    ),
-                    lambda: PortalRuntime.service.get_scope_overview(
-                        ongoing_items=ongoing,
-                        scopes=allowed_scopes,
-                        include_prepared=False,
-                        **professional_scope,
-                    ),
-                )
+
+                def load_overview():
+                    self._ensure_source_snapshot_background()
+                    with _workbench_connections():
+                        ongoing = self._get_ongoing(scope, include_images=False)
+                        self._reconcile_orphan_started_items(scope, ongoing)
+                        return self._cached_service_payload(
+                            ("scope-overview", open_id, professional_scope.get('professions'),
+                             tuple(sorted(allowed_scopes)), PortalRuntime._ongoing_items_marker(ongoing)),
+                            lambda: PortalRuntime.service.get_scope_overview(
+                                ongoing_items=ongoing, scopes=allowed_scopes, include_prepared=False,
+                                **professional_scope,
+                            ),
+                        )
+
+                data = await asyncio.to_thread(load_overview)
                 data = {**data, "scope_options": allowed_options}
                 data = PortalRuntime.auth_manager.filter_scope_overview(data, session)
                 from lan_bitable_template_portal.module_access import allowed_modules, filter_overview
@@ -2656,7 +2687,7 @@ class FastAPIPortalController:
         @app.get("/api/records")
         @app.get("/api/workbench")
         async def workbench(request: Request):
-            session = self._current_session(request)
+            session = await asyncio.to_thread(self._current_session, request)
             if session is None:
                 return self._auth_required_response()
             try:
@@ -2708,6 +2739,10 @@ class FastAPIPortalController:
                                and bool(sections) and set(sections) <= {"records", "ongoing"})
                 buildings = request.query_params.get("buildings") if notice_list else None
 
+                @lru_cache(maxsize=1)
+                def repair_snapshot():
+                    return PortalRuntime.service._workbench_repair_snapshot()
+
                 def load_scope(read_scope: str, ongoing: list[dict]) -> dict:
                     if not note_lookup:
                         self._reconcile_orphan_started_items(read_scope, ongoing)
@@ -2743,6 +2778,7 @@ class FastAPIPortalController:
                             ongoing_page=ongoing_page,
                             ongoing_page_size=ongoing_page_size,
                             ongoing_items_authoritative=True,
+                            **({"repair_reader": repair_snapshot} if buildings is not None else {}),
                             **({"notice_list": True} if notice_list else {}),
                             **({"allowed_work_types": granted_work_types} if granted_work_types != NOTICE_MODULES else {}),
                             **professional_scope,
@@ -2760,10 +2796,11 @@ class FastAPIPortalController:
                     def load_buildings() -> dict:
                         if "records" in sections:
                             self._ensure_source_snapshot_background()
-                        ongoing = self._get_ongoing("ALL", require_available=True, include_images=False)
-                        return {code: filter_workbench(load_scope(code, [
-                            item for item in ongoing if PortalRuntime.service._scope_matches_item(code, item)
-                        ]), modules) for code in scopes}
+                        with _workbench_connections():
+                            ongoing = self._get_ongoing("ALL", require_available=True, include_images=False)
+                            return {code: filter_workbench(load_scope(code, [
+                                item for item in ongoing if PortalRuntime.service._scope_matches_item(code, item)
+                            ]), modules) for code in scopes}
 
                     partitions = await asyncio.to_thread(load_buildings)
                     return self._json_ok(request, session, {"partitions": partitions})
@@ -2771,9 +2808,10 @@ class FastAPIPortalController:
                 def load_single_scope() -> tuple[dict, list[dict]]:
                     if sections != ("ongoing",) and not note_lookup:
                         self._ensure_source_snapshot_background()
-                    ongoing = (self._get_ongoing(scope, require_available=True, include_images=not notice_list)
-                               if note_lookup or notice_list else self._get_ongoing(scope))
-                    return load_scope(scope, ongoing), ongoing
+                    with _workbench_connections():
+                        ongoing = (self._get_ongoing(scope, require_available=True, include_images=not notice_list)
+                                   if note_lookup or notice_list else self._get_ongoing(scope))
+                        return load_scope(scope, ongoing), ongoing
 
                 payload, ongoing = await asyncio.to_thread(load_single_scope)
                 if payload_key == "workbench" and prefetch_only:
@@ -2832,7 +2870,7 @@ class FastAPIPortalController:
         async def workbench_desk(request: Request):
             from lan_bitable_template_portal.module_access import NOTICE_MODULES, allowed_modules, filter_workbench
 
-            session = self._current_session(request)
+            session = await asyncio.to_thread(self._current_session, request)
             if session is None:
                 return self._auth_required_response()
             section = request.query_params.get("sections", "")
@@ -2853,7 +2891,12 @@ class FastAPIPortalController:
                 return JSONResponse({"ok": False, "error": "当前账号无权读取所请求的楼栋。"}, status_code=403)
             professional_scope = profession_query(auth, session)
 
+            @_workbench_connections()
             def load_partitions():
+                @lru_cache(maxsize=1)
+                def repair_snapshot():
+                    return PortalRuntime.service._workbench_repair_snapshot()
+
                 ongoing = self._get_ongoing("ALL", require_available=True)
                 if section == "records":
                     self._ensure_source_snapshot_background()
@@ -2866,7 +2909,7 @@ class FastAPIPortalController:
                         payload = PortalRuntime.service.query_records(
                             scope=scope, month=month, sections=(section,), desk_list=True,
                             ongoing_items=scoped_ongoing, ongoing_items_authoritative=True,
-                            allowed_work_types=modules, **professional_scope,
+                            allowed_work_types=modules, repair_reader=repair_snapshot, **professional_scope,
                         )
                         payload = filter_workbench(payload, modules)
                         partitions[scope] = {**payload, "status": 200, "total": len(payload[section])}
@@ -4091,7 +4134,7 @@ class FastAPIPortalController:
 
         @app.get("/api/drills/bootstrap")
         async def drills_bootstrap(request: Request):
-            session = self._current_session(request)
+            session = await asyncio.to_thread(self._current_session, request)
             if session is None:
                 return self._auth_required_response()
             try:
@@ -4109,29 +4152,30 @@ class FastAPIPortalController:
                     or dt.datetime.now().strftime("%Y-%m")
                 ).strip()
                 refresh_people = str(request.query_params.get("refresh_people") or "").lower() in {"1", "true", "yes"}
-                read_definitions = asyncio.to_thread(self._drills.list_definitions, month, include_archived=False)
-                if scope:
-                    definitions, people = await asyncio.gather(
-                        read_definitions, asyncio.to_thread(self._drill_people, scope, refresh=refresh_people))
-                else:
-                    definitions, people = await read_definitions, []
                 professions = session_engineer_professions(PortalRuntime.auth_manager, session)
-                definitions = [row for row in definitions if professional_record_visible(professions, row)]
-                pending_counts = await asyncio.to_thread(
-                    self._drills.pending_counts,
-                    definitions,
-                    scope_codes,
-                )
-                if requested_scope or not is_admin:
-                    definitions = [
-                        item
-                        for item in definitions
-                        if str(item.get("status") or "") == "published"
-                        and scope in drill_assigned_scopes(item)
-                    ]
                 include_execution = bool(scope and request.query_params.get("include_execution") == "1")
-                if include_execution:
-                    definitions = await asyncio.to_thread(self._drill_list_items, definitions, scope)
+
+                def read_drills():
+                    with PortalRuntime.state_store.keep_wal_open():
+                        rows = self._drills._execution_status_rows()
+                        definitions = self._drills.list_definitions(month, include_archived=False, execution_rows=rows)
+                        definitions = [row for row in definitions if professional_record_visible(professions, row)]
+                        counts = self._drills.pending_counts(definitions, scope_codes, execution_rows=rows)
+                        if requested_scope or not is_admin:
+                            definitions = [
+                                item for item in definitions
+                                if str(item.get("status") or "") == "published" and scope in drill_assigned_scopes(item)
+                            ]
+                        if include_execution:
+                            definitions = self._drill_list_items(definitions, scope)
+                        return definitions, counts
+
+                if scope:
+                    (definitions, pending_counts), people = await asyncio.gather(
+                        asyncio.to_thread(read_drills), asyncio.to_thread(self._drill_people, scope, refresh=refresh_people))
+                else:
+                    definitions, pending_counts = await asyncio.to_thread(read_drills)
+                    people = []
                 return self._drill_json_ok(
                     request,
                     session,
@@ -4202,19 +4246,36 @@ class FastAPIPortalController:
         @app.get("/api/drills/workbench")
         async def drills_workbench(request: Request):
             from lan_bitable_template_portal.personnel_source import TZ, daily_roster
-            from lan_bitable_template_portal.workbench_drills import DrillSourceUnavailable, drill_audience, pending_drills
+            from lan_bitable_template_portal.workbench_drills import DrillSourceUnavailable, drill_audience, pending_drills, read_batch
 
             session = await asyncio.to_thread(self._current_session, request)
             if session is None:
                 return self._auth_required_response()
             auth = PortalRuntime.auth_manager
+            service = PortalRuntime.service
+            current = dt.datetime.now(TZ)
+
+            # Only share the raw sources inside this request. Each building
+            # still goes through its own grants, shift and membership filters.
+            @lru_cache(maxsize=1)
+            def roster(day):
+                try:
+                    return daily_roster(service, day)
+                except Exception:
+                    # Do not repeat a failed upstream read for every building.
+                    return None
+
+            @lru_cache(maxsize=1)
+            def plans():
+                store = service._state_store
+                with store.keep_wal_open() if isinstance(store, LanPortalStateStore) else nullcontext():
+                    return tuple(read_batch(store, current))
 
             def read(code):
                 scope, professions, member = drill_audience(auth, session, code)
-                service = PortalRuntime.service
                 return pending_drills(
-                    service._state_store, lambda day: daily_roster(service, day), scope, dt.datetime.now(TZ),
-                    professions=professions, member=member,
+                    service._state_store, roster, scope, current,
+                    professions=professions, member=member, batch_reader=plans,
                     note_actor=session.get('user') if request.query_params.get('note_permissions') == '1' else None,
                 )
 
@@ -5753,7 +5814,7 @@ class FastAPIPortalController:
 
         @app.get("/api/repair-management/status")
         async def repair_management_status(request: Request):
-            session = self._current_session(request)
+            session = await asyncio.to_thread(self._current_session, request)
             if session is None:
                 return self._auth_required_response()
             try:
@@ -8372,6 +8433,7 @@ class FastAPIPortalController:
                     )
 
                 identity_payload = dict(payload)
+                identity_payload.pop("_target_maintenance_key", None)
                 identity_payload.update(
                     {
                         "scope": scope,
@@ -8440,7 +8502,7 @@ class FastAPIPortalController:
                     try:
                         source_ended_synced = await asyncio.to_thread(
                             PortalRuntime.service.sync_notice_source_ended_fields,
-                            identity_payload,
+                            {**identity_payload, "_target_maintenance_key": validation.get("_target_maintenance_key")},
                         )
                     except NoticeSourcePending as exc:
                         # Temporary impersonation/topic grants cannot be safely
@@ -8459,6 +8521,8 @@ class FastAPIPortalController:
                             'message': '目标通告已结束，正在核对飞书源表的实际结束时间和状态。',
                         })
                     if validation.get("source_found") and not source_ended_synced:
+                        if work_type == WORK_TYPE_MAINTENANCE:
+                            raise PortalError("目标记录已结束，但源表完成状态同步失败。提前完工的维保须与计划同月，且楼栋、项目、周期和实际开始时间一致。请核对两边的实际起止时间。")
                         raise PortalError("目标记录已结束，但源表完成状态同步失败，请重试绑定。")
 
                 repair_relation: dict[str, Any] = {}
@@ -10377,15 +10441,10 @@ class FastAPIPortalController:
         scope: str,
         *,
         month_key: str = "",
+        active_rows: list[dict] | None = None,
     ) -> list[dict[str, Any]]:
-        try:
-            active_rows = (
-                PortalRuntime.state_store.list_visible_qt_active_items(
-                    month_key=month_key
-                )
-            )
-        except Exception:
-            active_rows = []
+        if active_rows is None:
+            active_rows = PortalRuntime.state_store.list_visible_qt_active_items(month_key=month_key)
         identities: list[dict[str, Any]] = []
         seen: set[tuple[str, str, str, str]] = set()
         for row in active_rows:
@@ -10444,15 +10503,10 @@ class FastAPIPortalController:
         scope: str,
         *,
         month_key: str = "",
+        active_rows: list[dict] | None = None,
     ) -> tuple[str, int]:
-        try:
-            active_rows = (
-                PortalRuntime.state_store.list_visible_qt_active_items(
-                    month_key=month_key
-                )
-            )
-        except Exception:
-            active_rows = []
+        if active_rows is None:
+            active_rows = PortalRuntime.state_store.list_visible_qt_active_items(month_key=month_key)
         payloads: list[dict] = []
         for row in active_rows:
             if not isinstance(row, dict):
@@ -14523,7 +14577,7 @@ class FastAPIPortalController:
 
     async def _job_stream(self, request: Request) -> AsyncIterator[bytes]:
         job_id = str(request.query_params.get("job_id") or "").strip()
-        session = self._current_session(request)
+        session = await asyncio.to_thread(self._current_session, request)
         if session is None:
             payload = json.dumps(
                 {"ok": False, "error": "请先使用飞书扫码登录。", "auth_required": True},
@@ -14531,7 +14585,7 @@ class FastAPIPortalController:
             )
             yield f"event: error\ndata: {payload}\n\n".encode("utf-8")
             return
-        if not job_id and not PortalRuntime.auth_manager.is_admin(session):
+        if not job_id and not await asyncio.to_thread(PortalRuntime.auth_manager.is_admin, session):
             payload = json.dumps(
                 {"ok": False, "error": "只有管理员可以查看任务队列状态。"},
                 ensure_ascii=False,
@@ -14545,22 +14599,26 @@ class FastAPIPortalController:
             minimum=0.5,
             maximum=10.0,
         )
+        def read_job() -> dict | None:
+            # Both job lookup and permission checks can access local storage.
+            from lan_bitable_template_portal.event_priority import public_job
+            job = PortalRuntime.service.get_job(job_id)
+            if not job:
+                return {"job_id": job_id, "phase": "failed", "error": "任务状态已丢失，请核对多维后重试。"}
+            if not self._job_visible_to_session(job, session):
+                return None
+            job = {**job, "job_id": str(job.get("job_id") or job_id)}
+            return public_job(job, PortalRuntime.auth_manager, session)
+
         sse_key, sse_id = self._register_sse(request, "jobs", job_id)
         try:
             while self._sse_active(sse_key, sse_id) and not await request.is_disconnected():
                 payload: dict
                 if job_id:
-                    job = PortalRuntime.service.get_job(job_id) or {}
-                    if not job:
-                        payload = {
-                            "job_id": job_id,
-                            "job": {
-                                "job_id": job_id,
-                                "phase": "failed",
-                                "error": "任务状态已丢失，请核对多维后重试。",
-                            },
-                        }
-                    elif not self._job_visible_to_session(job, session):
+                    job = await asyncio.to_thread(read_job)
+                    if not self._sse_active(sse_key, sse_id):
+                        break
+                    if job is None:
                         payload = {
                             "job_id": job_id,
                             "job": {"job_id": job_id, "phase": "failed", "error": "无权查看该任务。"},
@@ -14568,20 +14626,8 @@ class FastAPIPortalController:
                         raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
                         yield f"event: job\ndata: {raw}\n\n".encode("utf-8")
                         return
-                    else:
-                        job["job_id"] = str(job.get("job_id") or job_id)
-                        from lan_bitable_template_portal.event_priority import public_job
-                        job = public_job(job, PortalRuntime.auth_manager, session)
-                        payload = {"job_id": job_id, "job": job}
-                    payload_job = (
-                        (payload.get("job") or {})
-                        if isinstance(payload, dict)
-                        else {}
-                    )
-                    terminal = str(payload_job.get("phase") or "") in {
-                        "success",
-                        "failed",
-                    }
+                    payload = {"job_id": job_id, "job": job}
+                    terminal = job.get("phase") in {"success", "failed"}
                 else:
                     payload = {"stats": await asyncio.to_thread(_queue_stats), "time": time.time()}
                     terminal = False
@@ -14600,7 +14646,7 @@ class FastAPIPortalController:
         self,
         request: Request,
     ) -> AsyncIterator[bytes]:
-        session = self._current_session(request)
+        session = await asyncio.to_thread(self._current_session, request)
         if session is None:
             payload = json.dumps(
                 {
@@ -14613,7 +14659,8 @@ class FastAPIPortalController:
             yield f"event: error\ndata: {payload}\n\n".encode("utf-8")
             return
         try:
-            scope = self._authorized_scope_or_error(
+            scope = await asyncio.to_thread(
+                self._authorized_scope_or_error,
                 session, request.query_params.get("scope") or "ALL"
             )
         except Exception as exc:
@@ -14687,7 +14734,8 @@ class FastAPIPortalController:
                         scope=scope,
                         include_integrity=True,
                     )
-                    health["can_repair"] = PortalRuntime.auth_manager.is_admin(
+                    health["can_repair"] = await asyncio.to_thread(
+                        PortalRuntime.auth_manager.is_admin,
                         session
                     )
                     raw = json.dumps(
@@ -14758,7 +14806,7 @@ class FastAPIPortalController:
             self._unregister_sse(sse_key, sse_id)
 
     async def _qt_active_items_stream(self, request: Request) -> AsyncIterator[bytes]:
-        session = self._current_session(request)
+        session = await asyncio.to_thread(self._current_session, request)
         if session is None:
             payload = json.dumps(
                 {"ok": False, "error": "请先使用飞书扫码登录。", "auth_required": True},
@@ -14767,7 +14815,8 @@ class FastAPIPortalController:
             yield f"event: error\ndata: {payload}\n\n".encode("utf-8")
             return
         try:
-            scope = self._authorized_scope_or_error(
+            scope = await asyncio.to_thread(
+                self._authorized_scope_or_error,
                 session, request.query_params.get("scope") or "ALL"
             )
         except Exception as exc:
@@ -14812,6 +14861,11 @@ class FastAPIPortalController:
                 wake_event.clear()
 
         def _read_snapshot() -> tuple[str, str]:
+            # One worker-local connection per poll, never held while waiting on a client.
+            with PortalRuntime.state_store.keep_wal_open():
+                return _snapshot_on_connection()
+
+        def _snapshot_on_connection() -> tuple[str, str]:
             ongoing_meta = PortalRuntime.state_store.get_ongoing_snapshot_meta()
             source_active = PortalRuntime.state_store.active_source_snapshot_meta()
             qt_active_meta = PortalRuntime.state_store.qt_active_items_meta()
@@ -14843,14 +14897,11 @@ class FastAPIPortalController:
             scoped_signature, scoped_count = self._scoped_ongoing_signature(
                 scope, list(snapshot.get("items") or [])
             )
-            qt_scoped_signature, qt_scoped_count = self._scoped_qt_active_signature(
-                scope,
-                month_key=month_key,
-            )
-            active_identities = self._scoped_qt_active_identities(
-                scope,
-                month_key=month_key,
-            )
+            # Sign exactly the rows whose identities will be sent to Qt. A read
+            # failure must not be interpreted as a successful empty list.
+            active_rows = PortalRuntime.state_store.list_visible_qt_active_items(month_key=month_key)
+            qt_scoped_signature, qt_scoped_count = self._scoped_qt_active_signature(scope, active_rows=active_rows)
+            active_identities = self._scoped_qt_active_identities(scope, active_rows=active_rows)
             qt_active_items = dict(PortalRuntime.state_store.qt_active_items_stats())
             qt_active_items.pop("checked_at", None)
             display_signature = hashlib.sha1(

@@ -125,6 +125,7 @@ async function checkPage(version,viewport){
     const req=route.request(),url=new URL(req.url());if(url.origin!==host.origin)return route.abort('blockedbyclient');
     if(url.pathname==='/assets/connection-guard.js')return route.fulfill({body:'',contentType:'application/javascript'});
     if(!url.pathname.startsWith('/api/'))return route.continue();
+    if (url.pathname === '/api/usage/events' && req.method() === 'POST') return route.fulfill({ json: { ok: true, data: { accepted: req.postDataJSON().events.length } } });
     const ok=data=>route.fulfill({json:{ok:true,data}}),fail=(status,error)=>route.fulfill({status,json:{ok:false,error}});
     if(req.method()!=='GET')writes.push({path:url.pathname,body:req.postDataJSON(),header:req.headers()['x-clipflow-impersonation']||''});
     if(url.pathname==='/api/auth/status')return ok({logged_in:true,user:info?{...target,impersonation:info}:admin,scope_options:scopes,default_scope:'A'});

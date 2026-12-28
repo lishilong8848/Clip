@@ -7,7 +7,6 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import httpx
-import requests
 
 BIN_DIR = Path(__file__).resolve().parent
 if str(BIN_DIR) not in sys.path:
@@ -49,7 +48,7 @@ class InspectionCollectionTests(unittest.TestCase):
         self.transport.assert_not_called()
 
     def test_lost_receipt_retries_original_id_and_keeps_other_building_independent(self):
-        self.transport.side_effect = requests.Timeout('isolated network failure')
+        self.transport.side_effect = httpx.ReadTimeout('isolated network failure')
         first = self.service.ensure(self.duty, 1)
         self.now += 6
         self.transport.side_effect = self.reply
@@ -134,13 +133,25 @@ class InspectionCollectionTests(unittest.TestCase):
 
     def test_lan_request_needs_no_token_and_rejects_an_old_public_url(self):
         self.service.transport = None
-        with patch('requests.Session.request', return_value=Mock(status_code=200, json=lambda: {})) as request:
+        with patch('httpx.request', return_value=Mock(status_code=200, json=lambda: {})) as request:
             self.service._request(self.service.config(), 'GET', '/fixture')
             self.assertNotIn('headers', request.call_args.kwargs)
-            self.assertFalse(request.call_args.kwargs['allow_redirects'])
+            self.assertFalse(request.call_args.kwargs['follow_redirects'])
+            self.assertFalse(request.call_args.kwargs['trust_env'])
+            self.assertEqual(request.call_args.kwargs['timeout'].connect, 3)
+            self.assertEqual(request.call_args.kwargs['timeout'].read, 5)
             with self.assertRaises(RiskError):
                 self.service._request({'url': 'https://example.com'}, 'GET', '/fixture')
             request.assert_called_once()
+
+    def test_invalid_receipt_state_does_not_break_or_duplicate_capture(self):
+        self.transport.side_effect = lambda method, path, payload: {
+            'ok': True, 'request_id': payload['request_id'], 'building': 'D楼', 'state': []}
+        original = self.service.ensure(self.duty, 1)
+        self.assertIn('回执', original['error'])
+        self.assertNotEqual(original['state'], 'ready')
+        self.assertEqual(self.service.ensure(self.duty, 1)['request_id'], original['request_id'])
+        self.assertEqual(self.transport.call_count, 1)
 
     def test_start_waits_for_complete_bitable_batch_with_the_receipt_sample(self):
         from lan_bitable_template_portal import daily_inspection as daily

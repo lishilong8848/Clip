@@ -2800,7 +2800,7 @@ class LanPortalStateStore:
 
     def schema_health(self) -> dict[str, Any]:
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 return schema_health(
                     conn,
@@ -3522,6 +3522,13 @@ class LanPortalStateStore:
     def _document_table_for_namespace(cls, namespace: str) -> str:
         return cls.DOCUMENT_NAMESPACE_TABLES.get(str(namespace or "").strip(), "")
 
+    @staticmethod
+    def _document_prefix_pattern(prefix: str) -> str:
+        """Match an exact, case-sensitive prefix using SQLite's existing binary key index."""
+        if "\x00" in prefix:
+            raise ValueError("文档键前缀不能包含空字符")
+        return prefix.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]") + "*"
+
     @classmethod
     def _normalize_source_scope(cls, scope: Any) -> str:
         text = str(scope or "ALL").strip().upper()
@@ -3573,10 +3580,10 @@ class LanPortalStateStore:
                 f"""
                 SELECT key, payload_json, updated_at
                 FROM {table}
-                WHERE key LIKE ?
+                WHERE key GLOB ?
                 ORDER BY key ASC
                 """,
-                (f"{key_prefix}%",),
+                (self._document_prefix_pattern(key_prefix),),
             ).fetchall()
         else:
             rows = conn.execute(
@@ -3586,6 +3593,9 @@ class LanPortalStateStore:
                 ORDER BY key ASC
                 """
             ).fetchall()
+        return self._decode_document_rows(rows)
+
+    def _decode_document_rows(self, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
         documents: list[dict[str, Any]] = []
         for row in rows:
             payload = self._loads(str(row["payload_json"] or ""), {})
@@ -3616,18 +3626,18 @@ class LanPortalStateStore:
         payload = self._loads(str(row["payload_json"] or ""), {})
         return payload if isinstance(payload, dict) else None
 
-    def _list_legacy_json_documents_locked(
+    def _legacy_document_rows_locked(
         self, conn: sqlite3.Connection, namespace: str, key_prefix: str = ""
-    ) -> list[dict[str, Any]]:
+    ) -> list[sqlite3.Row]:
         if key_prefix:
             rows = conn.execute(
                 """
                 SELECT key, payload_json, updated_at
                 FROM json_documents
-                WHERE namespace = ? AND key LIKE ?
+                WHERE namespace = ? AND key GLOB ?
                 ORDER BY key ASC
                 """,
-                (namespace, f"{key_prefix}%"),
+                (namespace, self._document_prefix_pattern(key_prefix)),
             ).fetchall()
         else:
             rows = conn.execute(
@@ -3639,19 +3649,7 @@ class LanPortalStateStore:
                 """,
                 (namespace,),
             ).fetchall()
-        documents: list[dict[str, Any]] = []
-        for row in rows:
-            payload = self._loads(str(row["payload_json"] or ""), {})
-            if not isinstance(payload, dict):
-                continue
-            documents.append(
-                {
-                    "key": str(row["key"] or ""),
-                    "payload": payload,
-                    "updated_at": float(row["updated_at"] or 0),
-                }
-            )
-        return documents
+        return rows
 
     def put_notice_upload_attachment(
         self,
@@ -3867,7 +3865,7 @@ class LanPortalStateStore:
     def notice_upload_attachment_stats(self) -> dict[str, Any]:
         now = time.time()
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 row = conn.execute(
                     """
@@ -4262,9 +4260,11 @@ class LanPortalStateStore:
         if not self.db_path.exists():
             return {"exists": False, "items": [], "updated_at": 0.0, "count": 0}
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
-                meta_rows = conn.execute("SELECT key, value FROM meta").fetchall()
+                meta_rows = conn.execute(
+                    "SELECT key, value FROM meta WHERE key IN ('ongoing_snapshot_at', 'ongoing_snapshot_id')"
+                ).fetchall()
                 meta = {str(row["key"]): str(row["value"]) for row in meta_rows}
                 exists = "ongoing_snapshot_at" in meta
                 rows = conn.execute(
@@ -4298,7 +4298,7 @@ class LanPortalStateStore:
                 "hash": "",
             }
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 rows = conn.execute(
                     """
@@ -4640,78 +4640,67 @@ class LanPortalStateStore:
         self, source_key: str, scope: str
     ) -> dict[str, Any]:
         source_key = self._normalize_source_table_key(source_key)
-        scope = self._normalize_source_scope(scope)
-        empty = {
-            "exists": False,
-            "source_key": source_key,
-            "scope": scope,
-            "records": [],
-            "meta": {},
-            "updated_at": 0.0,
-            "snapshot_id": "",
-            "count": 0,
-        }
-        if not self.db_path.exists():
-            return empty
-        with self._lock:
-            with closing(self._connect()) as conn:
-                self._ensure_schema_locked(conn)
-                active_row = conn.execute(
-                    "SELECT value FROM meta WHERE key = ?",
-                    (self._source_table_active_meta_key(source_key),),
-                ).fetchone()
-                snapshot_id = (
-                    str(active_row["value"] or "").strip() if active_row else ""
-                )
-                if not snapshot_id:
-                    return empty
-                manifest = conn.execute(
-                    """
-                    SELECT *
-                    FROM source_table_snapshot_manifest
-                    WHERE snapshot_id = ? AND source_key = ? AND status = 'active'
-                    """,
-                    (snapshot_id, source_key),
-                ).fetchone()
-                if not manifest:
-                    return empty
-                rows = conn.execute(
-                    """
-                    SELECT payload_json
-                    FROM source_table_snapshot_records
-                    WHERE snapshot_id = ? AND scope = ?
-                    ORDER BY sort_order ASC, record_key ASC
-                    """,
-                    (snapshot_id, scope),
-                ).fetchall()
-        records: list[dict[str, Any]] = []
-        for row in rows:
-            payload = self._loads(str(row["payload_json"] or ""), {})
-            if isinstance(payload, dict):
-                records.append(payload)
-        meta = self._loads(str(manifest["meta_json"] or ""), {})
-        if not isinstance(meta, dict):
-            meta = {}
-        updated_at = float(manifest["finished_at"] or manifest["updated_at"] or 0)
-        return {
-            "exists": True,
-            "source_key": source_key,
-            "scope": scope,
-            "records": records,
-            "meta": meta,
-            "updated_at": updated_at,
-            "snapshot_id": snapshot_id,
-            "count": len(records),
-        }
+        return self._read_source_tables((source_key,), scope)[source_key]
 
     def get_active_source_table_snapshots(
         self, scope: str = "ALL"
     ) -> dict[str, dict[str, Any]]:
+        return self._read_source_tables(self.SOURCE_TABLE_KEYS, scope)
+
+    def _read_source_tables(self, source_keys, scope: str) -> dict[str, dict[str, Any]]:
         scope = self._normalize_source_scope(scope)
-        return {
-            source_key: self.get_source_table_scope_snapshot(source_key, scope)
-            for source_key in self.SOURCE_TABLE_KEYS
+        result = {
+            source: {
+                "exists": False, "source_key": source, "scope": scope, "records": [],
+                "meta": {}, "updated_at": 0.0, "snapshot_id": "", "count": 0,
+            }
+            for source in source_keys
         }
+        if not result or not self.db_path.exists():
+            return result
+        keys = {self._source_table_active_meta_key(source): source for source in result}
+        # Resolve all pointers and their rows in the same short SQLite snapshot.
+        # Refresh/cleanup on another connection cannot mix two generations here.
+        with self._lock, self._operation_connection() as conn:
+            self._ensure_schema_locked(conn)
+            with conn:
+                conn.execute("BEGIN")
+                manifests = conn.execute(
+                    f"""SELECT p.key, m.snapshot_id, m.source_key, m.meta_json,
+                               m.finished_at, m.updated_at
+                        FROM meta AS p JOIN source_table_snapshot_manifest AS m
+                          ON m.snapshot_id = trim(p.value) AND m.status = 'active'
+                        WHERE p.key IN ({','.join('?' for _ in keys)}) AND trim(p.value) <> ''""",
+                    tuple(keys),
+                ).fetchall()
+                active = {row["snapshot_id"]: row for row in manifests
+                          if keys[row["key"]] == row["source_key"]}
+                if not active:
+                    return result
+                rows = conn.execute(
+                    f"""SELECT snapshot_id, payload_json FROM source_table_snapshot_records
+                        WHERE snapshot_id IN ({','.join('?' for _ in active)}) AND scope = ?
+                        ORDER BY snapshot_id, sort_order, record_key""",
+                    (*active, scope),
+                ).fetchall()
+
+        # An active manifest with zero rows is authoritative. Do not fall back to
+        # a legacy table in that case. Decode large payloads outside the store lock.
+        for identity, manifest in active.items():
+            meta = self._loads(str(manifest["meta_json"] or ""), {})
+            result[manifest["source_key"]].update(
+                exists=True, snapshot_id=identity,
+                meta=meta if isinstance(meta, dict) else {},
+                updated_at=float(manifest["finished_at"] or manifest["updated_at"] or 0),
+            )
+        for row in rows:
+            payload = self._loads(str(row["payload_json"] or ""), {})
+            if isinstance(payload, dict):
+                source = active[row["snapshot_id"]]["source_key"]
+                result[source]["records"].append(payload)
+        for snapshot in result.values():
+            snapshot["count"] = len(snapshot["records"])
+        return result
 
     def cleanup_source_table_snapshots(
         self,
@@ -5009,7 +4998,7 @@ class LanPortalStateStore:
                 "source_versions": source_versions,
             }
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 active_row = conn.execute(
                     "SELECT value FROM meta WHERE key = 'active_source_snapshot_id'"
@@ -5192,7 +5181,7 @@ class LanPortalStateStore:
         if not self.db_path.exists():
             return {}
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 per_source_rows: list[sqlite3.Row] = []
                 for source_key in self.SOURCE_TABLE_KEYS:
@@ -5217,7 +5206,9 @@ class LanPortalStateStore:
                     ).fetchone()
                     if row:
                         per_source_rows.append(row)
-                per_source_failed = conn.execute(
+                # Each source retains at most three failures. A newer success
+                # for one source must not clear another source's warning.
+                per_source_failures = conn.execute(
                     """
                     SELECT snapshot_id, source_key, status, record_count,
                            started_at, finished_at, meta_json, error,
@@ -5225,9 +5216,8 @@ class LanPortalStateStore:
                     FROM source_table_snapshot_manifest
                     WHERE status = 'failed'
                     ORDER BY updated_at DESC
-                    LIMIT 1
                     """
-                ).fetchone()
+                ).fetchall()
                 per_source_total = conn.execute(
                     "SELECT count(*) AS c FROM source_table_snapshot_manifest"
                 ).fetchone()
@@ -5265,8 +5255,9 @@ class LanPortalStateStore:
         per_source_manifest_count = (
             int(per_source_total["c"] or 0) if per_source_total else 0
         )
-        if per_source_rows or per_source_failed or per_source_manifest_count:
+        if per_source_rows or per_source_failures or per_source_manifest_count:
             source_versions: dict[str, dict[str, Any]] = {}
+            successful_at = {}
             counts: dict[str, int] = {}
             updated_at = 0.0
             started_at = 0.0
@@ -5277,6 +5268,18 @@ class LanPortalStateStore:
                 row_started_at = float(row["started_at"] or 0)
                 row_finished_at = float(row["finished_at"] or 0)
                 record_count = int(row["record_count"] or 0)
+                meta = self._loads(row["meta_json"] or "", {})
+                state = meta.get("source_status") if isinstance(meta, dict) else None
+                if row["status"] == "active":
+                    if not state:
+                        successful_at[source_key] = row_finished_at or row_updated_at
+                    elif isinstance(state, dict) and state.get("status") == "success":
+                        # Re-saving local edits does not count as a remote refresh.
+                        at = state.get("refreshed_at")
+                        if isinstance(at, (int, float)) and at > 0:
+                            successful_at[source_key] = at
+                        elif not at:
+                            successful_at[source_key] = row_finished_at or row_updated_at
                 counts[source_key] = record_count
                 updated_at = max(updated_at, row_updated_at)
                 started_at = (
@@ -5292,6 +5295,9 @@ class LanPortalStateStore:
                     "updated_at": row_updated_at,
                 }
             failed_payload: dict[str, Any] = {}
+            per_source_failed = next((failure for failure in per_source_failures
+                                      if successful_at.get(failure["source_key"], 0)
+                                      <= float(failure["updated_at"] or 0)), None)
             if per_source_failed:
                 failed_meta = self._loads(
                     str(per_source_failed["meta_json"] or ""), {}
@@ -5352,6 +5358,9 @@ class LanPortalStateStore:
                 "error": str(row["error"] or ""),
             }
 
+        if (active and active["status"] == "active" and failed
+                and float(active["finished_at"] or 0) > float(failed["updated_at"] or 0)):
+            failed = None
         return {
             "active": row_payload(active),
             "last_failed": row_payload(failed),
@@ -5549,7 +5558,7 @@ class LanPortalStateStore:
             clauses.append(f"record_id IN ({','.join('?' for _ in normalized_ids)})")
             params.extend(normalized_ids)
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 source_row = conn.execute(
                     "SELECT * FROM repair_snapshot_sources WHERE source_key=?",
@@ -7500,7 +7509,7 @@ class LanPortalStateStore:
         source_key = self._normalize_repair_snapshot_source_key(source_key)
         if not self.db_path.exists():
             return set()
-        with self._lock, closing(self._connect()) as conn:
+        with self._lock, self._operation_connection() as conn:
             self._ensure_schema_locked(conn)
             return {row[0] for row in conn.execute("SELECT key FROM json_documents WHERE namespace=?",
                 ("repair_snapshot_deleted:" + source_key,))}
@@ -7542,7 +7551,7 @@ class LanPortalStateStore:
         if not self.db_path.exists():
             return {"source_count": 0, "record_count": 0, "sources": []}
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 rows = conn.execute(
                     """
@@ -7573,34 +7582,25 @@ class LanPortalStateStore:
         if not self.db_path.exists():
             return {"snapshot_id": "", "updated_at": 0.0}
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
-                source_versions: dict[str, dict[str, Any]] = {}
-                for source_key in self.SOURCE_TABLE_KEYS:
-                    pointer = conn.execute(
-                        "SELECT value FROM meta WHERE key = ?",
-                        (self._source_table_active_meta_key(source_key),),
-                    ).fetchone()
-                    snapshot_id = (
-                        str(pointer["value"] or "").strip() if pointer else ""
-                    )
-                    if not snapshot_id:
-                        continue
-                    manifest = conn.execute(
-                        """
-                        SELECT updated_at, record_count
-                        FROM source_table_snapshot_manifest
-                        WHERE snapshot_id = ? AND status = 'active'
-                        """,
-                        (snapshot_id,),
-                    ).fetchone()
-                    if not manifest:
-                        continue
-                    source_versions[source_key] = {
-                        "snapshot_id": snapshot_id,
-                        "updated_at": float(manifest["updated_at"] or 0),
-                        "record_count": int(manifest["record_count"] or 0),
-                    }
+                # Read the pointers and their active manifests in one SQLite snapshot.
+                # The stream signature follows SOURCE_TABLE_KEYS, never query order.
+                keys = {self._source_table_active_meta_key(k): k for k in self.SOURCE_TABLE_KEYS}
+                manifests = conn.execute(
+                    f"""SELECT p.key, m.snapshot_id, m.updated_at, m.record_count
+                        FROM meta AS p JOIN source_table_snapshot_manifest AS m
+                          ON m.snapshot_id = trim(p.value) AND m.status = 'active'
+                        WHERE p.key IN ({','.join('?' for _ in keys)}) AND trim(p.value) <> ''""",
+                    tuple(keys),
+                )
+                source_versions = {
+                    keys[row["key"]]: {
+                        "snapshot_id": row["snapshot_id"],
+                        "updated_at": float(row["updated_at"] or 0),
+                        "record_count": int(row["record_count"] or 0),
+                    } for row in manifests
+                }
                 if source_versions:
                     return {
                         "snapshot_id": "|".join(
@@ -7638,7 +7638,7 @@ class LanPortalStateStore:
         if not self.db_path.exists():
             return {}
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 active_snapshot_ids: dict[str, str] = {}
                 independent_rows: list[tuple[str, sqlite3.Row]] = []
@@ -8129,7 +8129,7 @@ class LanPortalStateStore:
                 "last_failed": {},
             }
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 active_key = self._active_event_month_snapshot_key(month)
                 active_row = conn.execute(
@@ -8222,7 +8222,7 @@ class LanPortalStateStore:
         if not self.db_path.exists():
             return {}
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 active_rows = conn.execute(
                     """
@@ -8643,6 +8643,25 @@ class LanPortalStateStore:
         payload = self._loads(str(row["payload_json"] or ""), {})
         return payload if isinstance(payload, dict) else None
 
+    def get_alarm_peer_snapshot(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Read approval and the enable switch at a single SQLite snapshot."""
+        from .alarm_pairing import AREA, PAIR
+
+        if not self.db_path.exists():
+            return {}, {}
+        with self._lock, self._operation_connection() as conn:
+            self._ensure_schema_locked(conn)
+            rows = conn.execute(
+                "SELECT key, payload_json FROM json_documents WHERE namespace=? AND key IN (?, ?)",
+                (AREA, PAIR, "settings"),
+            ).fetchall()
+        docs = {}
+        for row in rows:
+            value = self._loads(row["payload_json"], {})
+            if isinstance(value, dict):
+                docs[row["key"]] = value
+        return docs.get(PAIR, {}), docs.get("settings", {})
+
     def get_daily_roster_snapshots(self, first_day: str, last_day: str) -> dict[str, dict[str, Any]]:
         from .personnel_source import ROSTER_NAMESPACE
 
@@ -8740,7 +8759,7 @@ class LanPortalStateStore:
                     )
                 conn.commit()
 
-    def put_documents(self, namespace: str, payloads: dict[str, dict[str, Any]]) -> None:
+    def put_documents(self, namespace: str, payloads: dict[str, dict[str, Any]], *, only_missing: bool = False) -> None:
         """Commit a validated document batch without exposing a partial refresh."""
         namespace = self._text(namespace)
         if not namespace or any(not self._text(key) for key in payloads):
@@ -8750,6 +8769,24 @@ class LanPortalStateStore:
             with closing(self._connect()) as conn:
                 self._ensure_schema_locked(conn)
                 with conn:
+                    if only_missing:
+                        if table:
+                            raise ValueError("Insert-only batches require a JSON namespace")
+                        # Most repeat polls have no new receipts. Keep those reads
+                        # out of the writer queue and protect concurrent first inserts.
+                        known = {row[0] for row in conn.execute(
+                            "SELECT key FROM json_documents WHERE namespace=? "
+                            "AND key IN (SELECT value FROM json_each(?))",
+                            (namespace, self._json(list(payloads))),
+                        )}
+                        missing = [(namespace, key, self._json(dict(value)), time.time())
+                                   for key, value in payloads.items() if key not in known]
+                        if missing:
+                            conn.executemany(
+                                "INSERT INTO json_documents(namespace, key, payload_json, updated_at) "
+                                "VALUES (?, ?, ?, ?) ON CONFLICT(namespace, key) DO NOTHING", missing,
+                            )
+                        return
                     for key, payload in payloads.items():
                         if table:
                             self._put_table_document_locked(conn, table, key, dict(payload))
@@ -9010,14 +9047,13 @@ class LanPortalStateStore:
         with self._lock:
             with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
+                raw_rows = self._legacy_document_rows_locked(conn, namespace, key_prefix)
                 if table:
                     documents = self._list_table_documents_locked(
                         conn, table, key_prefix
                     )
                     seen = {str(doc.get("key") or "") for doc in documents}
-                    legacy_documents = self._list_legacy_json_documents_locked(
-                        conn, namespace, key_prefix
-                    )
+                    legacy_documents = self._decode_document_rows(raw_rows)
                     migrated = False
                     for legacy in legacy_documents:
                         legacy_key = str(legacy.get("key") or "")
@@ -9035,45 +9071,14 @@ class LanPortalStateStore:
                     if migrated:
                         conn.commit()
                     return sorted(documents, key=lambda item: str(item.get("key") or ""))
-                if key_prefix:
-                    rows = conn.execute(
-                        """
-                        SELECT key, payload_json, updated_at
-                        FROM json_documents
-                        WHERE namespace = ? AND key LIKE ?
-                        ORDER BY key ASC
-                        """,
-                        (namespace, f"{key_prefix}%"),
-                    ).fetchall()
-                else:
-                    rows = conn.execute(
-                        """
-                        SELECT key, payload_json, updated_at
-                        FROM json_documents
-                        WHERE namespace = ?
-                        ORDER BY key ASC
-                        """,
-                        (namespace,),
-                    ).fetchall()
-        documents: list[dict[str, Any]] = []
-        for row in rows:
-            payload = self._loads(str(row["payload_json"] or ""), {})
-            if not isinstance(payload, dict):
-                continue
-            documents.append(
-                {
-                    "key": str(row["key"] or ""),
-                    "payload": payload,
-                    "updated_at": float(row["updated_at"] or 0),
-                }
-            )
-        return documents
+        # Release the store lock before decoding potentially large JSON histories.
+        return self._decode_document_rows(raw_rows)
 
     def list_drill_execution_statuses(self) -> list[dict[str, Any]]:
         """List and count drills without decoding signatures or execution worksheets."""
         if not self.db_path.exists():
             return []
-        with self._lock, closing(self._connect()) as conn:
+        with self._lock, self._operation_connection() as conn:
             self._ensure_schema_locked(conn)
             rows = conn.execute("""
                 SELECT json_extract(payload_json, '$.drill_id') AS drill_id,
@@ -9144,10 +9149,10 @@ class LanPortalStateStore:
                             f"""
                             SELECT key, updated_at
                             FROM {table}
-                            WHERE key LIKE ?
+                            WHERE key GLOB ?
                             ORDER BY key ASC
                             """,
-                            (f"{key_prefix}%",),
+                            (self._document_prefix_pattern(key_prefix),),
                         ).fetchall()
                     else:
                         rows = conn.execute(
@@ -9162,10 +9167,10 @@ class LanPortalStateStore:
                         """
                         SELECT key, updated_at
                         FROM json_documents
-                        WHERE namespace = ? AND key LIKE ?
+                        WHERE namespace = ? AND key GLOB ?
                         ORDER BY key ASC
                         """,
-                        (namespace, f"{key_prefix}%"),
+                        (namespace, self._document_prefix_pattern(key_prefix)),
                     ).fetchall()
                 else:
                     rows = conn.execute(
@@ -10669,7 +10674,7 @@ class LanPortalStateStore:
         indexes: dict[str, dict[str, list[dict]]] = {column: {} for column in columns}
         if not items or not self.db_path.exists():
             return indexes
-        with self._lock, closing(self._connect()) as conn:
+        with self._lock, self._operation_connection() as conn:
             self._ensure_schema_locked(conn)
             for column in columns:
                 values = list({self._text(item.get(column)) for item in items} - {''})
@@ -11136,7 +11141,7 @@ class LanPortalStateStore:
         if not self.db_path.exists():
             return {"active": 0, "deleted": 0, "by_notice_type": {}, "checked_at": time.time()}
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 rows = conn.execute(
                     """
@@ -11168,7 +11173,7 @@ class LanPortalStateStore:
         if not self.db_path.exists():
             return {"active": 0, "deleted": 0, "updated_at": 0.0}
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 row = conn.execute(
                     """
@@ -12933,6 +12938,8 @@ class LanPortalStateStore:
         self,
         session_hash: str,
         payload: dict[str, Any],
+        *,
+        external_feishu: bool = False,
     ) -> None:
         session_hash = self._text(session_hash)
         if not session_hash:
@@ -12971,7 +12978,29 @@ class LanPortalStateStore:
                         created_at,
                     ),
                 )
+                if external_feishu:
+                    self._record_external_feishu_locked(conn, user, now)
                 conn.commit()
+
+    def _record_external_feishu_locked(self, conn, user, now):
+        """Use the session transaction and touch only this local identity, never the personnel source."""
+        oid = user["open_id"]
+        row = conn.execute("SELECT enabled, payload_json FROM auth_permissions WHERE open_id=?", (oid,)).fetchone()
+        previous = json.loads(row["payload_json"]) if row else {}
+        if row and (not row["enabled"] or previous.get("enabled") is False):
+            raise PermissionError("账号已停用")
+        name = self._text(user.get("name") or user.get("en_name"))[:80] or previous.get("name") or "飞书用户"
+        number = self._text(user.get("employee_no"))[:64] or previous.get("feishu_employee_no", "")
+        account = {**(previous or {"role": "building", "enabled": True, "scopes": [], "modules": [],
+                                  "module_grants_version": 2}),
+                   "name": name, "feishu_employee_no": number, "feishu_external": True}
+        if account != previous:
+            conn.execute("""
+                INSERT INTO auth_permissions(open_id, name, role, scopes_json, enabled, payload_json, updated_at)
+                VALUES (?, ?, 'building', '[]', 1, ?, ?)
+                ON CONFLICT(open_id) DO UPDATE SET name=excluded.name, payload_json=excluded.payload_json,
+                    updated_at=excluded.updated_at
+            """, (oid, name, self._json(account), now))
 
     def get_auth_session(
         self,
@@ -13579,7 +13608,7 @@ class LanPortalStateStore:
         if not key or not self.db_path.exists():
             return None
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 row = conn.execute(
                     "SELECT value_json, updated_at FROM backend_runtime WHERE key = ?",
@@ -13621,7 +13650,7 @@ class LanPortalStateStore:
             int(stats["db_bytes"]) + int(stats["wal_bytes"]) + int(stats["shm_bytes"])
         )
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 try:
                     stats["page_count"] = int(
@@ -13973,7 +14002,7 @@ class LanPortalStateStore:
         now = time.time()
         stale_before = now - stale_lease_seconds
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 expired = conn.execute(
                     "SELECT 1 FROM event_outbox WHERE channel = ? "
@@ -14517,7 +14546,7 @@ class LanPortalStateStore:
             return False
         now = time.time()
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
@@ -15628,7 +15657,7 @@ class LanPortalStateStore:
         if not self.db_path.exists():
             return {}
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 rows = conn.execute(
                     """
@@ -15651,7 +15680,7 @@ class LanPortalStateStore:
             return {}
         now = time.time()
         with self._lock:
-            with closing(self._connect()) as conn:
+            with self._operation_connection() as conn:
                 self._ensure_schema_locked(conn)
                 rows = conn.execute(
                     """

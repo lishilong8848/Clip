@@ -1,5 +1,6 @@
 import { cachedRead, invalidateReadKey, invalidateReadCache as clearCachedReads, READ_CACHE_UPDATED, readCacheGeneration, readCacheKey, readIdentityVersion, saveRead, setReadCacheIdentity as identifyCachedReads } from './readCache';
 import { observeBusinessReceipt, repairSyncRevision } from './businessChanges';
+import { portalFetch } from './transport';
 export { READ_CACHE_UPDATED };
 export function invalidateReadCache(): void { clearCachedReads(); window.dispatchEvent(new Event('clipflow-read-cache-reset')); }
 let lastDenied = -Infinity;
@@ -383,9 +384,8 @@ async function requestResponseJson(
   try {
     const preloaded = path.startsWith('/api/auth/status?') ? await hooks.initialAuthResponse : null;
     if (requestSignal.signal.aborted) throw new ApiError('请求已取消。');
-    const response = preloaded ?? await fetch(path, {
+    const response = preloaded ?? await portalFetch(path, {
       ...fetchOptions,
-      credentials: fetchOptions.credentials || "same-origin",
       headers,
       signal: requestSignal.signal,
     });
@@ -461,8 +461,8 @@ export async function requestFile(path: string, options: ApiRequestOptions = {})
   const { timeoutMs = 180_000, ...fetchOptions } = options;
   const requestSignal = requestSignalWithTimeout(fetchOptions.signal, timeoutMs);
   try {
-    const response = await fetch(path, {
-      ...fetchOptions, credentials: fetchOptions.credentials || "same-origin",
+    const response = await portalFetch(path, {
+      ...fetchOptions,
       headers: buildHeaders(fetchOptions, true, path), signal: requestSignal.signal,
     });
     if (!current()) throw accountChanged();

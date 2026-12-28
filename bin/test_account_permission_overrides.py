@@ -1,6 +1,8 @@
 """Permission-override upgrade tests for account level/role/module/scope editing."""
 import copy
 import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch, Mock
 
 from .test_personnel_password_login import _TempDirTestCase, PersonnelLoginHarness, _page, _user
@@ -33,6 +35,128 @@ class AccountPermissionOverrideTests(_TempDirTestCase):
 
     def actor(self, rid):
         return {"open_id": "ou_fixture" + rid, "name": "测试" + rid}
+
+    def feishu_login(self, oid, name="外部测试", auth=None):
+        auth = auth or self.h.auth
+        auth._account_directory_loader = self.h.login.directory
+        redirect = "https://isolated.invalid/callback"
+        state = "isolated-" + str(time.time_ns())
+        auth._state_store.put_auth_oauth_state(auth._secret_hash(state), redirect_uri=redirect,
+                                               next_path="/", expires_at=time.time() + 600)
+        with patch.object(auth, "_exchange_login_code", return_value={
+                "open_id": oid, "name": name, "employee_no": "fixture-001", "role": "admin",
+                "scopes": ["ALL"], "modules": ["accounts"]}):
+            return auth.complete_login(code="fixture", state=state, redirect_uri=redirect)[0]
+
+    def test_feishu_external_local_only_login_grant_revoke_and_disable(self):
+        auth, oid = self.h.auth, "ou_fixtureOutside"
+        root = {"open_id": LI_SHILONG_OPEN_ID}
+        source = copy.deepcopy(self.h.service._records)
+
+        def account():
+            rows = [item for item in self.manager.accounts(actor=root)["items"] if item["open_id"] == oid]
+            self.assertEqual(len(rows), 1)
+            return rows[0]
+
+        def grant(scopes, modules):
+            row = account()
+            self.manager.update({"changes": [{"id": row["id"], "revision": row["revision"], "enabled": True,
+                "level": "L4", "category": "other", "scopes": scopes, "modules": modules}]}, root)
+
+        sid = self.feishu_login(oid)
+        status = auth.public_status(auth.get_session(sid))
+        self.assertTrue(status["logged_in"])
+        self.assertTrue(status["user"]["feishu_external"])
+        self.assertEqual(status["user"]["role"], "building")
+        self.assertEqual(status["scope_options"], [])
+        self.assertEqual(status["user"]["modules"], [])
+        row = account()
+        self.assertEqual((row["name"], row["employee_no"], row["record_id"], row["kind"]),
+                         ("外部测试", "fixture-001", "", "feishu_external"))
+        self.assertTrue(row["can_edit_access"])
+        self.assertFalse(row["can_set_password"])
+        self.assertNotIn(oid, [item["open_id"] for item in self.manager.accounts(actor=self.actor("AS"))["items"]])
+        grant(["A"], ["maintenance"])
+        saved = account()["revision"]
+        self.feishu_login(oid)
+        self.assertEqual(account()["revision"], saved)
+        self.assertEqual(auth.session_scopes(auth.get_session(sid)), ["A"])
+        self.assertEqual(auth.public_user(auth.get_session(sid))["modules"], ["maintenance"])
+        grant([], [])
+        self.assertEqual(auth.session_scopes(auth.get_session(sid)), [])
+        self.assertEqual(auth.account_profile(oid)["modules"], [])
+        row = account()
+        self.manager.delete(row["id"], {"revision": row["revision"]}, root)
+        self.assertIsNone(auth.get_session(sid))
+        with self.assertRaises(PortalError):
+            self.feishu_login(oid)
+        self.assertFalse(account()["enabled"])
+        self.assertEqual(self.h.service._records, source)
+        self.assertEqual(self.h.service._patch_calls, 0)
+
+    def test_external_approval_only_updates_local_permissions(self):
+        oid, auth = "ou_fixtureApplicant", self.h.auth
+        sid = self.feishu_login(oid)
+        before = copy.deepcopy(self.h.service._records)
+        request = auth.create_permission_request(open_id=oid, name="外部申请", scopes=["A"],
+                                                 reason="隔离测试", approver_open_id=LI_SHILONG_OPEN_ID)
+        self.assertEqual(auth.session_scopes(auth.get_session(sid)), [])
+        auth.approve_permission_request(request["request_id"], updated_by=LI_SHILONG_OPEN_ID)
+        self.assertEqual(auth.session_scopes(auth.get_session(sid)), ["A"])
+        self.assertEqual(auth.account_profile(oid)["modules"], [])
+        self.assertTrue(auth.account_profile(oid)["feishu_external"])
+        self.assertEqual(self.h.service._records, before)
+        self.assertEqual(self.h.service._patch_calls, 0)
+
+    def test_feishu_external_merges_with_directory_without_duplicates_or_lost_grants(self):
+        oid = "ou_fixtureJoined"
+        self.feishu_login(oid)
+        row = next(item for item in self.manager.accounts()["items"] if item["open_id"] == oid)
+        self.manager.update({"changes": [{"id": row["id"], "revision": row["revision"], "enabled": True,
+                              "scopes": ["B"], "modules": ["change"]}]}, {"open_id": LI_SHILONG_OPEN_ID})
+        fields = {"姓名": "新增在岗", "员工姓名": _user("新增在岗", oid), "账号性质": "VNET",
+                  "机楼/专业": ["A楼"], "体系岗位": "值班员"}
+        self.h.service._records["recJoined"] = fields
+        self.h.service._pages = [_page([{"record_id": key, "fields": value}
+                                        for key, value in self.h.service._records.items()])]
+        self.h.login.directory(force=True)
+        self.feishu_login(oid)
+        rows = [item for item in self.manager.accounts()["items"] if item["open_id"] == oid]
+        self.assertEqual([(item["id"], item["kind"], item["scopes"], item["modules"]) for item in rows],
+                         [("recJoined", "vnet", ["B"], ["change"])])
+        self.assertNotIn("feishu_external", self.h.auth._permission_user(oid))
+        self.feishu_login(BUILDING_OPEN_ID_MAP["A"])
+        self.assertFalse(self.h.auth.account_profile(BUILDING_OPEN_ID_MAP["A"])["feishu_external"])
+
+    def test_external_parallel_logins_survive_restart_and_cannot_restore_disabled_account(self):
+        def fresh():
+            auth = PortalAuthManager()
+            self.addCleanup(auth.shutdown)
+            self.addCleanup(auth._state_store.shutdown_write_worker)
+            auth._account_directory_provider = lambda: self.h.login.snapshot
+            return auth
+
+        identities = ["ou_parallelOne", "ou_parallelTwo", "ou_parallelOne"]
+        readers = [fresh() for _ in identities]
+        for reader in readers:
+            reader.get_permissions_payload()
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            sessions = list(pool.map(lambda oid, reader: self.feishu_login(oid, auth=reader), identities, readers))
+        restarted = fresh()
+        for oid, sid in zip(identities, sessions):
+            user = restarted.public_user(restarted.get_session(sid))
+            self.assertEqual(user["open_id"], oid)
+            self.assertTrue(user["feishu_external"])
+            self.assertEqual(user["modules"], [])
+        rows = [row for row in restarted.get_permissions_payload()["users"] if row["open_id"] in identities]
+        self.assertEqual(len(rows), 2)
+        reader = readers[0]
+        self.assertTrue(reader.account_profile(identities[0])["enabled"])
+        restarted.remove_permission_user(identities[0], updated_by=LI_SHILONG_OPEN_ID)
+        with self.assertRaises(PortalError):
+            self.feishu_login(identities[0], auth=reader)
+        self.assertFalse(restarted._state_store.get_auth_permissions()["users"][identities[0]]["enabled"])
+        self.assertEqual(self.h.service._patch_calls, 0)
 
     def item(self, rid):
         return next(item for item in self.manager.accounts()["items"] if item["id"] == "rec" + rid)

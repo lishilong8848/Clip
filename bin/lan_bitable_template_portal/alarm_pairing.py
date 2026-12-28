@@ -75,25 +75,35 @@ def hello(manager, address, headers):
     proof=headers.get('x-alarm-proof','')
     if not re.fullmatch('[0-9a-f]{64}',proof) or not hmac.compare_digest(proof,pairing_mac(key,nonce,stamp,'request')):
         raise PermissionError
-    with manager.events.lock('auto-settings'):
-        saved=manager.store.get_document(AREA,PAIR)
-        ready=bool(saved and saved['device']==public and saved['address']==address and saved['host']==device.public)
-        if not saved:
-            requests=_recent(manager.store,now)
-            # Do not let another address replace a pending request for the same public identity.
-            previous=next((r for r in requests if r['device']==public),None)
-            if previous and (previous['address']!=address or previous['stamp']>=int(stamp)):
-                raise PermissionError
-            remaining=[r for r in requests if r['device']!=public]
-            if len(remaining)>=16:
-                raise PermissionError
-            row=dict(device=public,address=address,seen=now,stamp=int(stamp))
-            manager.store.put_document(AREA,PENDING,{'items':[row,*remaining]})
-        paused = ready and not (manager.store.get_document(AREA,'settings') or {}).get('enabled')
+    saved, settings = _approval_or_request(manager, public, address, now, int(stamp))
+    ready=bool(saved and saved['device']==public and saved['address']==address and saved['host']==device.public)
+    paused = ready and not settings.get('enabled')
     if paused and headers.get('x-alarm-flow') == '1':
         return {'ready':False,'paused':True},pairing_mac(key,nonce,stamp,'paused')
     ready = ready and not paused
     return {'ready':ready},pairing_mac(key,nonce,stamp,'ready' if ready else 'pending')
+
+
+def _approval_or_request(manager, public, address, now, stamp):
+    # A paired heartbeat is read-only. Re-check under the writer lock before
+    # inserting a pending request in case approval raced the first read.
+    saved, settings = manager.store.get_alarm_peer_snapshot()
+    if saved:
+        return saved, settings
+    with manager.events.lock('auto-settings'):
+        saved, settings = manager.store.get_alarm_peer_snapshot()
+        if not saved:
+            requests=_recent(manager.store,now)
+            # Do not let another address replace a pending request for the same public identity.
+            previous=next((r for r in requests if r['device']==public),None)
+            if previous and (previous['address']!=address or previous['stamp']>=stamp):
+                raise PermissionError
+            remaining=[r for r in requests if r['device']!=public]
+            if len(remaining)>=16:
+                raise PermissionError
+            row=dict(device=public,address=address,seen=now,stamp=stamp)
+            manager.store.put_document(AREA,PENDING,{'items':[row,*remaining]})
+        return saved, settings
 
 
 def decide(manager,payload,actor):

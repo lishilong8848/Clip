@@ -1,6 +1,7 @@
 """Unified HR hierarchy, action boundaries and API bypass tests (isolated data)."""
 import asyncio
 import copy
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import patch, Mock
 
@@ -86,6 +87,28 @@ class AccountLevelTests(_TempDirTestCase):
                 self.manager.update({"changes": [self.change(rid, enabled=False)]}, actor)
         with self.assertRaises(PasswordLoginError):
             self.manager.delete("recBE", {"revision": self.item("BE")["revision"]}, actor)
+
+    def test_recipient_lists_use_one_identity_connection_even_with_many_people(self):
+        auth = self.h.auth
+        for lookup in (auth.admin_open_ids, lambda: auth.permission_approver_ids(self.actor('AO')['open_id'])):
+            with patch.object(sqlite3, 'connect', wraps=sqlite3.connect) as connect:
+                self.assertIn(LI_SHILONG_OPEN_ID, lookup())
+            reads = [call for call in connect.call_args_list if '?mode=ro' in str(call.args[0])]
+            self.assertEqual(len(reads), 1)
+
+    def test_mutation_batch_reuses_connection_but_never_holds_authorization_results(self):
+        auth = self.h.auth
+        oid = self.actor('AO')['open_id']
+        with patch('lan_bitable_template_portal.feishu_identity_migration.is_identity_quarantined',
+                   side_effect=[False, True, False]) as check:
+            with auth.identity_read_batch():
+                self.assertEqual(auth.scopes_for_open_id(oid), ['A'])
+                self.assertEqual(auth.scopes_for_open_id(oid), [])
+            self.assertEqual(auth.scopes_for_open_id(oid), ['A'])
+        self.assertIs(check.call_args_list[0].args[0], check.call_args_list[1].args[0])
+        self.assertIsNot(check.call_args_list[0].args[0], check.call_args_list[2].args[0])
+        with self.assertRaises(sqlite3.ProgrammingError):
+            check.call_args_list[0].args[0].execute('SELECT 1')
 
     def test_admin_recipients_exclude_departed_or_disabled_h_managers(self):
         auth = self.h.auth

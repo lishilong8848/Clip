@@ -972,11 +972,15 @@ class DrillManagementTests(unittest.TestCase):
             Path(r"D:\下载\21V-JSNTFOC-EOP-PD-306 机柜单路断电故障应急处理流程V1.3.xlsx")
         )
         configuration = detect_drill_configuration(workbook)
-        self.assertEqual(configuration["record_sheet"], "本月（PDU故障）)")
+        # Two exports use the same filename. The four-sheet version has two
+        # horizontal dividers in H14 and one in H15, not three in H15.
+        names = [sheet["name"] for sheet in workbook["sheets"]]
+        four_sheet_export = names == ["封面", "正文", "记录表", "评估表"]
+        self.assertEqual(configuration["record_sheet"], "记录表" if four_sheet_export else "本月（PDU故障）)")
         self.assertEqual(configuration["assessment_sheet"], "评估表")
         slots = {int(item["row"]): int(item["signature_slots"]) for item in configuration["steps"]}
         self.assertEqual(slots[14], 3)
-        self.assertEqual(slots[15], 4)
+        self.assertEqual(slots[15], 2 if four_sheet_export else 4)
         preview_workbook = _parse_workbook(
             Path(r"D:\下载\21V-JSNTFOC-EOP-PD-306 机柜单路断电故障应急处理流程V1.3.xlsx"),
             include_assets_for={

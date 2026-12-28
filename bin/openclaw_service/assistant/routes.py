@@ -122,7 +122,8 @@ def install_assistant_routes(app, host):
                     engine = LighthouseOpenClaw(current_agent, cached_reader=cached_reader,
                         bridge_url=lambda: "http://127.0.0.1:" + str(host.port) + "/api/assistant/openclaw-tools",
                         manager=host.manager)
-                streams = LighthouseStream(current_agent, cached_reader=cached_reader, engine=engine)
+                streams = LighthouseStream(current_agent, cached_reader=cached_reader, engine=engine,
+                                           monthly_reader=getattr(host.portal_bridge, 'monthly_progress', None))
             return streams
 
     async def ready_streams():

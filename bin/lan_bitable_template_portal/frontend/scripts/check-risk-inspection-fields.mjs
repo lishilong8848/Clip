@@ -94,6 +94,7 @@ async function run(version){
         if(url.origin!==origin)return route.abort('blockedbyclient');
         if(url.pathname==='/assets/connection-guard.js')return route.fulfill({body:'',contentType:'application/javascript'});
         if(!url.pathname.startsWith('/api/'))return route.continue();
+        if (url.pathname === '/api/usage/events' && req.method() === 'POST') return route.fulfill({ json: { ok: true, data: { accepted: req.postDataJSON().events.length } } });
         if(built&&await layouts.handle(route,'risk-test'))return;
         if(url.pathname==='/api/auth/status')return route.fulfill({json:{ok:true,data:{logged_in:true,user:{open_id:'ou_risk-test',name:'测试管理员',level:'L0',role:'admin',home_scope:'A',scope_rules:['A','B'],modules:['risk_inspection']},scope_options:[{value:'A',label:'A楼'},{value:'B',label:'B楼'}],default_scope:'A'}}});
         if(url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'risk-fixture'}});

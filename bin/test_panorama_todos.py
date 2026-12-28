@@ -1,4 +1,5 @@
 """Read-only tests. All actors, API data and signing keys are isolated."""
+import asyncio
 import os
 import secrets
 import sys
@@ -81,6 +82,37 @@ class PersonalTodoTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.client.get(self.path+'?scope=A')).status_code,401)
             read.assert_not_awaited()
 
+    async def test_overlapping_reads_share_only_same_scope_and_never_reuse_completed_data(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        calls = []
+        async def upstream(_, rid, scopes):
+            calls.append((rid, scopes))
+            if scopes == ('B',):
+                started.set()
+                await asyncio.wait_for(release.wait(), 3)
+            return {'items': [], 'partial': False}
+
+        with patch.object(feed, 'fetch_tasks', side_effect=upstream):
+            url = self.path + '?scope=B'
+            first = asyncio.create_task(self.client.get(url))
+            await asyncio.wait_for(started.wait(), 3)
+            with patch.object(feed.asyncio, 'shield', wraps=asyncio.shield) as shield:
+                second = asyncio.create_task(self.client.get(url))
+                for _ in range(250):
+                    if shield.called:
+                        break
+                    await asyncio.sleep(.005)
+                self.assertTrue(shield.called)
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            self.assertEqual((await self.client.get(self.path+'?scope=A')).status_code, 200)
+            release.set()
+            self.assertEqual((await second).status_code, 200)
+            self.assertEqual([scope for _,scope in calls], [('B',), ('A',)])
+            self.assertEqual((await self.client.get(url)).status_code, 200)
+            self.assertEqual(len(calls), 3)
+
     async def test_permissions_rechecked_before_response_and_timeout(self):
         async def changed(*_):
             self.grants=['A']
@@ -91,6 +123,41 @@ class PersonalTodoTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('recTodo',r.text)
         with patch.object(feed,'fetch_tasks',side_effect=TimeoutError):
             self.assertEqual((await self.client.get(self.path+'?scope=A')).status_code,503)
+
+    async def test_transient_failure_is_retried_once_but_errors_are_never_empty_success(self):
+        url = self.path+'?scope=B'
+        data = {'items': [], 'partial': False}
+        with patch.object(feed, 'fetch_tasks', side_effect=[httpx.ReadTimeout('fixture'), data]) as read:
+            reply = await self.client.get(url)
+            self.assertEqual(reply.status_code, 200)
+            self.assertEqual(read.await_count, 2)
+        for status, headers, attempts in [(503, {}, 2), (503, {'Retry-After':'30'}, 1), (429, {}, 1), (401, {}, 1)]:
+            request = httpx.Request('GET', 'https://mock.invalid')
+            failure = httpx.HTTPStatusError('fixture', request=request,
+                response=httpx.Response(status, headers=headers, request=request))
+            with patch.object(feed, 'fetch_tasks', side_effect=failure) as read:
+                reply = await self.client.get(url)
+                self.assertEqual(reply.status_code, 503)
+                self.assertFalse(reply.json()['ok'])
+                self.assertEqual(read.await_count, attempts)
+
+    async def test_disabled_bridge_cancels_read_retry(self):
+        async def fail_and_disable(*args):
+            os.environ['LIGHTHOUSE_PANORAMA_TODO_KEY']='off'
+            raise httpx.ReadError('fixture')
+        with patch.object(feed,'fetch_tasks',side_effect=fail_and_disable) as read:
+            reply=await self.client.get(self.path+'?scope=B')
+            self.assertEqual(reply.status_code,403)
+            self.assertEqual(read.await_count,1)
+
+    async def test_one_peer_lookup_retry_is_shared_by_concurrent_readers(self):
+        current = peer.PeerKey()
+        recovered = httpx.Response(200, request=httpx.Request('GET',peer.PEER_URL),
+                                   json={'publicKey':peer.PeerKey().public.hex()})
+        with patch.object(httpx.AsyncClient, 'get', side_effect=[httpx.ConnectError('fixture'), recovered]) as get:
+            keys = await asyncio.gather(*(current.get() for _ in range(8)))
+            self.assertEqual(len(set(keys)), 1)
+            self.assertEqual(get.await_count, 2)
 
     async def test_public_key_only_on_configured_host_user_tasks_are_still_private(self):
         os.environ.pop('LIGHTHOUSE_PANORAMA_TODO_KEY')

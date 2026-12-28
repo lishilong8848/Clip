@@ -11,8 +11,20 @@ from .usage_metrics import STAT_WINDOWS, read_usage_summary, record_usage_events
 
 
 def install_usage_routes(app, controller, runtime):
-    writes = BoundedSemaphore(2)
+    # Absorb bursts from several tabs without letting waiting requests occupy
+    # the shared executor. SQLite only has one writer for this file.
+    submissions = BoundedSemaphore(16)
+    writer = asyncio.BoundedSemaphore(1)
     reads = BoundedSemaphore(2)
+
+    def finished(task):
+        writer.release()
+        if not task.cancelled():
+            task.exception()  # A browser may disconnect before the commit returns.
+
+    def busy():
+        return JSONResponse({"ok": False, "error": "使用统计暂存繁忙。"}, status_code=503,
+                            headers={"Retry-After": "2"})
 
     @app.get("/api/usage/summary")
     async def summary(request: Request):
@@ -37,8 +49,9 @@ def install_usage_routes(app, controller, runtime):
 
     @app.post("/api/usage/events")
     async def receive(request: Request):
-        if not writes.acquire(blocking=False):
-            return JSONResponse({"ok": False, "error": "使用统计暂存繁忙。"}, status_code=503)
+        if not submissions.acquire(blocking=False):
+            logging.warning("使用统计暂存繁忙 stage=admission")
+            return busy()
         try:
             origin = urlsplit(request.headers.get("origin") or request.headers.get("referer") or "")
             expected = urlsplit(controller._request_base_url(request))
@@ -51,18 +64,30 @@ def install_usage_routes(app, controller, runtime):
             if not isinstance(body, dict) or body.keys() != {"events"}:
                 raise ValueError("使用统计请求字段无效。")
             session = await asyncio.to_thread(controller._current_session, request)
-            result = await asyncio.to_thread(record_usage_events, runtime.state_store.db_path.parent,
-                                             body["events"], web_only=True, public_only=not session,
-                                             guest=bool(session and session.get("role") == "guest"))
+            try:
+                await asyncio.wait_for(writer.acquire(), timeout=2)
+            except asyncio.TimeoutError:
+                logging.warning("使用统计暂存繁忙 stage=queue")
+                return busy()
+            # The worker can still commit after HTTP cancellation. Keep its
+            # slot until it finishes and acknowledge only a completed write.
+            try:
+                task = asyncio.create_task(asyncio.to_thread(
+                    record_usage_events, runtime.state_store.db_path.parent, body["events"],
+                    web_only=True, public_only=not session, guest=bool(session and session.get("role") == "guest")))
+            except Exception:
+                writer.release()
+                raise
+            task.add_done_callback(finished)
+            result = await asyncio.shield(task)
             return {"ok": True, "data": result}
         except PermissionError:
             return JSONResponse({"ok": False, "error": "请登录后上报该页面。"}, status_code=401)
         except (ValueError, UnicodeError):
             return JSONResponse({"ok": False, "error": "使用统计请求格式无效。"}, status_code=400)
-        except OSError as exc:
-            logging.warning("使用统计暂存失败 (%s)", type(exc).__name__)
         except Exception as exc:
-            logging.warning("使用统计暂存失败 (%s)", type(exc).__name__)
+            logging.warning("使用统计暂存失败 error=%s sqlite=%s", type(exc).__name__,
+                            getattr(exc, "sqlite_errorname", None))
         finally:
-            writes.release()
+            submissions.release()
         return JSONResponse({"ok": False, "error": "使用统计暂未保存，可稍后重试。"}, status_code=503)

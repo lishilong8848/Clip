@@ -1,5 +1,6 @@
 """Workbench calendar projection tests using isolated Lighthouse data."""
 import asyncio
+from contextlib import nullcontext
 import datetime as dt
 import os
 from pathlib import Path
@@ -214,6 +215,56 @@ class WorkbenchCalendarTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(b['seal_windows'][0]['scopes'],['B'])
         await app.router.shutdown()
 
+    async def test_basic_calendar_shows_only_shift_teams_and_counts_without_business_grants(self):
+        profile = {'level': 'L4', 'enabled': True, 'modules': []}
+        auth = SimpleNamespace(session_scopes=lambda _: [], account_profile=lambda _: profile)
+        session = {'user': {'open_id': 'ou_fixtureBasic'}}
+        controller = SimpleNamespace(_current_session=lambda _: session)
+        app = FastAPI()
+        install_workbench_calendar(app, controller, SimpleNamespace(auth_manager=auth, service=object()))
+        path = '/api/personal-calendar?month=2026-11&view='
+        shifts = {('2026-11-18', 'A', '白'): [{'name': '私密姓名', 'group': 'B班', 'open_id': 'private'},
+                                               {'name': '内部人员', 'group': '姓名和电话'}],
+                  ('2026-11-18', 'H', '夜'): [{'name': '夜班测试', 'group': 'A班'}],
+                  ('2026-12-01', 'B', '夜'): [{'name': '其他日期', 'group': 'C班'}]}
+        with patch('lan_bitable_template_portal.workbench_calendar.read_scheduled_shifts', return_value=shifts) as read, \
+             patch('lan_bitable_template_portal.workbench_calendar.read_roster') as roster, \
+             patch('lan_bitable_template_portal.workbench_calendar.read_changes') as changes:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+                response = await client.get(path+'shifts')
+                self.assertEqual(response.status_code, 200)
+                self.assertIn('no-store', response.headers['cache-control'])
+                self.assertEqual(response.json()['data'], {'month': '2026-11', 'status': 'ready', 'days': {
+                    '2026-11-18': {'A': {'白': {'teams': ['B班'], 'count': 2}},
+                                   'H': {'夜': {'teams': ['A班'], 'count': 1}}}}})
+                for view in ('agenda', 'roster', 'seals', 'shifts&scope=A'):
+                    self.assertEqual((await client.get(path+view)).status_code, 403)
+                profile['enabled'] = False
+                self.assertEqual((await client.get(path+'shifts')).status_code, 403)
+                profile['enabled'] = True
+                session['impersonation'] = {'id': 'test'}
+                self.assertEqual((await client.get(path+'shifts')).status_code, 403)
+                read.assert_called_once()
+                roster.assert_not_called()
+                changes.assert_not_called()
+        await app.router.shutdown()
+
+    async def test_external_calendar_after_explicit_building_grant_stays_within_grant(self):
+        profile = {'level': 'L4', 'enabled': True, 'feishu_external': True, 'modules': []}
+        auth = SimpleNamespace(session_scopes=lambda _: ['A', 'B'], account_profile=lambda _: profile)
+        controller = SimpleNamespace(_current_session=lambda _: {'user': {'open_id': 'ou_fixtureGranted'}})
+        app = FastAPI()
+        install_workbench_calendar(app, controller, SimpleNamespace(auth_manager=auth, service=object()))
+        with patch('lan_bitable_template_portal.workbench_calendar.read_roster', return_value=(self.staff, ['2026-11-18'])), \
+             patch('lan_bitable_template_portal.workbench_calendar.read_seals', return_value=[]), \
+             patch('lan_bitable_template_portal.workbench_calendar.read_panorama_seals', return_value=([], True)):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+                path = '/api/personal-calendar?month=2026-11'
+                self.assertEqual((await client.get(path+'&scope=B')).status_code, 200)
+                self.assertEqual((await client.get(path+'&scope=C')).status_code, 403)
+                self.assertEqual((await client.get(path+'&view=shifts')).status_code, 403)
+        await app.router.shutdown()
+
     async def test_calendar_projects_only_current_user_scopes(self):
         auth = SimpleNamespace(session_scopes=lambda session: ['A', 'B'],
                                account_profile=lambda _: {'level':'L3', 'home_scope':'A', 'modules':['change']},
@@ -418,6 +469,7 @@ class WorkbenchCalendarTests(unittest.IsolatedAsyncioTestCase):
             },
         }
         store = SimpleNamespace(
+            keep_wal_open=nullcontext,
             list_documents=lambda _namespace, key_prefix: [{'payload':row} for key,row in documents.items() if key.startswith(key_prefix)],
             get_document=lambda _namespace,key: documents[key])
         result = read_zhihang_schedule(SimpleNamespace(_state_store=store),'2026-11',{'A'},{'change','risk_inspection','daily'},{'copy'})

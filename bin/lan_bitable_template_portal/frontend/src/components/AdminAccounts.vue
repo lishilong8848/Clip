@@ -7,7 +7,7 @@
     </header>
     <div v-if="myLevel !== 'L2'" class="metrics">
       <div><span>账号总数</span><b>{{ items.length }}</b></div>
-      <div><span>已授权</span><b>{{ items.filter(x => x.enabled && x.scopes.length && !x.blocked_reason).length }}</b></div>
+      <div><span>已授权</span><b>{{ items.filter(x => stateLabel(x) === '已授权').length }}</b></div>
       <div><span>待审批</span><b>{{ pendingCount }}</b></div>
       <div><span>停用 / 待核对</span><b>{{ items.filter(x => !x.enabled || x.blocked_reason).length }}</b></div>
     </div>
@@ -22,7 +22,7 @@
         <label class="search"><Search :size="16" /><input v-model.trim="search" type="search" aria-label="搜索账号" placeholder="姓名、工号、账号名或岗位" /></label>
         <label><span>类型</span><select v-model="kind"><option value="">全部类型</option><option v-for="(label, value) in kinds" :key="value" :value="value">{{ label }}</option></select></label>
         <label><span>所属楼栋</span><select v-model="building"><option value="">全部楼栋</option><option v-for="scope in ownScopeOptions" :key="scope.value" :value="scope.value">{{ scope.label }}</option></select></label>
-        <label><span>状态</span><select v-model="state"><option value="">全部状态</option><option value="ready">已授权</option><option value="pending">未授权</option><option value="disabled">已停用</option><option value="blocked">待核对</option><option value="admin">管理员</option></select></label>
+        <label><span>状态</span><select v-model="state"><option value="">全部状态</option><option value="ready">已授权</option><option value="basic">仅排班</option><option value="pending">未授权</option><option value="disabled">已停用</option><option value="blocked">待核对</option><option value="admin">管理员</option></select></label>
       </div>
       <nav class="category-tabs" aria-label="岗位分类筛选">
         <button v-for="option in categoryTabs" :key="option.value || 'all'" type="button" :class="{ active: category === option.value }" :aria-pressed="category === option.value" @click="category = option.value">{{ option.label }}<span>{{ option.count }}</span></button>
@@ -128,6 +128,7 @@
             <div v-if="draft" class="editor-body" :class="{ 'access-readonly': !canChooseAccess(draft) }">
               <dl><template v-if="myLevel !== 'L2'"><dt>工号</dt><dd>{{ draft.employee_no || '未填写' }}</dd></template><dt>所属楼栋</dt><dd>{{ scopesLabel(draft.own_scopes) }}</dd><dt>权限级别</dt><dd>{{ levelLabel(draft.level) }}</dd><dt>角色</dt><dd>{{ draft.role === 'admin' ? '管理员' : '普通用户' }}</dd><dt>可访问楼栋</dt><dd>{{ scopesLabel(draft.scopes) }}</dd><dt>可用模块</dt><dd :title="moduleLabel(draft.modules)">{{ (draft.modules || []).length }} 项</dd><dt>登录方式</dt><dd>{{ draft.kind === 'external' ? '姓名密码登录' : '飞书登录' }}</dd><dt>OpenID</dt><dd class="identity">{{ draft.open_id || '未关联' }}</dd></dl>
               <p v-if="draft.blocked_reason" class="warning">{{ draft.blocked_reason }}</p>
+              <p v-if="draft.kind === 'feishu_external'" class="muted">仅在灯塔登记，默认可查看排班日历。办理业务需另行授权楼栋和功能。</p>
               <fieldset class="account-state" :disabled="saving || !canEdit(draft)"><legend>账号状态</legend>
                 <label class="check"><input v-model="draft.enabled" type="checkbox" />启用登录</label>
                 <p v-if="!canEdit(draft)" class="warning">当前账号仅可查看此人员信息，同级或上级账号不能修改；本人权限需向上级申请。</p>
@@ -189,7 +190,7 @@ type ModuleOption = { value: string; label: string; group?: string; includes?: s
 const props = defineProps<{ pendingCount: number; permissions: Dict[] }>();
 const emit = defineEmits<{ changed: [] }>();
 const { confirmation, requestConfirmation, resolveConfirmation } = usePageConfirmation();
-const kinds: Record<string, string> = { vnet: 'VNET人员', external: '非VNET人员', duty: '值班账号', legacy: '历史账号', unknown: '类型待核对' };
+const kinds: Record<string, string> = { vnet: 'VNET人员', external: '非VNET人员', feishu_external: '飞书外部账号', duty: '值班账号', legacy: '历史账号', unknown: '类型待核对' };
 const levelLabels: Record<string, string> = { L0: 'L0 超级管理员', L1: 'L1 跨楼超级管理员', L2: 'L2 工程师编辑', L3: 'L3 楼栋主管', L4: 'L4 普通账号' };
 function levelLabel(level?: string) { return level ? levelLabels[level] || level : '未分级'; }
 const policy = ref<Dict>({});
@@ -224,9 +225,10 @@ const abort = new AbortController();
 let directoryCheck:ReturnType<typeof setTimeout>|undefined;
 const directorySyncing=ref(false);
 const ownScopeOptions = computed(() => scopeOptions.value.filter(x => !['ALL', 'CAMPUS'].includes(x.value)));
-const baseFiltered = computed(() => items.value.filter(x => (!search.value || `${x.name} ${x.employee_no} ${x.position}`.toLowerCase().includes(search.value.toLowerCase()))
-  && (!kind.value || x.kind === kind.value) && (!building.value || x.own_scopes.includes(building.value))
-  && (!state.value || (state.value === 'admin' ? x.role === 'admin' : state.value === 'blocked' ? !!x.blocked_reason : state.value === 'disabled' ? !x.enabled : state.value === 'pending' ? !x.scopes.length && x.enabled && !x.blocked_reason : x.enabled && !!x.scopes.length && !x.blocked_reason))));
+const filterStates: Record<string, string> = { active:'已授权', ready:'已授权', basic:'仅排班', pending:'未授权', disabled:'已停用', blocked:'待核对' };
+const baseFiltered = computed(() => items.value.filter(x => (!search.value || `${x.name} ${x.employee_no} ${x.position} ${x.open_id}`.toLowerCase().includes(search.value.trim().toLowerCase()))
+  && (!kind.value || x.kind === kind.value) && (!building.value || (x.kind === 'feishu_external' ? x.scopes : x.own_scopes).includes(building.value))
+  && (!state.value || (state.value === 'admin' ? x.role === 'admin' : stateLabel(x) === filterStates[state.value]))));
 const filtered = computed(() => category.value ? baseFiltered.value.filter(x => x.category === category.value) : baseFiltered.value);
 const categoryTabs = computed(() => {
   const counts = new Map<string, number>();
@@ -498,7 +500,12 @@ function auditModuleChanges(change: Dict): string[] {
 }
 function actionLabel(action: string) { return ({password:'修改密码',delete:'撤销登录',permissions:'修改权限',impersonation_start:'进入代登录',impersonation_stop:'退出代登录',impersonation_request:'管理员代办请求'} as Record<string,string>)[action] || action; }
 function statusLabel(status: string) { return status === 'request_finished' ? '请求已处理，以业务结果为准' : status === 'success' ? '成功' : status === 'failed' ? '未完成' : status === 'denied' ? '已拒绝' : '处理中'; }
-function stateLabel(item: Account) { return item.blocked_reason ? '待核对' : !item.enabled ? '已停用' : item.scopes.length ? '已授权' : '未授权'; }
+function stateLabel(item: Account) {
+  if (item.blocked_reason) return '待核对';
+  if (!item.enabled) return '已停用';
+  if (item.kind === 'feishu_external' && !item.scopes.length) return item.modules?.length ? '已授权' : '仅排班';
+  return item.scopes.length ? '已授权' : '未授权';
+}
 function scopesLabel(scopes: string[]) { return scopes.map(scope => scopeOptions.value.find(x => x.value === scope)?.label || scope).join('、') || '未配置'; }
 function formatTime(timestamp?: number) { return timestamp ? new Date(timestamp * 1000).toLocaleString('zh-CN', { hour12: false }) : '暂无记录'; }
 const accountsPath = '/api/auth/accounts';

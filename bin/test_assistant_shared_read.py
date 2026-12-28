@@ -25,7 +25,7 @@ from openclaw_service.assistant.lighthouse_sources import SCOPES
 
 class Auth(PortalAuthManager):
     def __init__(self):
-        self.profile = {'role': 'building', 'level': 'L4', 'modules': ['event'], 'scope_rules': ['A']}
+        self.profile = {'enabled': True, 'role': 'building', 'level': 'L4', 'modules': ['event'], 'scope_rules': ['A']}
         self.session = {'user': {'open_id': 'ou_self', 'name': '本人'}, 'role': 'person'}
 
     def _account_profile(self, identity):
@@ -68,7 +68,8 @@ class PolicyTests(unittest.TestCase):
     def test_private_paths_writes_and_unclassified_endpoints_are_not_shared(self):
         for path in ('/api/assistant/history', '/api/assistant/files/other', '/api/auth/accounts',
                      '/api/admin/certificates', '/api/signatures/image/other', '/api/qt/settings',
-                     '/api/feishu-workpartner/status', '/api/handover-links', '/api/release-journal', '/api/unknown'):
+                     '/api/feishu-workpartner/status', '/api/handover-links', '/api/release-journal',
+                     '/api/release-journal/fixture', '/api/unknown'):
             with self.subTest(path=path):
                 self.assertFalse(shared_operation({'method': 'GET', 'path': path, 'read_only': True}))
         for method, read_only in (('POST', True), ('PUT', False), ('DELETE', False), ('GET', False)):
@@ -88,7 +89,7 @@ class PolicyTests(unittest.TestCase):
         library._cached = lambda *_: record
         provenance = {'table_key': 'manuals', 'record_id': 'recFixture', 'scopes': ['B'],
             'origin': _digest(['baseFixture', 'tblFixture']), 'config_revision': 1, 'record_revision': 'r1'}
-        original = {'id': 'ou_self', 'modules': ['knowledge'], 'scopes': ['A'], 'is_admin': False}
+        original = {'id': 'ou_self', 'modules': ['documents'], 'scopes': ['A'], 'is_admin': False}
         self.assertFalse(library.can_read_source(original, provenance))
         self.assertTrue(library.can_read_source(shared_query_actor(original), provenance))
         self.assertFalse(library.can_read_source(shared_query_actor(original), {**provenance, 'record_revision': 'old'}))
@@ -178,13 +179,15 @@ class SharedReadTests(unittest.IsolatedAsyncioTestCase):
             await self.authority.invoke(self.context, self.actor, {'operation': {'api_id': 'POST /api/repair-management'}})
         self.assertEqual(self.writes, 0)
 
-    async def test_chat_entry_without_module_grant_does_not_open_message_write_apis(self):
+    async def test_chat_and_message_writes_require_module_grant(self):
         self.assertNotIn('assistant', allowed_modules(self.auth, self.auth.session))
         chat = Request({**self.request.scope, 'path': '/api/assistant/messages'})
-        self.assertIsNone(await module_denial(chat, self.controller, self.runtime))
+        self.assertEqual((await module_denial(chat, self.controller, self.runtime)).status_code, 403)
         message = Request({**self.request.scope, 'method': 'POST', 'path': '/api/message-delivery/send'})
         denial = await module_denial(message, self.controller, self.runtime)
         self.assertEqual(denial.status_code, 403)
+        self.auth.profile['modules'].append('assistant')
+        self.assertIsNone(await module_denial(chat, self.controller, self.runtime))
 
     async def test_shared_detail_preserves_path_parameters_through_validation_and_gateway(self):
         for record_id in ('rec_first', 'rec_second'):

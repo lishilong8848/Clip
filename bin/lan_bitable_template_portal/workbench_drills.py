@@ -143,8 +143,10 @@ def read_batch(store, current):
     runs = (doc['payload'] for doc in store.list_documents(NS, key_prefix='run:'))
     candidates = []
     for run in runs:
+        if run.get('kind') != 'drill':
+            continue
         reference = zhihang._date(run.get('reference_at') or run.get('created_at'))
-        if run.get('kind') == 'drill' and reference and reference <= current and period in {
+        if reference and reference <= current and period in {
                 (month.year, month.month) for month in zhihang._drill_months(reference)}:
             candidates.append((reference, run))
     for _, run in sorted(candidates, key=lambda entry: (entry[0], entry[1].get('finished_at') or ''), reverse=True):
@@ -160,7 +162,8 @@ def read_batch(store, current):
     return ()
 
 
-def pending_drills(store, roster, scope, current, *, professions=None, member=None, note_actor=None):
+def pending_drills(store, roster, scope, current, *, professions=None, member=None, note_actor=None,
+                   batch_reader=None):
     (day, shift), _ = handover_shifts(current)
     date = day.isoformat()
     _, end = windows(date, shift)
@@ -169,7 +172,7 @@ def pending_drills(store, roster, scope, current, *, professions=None, member=No
     result = {'scope': scope, 'date': date, 'shift': shift, 'month': current.strftime('%Y-%m'),
               'valid_until': min(end, next_month).isoformat(), 'items': [], 'partial': False}
     try:
-        batch = read_batch(store, current)
+        batch = batch_reader() if batch_reader is not None else read_batch(store, current)
     except (OSError, sqlite3.Error) as exc:
         raise DrillSourceUnavailable('智航演练执行快照无法读取。') from exc
     plans = []
@@ -192,7 +195,7 @@ def pending_drills(store, roster, scope, current, *, professions=None, member=No
         snapshot = roster(date)
     except Exception:
         raise DrillSourceUnavailable('本班排班暂不可用。') from None
-    if snapshot.get('date') != date or snapshot.get('complete') is not True:
+    if not isinstance(snapshot, dict) or snapshot.get('date') != date or snapshot.get('complete') is not True:
         raise DrillSourceUnavailable('本班排班尚未核验。')
     staff = [p for p in snapshot['people'] if p.get('scope') == scope and p.get('shift') == shift
              and p.get('duty_kind') != '长白']

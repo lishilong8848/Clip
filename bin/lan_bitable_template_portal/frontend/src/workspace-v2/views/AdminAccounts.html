@@ -8,12 +8,12 @@
   <p v-if="error" role="alert">{{ error }}</p><p v-if="warning" role="status">{{ warning }}</p><p v-if="notice" role="status">{{ notice }}</p>
   <template v-if="tab==='accounts'">
     <div class="account-queries">
-    <label class="serenity-search"><Search :size="15"/><input v-model="search" type="search" aria-label="搜索账号" placeholder="姓名、工号或岗位"></label>
+    <label class="serenity-search"><Search :size="15"/><input v-model="search" type="search" aria-label="搜索账号" placeholder="姓名、工号、岗位或 OpenID"></label>
     <select v-model="kind" aria-label="账号类型"><option value="">全部类型</option><option v-for="(label,key) in kinds" :value="key" :key="key">{{ label }}</option></select>
     <select v-model="building" aria-label="楼栋"><option value="">全部授权楼栋</option><option v-for="scope in ownScopeOptions" :key="scope.value" :value="scope.value">{{ scope.label }}</option></select>
     <select v-model="v2Level" aria-label="筛选权限级别"><option value="">全部级别</option><option v-for="level in [...new Set(items.map(item=>item.level))].filter(Boolean).sort()" :key="level" :value="level">{{ levelLabel(level) }}</option></select>
     <select v-model="category" aria-label="筛选岗位"><option v-for="row in categoryTabs" :key="row.value" :value="row.value">{{ row.label }} · {{ row.count }}</option></select>
-    <select v-model="state" aria-label="授权状态"><option value="">全部状态</option><option value="active">已授权</option><option value="pending">未授权</option><option value="disabled">已停用</option><option value="blocked">待核对</option><option value="admin">管理员</option></select>
+    <select v-model="state" aria-label="授权状态"><option value="">全部状态</option><option value="active">已授权</option><option value="basic">仅排班</option><option value="pending">未授权</option><option value="disabled">已停用</option><option value="blocked">待核对</option><option value="admin">管理员</option></select>
     <button type="button" class="access-reset" :disabled="!(search||kind||building||v2Level||category||state)" @click="search=kind=building=v2Level=category=state=''">重置筛选</button>
     </div>
     <div class="access-tools">
@@ -38,10 +38,10 @@
         <label class="access-identity">
           <input v-if="canSelectModules(item)" type="checkbox" :disabled="saving||loading||(!selectedIds.has(item.id)&&selectedIds.size>=300)" :checked="selectedIds.has(item.id)" :aria-label="'选择 '+item.name" @change="selectModuleAccount(item,($event.target as HTMLInputElement).checked)">
           <span v-else class="access-placeholder" aria-hidden="true"></span>
-          <strong>{{ item.name }}</strong>
+          <strong>{{ item.name }}<small v-if="item.kind==='feishu_external'" style="display:block;font-weight:400;color:var(--cf-muted)">{{ kinds[item.kind] }}</small></strong>
         </label>
         <span class="access-job" :title="item.position">{{ categoryLabel(item.category) }}</span>
-        <span class="access-building">{{ scopesLabel(item.own_scopes) }}</span>
+        <span class="access-building">{{ item.kind==='feishu_external' ? (item.scopes.length ? '授权 ' + scopesLabel(item.scopes) : '未分配') : scopesLabel(item.own_scopes) }}</span>
         <span class="access-level">{{ levelLabel(item.level) }}</span>
         <span class="access-state" :data-status="stateLabel(item)">{{ stateLabel(item) }}</span>
         <div class="serenity-actions"><button type="button" :disabled="saving||loading" @click="openAccount(item)">查看账号</button><button v-if="item.can_impersonate" type="button" :disabled="saving||loading" @click="requestImpersonation(item)">代登录</button></div>
@@ -56,6 +56,7 @@
     <section ref="editor" tabindex="-1" class="serenity-decision account-dialog account-detail-panel" role="dialog" aria-modal="true" :aria-label="draft.name+' 账号详情'">
       <header><h2>{{ draft.name }} <span class="access-subtitle">账号详情</span></h2><button type="button" :disabled="saving" aria-label="关闭账号详情" @click="closeEditor">×</button></header>
       <p><template v-if="myLevel!=='L2' && draft.employee_no">{{ draft.employee_no }} · </template>{{ draft.position || categoryLabel(draft.category) }} · {{ stateLabel(draft) }} · {{ draft.kind==='external'?'姓名密码登录':'飞书登录' }}</p>
+      <p v-if="draft.kind==='feishu_external'" style="overflow-wrap:anywhere"><strong>飞书外部账号</strong> · 仅在灯塔登记 · {{ draft.open_id }}</p>
       <p v-if="editorError" role="alert">{{ editorError }} <button v-if="v2Stale" type="button" :disabled="saving" @click="v2ReloadEditor">重新读取账号</button></p><p v-if="draft.blocked_reason" role="status">{{ draft.blocked_reason }}</p>
       <div class="settings-fields"><label>权限等级<select v-model="draft.level" :disabled="saving||!canChooseAccess(draft)" @change="changeLevel">
         <option v-for="option in accessLevelOptions" :key="option.value" :value="option.value" :disabled="option.disabled">{{ option.label }}</option></select></label>
@@ -64,7 +65,8 @@
       <p v-for="message in missingReadGrants(draft.modules)" :key="message" class="warning" role="status">{{ message }}</p>
       <fieldset class="account-grants"><legend>功能授权 · {{ draft.modules?.length || 0 }} 项</legend>
         <AccountGrantOptions :key="draft.id" v-model="draft.modules" :options="moduleOptions" :selectable="draftModuleIds" :disabled="saving||loading||v2Stale||!canEditAccess(draft)" />
-        <p>个人工作台随登录开放。班前检查需授权，并按值班安排显示。</p></fieldset>
+        <p v-if="draft.kind==='feishu_external'">默认可查看排班日历。办理业务需另行授权楼栋和功能。</p>
+        <p v-else>个人工作台随登录开放。班前检查需授权，并按值班安排显示。</p></fieldset>
       <div v-if="canEdit(draft) || canSaveAccess(draft) || draft.can_delete" class="serenity-heading account-decisions">
         <div v-if="canEdit(draft)" class="serenity-actions"><label><input v-model="draft.enabled" type="checkbox" :disabled="saving">启用账号</label><button type="button" :disabled="saving||v2Stale||v2PermissionsDirty||!v2AccessDirty" @click="saveEnabled">保存账号状态</button></div>
         <div class="serenity-actions"><button v-if="draft.can_delete" type="button" :disabled="saving||v2Stale" @click="deleteAccount(draft)">撤销登录权限</button>

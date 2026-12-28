@@ -326,6 +326,20 @@ def read_scheduled_shifts(service, month):
     return dict(groups)
 
 
+def shift_summary(month, scheduled):
+    """Project only known shift codes and headcounts, never the personnel records."""
+    dates = {day.isoformat() for day in month_dates(month)}
+    result = {}
+    for (day, floor, shift), staff in scheduled.items():
+        if day not in dates or floor not in BUILDINGS or shift not in {'白', '夜'} or not staff:
+            continue
+        teams = sorted({row['group'] for row in staff
+                        if re.fullmatch(r'[A-Za-z甲乙丙丁一二三四五六七八九十0-9]{1,2}(?:班|组|班组)?', row.get('group') or '')})
+        result.setdefault(day, {}).setdefault(floor, {})[shift] = {
+            'teams': teams, 'count': len({row['name'] for row in staff if row.get('name')})}
+    return result
+
+
 def merge_scheduled_roster(roster, scheduled, profiles):
     by_name = defaultdict(list)
     def key(name):
@@ -496,15 +510,22 @@ ZHIHANG_CALENDAR = {
 
 
 def read_zhihang_schedule(service, month, scopes, modules, native_numbers, *, professions=None):
-    from .zhihang_data_sources import _BUILDINGS, _date, _plan_range
-    from .zhihang_data_sync import NS
-
     kinds = {kind for kind, (grant, *_columns) in ZHIHANG_CALENDAR.items() if grant in modules}
     if not kinds:
         return {}
     store = service._state_store
+    # Older months can span many runs. Reuse the SQLite connection only for
+    # this worker's local reads; no shared cache of personnel or permissions.
+    with store.keep_wal_open():
+        return _read_zhihang_runs(store, month, scopes, kinds, native_numbers, professions)
+
+
+def _read_zhihang_runs(store, month, scopes, kinds, native_numbers, professions):
+    from .zhihang_data_sources import _BUILDINGS, _date, _plan_range
+    from .zhihang_data_sync import NS
+
     runs = [doc['payload'] for doc in store.list_documents(NS, key_prefix='run:')
-            if doc['payload'].get('status') == 'success' and doc['payload'].get('kind') in kinds]
+            if doc['payload'].get('status') == 'success' and doc['payload'].get('kind') in kinds and doc['payload'].get('id')]
     days = defaultdict(list)
     for run in sorted(runs, key=lambda run: (run.get('reference_at') or run.get('created_at', ''), run.get('finished_at', '')), reverse=True):
         kind = run['kind']
@@ -576,11 +597,20 @@ def install_workbench_calendar(app, controller, runtime):
             asyncio.to_thread(auth.session_scopes, session),
             asyncio.to_thread(auth.account_profile, open_id),
             asyncio.to_thread(allowed_modules, auth, session))
+        if request.query_params.get('view') == 'shifts':
+            if not profile.get('enabled') or scope != 'ALL' or granted_scopes or session.get('impersonation'):
+                return JSONResponse({'ok': False, 'error': '当前账号不可查看基础排班。'}, status_code=403)
+            scheduled, fresh = await reads.read(('值班概览', month),
+                lambda: read_scheduled_shifts(runtime.service, month), timeout=5, cached_wait=1)
+            return JSONResponse({'ok': True, 'data': {
+                'month': month, 'days': shift_summary(month, scheduled or {}),
+                'status': 'unavailable' if scheduled is None else 'ready' if fresh else 'stale'}},
+                headers={'Cache-Control': 'private, no-store'})
         scopes = set(BUILDINGS if 'ALL' in granted_scopes else BUILDINGS.intersection(granted_scopes))
         level = profile.get('level')
         professions = engineer_professions(profile)
         is_h_admin = profile.get('category') == 'duty' and profile.get('home_scope') == 'H' and await asyncio.to_thread(auth.is_admin, session)
-        if not is_h_admin and (level in {'L3','L4'} or profile.get('category') == 'duty'):
+        if not is_h_admin and not profile.get('feishu_external') and (level in {'L3','L4'} or profile.get('category') == 'duty'):
             home = profile.get('home_scope')
             scopes &= {home} if home else scopes if len(scopes) == 1 else set()
         if scope in BUILDINGS:

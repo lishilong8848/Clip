@@ -10736,6 +10736,22 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
             self.assertEqual(snapshot["records"], [])
             self.assertEqual(snapshot["zhihang_records"], [])
 
+    def test_scope_overview_reuses_repair_read_but_not_filtered_rows_or_previous_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = self._new_temp_service(Path(tmp))
+            service._repair_snapshots_enabled = True
+            projects = [_build_repair_record("rec-" + code, title="检修" + code, building=code + "楼")
+                        for code in ("A", "B", "C")]
+            with patch.object(service, "_workbench_repair_snapshot",
+                              side_effect=[(projects, {"rec-B"}), ([], set())]) as reads:
+                first = service.get_scope_overview(scopes=["A", "B"], ongoing_items=[])
+                self.assertEqual(reads.call_count, 1)
+                self.assertEqual({code: item["repair_pending"] for code, item in first["scopes"].items()},
+                                 {"A": 1, "B": 0})
+                second = service.get_scope_overview(scopes=["A"], ongoing_items=[])
+                self.assertEqual(reads.call_count, 2)
+                self.assertEqual(second["scopes"]["A"]["repair_pending"], 0)
+
     def test_query_records_reads_sqlite_scope_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:
             service = self._new_temp_service(Path(tmp))
@@ -22287,8 +22303,7 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
                 side_effect=fake_data_path,
             ):
                 manager = PortalAuthManager()
-                self._attach_portal_hr(manager, {"recA": self._person("recA", "ou_a", "A楼", ["A"], "值班员")})
-                manager.sync_directory_permissions(manager._account_directory_provider()["people"].values())
+                self._attach_current_account_hr(manager, {"recA": self._person("recA", "ou_a", "A楼", ["A"], "值班员")})
                 session = {
                     "user": {"open_id": "ou_a", "name": "A楼"},
                     "role": "building",
@@ -31253,15 +31268,51 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
             "内部维修单名称",
         )
 
-        search_payload = service.get_repair_management_status(
-            scope="E",
-            query="冷机高压",
-        )
+        with patch.object(service, "_load_repair_management_event_records",
+                          wraps=service._load_repair_management_event_records) as events:
+            search_payload = service.get_repair_management_status(
+                scope="E", query="冷机高压", force_refresh=True,
+            )
+            events.assert_called_once_with(force_refresh=True)
         self.assertEqual(search_payload["total"], 1)
         self.assertEqual(
             search_payload["records"][0]["record_id"],
             "rec_project",
         )
+
+    def test_repair_management_status_batches_misses_but_only_caches_confirmed_absence(self):
+        service = _TestMaintenancePortalService()
+        service._load_repair_management_event_records = lambda **kwargs: ([], {}, [])
+        service._event_source_config = lambda: ("fixture", "events", "events")
+        service._auth_headers = lambda: {}
+        requests = []
+        def fetch(method, url, **kwargs):
+            self.assertEqual(method, "POST")
+            self.assertTrue(url.endswith("/records/batch_get"))
+            ids = kwargs["json_payload"]["record_ids"]
+            requests.append(ids)
+            if len(requests) == 1:
+                return {"code": 0, "data": {
+                    "absent_record_ids": ["rec01"], "forbidden_record_ids": ["rec02"],
+                    "records": [{"record_id": rid, "fields": {"告警描述": "告警" + rid}}
+                                for rid in reversed(ids + ["recOther"]) if rid not in {"rec01", "rec03"}],
+                }}
+            raise TimeoutError()
+        service._request_payload = fetch
+        rows = [{"source_event_id": f"rec{i:02}", "title": "原值"} for i in range(56)]
+        warnings = service._enrich_repair_management_status_events(rows)
+        self.assertEqual([len(ids) for ids in requests], [50, 6])
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(rows[0]["title"], "告警rec00")
+        self.assertEqual(rows[49]["title"], "告警rec49")
+        self.assertTrue(rows[1]["event_relation_stale"])
+        for i in (2, 3, 51):
+            self.assertEqual(rows[i]["title"], "原值")
+            self.assertNotIn("event_relation_stale", rows[i])
+        self.assertEqual(set(service._repair_management_missing_event_ids), {"rec01"})
+        service._enrich_repair_management_status_events(rows)
+        self.assertNotIn("rec01", requests[2])
+        self.assertIn("rec02", requests[2])
 
     def test_repair_management_status_skips_archived_event_relation(self):
         service = _TestMaintenancePortalService()

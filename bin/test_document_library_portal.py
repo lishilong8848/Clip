@@ -594,7 +594,9 @@ class DocumentLibraryPortalTests(LibraryFixture):
 
 
 class DocumentLibraryWorkerTests(LibraryFixture):
-    def test_worker_startup_indexes_portal_database_without_assistant_requests(self):
+    def test_first_authorized_library_read_starts_indexing_without_a_chat(self):
+        import httpx
+        from unittest.mock import AsyncMock
         from openclaw_service.assistant.routes import install_assistant_routes
         workers, libraries = [], []
         def build_knowledge(root, **kwargs):
@@ -610,18 +612,29 @@ class DocumentLibraryWorkerTests(LibraryFixture):
             expected_revision=source['revision']), key='manuals')
         model = SimpleNamespace(close=Mock())
         host = SimpleNamespace(state=Path(self.temp) / 'lighthouse_openclaw',
-            store=object(), portal_bridge=SimpleNamespace(search=Mock()))
+            store=object(), portal_bridge=SimpleNamespace(search=Mock()),
+            authorize=AsyncMock(return_value={**actor(), 'is_guest': True}))
         with patch.dict(os.environ, {'LIGHTHOUSE_AGENT_ENGINE': 'legacy'}), \
                 patch('lan_bitable_template_portal.document_library.DocumentLibraryService', side_effect=build_library), \
                 patch('openclaw_service.assistant.lighthouse_knowledge.KnowledgeBase', side_effect=build_knowledge), \
                 patch('openclaw_service.assistant.routes.LighthouseAssistant', return_value=SimpleNamespace(model=model)), \
                 patch('openclaw_service.assistant.lighthouse_knowledge_summary.summarize',
                     side_effect=lambda model, text, name, location, **kwargs: text) as summarize:
-            hooks = install_assistant_routes(FastAPI(), host)
+            app = FastAPI()
+            hooks = install_assistant_routes(app, host)
             async def exercise():
                 try:
                     self.enterContext(patch('socket.socket.connect', side_effect=AssertionError('No network')))
                     await hooks['startup']()
+                    self.assertFalse(workers)
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+                        denied = await client.get('/api/assistant/knowledge')
+                        self.assertEqual(denied.status_code, 403)
+                        self.assertFalse(workers)
+                        host.authorize.return_value = actor()
+                        allowed = await client.get('/api/assistant/knowledge')
+                        self.assertEqual(allowed.status_code, 200, allowed.text)
+                        self.assertEqual(len(workers), 1)
                     deadline = time.monotonic() + 10
                     while time.monotonic() < deadline:
                         if workers and libraries and workers[0].search(actor(), 'Alpha policy')['items']:

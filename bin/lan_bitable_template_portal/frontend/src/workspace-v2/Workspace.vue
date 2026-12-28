@@ -18,7 +18,7 @@
           </div>
         </header>
         <ImpersonationBanner v-if="user.impersonation" :info="user.impersonation" @expired="impersonationExpired=$event" @leaving="impersonationLeaving=true" />
-        <TopNavigation v-if="desktopNavigation && !impersonationBlocked && loggedIn && !publicLink && !printMode && user.role !== 'guest'" :groups="menuGroups" :selected="selectedMenu" @select="selectMenu" @open="loadAuth">
+        <TopNavigation v-if="desktopNavigation && !impersonationBlocked && loggedIn && !publicLink && !printMode && user.role !== 'guest'" :groups="menuGroups" :selected="selectedMenu" @select="selectMenu" @open="checkNavigationAccess">
           <template #account>
             <NPopover :show="appsOpen" trigger="click" placement="bottom-end" raw
               :show-arrow="false" :animated="false" @update:show="showApps">
@@ -59,8 +59,9 @@
           <NAlert v-if="operationError" type="error" :bordered="false" closable role="alert" class="v2-alert" @close="operationError=''">{{ operationError }}</NAlert>
           <NResult v-if="denied" status="403" title="没有该功能权限" description="如果管理员刚完成授权，可重新核验当前账号的权限。"><template #footer><NSpace justify="center"><NButton type="primary" :loading="checkingAuth" @click="loadAuth">重新核验权限</NButton><NButton @click="navigate('/?view=permission')">申请权限</NButton></NSpace></template></NResult>
           <NResult v-else-if="loggedIn && unsupportedScope" status="info" :title="scopeLabel + '尚未接入此业务'" description="原业务目前仅支持 A–E 楼，未使用其他楼栋的数据代替。"><template #footer><NButton v-if="user.role === 'admin' && ['drills','critical_guard'].includes(activeModule)" type="primary" @click="navigate(route.pathname+'?mode=admin')"><Settings :size="16" />管理员入口</NButton></template></NResult>
-          <AccessRequest v-else-if="loggedIn && permissionPage" :key="String(user.open_id)" :user="user" @back="navigate('/?view=my')" @changed="loadAuth" />
-          <AuthPanels v-else-if="!publicLink && (!loggedIn || passwordPage || !scopes.length && !['learning','knowledge','documents','eop_scenarios',zhihangDataModule.id,usageStatisticsModule.id].includes(activeModule) && !assignedRiskPage)"
+          <AccessRequest v-else-if="loggedIn && permissionPage" :key="String(user.open_id)" :user="user" @back="navigate(basicAccess ? '/' : '/?view=my')" @changed="loadAuth" />
+          <ShiftCalendar v-else-if="basicAccess && workbenchActive && !passwordPage" :key="identityKey" @request="navigate('/?view=permission')" />
+          <AuthPanels v-else-if="showAuthPanel"
             :checking="false" :logged-in="loggedIn" :user="user" :login-url="loginUrl" :busy="permissionBusy" :request="permission" :requestable-scopes="requestableScopes" :password-settings="passwordPage" :show-back="loggedIn" :title="permissionPage?'申请楼栋权限':''" @back="navigate('/?view=my')" @update-request="Object.assign(permission, $event)" @submit="submitPermission" @confirm="submitPermission" />
           <template v-else>
             <header v-if="user.role==='guest' && !publicLink" class="guest-session">
@@ -178,6 +179,7 @@ const WorkOrderWorkspace = lazy(() => import('./WorkOrderWorkspace.vue'));
 const NoticeWorkspace = lazy(() => import('./NoticeWorkspace.vue'));
 const NoticeSopManager = lazy(() => import('./NoticeSopManager.vue'));
 const AuthPanels = lazy(() => import('../components/AuthPanels.vue'));
+const ShiftCalendar = lazy(() => import('../components/ShiftCalendar.vue'));
 const AccessRequest = lazy(() => import('./AccessRequest.vue'));
 const AccountCertificate = lazy(() => import('./AccountCertificate.vue'));
 const pages: Record<string, any> = {
@@ -242,6 +244,15 @@ let disposed = false, timer = 0;
 let authRead:AbortController|undefined;
 function cancelAuth(){authRead?.abort();authRead=undefined;checkingAuth.value=false;window.clearTimeout(timer);}
 function refreshAuth(){cancelAuth();void loadAuth();}
+let lastMenuRead = -Infinity;
+function checkNavigationAccess() {
+  // Opening adjacent menus is one interaction. Grant changes, 403s, focus
+  // and explicit refreshes still bypass this menu-only window.
+  const now = performance.now();
+  if (!authError.value && now - lastMenuRead < 2000) return;
+  lastMenuRead = now;
+  void loadAuth();
+}
 function onAccountGrantsChanged(event:StorageEvent){if(event.key===ACCOUNT_GRANTS_CHANGED&&loggedIn.value)refreshAuth();}
 const watermarkDay=beijingDate();
 function preventSignatureDrag(event:DragEvent){const image=(event.target as Element)?.closest?.('img');if(image&&(image.src.includes('/api/signatures/')||image.alt.includes('签名')))event.preventDefault();}
@@ -252,6 +263,7 @@ const identityKey = computed(() => JSON.stringify([user.value.open_id, user.valu
 const activeModule = computed(() => moduleForRoute(route.value));
 const view = computed(() => activeModule.value === 'pre_shift' ? 'pre_shift' : route.value.searchParams.get('view') || 'home');
 const workbenchActive = computed(() => route.value.pathname === '/' && view.value === 'home' && !route.value.searchParams.get('mode'));
+const basicAccess = computed(() => loggedIn.value && user.value.enabled && user.value.role !== 'guest' && !user.value.impersonation && !scopes.value.length);
 const homeViews = ['home', 'tasks', 'functions'];
 const mobileActive = computed(() => route.value.pathname === '/' && (route.value.searchParams.get('account') === 'password' || ['my', 'permission'].includes(view.value)) ? 'my' : route.value.pathname === '/' && !route.value.searchParams.get('mode') && (homeViews.includes(view.value)||view.value==='assistant') ? view.value : 'functions');
 const inspectionVisit = computed(() => !checking.value && !loggedIn.value && !authError.value && route.value.pathname === '/daily-inspection');
@@ -263,6 +275,7 @@ const usageStatisticsAllowed = computed(() => user.value.role === 'admin' && !us
 const inspectionAvailable = computed(() => scopes.value.some(scope => ['ALL','D','E'].includes(scope.value)));
 const denied = computed(() => {
   if (!loggedIn.value || publicLink.value) return false;
+  if (basicAccess.value && workbenchActive.value) return false;
   // Stocktake card links use scope=focus/review. The stocktake session authorizes building.
   if (activeModule.value==='inventory_stocktake') return !canReadStocktake(granted.value);
   if (activeModule.value && activeModule.value !== 'accounts' &&
@@ -299,9 +312,15 @@ provide('life-guide-owner',computed(()=>String(user.value.open_id || '')));
 watch([route,identityKey],()=>{const value=route.value.searchParams.get('scope');if(scopeOwner(user.value)&&value&&scopes.value.some(s=>s.value===value)){rememberedScopes.value={...rememberedScopes.value,[scopeFamily(activeModule.value)]:value};saveScopeMemory(user.value,rememberedScopes.value);}},{flush:'sync'});
 const noticeActive = computed(() => loggedIn.value && !checking.value && !denied.value && route.value.pathname === '/workbench-lite');
 const assistantLoadIdentity=ref('');
-function enableAssistant(){assistantLoadIdentity.value=identityKey.value;}
-watch([route,identityKey,loggedIn,checking],(_value,_previous,onCleanup)=>{
+// A phone already has a dedicated assistant tab. Avoid loading its full chat
+// bundle and appearance data behind an invisible launcher on the home page.
+function enableAssistant(){
+  if (!desktopNavigation.value && workbenchActive.value) return;
+  assistantLoadIdentity.value=identityKey.value;
+}
+watch([route,identityKey,loggedIn,checking,desktopNavigation],(_value,_previous,onCleanup)=>{
   if(!loggedIn.value||checking.value||!granted.value.includes('assistant')||assistantLoadIdentity.value===identityKey.value)return;
+  if (!desktopNavigation.value && workbenchActive.value) return;
   const params=route.value.searchParams;
   const noticeList=noticeActive.value&&
     !['record_id','active_item_id','change_confirmation'].some(key=>params.has(key));
@@ -343,6 +362,10 @@ const unsupportedScope=computed(()=>!moduleAdminMode.value&&['critical_guard','d
 const scopeLabel = computed(() => scopes.value.find(s => s.value === currentScope.value)?.label || currentScope.value);
 const passwordPage = computed(() => loggedIn.value && route.value.searchParams.get('account') === 'password' && user.value.login_method === 'password');
 const permissionPage = computed(() => view.value === 'permission');
+const showAuthPanel = computed(() => !publicLink.value && (!loggedIn.value || passwordPage.value ||
+  !scopes.value.length && !(basicAccess.value && (workbenchActive.value || view.value === 'my' && route.value.pathname === '/')) &&
+  !['learning','knowledge','documents','eop_scenarios',zhihangDataModule.id,usageStatisticsModule.id].includes(activeModule.value) &&
+  !assignedRiskPage.value));
 const levelLabel = computed(() => ({ L0:'超级管理员',L1:'全楼管理员',L2:'工程师',L3:'楼栋主管',L4:'成员' }[String(user.value.level)] || '成员'));
 const categoryLabel = computed(() => ({ manager:'经理',supervisor:'主管',engineer:'工程师',duty:'值班账号',operator:'值班员',shift_leader:'值班长' }[String(user.value.category)] || '工作空间'));
 const settingsTabs = [{key:'permissions',label:'账号与权限'},{key:'status',label:'后台状态'},{key:'handover',label:'交接班链接配置'},{key:'mop',label:'MOP 配置'},{key:'feishu',label:'飞书智能体'},{key:'dingtalk',label:'钉钉推送'},{key:'alarm-scan',label:'告警扫码中转'},{key:'alarm-auto',label:'告警自动通报'},{key:'development',label:'开发问题与更新记录'},{key:'pressure',label:'高级诊断'}];
@@ -419,7 +442,7 @@ const workbenchTools=ref<HTMLElement>();
 async function showApps(open:boolean){
   appsOpen.value=open;
   if(!open)return;
-  void loadAuth();
+  checkNavigationAccess();
   await nextTick();
   if(appsOpen.value)appsPanel.value?.querySelector<HTMLInputElement>('input')?.focus({preventScroll:true});
 }
@@ -458,7 +481,7 @@ const mobileTabs = computed(() => [
   ...(!user.value.impersonation&&granted.value.includes('assistant')?[{value:'assistant',label:'助手',icon:MessageCircle}]:[]),{value:'my',label:'我的',icon:UserRound},
 ]);
 function selectMobileTab(value:string){
- if(value==='functions')void loadAuth();
+ if(value==='functions')checkNavigationAccess();
  const current=route.value;
  if(current.pathname==='/' && view.value===value && !current.searchParams.has('mode') && !current.searchParams.has('account'))return;
  const url=new URL('/',current);
@@ -631,8 +654,7 @@ watch(() => checking.value || !loggedIn.value ? 'public' : user.value.role === '
 provideUsage('web_v2', () => {
   if (checking.value || impersonationBlocked.value || denied.value || loggedIn.value && unsupportedScope.value) return '';
   if (loggedIn.value && permissionPage.value) return 'auth/permission';
-  if (!publicLink.value && (!loggedIn.value || passwordPage.value || !scopes.value.length &&
-      !['learning','knowledge','documents','eop_scenarios',zhihangDataModule.id,usageStatisticsModule.id].includes(activeModule.value) && !assignedRiskPage.value)) return 'auth_panel';
+  if (showAuthPanel.value) return 'auth_panel';
   if (handoverOpen.value && workbenchActive.value) return 'handover/main';
   return usageRoute(route.value.pathname, route.value.searchParams);
 });

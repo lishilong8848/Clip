@@ -21,8 +21,9 @@ await context.route('**/*',route=>{
   const req=route.request(),url=new URL(req.url());
   if(url.origin!==origin)return route.abort();
   if(!url.pathname.startsWith('/api/'))return route.continue();
-  assert.equal(req.method(),'GET','no business writes during layout verification');
   const ok=data=>route.fulfill({json:{ok:true,data}});
+  if (url.pathname==='/api/usage/events' && req.method()==='POST') return ok({accepted:req.postDataJSON().events.length});
+  assert.equal(req.method(),'GET','no business writes during layout verification');
   if(url.pathname==='/api/auth/status')return ok({logged_in:true,user,scope_options:scopes});
   if(url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'shell-fixture'}});
   if(url.pathname==='/api/plan-convergence/bootstrap')return ok({is_admin:true,catalog_ready:true,blocks:{items:[{blockId:'1',blockName:'A楼冷机检修屏蔽',status:'1'},{blockId:'2',blockName:'B楼设备维护屏蔽',status:'0'}]}});

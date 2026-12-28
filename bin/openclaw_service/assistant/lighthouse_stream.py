@@ -163,11 +163,13 @@ class LighthouseStream:
     def _knowledge_turns(self, actor, turns):
         return [self._knowledge_turn(actor, turn) for turn in turns]
 
-    def __init__(self, portal_agent, *, cached_reader=None, engine=None):
+    def __init__(self, portal_agent, *, cached_reader=None, engine=None, monthly_reader=None):
         self.portal = portal_agent
         self.assistant = portal_agent.assistant
         self.store = self.assistant.store
         self.engine = engine or LighthouseModel(portal_agent, cached_reader=cached_reader)
+        self.monthly_reader = monthly_reader
+        self.monthly_slots = asyncio.Semaphore(4)
         # ponytail: one resident process owns runs; shared coordination is needed before enabling multiple workers.
         self.workers, self.live, self.locks = {}, {}, {}
         self.resume_lock = asyncio.Lock()
@@ -414,13 +416,23 @@ class LighthouseStream:
             # The native reader only needs the authorized query, already resolved
             # above. Avoid copying past files/sources and reopening their knowledge stores.
             from .lighthouse_model import LighthouseModel, native_work_question
-            skip_history = bool(topic_id or (isinstance(self.engine, LighthouseModel) and native_work_question(
+            from .lighthouse_monthly import monthly_request
+            monthly = monthly_request(turn) if self.monthly_reader and not actor.get('_scheduled_task') else None
+            if (not monthly and self.monthly_reader and parent and parent.get('_monthly_query')
+                    and parent.get('status') == 'completed' and parent.get('feishu_topic', '') == topic_id
+                    and filter_only and not read_filter(clean_question)['shift']
+                    and not any((files, selections, selected_commands, command_context, preview_file,
+                                 private_request, actor.get('_scheduled_task')))):
+                # Reuse only the reporting period and metric names. Resolve access
+                # again and read the current data for the newly selected building.
+                monthly = copy.deepcopy(parent['_monthly_query'])
+            skip_history = bool(monthly or topic_id or (isinstance(self.engine, LighthouseModel) and native_work_question(
                 {**actor, 'allowed_scopes': actor['scopes'], 'scopes': scopes}, turn)))
             run = {**observed, "owner": actor["id"], "conversation_id": state["id"], "operation_id": operation,
                    "execution_lane": execution_lane(actor),
                    "source_channel": turn['source_channel'], "feishu_topic": topic_id,
                    "scopes": scopes, "access_scopes": actor["scopes"], "access_modules": list(actor.get('modules', [])),
-                   "status": "queued", "label": "等待处理", "events": [], "revision": 1,
+                   "status": "queued", "label": "等待处理", "events": [], "revision": 1, "_monthly": monthly,
                    "answer": "", "process": [], "created_at": time.time(), "_turn": {**copy.deepcopy(turn),
                        "_profile": {**profile, '_automatic_selection': not bool(state.get('model_id'))}},
                    "_history": [] if skip_history else copy.deepcopy([t for t in state["turns"] if t is not turn and not t.get('display_only')
@@ -532,15 +544,17 @@ class LighthouseStream:
                 await asyncio.gather(previous, return_exceptions=True)
             chunk(StartChunk(message_id="reply_" + run["id"], message_metadata={"run_id": run["id"], "operation_id": run["operation_id"]}))
             chunk(TextStartChunk(id=text_id))
-            if self.slots is not None and self.slots.locked():
+            monthly = run.get('_monthly')
+            slots = self.monthly_slots if monthly else self.slots
+            if slots is not None and slots.locked():
                 await emit('status', {'label': '正在等待助手可用，原问题已保留'})
-            async with (self.slots if self.slots is not None else nullcontext()):
+            async with (slots if slots is not None else nullcontext()):
                 run["status"] = "running"
                 runtime_milestone(run, 'context')
                 last_flush = time.monotonic()  # The explicit running checkpoint below owns this transition.
                 await emit('status', {'label': '正在准备回答', 'phase': 'context'})
                 await asyncio.to_thread(self._save_run, run)
-                context = run["_context"]
+                context = {} if monthly else run["_context"]
                 if set(context.get("scopes", [])) - set(run["scopes"]) or not self.assistant._allowed(context, actor):
                     context = {}
                 eligible = [t for t in run["_history"] if set(t.get("scopes", [])) <= set(run["scopes"])]
@@ -565,8 +579,19 @@ class LighthouseStream:
                         model_history = eligible[-6:]
                     except Exception:
                         await emit("status", {"label": "上下文整理暂未完成，保留原记录继续"})
-                runtime_milestone(run, 'model')
-                result = await self.engine.answer(public_actor, run["_turn"], model_history, request, emit, authorize, context)
+                if monthly:
+                    from .lighthouse_monthly import monthly_reply
+                    runtime_milestone(run, 'tool')
+                    await emit('status', {'label': '正在核对月度计划和完成记录'})
+                    try:
+                        data = await asyncio.wait_for(self.monthly_reader(monthly, run['scopes']), timeout=6)
+                    except (TimeoutError, OSError) as exc:
+                        raise AssistantError('本次月度数据读取超时，未将缺失数据计为零。', 503) from exc
+                    result = monthly_reply(monthly, run['scopes'], data)
+                    result['_monthly_query'] = monthly
+                else:
+                    runtime_milestone(run, 'model')
+                    result = await self.engine.answer(public_actor, run["_turn"], model_history, request, emit, authorize, context)
                 result = public_result(result)
                 run['runtime'].update(runtime_counts(result))
                 runtime_milestone(run, 'finalizing')
@@ -618,7 +643,11 @@ class LighthouseStream:
         except Exception as exc:
             error_code, error = failure_detail(exc)
             from openclaw_service.diagnostics import capture
-            await asyncio.to_thread(capture, 'assistant', 'answer', run_id=run['id'], category=error_code, error=exc)
+            details = {'elapsed_ms': runtime_progress(run).get('elapsed_ms', 0)}
+            if error_code.startswith('startup_'):
+                details['startup_stage'] = getattr(exc, 'category', '')
+            await asyncio.to_thread(capture, 'assistant', 'answer', run_id=run['id'], category=error_code,
+                                    error=exc, details=details)
             from .lighthouse_context import reply_failure
             error = reply_failure(error, error_code, run['_turn'].get('prompt') or run['_turn']['question'])
             error = public_answer(error)

@@ -624,6 +624,17 @@ class KnowledgeBase:
         if stamp is None:
             return True
         with self.connect(readonly=True) as db:
+            document = result.get('document')
+            if isinstance(document, dict):
+                # Recheck both current and historical source rights for just the
+                # requested version, without scanning unrelated library files.
+                try:
+                    db.execute('BEGIN')
+                    row, original = self._document_version(db, actor, document['id'], document['view_version'])
+                except (AssistantError, KeyError):
+                    return False
+                return (stamp == str(row['revision']) and row['active_version'] == document['active_version']
+                        and original['version'] == document['view_version'])
             self._acl_sql(db, actor)
             return stamp == db.execute('SELECT knowledge_acl_stamp()').fetchone()[0]
 
@@ -1603,7 +1614,8 @@ class KnowledgeBase:
                 page = ordinal // 20 + 1
         except (TypeError, ValueError):
             raise AssistantError('页码或段落位置无效。') from None
-        with self.connect() as db:
+        with self.connect(readonly=True) as db:
+            db.execute('BEGIN')
             row, original = self._document_version(db, actor, identity, query.get('version'))
             total = db.execute('SELECT count(*) FROM chunks WHERE document_id=? AND version=?', (identity, original['version'])).fetchone()[0]
             chunks = db.execute('SELECT ordinal,text,location FROM chunks WHERE document_id=? AND version=? ORDER BY ordinal LIMIT 20 OFFSET ?',
@@ -1611,7 +1623,7 @@ class KnowledgeBase:
             return {'document': {**self._public(row, actor), 'name': original['name'], 'view_version': original['version'],
                     'historical': original['version'] != row['active_version']},
                     'sections': [dict(chunk) for chunk in chunks], 'total': total, 'page': page, 'page_size': 20,
-                    'acl_revision': db.execute('SELECT knowledge_acl_stamp()').fetchone()[0]}
+                    'acl_revision': str(row['revision'])}
 
     def file(self, actor, identity, version=None):
         check_actor(actor)

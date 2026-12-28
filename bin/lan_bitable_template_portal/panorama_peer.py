@@ -2,6 +2,7 @@
 import asyncio
 import os
 import re
+import ssl
 import time
 
 import httpx
@@ -13,6 +14,15 @@ ORIGIN = "https://www.sm.sjhl.online:3001"
 PEER_URL = ORIGIN + "/api/lighthouse/peer-key"
 KEY_PATH = "/api/personal-todos/peer-key"
 HOST = "https://dt.sjhl.online:18443"
+
+
+def transient_read_error(exc):
+    """Eligible for a single new read, never a replay of a business write."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return (exc.response.status_code in (502, 503, 504)
+                and "retry-after" not in exc.response.headers)
+    return (isinstance(exc, (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError))
+            and not isinstance(exc.__cause__, ssl.SSLError))
 
 
 async def panorama_tls_context():
@@ -50,9 +60,18 @@ class PeerKey:
             if now < self._retry:
                 raise ValueError
             self._retry = now + 5
+            # One shared retry inside the lock. A single connection reset
+            # should not fail all callers during the five-second cooldown.
             async with httpx.AsyncClient(verify=await panorama_tls_context(), trust_env=False, follow_redirects=False, timeout=1.8) as client:
-                reply = await client.get(PEER_URL, headers={"Cache-Control": "no-store"})
-                reply.raise_for_status()
+                for attempt in range(2):
+                    try:
+                        reply = await client.get(PEER_URL, headers={"Cache-Control": "no-store"})
+                        reply.raise_for_status()
+                        break
+                    except httpx.HTTPError as exc:
+                        if attempt or not transient_read_error(exc):
+                            raise
+                        await asyncio.sleep(.15)
                 data = reply.json()
             peer = data.get("publicKey") if isinstance(data, dict) else None
             if not isinstance(peer, str) or not re.fullmatch("[0-9a-f]{64}", peer):

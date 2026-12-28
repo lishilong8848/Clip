@@ -24,6 +24,7 @@ try {
     const req = route.request(), url = new URL(req.url()), key = url.pathname;
     if (url.origin !== origin) return route.abort();
     if (!key.startsWith('/api/')) return route.continue();
+    if (url.pathname === '/api/usage/events' && req.method() === 'POST') return route.fulfill({ json: { ok: true, data: { accepted: req.postDataJSON().events.length } } });
     if (req.method() !== 'GET') { writes.push(key); return route.fulfill({ status: 503, json: { ok: false } }); }
     const ok = data => route.fulfill({ json: { ok: true, data } });
     if (key === '/api/health') return route.fulfill({ json: { ok: true, service: 'clipflow_backend', instance_id: 'repair-count-isolated' } });

@@ -42,7 +42,8 @@ from test_lighthouse_frontend_contracts import build_native_catalog  # noqa: E40
 from lan_bitable_template_portal.lighthouse_api import _route_excluded  # noqa: E402
 
 #: 前端的传输函数调用(不含 transport 层内部定义)。requestLearning 为学练专用封装。
-TRANSPORT_CALLS = ("requestJson", "requestBinaryJson", "uploadJson", "downloadFile", "requestLearning", "fetch")
+TRANSPORT_CALLS = ("requestJson", "requestPeople", "requestSourceJson", "requestBinaryJson",
+                   "uploadJson", "downloadFile", "requestLearning", "portalFetch", "fetch")
 
 #: 排除分类不再维护本地白名单:exclusion 统一由真实 lighthouse_api._route_excluded
 #: 判定(反映当前目录的实际排除规则)。被排除表示“未集成到助手目录”或“用户/安全
@@ -61,6 +62,7 @@ PY_PAGE_SOURCES = (
 #: 属登录/系统排除类,不影响业务覆盖结论。
 TRANSPORT_SKIPS = {
     "api/client.ts",
+    "api/transport.ts",
     "api/learning.ts",
 }
 

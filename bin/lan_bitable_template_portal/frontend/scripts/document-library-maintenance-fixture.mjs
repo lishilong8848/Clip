@@ -70,7 +70,7 @@ export async function startMaintenancePreview({ port = 0 } = {}) {
     };
     try {
       if (url.pathname === '/api/auth/status') return json({ logged_in: true,
-        user: { open_id: fixture.actor, name: '隔离维护验收', role: fixture.canConfigure ? 'admin' : 'building', level: fixture.canConfigure ? 'L1' : 'L4', home_scope: 'A', modules: ['knowledge'] },
+        user: { open_id: fixture.actor, name: '隔离维护验收', role: fixture.canConfigure ? 'admin' : 'building', level: fixture.canConfigure ? 'L1' : 'L4', home_scope: 'A', modules: ['documents'] },
         scope_options: [{ value: 'A', label: 'A楼' }, { value: 'E', label: 'E楼' }] });
       if (url.pathname.startsWith('/api/document-library/')) {
         const relative = url.pathname.slice('/api/document-library'.length);
@@ -213,7 +213,7 @@ export async function checkMaintenanceSource() {
     const window = { location: { origin: 'http://127.0.0.1' }, crypto: { randomUUID },
       setTimeout(callback, delay) { timers.set(++timerId, { callback, delay }); return timerId; }, clearTimeout(id) { timers.delete(id); },
       addEventListener: events.addEventListener.bind(events), removeEventListener: events.removeEventListener.bind(events) };
-    const document = { hidden: false, addEventListener() {}, removeEventListener() {} };
+    const document = { hidden: false, documentElement: {classList: {contains: () => false}}, addEventListener() {}, removeEventListener() {} };
     const exports = {};
     runInNewContext(compiled, { exports, Error, AbortController, DOMException, URL, window, document,
       require(name) {
@@ -224,6 +224,8 @@ export async function checkMaintenanceSource() {
         if (name.endsWith('/api/readCache')) return { readCacheKey: () => identity };
         if (name.endsWith('/api/client')) return { ApiError, AUTH_EXPIRED_EVENT: 'auth-expired', requestJson: async () => { calls.push({ sync: true }); } };
         if (name.endsWith('/navigation')) return { registerNavigationGuard: () => () => {} };
+        if (name.endsWith('/pageResources')) return { warnBeforeUnload: event => event.preventDefault() };
+        if (name.endsWith('/usageNavigation')) return { useUsagePage() {} };
         if (name === 'lucide-vue-next' || name.endsWith('.vue')) return {};
         throw new Error('Unexpected component import: ' + name);
       },

@@ -49,6 +49,7 @@ try{
     if(u.pathname==='/assets/connection-guard.js')return route.fulfill({body:'',contentType:'application/javascript'});
     if(u.pathname==='/assets/vnet-logo.png')return route.fulfill({body:await readFile(path.join(root,'public/assets/vnet-logo.png')),contentType:'image/png'});
     if(!u.pathname.startsWith('/api/'))return route.continue();
+    if (u.pathname === '/api/usage/events' && req.method() === 'POST') return route.fulfill({ json: { ok: true, data: { accepted: req.postDataJSON().events.length } } });
     if(await layouts.handle(route,role))return;
     const ok=data=>route.fulfill({json:{ok:true,data}});
     if(u.pathname==='/api/auth/status')return ok({logged_in:true,user:{open_id:'ou_'+role,name:role,level:role==='admin'?'L0':role==='reviewer'?'L3':'L4',role:role==='admin'?'admin':'building',home_scope:'A',scope_rules:['A','B'],modules:role==='admin'?['risk_inspection','critical_guard','daily']:['risk_inspection']},scope_options:[{value:'A',label:'A楼'},{value:'B',label:'B楼'}],default_scope:'A'});

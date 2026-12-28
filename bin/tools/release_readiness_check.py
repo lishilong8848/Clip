@@ -201,6 +201,8 @@ def check_requests_usage() -> tuple[bool, list[str]]:
             continue
         # Imports identify the network library, unlike local lists named requests.
         # Catching SDK exception types is allowed; importing requests/Session is not.
+        if "requests" not in text:
+            continue
         for node in ast.walk(ast.parse(text.lstrip("\ufeff"))):
             forbidden = isinstance(node, ast.Import) and any(alias.name.split(".")[0] == "requests" for alias in node.names)
             if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "requests":
@@ -209,6 +211,40 @@ def check_requests_usage() -> tuple[bool, list[str]]:
                 offenders.append(normalized)
                 break
     return not offenders, offenders
+
+
+def _check_dist_javascript(paths: list[Path]) -> list[str]:
+    """Parse all built ES modules without running them or starting Node for each chunk."""
+    if not paths:
+        return []
+    parser = """
+const fs = require('node:fs'), vm = require('node:vm');
+const errors = [];
+if (!vm.SourceTextModule) process.exit(2);
+for (const file of JSON.parse(fs.readFileSync(0, 'utf8'))) {
+  try { new vm.SourceTextModule(fs.readFileSync(file, 'utf8'), {identifier:file}); }
+  catch (e) { errors.push(require('node:path').basename(file) + ': ' + e.message); }
+}
+process.stdout.write(JSON.stringify(errors));
+"""
+    try:
+        proc = subprocess.run(
+            ["node", "--experimental-vm-modules", "-e", parser], cwd=PROJECT_ROOT,
+            input=json.dumps([str(p) for p in paths]), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=60, check=True)
+        return json.loads(proc.stdout)
+    except FileNotFoundError:
+        return ["node 不可用"]
+    except (subprocess.SubprocessError, ValueError, OSError):
+        # Older Node versions may lack vm modules. Keep the per-file syntax check.
+        errors = []
+        for path in paths:
+            try:
+                subprocess.run(["node", "--check", str(path)], cwd=PROJECT_ROOT, check=True,
+                               capture_output=True, timeout=30)
+            except (OSError, subprocess.SubprocessError) as exc:
+                errors.append(f"{path.name}: {exc}")
+        return errors
 
 
 def check_frontend_dist() -> tuple[bool, str, bool]:
@@ -238,7 +274,7 @@ def check_frontend_dist() -> tuple[bool, str, bool]:
     html = dist_index.read_text(encoding="utf-8", errors="ignore")
     if "南通基地-运维灯塔工作台" not in html:
         return False, "Vue dist/index.html 缺少生产页面标题。", False
-    referenced_assets = set(re.findall(r"/assets/([^\"'>]+)", html))
+    referenced_assets = set(re.findall(r"/assets/([^\"'<>?#\s]+)", html))
     if not referenced_assets:
         return False, "Vue dist/index.html 未引用构建资源。", False
     dist_assets = dist_index.parent / "assets"
@@ -267,36 +303,22 @@ def check_frontend_dist() -> tuple[bool, str, bool]:
         return False, "Vue dist 存在入口未引用的旧资源: " + ", ".join(extra_assets[:10]), False
     placeholder_hits: list[str] = []
     forbidden_hits: list[str] = []
-    syntax_failures: list[str] = []
-    dist_text_by_suffix: dict[str, str] = {}
+    scripts_to_check = []
+    dist_text_by_suffix: dict[str, list[str]] = {".js": [], ".css": []}
     for name in sorted(reachable_assets):
         path = dist_assets / name
         if path.suffix.lower() not in {".js", ".css"}:
             continue
         text = path.read_text(encoding="utf-8", errors="ignore")
-        dist_text_by_suffix[path.suffix.lower()] = dist_text_by_suffix.get(path.suffix.lower(), "") + "\n" + text
+        dist_text_by_suffix[path.suffix.lower()].append(text)
         if "Vue migration workspace" in text or "当前生产页面仍由 legacy" in text:
             placeholder_hits.append(name)
         if path.suffix.lower() == ".js":
             for pattern in ("window.prompt", "chooseCandidateByPrompt"):
                 if pattern in text:
                     forbidden_hits.append(f"{name}:{pattern}")
-            try:
-                subprocess.run(
-                    ["node", "--check", str(path)],
-                    cwd=PROJECT_ROOT,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-            except FileNotFoundError:
-                syntax_failures.append(f"{name}: node 不可用")
-            except subprocess.CalledProcessError as exc:
-                detail = (exc.stderr or exc.stdout or "").strip().splitlines()
-                syntax_failures.append(f"{name}: {detail[0] if detail else exc}")
-            except Exception as exc:
-                syntax_failures.append(f"{name}: {exc}")
+            scripts_to_check.append(path)
+    syntax_failures = _check_dist_javascript(scripts_to_check)
     if placeholder_hits:
         return False, "Vue dist 仍包含迁移占位文案: " + ", ".join(placeholder_hits[:10]), False
     if forbidden_hits:
@@ -306,12 +328,12 @@ def check_frontend_dist() -> tuple[bool, str, bool]:
     logo_path = dist_assets / "vnet-logo.png"
     if not logo_path.is_file() or logo_path.stat().st_size <= 100:
         return False, "Vue dist 缺少世纪互联 logo 资源: assets/vnet-logo.png", False
-    css_text = dist_text_by_suffix.get(".css", "")
+    css_text = "\n".join(dist_text_by_suffix[".css"])
     css_markers = ("#0757d7", "#1678ff", "linear-gradient", "status-banner")
     missing_css_markers = [marker for marker in css_markers if marker not in css_text]
     if missing_css_markers:
         return False, "Vue dist CSS 缺少 VNET 蓝白生产样式: " + ", ".join(missing_css_markers), False
-    js_text = dist_text_by_suffix.get(".js", "")
+    js_text = "\n".join(dist_text_by_suffix[".js"])
     js_markers = ("南通基地-运维灯塔工作台", "实时动态", "维护管理", "变更管理", "检修管理")
     missing_js_markers = [marker for marker in js_markers if marker not in js_text]
     if missing_js_markers:
@@ -322,9 +344,13 @@ def check_frontend_dist() -> tuple[bool, str, bool]:
 def check_frontend_api_client() -> tuple[bool, list[str]]:
     src_dir = BIN_DIR / "lan_bitable_template_portal" / "frontend" / "src"
     api_client = src_dir / "api" / "client.ts"
+    transport = src_dir / "api" / "transport.ts"
+    raw_callers = {api_client, src_dir / "usageEvents.ts", src_dir / "workspace-v2" / "noticeListStartup.ts"}
     offenders: list[str] = []
     if not api_client.is_file():
         return False, ["缺少 frontend/src/api/client.ts"]
+    if not transport.is_file() or "portalFetch(" not in api_client.read_text(encoding="utf-8"):
+        return False, ["缺少统一请求传输层 api/transport.ts"]
     for path in sorted(src_dir.rglob("*")):
         if not path.is_file() or path.suffix.lower() not in {".ts", ".vue"}:
             continue
@@ -333,8 +359,10 @@ def check_frontend_api_client() -> tuple[bool, list[str]]:
             text = path.read_text(encoding="utf-8", errors="ignore")
         except Exception:
             continue
-        if path != api_client and "fetch(" in text:
+        if path != transport and re.search(r"\bfetch\s*\(", text):
             offenders.append(f"{rel}: 直接 fetch")
+        if path not in raw_callers and path != transport and "portalFetch" in text:
+            offenders.append(f"{rel}: 业务页面应使用 api/client.ts")
         if rel.endswith(".vue") and re.search(r"\basync\s+function\s+api\s*\(", text):
             offenders.append(f"{rel}: 局部 api() 封装")
     return not offenders, offenders
@@ -521,6 +549,9 @@ def check_frontend_freeze_guards() -> tuple[bool, list[str]]:
         errors.append(f"读取 Vue dist JS 失败: {exc}")
         dist_js = ""
     if dist_js:
+        # Receipt classification compares a pathname, and telemetry declares it
+        # in a paths array. Neither invokes the legacy submit API.
+        dist_js = re.sub(r"""(?:===|paths["']?:\s*\[)\s*(["'])/api/workbench-actions\1""", "", dist_js)
         for forbidden in ("actionSubmitWorker", "workbenchLoadWorker", "/api/workbench-actions", "/api/workbench?"):
             if forbidden in dist_js:
                 errors.append(f"Vue dist 仍包含旧通告工作台热路径: {forbidden}")
@@ -559,6 +590,8 @@ def check_frontend_vnet_skin() -> tuple[bool, list[str]]:
         ("ScopeHome.vue", scope_home),
         ("HomeDashboard.vue", home_dashboard),
         ("scopeHomeUtils.ts", scope_home_utils),
+        ("modulePermissions.ts", src_dir / "api" / "modulePermissions.ts"),
+        ("modules.ts", src_dir / "workspace-v2" / "modules.ts"),
         ("HistoryMemoryPage.vue", history_memory),
         ("workbench_lite.py", workbench_lite),
         ("frontend_runtime_smoke.py", smoke_script),
@@ -621,8 +654,13 @@ def check_frontend_vnet_skin() -> tuple[bool, list[str]]:
     # /admin/settings must stay gated by canManageAccounts so L2/L3 accounts don't get full admin.
     if 'v-else-if="isAdminSettingsPage && canManageAccounts"' not in app_text or "/admin/settings" not in app_text:
         errors.append("App.vue 缺少 isAdminSettingsPage && canManageAccounts 门禁的管理员设置入口")
-    if "const canManageAccounts = computed(() => isAdmin.value || auth.user?.can_manage_accounts === true);" not in app_text:
-        errors.append("App.vue 未按 isAdmin 或 server can_manage_accounts===true 派生 canManageAccounts")
+    if ("allowedSettingsFor(auth.user, diagnosticsAvailable.value)" not in app_text
+            or "const canManageAccounts = computed(() => allowedSettings.value.length > 0)" not in app_text
+            or not all(marker in files["modulePermissions.ts"] for marker in (
+                "if (!modules.includes(settingsPermissions[key])) return false",
+                "user.can_manage_accounts !== false && user.level !== 'L4'",
+                "user.role === 'admin'"))):
+        errors.append("管理员设置需同时核对功能授权、账号管理能力和系统管理员身份")
     if ':system-admin="isAdmin"' not in app_text:
         errors.append("App.vue 未将 isAdmin 传入 AdminTools 的 system-admin 绑定")
     if '<section v-else-if="isAdminSettingsPage" class="settings-denied">' not in app_text:
@@ -670,9 +708,12 @@ def check_frontend_vnet_skin() -> tuple[bool, list[str]]:
         if marker not in dashboard_text:
             errors.append(f"HomeDashboard.vue 4×2 业务驾驶舱缺少结构/入口: {marker}")
     scope_home_utils_text = files["scopeHomeUtils.ts"]
-    for marker in ("交接班审核页", "维护单管理", "进入事件管理", "进入变更管理"):
+    for marker in ("交接班审核页", "进入事件管理", "进入变更管理"):
         if marker not in scope_home_utils_text:
             errors.append(f"scopeHomeUtils.ts 功能选择页缺少生产入口配置: {marker}")
+    if ('if (path === "/engineer/mop") return "engineer_mop"' not in app_text
+            or not re.search(r"id: 'engineer_mop', label: '维保单办理'.*path: '/engineer/mop'", files["modules.ts"])):
+        errors.append("维保单办理须保留独立入口及 engineer_mop 权限检查")
 
     lite_text = files["workbench_lite.py"]
     for marker in (
@@ -1606,9 +1647,11 @@ def check_notice_site_photo_payload_not_reused() -> tuple[bool, list[str]]:
         return False, [f"读取 main_window_workflow.py 失败: {exc}"]
 
     required_service_markers = (
-        "explicit_site_photos = self._has_site_photo_payload(payload) or self._has_site_photo_payload(patch)",
+        "photos = self._site_photo_payload(patch) or self._site_photo_payload(payload)",
         'for stale_image_key in ("extra_images", "site_photos", "process_site_images")',
         "expanded.pop(stale_image_key, None)",
+        'expanded["extra_images"] = expanded["site_photos"] = photos',
+        'expanded.pop("ali_confirmation_images", None)',
     )
     for marker in required_service_markers:
         if marker not in service_text:

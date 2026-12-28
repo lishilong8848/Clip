@@ -37,7 +37,9 @@ assert.equal(defaults({...user,level:'L4',category:'operator',modules:['maintena
 const malicious={version:1,widgets:[{...widget('notices',user),scope:'E',w:999,h:-1,x:900,title:'<script>x</script>'},{...widget('tasks',user),module:'accounts'},null]};
 const clean=sanitize(malicious,user,['A']);assert.equal(clean.widgets.length,1);assert.equal(clean.widgets[0].scope,'current');assert.equal(clean.widgets[0].w,12);assert.equal(clean.widgets[0].x,0);assert.equal(clean.widgets[0].h,3);
 for(const category of ['operator','shift_leader','duty']){
-  const person={...user,level:category==='duty'?'L1':'L4',category,home_scope:'A'};
+  const basePerson={...user,level:category==='duty'?'L1':'L4',category,home_scope:'A'};
+  assert(!allowedKind('pre_shift',basePerson),'a position alone must not grant a checklist');
+  const person={...basePerson,modules:[...basePerson.modules,'pre_shift']};
   assert.equal(sanitize({version:1,widgets:[]},person,['A']).widgets.filter(w=>w.kind==='pre_shift').length,1,'required checklist survives older or empty layouts');
   const check=widget('pre_shift',person);
   assert.equal(sanitize({version:1,widgets:[check,{...check,id:'another'}]},person,['A']).widgets.length,1,'only one checklist widget per board');
@@ -55,7 +57,7 @@ for(const account of [
   assert.equal(defaults(account).widgets.some(w=>w.kind==='pre_shift'),false);
   assert.equal(sanitize(savedCheck,account,['A']).widgets.length,0);
 }
-const fixed={...user,role:'admin',level:'L0',category:'manager',is_fixed_superuser:true};
+const fixed={...user,modules:[...user.modules,'pre_shift'],role:'admin',level:'L0',category:'manager',is_fixed_superuser:true};
 assert.equal(defaults(fixed).widgets.some(widget=>widget.kind==='pre_shift'),false);
 assert.equal(sanitize(savedCheck,fixed,['A']).widgets.length,0);
 assert.equal(allowedKind('pre_shift',{...fixed,category:'operator'}),true);
@@ -64,8 +66,9 @@ assert.equal(allowedKind('pre_shift',{...fixed,category:'duty'}),true);
 assert.equal(allowedKind('pre_shift',{...fixed,role:'guest'}),false);
 assert.equal(allowedKind('pre_shift',{...user,category:'duty',modules:[]}),false);
 const revoked = sanitize(base,{...user,modules:[]},['A']).widgets;
-assert.deepEqual(revoked.map(w=>w.kind),['shortcuts'],'only the shared signature collection shortcut remains available');
-assert(revoked.every(w=>w.links.every(id=>id==='signatures')),'revoked module links are removed from saved layouts');
+assert.deepEqual(revoked,[],'removing every grant also removes the signature shortcut');
+const signatures=sanitize({version:1,widgets:[widget('shortcuts',user,{links:['signatures','event']})]},{...user,modules:['signatures']},['A']).widgets;
+assert.deepEqual(signatures.map(w=>w.links),[['signatures']],'revoked module links are removed from saved layouts');
 const personalSize={...base,widgets:base.widgets.map(w=>({...w,h:9}))};assert.equal(sanitize(personalSize,user,['A']).widgets[0].h,9,'new defaults do not resize an existing personal layout');
 assert.notEqual(layoutKey(user),layoutKey(other),'legacy migration keys are isolated');
 assert.equal(sanitize({version:1,widgets:[]},user,['A']).widgets.length,0,'an intentionally empty board survives reload');

@@ -84,6 +84,10 @@ const server=createServer(async(req,res)=>{
       const chunks=[];for await(const part of req)chunks.push(part);
       const body=JSON.parse(Buffer.concat(chunks).toString()||'{}');
       if(ep==='/api/usage/events')return ok({accepted:true});
+      if(ep==='/api/repair-management/parts'&&req.method==='POST'&&body.action==='list'){
+        assert(body.repairId,'the parts check must be tied to a repair');
+        return ok({items:[]});
+      }
       if(ep==='/api/workbench/notice-convergence-preview')return ok({state:'matched'});
       if(pickerOnly&&ep==='/api/notice-target-candidates'){
         assert.equal(body.view,'picker');assert.equal(body.scope,'A');assert.equal(body.lookup_context,'target_table');

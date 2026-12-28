@@ -67,6 +67,25 @@ class LearningUpdateFlowTests(TestCase):
                     'role': profile['role'], 'allowed_scopes': harness.auth.scopes_for_open_id(identity),
                     'created_at_ts': time.time(), 'expires_at': time.time() + 3600}
                 harness.auth._state_store.put_auth_session(harness.auth._secret_hash(cookie), session)
+                # An external Feishu identity has no personnel row from which a
+                # lost grant could be reconstructed after an in-place update.
+                from lan_bitable_template_portal.account_management import AccountManagement
+                from lan_bitable_template_portal.portal_auth import LI_SHILONG_OPEN_ID
+                external_id = 'ou_patch_external_fixture'
+                redirect = 'https://isolated.invalid/callback'
+                harness.auth._state_store.put_auth_oauth_state(harness.auth._secret_hash('patch-login'),
+                    redirect_uri=redirect, next_path='/', expires_at=time.time()+600)
+                with patch.object(harness.auth, '_exchange_login_code', return_value={
+                        'open_id':external_id, 'name':'升级验证外部账号'}):
+                    external_cookie, _ = harness.auth.complete_login(code='fixture', state='patch-login', redirect_uri=redirect)
+                manager = AccountManagement(harness.login)
+                admin = {'open_id': LI_SHILONG_OPEN_ID}
+                row = next(item for item in manager.accounts(actor=admin)['items'] if item['open_id']==external_id)
+                self.assertEqual((row['kind'], row['record_id']), ('feishu_external', ''))
+                manager.update({'changes':[{'id':row['id'], 'revision':row['revision'], 'enabled':True,
+                    'level':'L4', 'category':'other', 'scopes':['E'], 'modules':['maintenance']}]}, admin)
+                external_profile = harness.auth.account_profile(external_id)
+                self.assertEqual(external_profile['modules'], ['maintenance'])
                 permissions = harness.auth._state_store.get_auth_permissions()
             finally:
                 harness.close()
@@ -205,6 +224,9 @@ class LearningUpdateFlowTests(TestCase):
             harness = PersonnelLoginHarness(data, migrated_grants=False)
             try:
                 self.assertEqual(harness.auth.get_session(cookie)['user'], session['user'])
+                self.assertEqual(harness.auth.get_session(external_cookie)['allowed_scopes'], ['E'])
+                self.assertEqual(harness.auth.account_profile(external_id), external_profile)
+                self.assertTrue(harness.auth.account_profile(external_id)['feishu_external'])
                 channel = installed.FeishuAssistant(SimpleNamespace(), SimpleNamespace(
                     state_store=harness.auth._state_store, auth_manager=harness.auth), AsyncMock())
                 channel.config = json.loads((data / 'feishu_assistant.json').read_text(encoding='utf-8'))

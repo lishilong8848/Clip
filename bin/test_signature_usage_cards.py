@@ -175,6 +175,21 @@ class SignatureUsageCardsTests(unittest.TestCase):
             with self.assertRaisesRegex(Exception, '无权查看'):
                 cards.get_delivery(service, identity, 'ou_other')
 
+    def test_pending_invites_recheck_owner_and_exact_module_before_sending(self):
+        for operation, grant, other in (('requests', 'signatures', 'engineer_mop'),
+                                        ('mop-invite', 'engineer_mop', 'signatures')):
+            for profile in ({}, {'modules': [other]}, {'enabled': False, 'modules': [grant]}):
+                job = {'management': operation, 'owner': 'ou_actor', 'status': 'queued',
+                       'request': {}, 'base_url': 'https://fixture.invalid'}
+                with self.subTest(operation=operation, profile=profile), patch(
+                        'lan_bitable_template_portal.server.PortalRuntime.auth_manager.account_profile',
+                        return_value=profile) as lookup, patch(
+                        'lan_bitable_template_portal.signature_management.dispatch') as dispatch:
+                    cards._run_management_delivery(SimpleNamespace(signature_management=Mock()), job)
+                    self.assertEqual(job['status'], 'failed')
+                    lookup.assert_called_once_with('ou_actor')
+                    dispatch.assert_not_called()
+
     def test_signature_invites_resume_after_restart_with_original_operation(self):
         for operation, body in (
             ("requests", {"operation_id": "operation-001", "source": "staff", "record_id": "rec-one"}),
@@ -190,7 +205,9 @@ class SignatureUsageCardsTests(unittest.TestCase):
                 self.addCleanup(service._state_store.shutdown_write_worker)
                 reply = {'status': 'sending'} if operation == 'requests' else {
                     'request': {'status': 'sending'}, 'person': {'request_status': 'sending'}}
-                with patch('lan_bitable_template_portal.portal_service.external_real_write_guard',
+                with patch('lan_bitable_template_portal.server.PortalRuntime.auth_manager.account_profile',
+                           return_value={'modules': ['signatures' if operation == 'requests' else 'engineer_mop']}), patch(
+                           'lan_bitable_template_portal.portal_service.external_real_write_guard',
                            return_value={'real_write_allowed': True}), patch(
                                'lan_bitable_template_portal.signature_management.dispatch',
                                return_value=reply) as dispatch:

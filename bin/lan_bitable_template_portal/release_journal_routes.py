@@ -20,7 +20,7 @@ def install_release_journal_routes(app, controller, runtime, *, store=None):
         session = await asyncio.to_thread(controller._current_session, request)
         if not session:
             return JSONResponse({"ok": False, "error": "请先登录。"}, status_code=401, headers=headers)
-        if session.get("is_guest") or session.get("role") in {"guest", "temporary"} or not runtime.auth_manager.is_admin(session):
+        if session.get("is_guest") or session.get("role") in {"guest", "temporary"} or not await asyncio.to_thread(runtime.auth_manager.is_admin, session):
             return JSONResponse({"ok": False, "error": "仅管理员可查看更新记录。"}, status_code=403, headers=headers)
         try:
             journal = get_store()

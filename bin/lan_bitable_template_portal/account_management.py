@@ -113,10 +113,13 @@ class AccountManagement:
                 continue
             if oid not in duties and oid in suppressed_legacy:
                 continue
+            local = raw_permissions.get(oid) or {}
+            external = oid not in duties and oid not in REQUIRED_ADMIN_USERS and local.get("feishu_external")
             items.append({"id": "account:" + oid, "record_id": "", "open_id": oid,
-                          "name": cfg["name"], "employee_no": STATION_DUTY_ACCOUNT_NUMBER if oid == STATION_DUTY_OPEN_ID else "",
-                          "kind": "duty" if oid in duties else "legacy",
-                          "account_nature": "值班账号" if oid in duties else "历史账号",
+                          "name": cfg["name"], "employee_no": STATION_DUTY_ACCOUNT_NUMBER if oid == STATION_DUTY_OPEN_ID
+                          else local.get("feishu_employee_no", "") if external else "",
+                          "kind": "duty" if oid in duties else "feishu_external" if external else "legacy",
+                          "account_nature": "值班账号" if oid in duties else "飞书外部账号" if external else "历史账号",
                           "position": "", "category": "duty" if oid in duties else "other",
                           "own_scopes": [duties[oid]] if oid in duties else [],
                           "role": cfg["role"], "scopes": cfg["scopes"], "enabled": cfg["enabled"],
@@ -135,7 +138,8 @@ class AccountManagement:
             item["role"] = target.get("role") or ("admin" if target["level"] in {"L0", "L1"} else "building")
             item['is_self'] = bool(actor and item['open_id'] == actor.get('open_id'))
             item["can_edit"] = not profile or account_allowed(profile, item, "edit")
-            item["can_access_signature"] = not profile or any(account_allowed(profile, item, action) for action in ('view', 'edit'))
+            item["can_access_signature"] = item["kind"] != "feishu_external" and (
+                not profile or any(account_allowed(profile, item, action) for action in ('view', 'edit')))
             item["can_edit_access"] = bool(item["can_edit"]) and self._access_editable(profile, item)
             item["can_grant_l0"] = bool(profile and item["can_edit"] and profile['level'] in {'L0', 'L1', 'L2', 'L3'})
             item["can_delete"] = bool(profile and account_allowed(profile, item, "delete") and item["open_id"] != actor.get("open_id"))
@@ -198,7 +202,7 @@ class AccountManagement:
         actor_id = str(actor.get("open_id") or "")
         valid_scopes = {item["value"] for item in listing["scope_options"]}
         allowed_keys = {"id", "revision", "role", "scopes", "enabled", "level", "category", "modules", "add_modules"}
-        with self.auth._lock:
+        with self.auth._lock, self.auth.identity_read_batch():
             # Re-fetch the actor profile inside the lock so policy grants never use a
             # cached profile captured before a concurrent permission change.
             actor_profile = self.auth.account_profile(actor_id)

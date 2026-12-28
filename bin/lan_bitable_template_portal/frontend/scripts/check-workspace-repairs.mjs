@@ -57,6 +57,7 @@ async function handleFixture(route,layouts){
     const request=route.request(),url=new URL(request.url());
     if(url.origin!==origin)return route.abort();
     if(!url.pathname.startsWith('/api/'))return route.continue();
+    if (url.pathname === '/api/usage/events' && request.method() === 'POST') return route.fulfill({ json: { ok: true, data: { accepted: request.postDataJSON().events.length } } });
     if(await layouts.handle(route,'isolated-person-A'))return;
     fixture.reads.push({path:url.pathname,method:request.method(),params:Object.fromEntries(url.searchParams)});
     const ok=data=>route.fulfill({json:{ok:true,data}});

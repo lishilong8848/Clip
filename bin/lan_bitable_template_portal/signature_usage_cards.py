@@ -210,11 +210,20 @@ def _run_delivery(service, job):
 
 
 def _run_management_delivery(service, job):
+    from .module_access import required_modules
     from .server import PortalRuntime, _send_text_to_open_ids_guarded
     from .signature_management import SignatureManagementError, dispatch
 
+    # A queued invitation can outlive the session or a module grant. Re-read
+    # the owner's current rights, including when resuming after a restart.
+    operation = job["management"]
+    required = required_modules("/api/signatures/management/" + operation, method="POST")
+    profile = PortalRuntime.auth_manager.account_profile(job["owner"]) or {}
+    if profile.get("enabled") is False or not required.intersection(profile.get("modules") or ()):
+        job.update(status="failed", error="当前账号已无权发起该签名邀请，请核对账号权限。")
+        return
     try:
-        result = dispatch(service.signature_management, "POST", job["management"], job["request"],
+        result = dispatch(service.signature_management, "POST", operation, job["request"],
                           actor=job["owner"], base_url=job["base_url"], send_text=_send_text_to_open_ids_guarded,
                           auth=PortalRuntime.auth_manager)
     except SignatureManagementError as exc:

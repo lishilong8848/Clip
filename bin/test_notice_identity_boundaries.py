@@ -109,6 +109,8 @@ class NoticeIdentityBoundaryTests(unittest.TestCase):
         before_identities = store.list_notice_identities(include_deleted=True)
         period = self.service.notice_source_period_snapshot({**request, "plan_month": "10月", "maintenance_cycle": "月"})
         validation = {**request, "_source_period": period, "source_found": True, "target_active": False, "target_finished": True,
+            "target_actual_start_ms": self.service._repair_management_datetime_ms("2026-10-28 09:18:22.845"),
+            "_target_maintenance_key": ("计划维保", ("A",), "monthly"),
             "target_status": "已结束", "target_ended_at": ended_at, "target_building_codes": ["A"], "_target_active_payload": {}}
         actor = "fixture-bind-user"
         grant = {"access_version": 1, "module_grants_version": 2, "enabled": True,
@@ -158,7 +160,9 @@ class NoticeIdentityBoundaryTests(unittest.TestCase):
                 validate.assert_not_called()
                 sync.assert_not_called()
 
-                pending = client.post("/api/notice-identity/bind", json=request)
+                pending = client.post("/api/notice-identity/bind", json={
+                    **request, "_target_actual_start_ms": 42, "_target_maintenance_key": ["other"],
+                })
                 self.assertEqual(pending.status_code, 200, pending.text)
                 self.assertTrue(pending.json()["data"]["binding_pending"])
                 self.assertEqual(pending.json()["data"]["auth"]["allowed_scopes"], ["A"])
@@ -169,6 +173,8 @@ class NoticeIdentityBoundaryTests(unittest.TestCase):
                 status = client.get("/api/notice-identity/bind-wait", params=query)
                 self.assertEqual(status.json()["data"]["state"], "pending")
                 self.assertEqual(sync.call_args.args[0]["ended_at"], ended_at)
+                self.assertEqual(sync.call_args.args[0]["_target_actual_start_ms"], validation["target_actual_start_ms"])
+                self.assertEqual(sync.call_args.args[0]["_target_maintenance_key"], validation["_target_maintenance_key"])
                 save_identity.assert_not_called()
                 finish.assert_not_called()
                 revive.assert_not_called()
@@ -186,6 +192,8 @@ class NoticeIdentityBoundaryTests(unittest.TestCase):
                 self.assertEqual(data["target_ended_at"], ended_at)
                 self.assertEqual(sync.call_count, 2)
                 self.assertEqual(sync.call_args.args[0]["ended_at"], ended_at)
+                self.assertEqual(sync.call_args.args[0]["_target_actual_start_ms"], validation["target_actual_start_ms"])
+                self.assertEqual(sync.call_args.args[0]["_target_maintenance_key"], validation["_target_maintenance_key"])
                 self.assertEqual(sync.call_args.kwargs, {"read_only": True})
                 save_identity.assert_not_called()
                 finish.assert_called_once()
@@ -1796,10 +1804,10 @@ class NoticeIdentityBoundaryTests(unittest.TestCase):
         old_state_store = PortalRuntime.state_store
         PortalRuntime.state_store = FakeStateStore()
         try:
-            with mock.patch(
+            with mock.patch("lan_bitable_template_portal.server.external_real_write_guard", return_value={"mock_external": False}), mock.patch(
                 "lan_bitable_template_portal.server.query_record_by_id",
                 return_value=(False, "查询记录失败:1254043-RecordIdNotFound"),
-            ):
+            ) as query:
                 self.assertEqual(
                     PortalRuntime._existing_target_for_local_upload(
                         {"notice_type": "事件通告", "text": text},
@@ -1807,6 +1815,7 @@ class NoticeIdentityBoundaryTests(unittest.TestCase):
                     ),
                     "",
                 )
+                query.assert_called_once_with("recMissingEvent", "事件通告")
         finally:
             PortalRuntime.state_store = old_state_store
 
@@ -1838,10 +1847,10 @@ class NoticeIdentityBoundaryTests(unittest.TestCase):
         old_state_store = PortalRuntime.state_store
         PortalRuntime.state_store = FakeStateStore()
         try:
-            with mock.patch(
+            with mock.patch("lan_bitable_template_portal.server.external_real_write_guard", return_value={"mock_external": False}), mock.patch(
                 "lan_bitable_template_portal.server.query_record_by_id",
                 side_effect=RuntimeError("查询飞书记录超时"),
-            ):
+            ) as query:
                 self.assertEqual(
                     PortalRuntime._existing_target_for_local_upload(
                         {"notice_type": "事件通告", "text": text},
@@ -1849,6 +1858,7 @@ class NoticeIdentityBoundaryTests(unittest.TestCase):
                     ),
                     "recExistingEvent",
                 )
+                query.assert_called_once_with("recExistingEvent", "事件通告")
         finally:
             PortalRuntime.state_store = old_state_store
 

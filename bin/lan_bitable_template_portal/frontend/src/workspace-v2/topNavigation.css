@@ -71,6 +71,14 @@
   }
   .topnav-branch {min-width:0;padding:0 5px}
   .topnav-branch + .topnav-branch {border-inline-start:1px solid var(--soft-edge)}
+  /* Stack the two short settings groups, keeping keyboard order and all entries. */
+  .topnav-directory.topnav-combined {
+    --menu-width:min(698px,calc(100% - 16px));
+    grid-template-columns:repeat(4,minmax(0,1fr));grid-template-rows:auto auto;
+  }
+  .topnav-combined .topnav-branch:first-child {grid-area:1 / 1}
+  .topnav-combined .topnav-branch:nth-child(2) {grid-area:2 / 1;border-inline-start:0;padding-top:6px}
+  .topnav-combined .topnav-branch:nth-child(n+3) {grid-row:1 / 3}
   .topnav-subtitle {margin:0 0 4px;padding:5px 8px;border-radius:5px;background:var(--soft-field);color:var(--v2-muted);font-size:12px;font-weight:600;line-height:1.5;overflow-wrap:anywhere}
   .topnav-links {display:grid;gap:2px}
   .v2-topnav .topnav-links button {display:flex;align-items:center;justify-content:space-between;gap:5px;width:100%;min-height:36px;padding:5px 8px;border-radius:6px;text-align:start;font-size:14px;font-weight:600;line-height:1.4}
@@ -82,6 +90,13 @@
   .topnav-links button:is(:hover,:focus-visible,[aria-current=page]) .topnav-link-arrow {color:inherit}
   .v2-topnav button:focus-visible {outline:2px solid var(--v2-blue);outline-offset:-2px}
   @media(pointer:coarse){.v2-topnav :is(.topnav-tab,.topnav-links button){min-height:44px}}
+  @media(max-width:1510px){
+    .v2-topnav:has(.workbench-nav-tools:not(:empty)) .topnav-tab-icon {display:none}
+    .v2-topnav:has(.workbench-nav-tools:not(:empty)) .topnav-apps span {display:none}
+  }
+  @media(max-width:1366px){
+    .v2-topnav:has(.workbench-nav-tools:not(:empty)) .topnav-brand-copy {display:none}
+  }
   @media(max-width:1220px){
     .v2-topnav .topnav-tab-icon {display:none}
     .v2-topnav .topnav-apps span {display:none}
@@ -109,7 +124,7 @@
   html.workspace-v2 .v2-shell.is-mobile-workspace.has-impersonation > .v2-main {flex:1;min-height:0;overflow:auto}
   html.workspace-v2 .v2-shell.is-mobile-workspace.is-inspection-immersive > .v2-main {padding:0 0 max(10px,env(safe-area-inset-bottom))}
   html.inspection-mobile-active :is(.lighthouse-launcher,.lighthouse-layer){visibility:hidden!important;pointer-events:none!important}
-  html.workspace-v2:has(.v2-mobile-nav) .lighthouse-launcher {display:none!important}
+  html.workspace-v2:has(.v2-mobile-nav) :is(.lighthouse-launcher,.assistant-fallback-above-nav:disabled) {display:none!important}
   .v2-mobile-profile-tools {display:flex;align-items:center;gap:4px;flex:none;margin-left:auto}
   .v2-mobile-profile-tools .n-button {width:44px;height:44px}
 }

@@ -102,6 +102,9 @@
 
     <DailyInspectionPage v-else-if="inspectionVisit" key="inspection-visit" visitor
       :initial-scope="routeParams.get('scope') || undefined" @close="navigate('/')" />
+    <ShiftCalendar
+      v-else-if="showBasicCalendar"
+      :key="auth.user.open_id" @request="openAdditionalPermissionRequest" />
     <AuthPanels
       v-else-if="isPasswordSettingsPage || showPermissionRequestPanel || authChecking || auth.directoryPending || !auth.loggedIn || (auth.loggedIn && !auth.scopeOptions.length && !isLearningPage && !isKnowledgeBasePage && !isDocumentLibraryPage && !isEopScenarioPage && !assignedRiskPage)"
       :checking="authChecking || auth.directoryPending"
@@ -114,7 +117,7 @@
       :requestable-scopes="permissionPanelRequestableScopes"
       :title="permissionPanelTitle"
       :empty-text="permissionPanelEmptyText"
-      :show-back="showPermissionRequestPanel && auth.scopeOptions.length > 0"
+      :show-back="showPermissionRequestPanel && (auth.scopeOptions.length > 0 || basicAccess)"
       @update-request="updatePermissionRequest"
       @submit="submitPermissionRequest"
       @confirm="confirmPermissionRequest"
@@ -323,6 +326,7 @@ function asyncPage(loader: () => Promise<unknown>) {
 
 const AdminTools = asyncPage(() => import("./components/AdminTools.vue"));
 const AuthPanels = asyncPage(() => import("./components/AuthPanels.vue"));
+const ShiftCalendar = asyncPage(() => import("./components/ShiftCalendar.vue"));
 const EngineerMopPage = asyncPage(() => import("./components/EngineerMopPage.vue"));
 const EventManagementPage = asyncPage(() => import("./components/EventManagementPage.vue"));
 const DailyTaskChecklistPage = asyncPage(() => import("./components/DailyTaskChecklistPage.vue"));
@@ -516,6 +520,9 @@ const diagnosticsAvailable = ref(true);
 const allowedSettings = computed(() => allowedSettingsFor(auth.user, diagnosticsAvailable.value));
 const canManageAccounts = computed(() => allowedSettings.value.length > 0);
 const isGuest = computed(() => auth.user?.role === 'guest');
+const basicAccess = computed(() => !authChecking.value && auth.loggedIn && !!auth.user.enabled && !isGuest.value && !auth.user.impersonation && !auth.scopeOptions.length);
+const showBasicCalendar = computed(() => basicAccess.value && routePath.value === '/' && !routeParams.value.get('mode')
+  && !isPasswordSettingsPage.value && !showPermissionRequestPanel.value);
 const inspectionVisit = computed(() => routePath.value === '/daily-inspection' && !authChecking.value &&
   !auth.loggedIn && !homeReadIssues.value['/api/auth/status']);
 const assignedRiskPage = computed(() => routePath.value === '/risk-inspections' && auth.user?.risk_inspection_assigned === true);
@@ -695,6 +702,7 @@ const headerSubtitle = computed(() => {
   if (isDrillManagementPage.value) return routeParams.value.get("mode") === "admin" ? "演练管理 · 管理员" : drillScope.value ? `${scopeLabel(drillScope.value)} · 演练管理` : "演练管理 · 选择入口";
   if (authChecking.value) return "功能选择 · 正在检查登录";
   if (!auth.loggedIn) return "功能选择 · 请先登录";
+  if (showBasicCalendar.value) return "个人工作台 · 排班日历";
   if (!auth.scopeOptions.length) return "功能选择 · 申请访问权限";
   return "功能选择 · 请选择功能";
 });
@@ -1302,6 +1310,7 @@ watch(() => authChecking.value || !auth.loggedIn ? 'public' : isGuest.value ? 'g
 provideUsage('web_legacy', () => {
   if (authChecking.value || impersonationBlocked.value || pageAccessDenied.value) return '';
   if (signatureLinkMode.value) return 'signature_link';
+  if (showBasicCalendar.value) return usageRoute('/', routeParams.value, true);
   if (!auth.loggedIn && (isSignaturePage.value || isSignatureManagementPage.value || isHistoryMemoryPage.value ||
       isEngineerMopPage.value || isRepairModulePage.value || isWorkbenchLitePage.value)) return '';
   const earlyBusiness = isNoticeHistoryPage.value || isHistoryMemoryPage.value || isSignaturePage.value ||

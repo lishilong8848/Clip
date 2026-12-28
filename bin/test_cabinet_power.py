@@ -2896,7 +2896,11 @@ EA118  A{operation['room'][0]}-{int(operation['room'][1:])}.EA118  {operation['r
                 original_merges=[x.get("ref") for x in before.sheet(name).iter(T("mergeCell"))]
                 exported_merges=[x.get("ref") for x in after.sheet(name).iter(T("mergeCell"))]
                 self.assertTrue(set(original_merges)<=set(exported_merges),name)
-                if "平面图" not in name: self.assertEqual(original_merges,exported_merges)
+                if scope=="A" and name=="机柜上电汇总表" and "H15:L15" not in original_merges:
+                    # The A template has no monthly section. Only the generated title is merged.
+                    self.assertEqual(after.value(after.cells(name)["H15"]), "A栋上、下电月度统计")
+                    self.assertEqual(exported_merges, [*original_merges, "H15:L15"])
+                elif "平面图" not in name: self.assertEqual(original_merges,exported_merges)
             for fmt in self.models[scope]["formats"]:
                 name=fmt["sheet"]; raw=dict(before.rows(name)); actual=dict(after.rows(name))
                 cells=after.cells(name)

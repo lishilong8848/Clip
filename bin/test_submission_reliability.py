@@ -383,13 +383,29 @@ class SubmissionReliabilityTests(unittest.TestCase):
             else: children.discard(rid)
             deleted.append(rid)
         self.service._load_repair_followups_for_summary = load
+        self.service._read_repair_project_for_notice = Mock(return_value=({}, {}))
         self.service._delete_record_fields = delete
         self.service._delete_repair_snapshot_item = Mock()
         self.service._remove_repair_source_projection = Mock(return_value=True)
         op = self.store.begin_repair_management_operation("delete", operation_type="project_delete", scope="A", payload_hash="h", summary_record_id="recProject")
-        self.service._execute_repair_project_delete_task(op)
+        with patch.object(self.store,"_connect",wraps=self.store._connect) as connect:
+            self.service._execute_repair_project_delete_task(op)
+            self.assertLess(connect.call_count,10)
         self.assertEqual(len(deleted), 502)
         self.assertEqual(deleted[-1], "recProject")
+
+    def test_delete_stops_if_a_followup_receipt_cannot_be_saved(self):
+        self.service._read_repair_project_for_notice = Mock(return_value=({}, {}))
+        self.service._load_repair_followups_for_summary = Mock(return_value=([], {}, [
+            {"record_id": "first"}, {"record_id": "second"}]))
+        self.service._delete_record_fields = Mock()
+        self.service._delete_repair_snapshot_item = Mock()
+        op = self.store.begin_repair_management_operation("interrupted", operation_type="project_delete", scope="A",
+                                                         payload_hash="h", summary_record_id="recProject")
+        with patch.object(self.store, "update_repair_management_operation", side_effect=[True,False]):
+            with self.assertRaisesRegex(PortalError, "进度未保存"):
+                self.service._execute_repair_project_delete_task(op)
+        self.assertEqual([call.kwargs['record_id'] for call in self.service._delete_record_fields.call_args_list], ['first'])
 
     def test_fresh_projection_uses_accepted_fields_without_remote_query(self):
         payload = {"_accepted_target_fields": {"status": "ended"}, "_accepted_target_at": time.time()}
@@ -510,7 +526,9 @@ class SubmissionReliabilityTests(unittest.TestCase):
         config = server.get_field_config("维保通告")
         with patch.object(PortalRuntime, "service", self.service):
             payload = PortalRuntime._source_end_payload({}, {config["actual_end"]: "2026-09-20 12:34:56"}, "维保通告")
-            self.assertEqual(payload["ended_at"], "2026-09-20 12:34:56")
+            self.assertEqual(payload["ended_at"], "2026-09-20 12:34:56.000")
+            precise = PortalRuntime._source_end_payload({}, {config["actual_end"]: "2026-09-20 12:34:56.123"}, "维保通告")
+            self.assertEqual(precise["ended_at"], "2026-09-20 12:34:56.123")
             with self.assertRaisesRegex(RuntimeError, "缺少实际结束"):
                 PortalRuntime._source_end_payload({}, {}, "维保通告")
 

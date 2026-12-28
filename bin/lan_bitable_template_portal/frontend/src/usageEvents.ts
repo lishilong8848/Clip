@@ -1,4 +1,5 @@
 import catalog from '../../usage_pages.json';
+import { portalFetch } from './api/transport';
 
 export type UsageClient = 'web_v2' | 'web_legacy' | 'web_standalone';
 type Receipt = {event_id: string; client: UsageClient; module: string; page: string; occurred_at: number};
@@ -23,8 +24,8 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{1
 const clients = new Set(['web_v2', 'web_legacy', 'web_standalone']);
 
 function postUsage(events: Receipt[], signal?: AbortSignal) {
-  return fetch('/api/usage/events', {
-    method:'POST', credentials:'same-origin', mode:'same-origin', redirect:'error', referrerPolicy:'origin',
+  return portalFetch('/api/usage/events', {
+    method:'POST', mode:'same-origin', redirect:'error', referrerPolicy:'origin',
     headers:{'Content-Type':'application/json'}, body:JSON.stringify({events}), signal, keepalive: !signal,
   });
 }

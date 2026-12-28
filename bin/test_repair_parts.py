@@ -117,6 +117,39 @@ class PartsBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls[0]['command'],self.calls[1]['command'])
         self.assertNotEqual(self.calls[0]['nonce'],self.calls[1]['nonce'])
 
+    async def test_transient_read_uses_fresh_nonce_and_rechecks_permissions(self):
+        command = dict(action='list',scope='D')
+        def flaky():
+            if len(self.calls)==1:
+                raise httpx.ReadTimeout('fixture')
+            return dict(revision='abc',items=[self.item])
+        self.response=flaky
+        reply=await self.client.post(self.path,json=command)
+        self.assertEqual(reply.status_code,200)
+        self.assertEqual(len(self.calls),2)
+        self.assertNotEqual(self.calls[0]['nonce'],self.calls[1]['nonce'])
+        def revoke():
+            self.grants=[]
+            raise httpx.ConnectError('fixture')
+        self.response=revoke
+        self.assertEqual((await self.client.post(self.path,json=command)).status_code,403)
+        self.assertEqual(len(self.calls),3)
+
+    async def test_503_retries_only_queries_and_respects_upstream_backoff(self):
+        calls=[]
+        retry_after={}
+        def down(request):
+            calls.append(json.loads(request.content)['command']['action'])
+            return httpx.Response(503,headers=retry_after,json={'ok':False})
+        self.peer=down
+        for cmd in (self.command,dict(self.command,action='act',op='accept',version=1,partId='part',lineId='one'),
+                    dict(action='list',scope='D')):
+            self.assertEqual((await self.client.post(self.path,json=cmd)).status_code,503)
+        self.assertEqual(calls,['create','act','list','list'])
+        retry_after['Retry-After']='30'
+        self.assertEqual((await self.client.post(self.path,json=dict(action='list',scope='D'))).status_code,503)
+        self.assertEqual(len(calls),5)
+
     async def test_permissions_rechecked_after_network_and_project_validation(self):
         def revoke():
             self.grants=[]
@@ -168,6 +201,20 @@ class PartsBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(recovered['revision'])
         self.assertEqual(len(self.store.list_documents(parts.USAGE)),1)
         self.assertEqual([c['command']['action'] for c in self.calls],['list','list'])
+
+    async def test_usage_batch_needs_one_connection_and_keeps_original_receipts(self):
+        lines=[dict(id=f'row{i}',quantity=2,used=2,documents={'outbound':'recIssued'}) for i in range(40)]
+        item=dict(self.item,name='水封',specification='A',unit='件',lines=lines)
+        parts.project_outbound(self.store,{'items':[item]})
+        with patch.object(self.store,'_connect',wraps=self.store._connect) as connect:
+            parts.project_outbound(self.store,{'items':[item]})
+            self.assertEqual(connect.call_count,1)
+        lines[0].update(quantity=3,used=3)
+        lines.append(dict(lines[0],id='row40'))
+        parts.project_outbound(self.store,{'items':[item]})
+        self.assertEqual(len(self.store.list_documents(parts.USAGE)),41)
+        self.assertEqual(self.store.get_document(parts.USAGE,'recRepair:row0')['used'],2)
+        self.assertEqual(self.store.get_document(parts.USAGE,'recRepair:row40')['used'],3)
 
     async def test_only_verified_outbound_projects_to_its_saved_followup_once(self):
         ready={'id':'row1','quantity':3,'used':3,'documents':{'outbound':'recIssued'}}

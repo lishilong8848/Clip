@@ -1,10 +1,12 @@
 """Local-only notice reads; no cloud calls or business writes."""
 import copy
+from contextlib import closing, nullcontext
 import ast
 import asyncio
 import hashlib
 import json
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -19,6 +21,39 @@ from test_lighthouse_notice_command_regression import VALID_STARTS
 
 
 class NoticeNavigationCacheTests(unittest.TestCase):
+    def test_qt_refresh_reuses_one_handle_and_orders_partial_source_snapshots(self):
+        from lan_bitable_template_portal.state_store import LanPortalStateStore
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LanPortalStateStore(Path(tmp) / 'local.sqlite')
+            keys = store.SOURCE_TABLE_KEYS
+            with closing(store._connect()) as connection:
+                store._ensure_schema_locked(connection)
+                connection.execute("INSERT OR REPLACE INTO meta VALUES ('active_source_snapshot_id','legacy')")
+                for index in (2, 1, 0):
+                    key = keys[index]
+                    sid = f'v{index}'
+                    connection.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (store._source_table_active_meta_key(key), sid))
+                    connection.execute("""INSERT INTO source_table_snapshot_manifest
+                        (snapshot_id, source_key, status, started_at, created_at, updated_at)
+                        VALUES(?,?,?,1,1,?)""", (sid, key, 'failed' if index == 1 else 'active', index + 1))
+                connection.commit()
+            with patch.object(store, '_connect', wraps=store._connect) as connect:
+                with store.keep_wal_open():
+                    store.get_ongoing_snapshot_meta()
+                    result = store.active_source_snapshot_meta()
+                    store.qt_active_items_meta()
+                    store.get_ongoing_snapshot()
+                    store.list_visible_qt_active_items()
+                    store.qt_active_items_stats()
+                self.assertEqual(connect.call_count, 1)
+            self.assertEqual(result['snapshot_id'], 'v0|v2')
+            self.assertEqual(result['updated_at'], 3)
+            self.assertEqual(set(result['source_versions']), {keys[0], keys[2]})
+            with closing(store._connect()) as connection:
+                connection.execute("UPDATE source_table_snapshot_manifest SET status='failed'")
+                connection.commit()
+            self.assertEqual(store.active_source_snapshot_meta()['snapshot_id'], 'legacy')
+
     def service(self):
         service = object.__new__(MaintenancePortalService)
         service._jobs_lock = threading.RLock()
@@ -108,6 +143,37 @@ class NoticeNavigationCacheTests(unittest.TestCase):
 
 
 class NoticeStreamResponsivenessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_job_stream_checks_access_and_projects_only_public_fields_off_loop(self):
+        from clipflow_backend.main import FastAPIPortalController, PortalRuntime
+        controller=FastAPIPortalController(host="127.0.0.1", port=18766)
+        request=SimpleNamespace(client=None, cookies={}, query_params={"job_id":"fixture"},
+                                is_disconnected=AsyncMock(return_value=False))
+        loop_thread=threading.get_ident()
+        restricted={"phase":"success", "private":"fixture-private"}
+        def off_loop(result):
+            def run(*_args):
+                self.assertNotEqual(threading.get_ident(), loop_thread)
+                return result
+            return run
+        self.enterContext(patch.object(controller, '_current_session', side_effect=off_loop({"user":{"open_id":"fixture"}})))
+        allowed=self.enterContext(patch.object(controller, '_job_visible_to_session', side_effect=off_loop(True)))
+        lookup=self.enterContext(patch.object(PortalRuntime.service,'get_job',side_effect=off_loop(restricted)))
+        project=self.enterContext(patch('lan_bitable_template_portal.event_priority.public_job',
+                                        side_effect=off_loop({"phase":"success"})))
+        async def read():
+            result=[chunk.decode() async for chunk in controller._job_stream(request)]
+            self.assertEqual(len(result),1)
+            self.assertNotIn('fixture-private', result[0])
+            self.assertFalse(controller._sse_connections)
+            return result[0]
+        self.assertIn('success', await read())
+        self.assertNotIn('job_id',restricted)
+        allowed.side_effect=off_loop(False)
+        self.assertIn('无权查看',await read())
+        lookup.side_effect=off_loop(None)
+        self.assertIn('任务状态已丢失',await read())
+        project.assert_called_once()
+
     async def test_receipt_read_wakes_after_persistence_and_rechecks_access(self):
         import tempfile
         import httpx
@@ -173,17 +239,19 @@ class NoticeStreamResponsivenessTests(unittest.IsolatedAsyncioTestCase):
                 return value
             return read
         store = SimpleNamespace(
+            keep_wal_open=nullcontext,
+            list_visible_qt_active_items=Mock(return_value=[{'active_item_id': 'same-id'}]),
             get_ongoing_snapshot_meta=slow_read({'snapshot_id': 'local', 'count': 1}),
             active_source_snapshot_meta=slow_read({'snapshot_id': 'source'}),
             qt_active_items_meta=slow_read({'active': 1}),
             get_ongoing_snapshot=slow_read({'snapshot_id': 'local', 'count': 1, 'items': []}),
             qt_active_items_stats=slow_read({'active': 1, 'checked_at': 'volatile'}))
-        controller = SimpleNamespace(_current_session=lambda _: {}, _authorized_scope_or_error=lambda *args: 'E',
+        controller = SimpleNamespace(_current_session=slow_read({}), _authorized_scope_or_error=slow_read('E'),
             _register_sse=lambda *args: ('key', 1), _register_qt_active_stream_waker=lambda _: asyncio.Event(),
             _sse_active=lambda *args: True, _unregister_qt_active_stream_waker=Mock(), _unregister_sse=Mock(),
             _scoped_ongoing_signature=lambda *args: ('ongoing', 1),
-            _scoped_qt_active_signature=slow_read(('qt', 1)),
-            _scoped_qt_active_identities=slow_read([{'active_item_id': 'same-id'}]))
+            _scoped_qt_active_signature=Mock(side_effect=slow_read(('qt', 1))),
+            _scoped_qt_active_identities=Mock(side_effect=slow_read([{'active_item_id': 'same-id'}])))
         namespace = {'asyncio': asyncio, 'json': json, 'time': time, 'hashlib': hashlib, 'Request': object,
                      'AsyncIterator': object, 'PortalRuntime': SimpleNamespace(state_store=store),
                      '_env_float': lambda name, default, **kwargs: default}
@@ -203,6 +271,9 @@ class NoticeStreamResponsivenessTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('event: qt_active_items', result)
             self.assertIn('"scope": "E"', result)
             self.assertIn('same-id', result)
+            store.list_visible_qt_active_items.assert_called_once()
+            for read in (controller._scoped_qt_active_signature, controller._scoped_qt_active_identities):
+                self.assertIs(read.call_args.kwargs["active_rows"], store.list_visible_qt_active_items.return_value)
             self.assertNotIn('volatile', result)
             self.assertTrue(read_threads)
             self.assertTrue(all(thread != threading.get_ident() for thread in read_threads))
@@ -215,6 +286,35 @@ class NoticeStreamResponsivenessTests(unittest.IsolatedAsyncioTestCase):
 
 
 class NoticePageRoundtripTests(unittest.TestCase):
+    def test_desk_shares_repair_source_for_authorized_scopes_within_one_request(self):
+        from fastapi.testclient import TestClient
+        from clipflow_backend.main import FastAPIPortalController, PortalRuntime
+
+        controller = FastAPIPortalController(host="127.0.0.1", port=18766)
+        auth = PortalRuntime.auth_manager
+        self.enterContext(patch.object(controller, "_current_session", return_value={"user": {"open_id": "fixture"}}))
+        self.enterContext(patch.object(controller, "_ensure_source_snapshot_background"))
+        self.enterContext(patch.object(controller, "_reconcile_orphan_started_items"))
+        self.enterContext(patch.object(controller, "_get_ongoing", return_value=[]))
+        self.enterContext(patch.object(auth, "account_profile", return_value={
+            "role": "building", "scope_rules": ["A", "B"], "modules": ["repair"],
+        }))
+        self.enterContext(patch.object(auth, "scope_allowed", side_effect=lambda _, scope: scope in {"A", "B"}))
+        self.enterContext(patch.object(controller, "_with_auth_context", lambda data, *_: data))
+        reads = self.enterContext(patch.object(PortalRuntime.service, "_workbench_repair_snapshot",
+                                              side_effect=["first", "second"]))
+        def query(*, scope, repair_reader, **kwargs):
+            return {"records": [{"work_type": "repair", "record_id": scope + repair_reader()}]}
+        self.enterContext(patch.object(PortalRuntime.service, "query_records", side_effect=query))
+        client = TestClient(controller._build_app())
+        self.addCleanup(client.close)
+        for count, tag in enumerate(("first", "second"), 1):
+            result = client.get("/api/workbench/desk", params={"month": "1月", "scopes": "A,B,C", "sections": "records"})
+            parts = result.json()["data"]["partitions"]
+            self.assertEqual(parts["C"], {"status": 403})
+            self.assertEqual([parts[k]["records"][0]["record_id"] for k in "AB"], ["A"+tag, "B"+tag])
+            self.assertEqual(reads.call_count, count)
+
     def test_ongoing_list_loads_only_relevant_bindings_and_keeps_detail_attachments(self):
         import tempfile
         from pathlib import Path
@@ -252,7 +352,10 @@ class NoticePageRoundtripTests(unittest.TestCase):
                  "title": f"EA118_C01机房A楼{kind}", "status": "开始"} for kind in kinds]
         controller = FastAPIPortalController(host="127.0.0.1", port=18766)
         auth = PortalRuntime.auth_manager
-        self.enterContext(patch.object(auth, "account_profile", return_value={"modules": kinds, "can_delete_business": False}))
+        self.enterContext(patch.object(auth, "account_profile", return_value={
+            "enabled": True, "role": "building", "scope_rules": ["A", "B"],
+            "modules": kinds, "can_delete_business": False,
+        }))
         self.enterContext(patch.object(auth, "scope_allowed", side_effect=lambda _, scope: scope in {"A", "B"}))
         self.enterContext(patch.object(auth, "filter_scope_options", return_value=[]))
         self.enterContext(patch.object(auth, "is_admin", return_value=False))

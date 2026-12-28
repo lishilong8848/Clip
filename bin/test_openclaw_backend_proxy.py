@@ -751,6 +751,44 @@ def build_request(sid, *, method="POST", path="/api/assistant/appearance",
 # Tests
 # ---------------------------------------------------------------------------
 class TestAssistantBackendProxy(unittest.IsolatedAsyncioTestCase):
+    async def test_monthly_progress_uses_live_authorized_bridge_without_gateway(self):
+        import datetime as dt
+        from lan_bitable_template_portal.state_store import LanPortalStateStore
+        from openclaw_service.assistant.lighthouse_monthly import TZ
+
+        with tempfile.TemporaryDirectory() as directory:
+            world = World(directory)
+            self._host_for_cleanup = world.host
+            async with world.activate():
+                client = world.portal_client()
+                await world.warm(client)
+                world.host.store.put_document("lighthouse_ai", "model:actor-alice", {
+                    "enabled": True, "active_model_id": "iso", "models": [{
+                        "id": "iso", "name": "Fixture", "endpoint": ENDPOINT,
+                        "model": MODEL, "key_cipher": protect_key("offline-test"),
+                    }],
+                })
+                now = dt.datetime.now(TZ)
+                store = LanPortalStateStore(Path(directory)/"metrics.sqlite")
+                try:
+                    store.replace_source_table_snapshot('maintenance', {'ALL': [
+                        {'record_id': 'rec'+code, 'work_type': 'maintenance', 'display_fields': {
+                            '楼栋': code+'楼', '计划维护月份': f'{now.month}月', '维护实施状态':'正常结束'}}
+                        for code in ('A','B')]})
+                    world.runtime.state_store = store
+                    conv = await client.get("/api/assistant/conversation", cookies={"sid":"alice"})
+                    response = await client.post("/api/assistant/chat", cookies={"sid":"alice"},
+                        headers={"Origin": f"http://127.0.0.1:{world.portal_port}"},
+                        json={"question":"A楼本月维护完成情况发给我","operation_id":"metrics-"+"t"*20,
+                              "conversation_id":conv.json()["data"]["conversation_id"]})
+                    self.assertEqual(response.status_code,200)
+                    turn = response.json()["data"]["turns"][-1]
+                    self.assertEqual(turn["status"],"completed",turn.get("error"))
+                    self.assertIn("已完成 1/1 项计划",turn["answer"])
+                    self.assertEqual(turn["scopes"],["A"])
+                finally:
+                    store.shutdown_write_worker()
+
     async def test_notice_retry_is_forwarded_and_still_owner_protected(self):
         with tempfile.TemporaryDirectory() as directory:
             world = World(directory)
@@ -817,7 +855,7 @@ class TestAssistantBackendProxy(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(httpx.AsyncClient, _REAL_ASYNC)
                 self.assertIsNone(world.real_runtime)
 
-    async def test_activate_stops_eager_worker_before_database_cleanup(self):
+    async def test_activate_stops_on_demand_worker_before_database_cleanup(self):
         import threading
         from openclaw_service.assistant.lighthouse_knowledge import KnowledgeBase
         from bin.test_lighthouse_knowledge import FakeEmbedder, FakeMemoryIndex
@@ -833,7 +871,11 @@ class TestAssistantBackendProxy(unittest.IsolatedAsyncioTestCase):
             self._host_for_cleanup = world.host
             with patch('openclaw_service.assistant.lighthouse_knowledge.KnowledgeBase', side_effect=build_knowledge):
                 async with world.activate():
-                    await world.warm(world.portal_client())
+                    client = world.portal_client()
+                    await world.warm(client)
+                    self.assertFalse(ready.is_set(), "loading appearance must not start knowledge workers")
+                    response = await client.get("/api/assistant/knowledge", cookies={"sid":"alice"})
+                    self.assertEqual(response.status_code, 200)
                     self.assertTrue(await asyncio.to_thread(ready.wait, 5))
                     self.assertTrue(callable(workers[0].source_summarizer))
                     self.assertTrue(workers[0]._worker.is_alive())
@@ -1499,7 +1541,7 @@ class TestAssistantBackendProxy(unittest.IsolatedAsyncioTestCase):
                                  "content-type": "application/json"},
                         json={
                             "operation_id": op_id,
-                            "question": "全部楼栋，请查询并输出结果",
+                            "question": "全部楼栋，请查询未完成的维修项目并输出结果",
                             "conversation_id": conversation_id,
                         },
                     )
@@ -1521,7 +1563,8 @@ class TestAssistantBackendProxy(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(engine.started.wait(), 3)
                     self.assertEqual(engine.seen[-1][0], ['A'])
                     self.assertIn('只看A楼', engine.seen[-1][1])
-                    self.assertIn('全部楼栋', engine.seen[-1][1])
+                    self.assertIn('未完成的维修项目', engine.seen[-1][1])
+                    self.assertNotIn('全部楼栋', engine.seen[-1][1])
                     prior = world.host.store.get_document('lighthouse_runs', original_run)
                     self.assertEqual(prior['status'], 'stopped')
                     saved = world.host.store.get_document('lighthouse_ai', 'conversation:' + ALICE)

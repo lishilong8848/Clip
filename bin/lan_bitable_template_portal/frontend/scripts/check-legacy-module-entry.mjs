@@ -50,12 +50,13 @@ async function assertSpecialMenu(expected){
 async function assertV2Groups(){
   await page.getByRole('heading',{name:'全部功能',exact:true}).waitFor();
   const rail=page.getByRole('navigation',{name:'功能导航',exact:true});
-  const categories={risk_inspection:'应急保障',plan_convergence:'通告中心',work_handover:'运行值守',learning:'知识中心'};
+  const categories={risk_inspection:'应急保障',plan_convergence:'平台运维',work_handover:'运行值守',learning:'知识中心'};
   for(const item of special){
     const count=modules.includes(item.id)?1:0;
     const section=page.locator('.directory-results > section').filter({has:page.getByRole('heading',{name:categories[item.id],exact:true})});
-    assert.equal(await section.locator('[data-nav-entry="'+item.id+'"]').count(),count,item.id+': grouped and authorized');
-    if(await rail.count())assert.equal(await rail.locator('[data-nav-entry="'+item.id+'"]').count(),count,item.id+': sidebar grant filtering');
+    const entry='[data-nav-entry="'+item.id+'"]:enabled';
+    assert.equal(await section.locator(entry).count(),count,item.id+': grouped and authorized');
+    if(await rail.count())assert.equal(await rail.locator(entry).count(),count,item.id+': sidebar grant filtering');
   }
 }
 try{

@@ -26,6 +26,7 @@ import copy
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, suppress
+from functools import lru_cache
 from contextvars import copy_context
 from dataclasses import dataclass, field as dataclass_field
 from http.client import HTTPConnection
@@ -810,6 +811,7 @@ REPAIR_LINK_FAST_RETRY_ATTEMPTS = 6
 REPAIR_LINK_MAX_ATTEMPTS = 18
 BITABLE_DATA_NOT_READY_CODE = 1254607
 BITABLE_TRANSIENT_RETRY_DELAYS = (1.0, 2.5, 5.0)
+MAINTENANCE_READ_PAGE_SIZE = 250
 MOP_CANDIDATE_CACHE_TTL_SECONDS = 10 * 60
 MOP_LOCAL_UPLOAD_MAX_BYTES = 20 * 1024 * 1024
 MOP_LOCAL_UPLOAD_EXTENSIONS = {".xlsx", ".xlsm", ".xls"}
@@ -3362,6 +3364,15 @@ class MaintenancePortalService(RepairOperationsMixin):
                 **({"retries": retries} if retries is not None else {}),
             )
         except FeishuHTTPError as exc:
+            if exc.category == "network" and (method == "GET" or url.endswith("/records/search")):
+                # Avoid logging table identifiers, page tokens, request bodies or URLs.
+                endpoint = url.rsplit("/", 1)[-1]
+                logging.getLogger(__name__).warning(
+                    "飞书读取未完成 endpoint=%s error=%s page_size=%s next_page=%s",
+                    endpoint if endpoint in {"records", "fields", "search"} else "other",
+                    type(exc.__cause__ or exc).__name__, (params or {}).get("page_size"),
+                    bool((params or {}).get("page_token")),
+                )
             raise PortalError(f"{context} HTTP失败: {exc}") from exc
 
     def _request_json(
@@ -3383,6 +3394,12 @@ class MaintenancePortalService(RepairOperationsMixin):
         )
 
         def do_get() -> dict[str, Any]:
+            if path == "records/batch_get" and (params or {}).get("record_ids"):
+                return self._request_payload(
+                    "POST", url, context="飞书记录读取", headers=self._auth_headers(),
+                    json_payload={"record_ids": params["record_ids"], "automatic_fields": True},
+                    http_client=http_client,
+                )
             if path.startswith("records/") and path.count("/") == 1:
                 record_id = path.split("/", 1)[1]
                 result = self._request_payload(
@@ -4954,11 +4971,15 @@ class MaintenancePortalService(RepairOperationsMixin):
         records: list[dict[str, Any]] = []
         page_token = ""
         seen_tokens: set[str] = set()
+        seen_ids: set[str] = set()
+        total = None
         while True:
-            params = {"page_size": 500}
+            # Keep each maintenance read smaller and publish only the full set.
+            params = {"page_size": MAINTENANCE_READ_PAGE_SIZE}
             if page_token:
                 params["page_token"] = page_token
             payload = self._request_json("records", params=params)
+            total = self._check_target_page(payload, seen_ids, total, id_key="record_id", label="维保源表")
             data = payload.get("data", {})
             for item in data.get("items") or []:
                 normalized = self._normalize_record(
@@ -5181,28 +5202,28 @@ class MaintenancePortalService(RepairOperationsMixin):
 
     @staticmethod
     def _check_target_page(
-        payload: dict[str, Any], seen_ids: set[str], total: int | None, *, id_key: str,
+        payload: dict[str, Any], seen_ids: set[str], total: int | None, *, id_key: str, label: str = "目标表",
     ) -> int | None:
         data = payload.get("data")
         if (payload.get("code") != 0 or not isinstance(data, dict)
                 or type(data.get("has_more")) is not bool or not isinstance(data.get("items"), list)):
-            raise PortalError("目标表分页响应不完整。")
+            raise PortalError(f"{label}分页响应不完整。")
         for item in data["items"]:
             identity = item.get(id_key) if isinstance(item, dict) else None
             if not isinstance(identity, str) or not identity.strip() or identity in seen_ids:
-                raise PortalError("目标表分页缺少标识或返回了重复记录。")
+                raise PortalError(f"{label}分页缺少标识或返回了重复记录。")
             if id_key == "record_id" and not isinstance(item.get("fields"), dict):
-                raise PortalError("目标表分页缺少记录字段。")
+                raise PortalError(f"{label}分页缺少记录字段。")
             if id_key == "field_id" and not item.get("field_name"):
-                raise PortalError("目标表分页缺少字段名。")
+                raise PortalError(f"{label}分页缺少字段名。")
             seen_ids.add(identity)
         if "total" in data:
             reported = data["total"]
             if type(reported) is not int or reported < 0 or total is not None and total != reported:
-                raise PortalError("目标表分页总数发生变化，请重新查询。")
+                raise PortalError(f"{label}分页总数发生变化，请重新查询。")
             total = reported
         if total is not None and (len(seen_ids) > total or not data["has_more"] and len(seen_ids) != total):
-            raise PortalError("目标表分页记录数与总数不符，请重新查询。")
+            raise PortalError(f"{label}分页记录数与总数不符，请重新查询。")
         return total
 
     def _search_table_records(
@@ -5289,6 +5310,8 @@ class MaintenancePortalService(RepairOperationsMixin):
             if page_token and page_interval > 0:
                 time.sleep(page_interval)
             page_size = 500 if max_records is None else min(500, max_records - len(records))
+            if work_type == WORK_TYPE_MAINTENANCE and require_complete and table_id == self.table_id:
+                page_size = min(page_size, MAINTENANCE_READ_PAGE_SIZE)
             payload: dict[str, Any] = {}
             for attempt, retry_delay in enumerate(
                 (*BITABLE_TRANSIENT_RETRY_DELAYS, 0.0)
@@ -14967,6 +14990,39 @@ class MaintenancePortalService(RepairOperationsMixin):
                 }
             return list(projects), list(followups)
 
+    def _repair_status_event_batch(self, ids, app_token, table_id, meta_by_name):
+        """Only explicit missing IDs may be treated as archived, never an omitted or forbidden row."""
+        if len(ids) == 1:
+            try:
+                rows = self._load_table_records_by_ids(
+                    app_token=app_token, table_id=table_id, meta_by_name=meta_by_name,
+                    work_type=WORK_TYPE_EVENT, notice_type=NOTICE_TYPE_EVENT, record_ids=ids,
+                )
+            except Exception as exc:
+                if self._repair_management_record_not_found_error(exc):
+                    return {}, set(ids)
+                raise
+            return {row["record_id"]: row for row in rows if row.get("record_id") in ids}, set()
+
+        data = self._request_json(
+            "records/batch_get", params={"record_ids": ids}, app_token=app_token, table_id=table_id,
+        ).get("data") or {}
+        requested = set(ids)
+        denied = set(data.get("forbidden_record_ids") or [])
+        absent = requested.intersection(data.get("absent_record_ids") or []) - denied
+        found = {}
+        for row in data.get("records") or []:
+            rid = row.get("record_id") if isinstance(row, dict) else None
+            if rid not in requested or rid in denied:
+                continue
+            if rid in absent or rid in found:
+                raise PortalError("关联事件返回了冲突的记录。")
+            found[rid] = self._normalize_record(
+                row, meta_by_name=meta_by_name, work_type=WORK_TYPE_EVENT, notice_type=NOTICE_TYPE_EVENT,
+                source_app_token=app_token, source_table_id=table_id,
+            )
+        return found, absent
+
     def _enrich_repair_management_status_events(
         self,
         records: list[dict[str, Any]],
@@ -15010,42 +15066,24 @@ class MaintenancePortalService(RepairOperationsMixin):
                         self._repair_management_missing_event_ids
                     )
                 app_token, table_id, _source_key = self._event_source_config()
-                for record_id in missing_ids:
-                    if record_id in known_missing_ids:
-                        continue
+                lookup = [rid for rid in missing_ids if rid not in known_missing_ids]
+                for start in range(0, len(lookup), 50):
+                    ids = lookup[start:start + 50]
                     try:
-                        direct_records = self._load_table_records_by_ids(
-                            app_token=app_token,
-                            table_id=table_id,
-                            meta_by_name=meta_by_name,
-                            work_type=WORK_TYPE_EVENT,
-                            notice_type=NOTICE_TYPE_EVENT,
-                            record_ids=[record_id],
+                        found, absent = self._repair_status_event_batch(
+                            ids, app_token, table_id, meta_by_name,
                         )
-                    except Exception as exc:
-                        if self._repair_management_record_not_found_error(exc):
-                            with self._repair_management_status_cache_lock:
-                                self._repair_management_missing_event_ids[
-                                    record_id
-                                ] = time.monotonic()
-                            known_missing_ids.add(record_id)
-                            continue
-                        warnings.append(
-                            "部分关联事件暂未更新，当前显示维修单中已保存的信息。"
-                        )
-                        continue
-                    for direct_record in direct_records:
-                        direct_record_id = str(
-                            direct_record.get("record_id") or ""
-                        ).strip()
-                        if not direct_record_id:
-                            continue
-                        event_by_id[direct_record_id] = direct_record
-                        with self._repair_management_status_cache_lock:
-                            self._repair_management_missing_event_ids.pop(
-                                direct_record_id,
-                                None,
-                            )
+                    except Exception:
+                        found, absent = {}, set()
+                    if len(found) + len(absent) != len(ids):
+                        warnings.append("部分关联事件暂未更新，当前显示维修单中已保存的信息。")
+                    event_by_id.update(found)
+                    known_missing_ids.update(absent)
+                    with self._repair_management_status_cache_lock:
+                        for rid in absent:
+                            self._repair_management_missing_event_ids[rid] = time.monotonic()
+                        for rid in found:
+                            self._repair_management_missing_event_ids.pop(rid, None)
 
             for item in records:
                 source_event_id = str(item.get("source_event_id") or "").strip()
@@ -15368,12 +15406,13 @@ class MaintenancePortalService(RepairOperationsMixin):
             dict(item)
             for item in filtered_records[page_offset : page_offset + max_limit]
         ]
-        enrichment_warnings.extend(
-            self._enrich_repair_management_status_events(
-                page_records,
-                force_refresh=force_refresh,
+        if not query_text:  # Search already enriched these rows before filtering and paging.
+            enrichment_warnings.extend(
+                self._enrich_repair_management_status_events(
+                    page_records,
+                    force_refresh=force_refresh,
+                )
             )
-        )
         warnings = list(dict.fromkeys(enrichment_warnings))
         progress_records = [
             item for item in active_records if item.get("state") == "in_progress"
@@ -17570,10 +17609,12 @@ class MaintenancePortalService(RepairOperationsMixin):
             )
         )
 
+        deleted = set(deleted_followup_ids)
+
         def persist_progress() -> None:
             task_payload["followup_record_ids"] = followup_ids
             task_payload["deleted_followup_ids"] = deleted_followup_ids
-            self._state_store.update_repair_management_operation(
+            saved = self._state_store.update_repair_management_operation(
                 operation_id,
                 status="processing",
                 summary_record_id=summary_id,
@@ -17585,6 +17626,8 @@ class MaintenancePortalService(RepairOperationsMixin):
                 },
                 error="",
             )
+            if not saved:
+                raise PortalError("维修删除进度未保存，已暂停后续删除，请核对任务状态。")
 
         # Save the current association before removing its only source record.
         if not task_payload.get("project_deleted"):
@@ -17598,28 +17641,32 @@ class MaintenancePortalService(RepairOperationsMixin):
         _, _, live_followups = self._load_repair_followups_for_summary(summary_id, limit=None, force_refresh=True)
         followup_ids = list(dict.fromkeys([*followup_ids, *[item["record_id"] for item in live_followups]]))
         persist_progress()
-        for followup_id in followup_ids:
-            if followup_id in deleted_followup_ids:
-                continue
-            try:
-                self._delete_record_fields(
-                    app_token=REPAIR_SOURCE_APP_TOKEN,
-                    table_id=REPAIR_FOLLOWUP_TABLE_ID,
-                    record_id=followup_id,
+        # The connection can stay open between steps, but each receipt must
+        # commit independently before we attempt another cloud deletion.
+        with self._state_store.keep_wal_open():
+            for followup_id in followup_ids:
+                if followup_id in deleted:
+                    continue
+                try:
+                    self._delete_record_fields(
+                        app_token=REPAIR_SOURCE_APP_TOKEN,
+                        table_id=REPAIR_FOLLOWUP_TABLE_ID,
+                        record_id=followup_id,
+                    )
+                except Exception as exc:
+                    if not self._repair_management_record_not_found_error(exc):
+                        persist_progress()
+                        raise PortalError(
+                            f"已删除 {len(deleted_followup_ids)}/{len(followup_ids)} 条跟进记录，"
+                            f"维修项目尚未删除。失败原因：{exc}"
+                        ) from exc
+                self._delete_repair_snapshot_item(
+                    REPAIR_SNAPSHOT_SOURCE_FOLLOWUPS,
+                    followup_id,
                 )
-            except Exception as exc:
-                if not self._repair_management_record_not_found_error(exc):
-                    persist_progress()
-                    raise PortalError(
-                        f"已删除 {len(deleted_followup_ids)}/{len(followup_ids)} 条跟进记录，"
-                        f"维修项目尚未删除。失败原因：{exc}"
-                    ) from exc
-            self._delete_repair_snapshot_item(
-                REPAIR_SNAPSHOT_SOURCE_FOLLOWUPS,
-                followup_id,
-            )
-            deleted_followup_ids.append(followup_id)
-            persist_progress()
+                deleted_followup_ids.append(followup_id)
+                deleted.add(followup_id)
+                persist_progress()
         _, _, remaining = self._load_repair_followups_for_summary(summary_id, limit=None, force_refresh=True)
         if remaining:
             raise PortalError("云端仍有跟进记录或出现新增跟进，已保留维修项目，请继续核验删除。")
@@ -22987,6 +23034,34 @@ class MaintenancePortalService(RepairOperationsMixin):
             payload.get('source_table_id') or getattr(self, 'table_id', ''),
         ) == (DEFAULT_APP_TOKEN, DEFAULT_TABLE_ID)
 
+    def _maintenance_binding_key(self, fields: dict, *, source: bool = False) -> tuple | None:
+        title = self._canonical_history_notice_title(
+            self._repair_management_plain_text(fields.get('维护项目' if source else '名称')),
+            WORK_TYPE_MAINTENANCE, exact=True,
+        )
+        buildings = tuple(self._building_codes_from_value(fields.get('楼栋')))
+        cycle = self._normalize_memory_cycle(fields.get('维护周期' if source else '维保周期'))
+        return (title, buildings, cycle) if title and buildings and cycle else None
+
+    def _verified_early_maintenance_end(
+        self, payload: dict, fields: dict, plan_start: dt.datetime, started_ms: int | None, ended_ms: int,
+    ) -> bool:
+        # A matching job may start and finish before its planned window within the same month.
+        if (payload.get('work_type') != WORK_TYPE_MAINTENANCE or not started_ms or started_ms >= ended_ms
+                or self._repair_management_datetime_ms(fields.get('实际开始时间')) != started_ms):
+            return False
+        key = self._maintenance_binding_key(fields, source=True)
+        if not key or key != payload.get('_target_maintenance_key'):
+            return False
+        month = self._repair_management_plain_text(fields.get('计划维护月份')).strip()
+        actual = dt.datetime.fromtimestamp(started_ms / 1000)
+        if (actual.year != plan_start.year or actual.month != plan_start.month
+                or month not in {f'{plan_start.month}月', f'{plan_start.month:02d}月'}):
+            return False
+        existing = fields.get('实际结束时间')
+        return (not self._repair_management_plain_text(existing).strip()
+                or self._repair_management_datetime_ms(existing) == ended_ms)
+
     def sync_notice_source_ended_fields(
         self, payload: dict[str, Any], *, before_write: Callable[[], None] | None = None,
         read_only: bool = False, start_only: bool = False,
@@ -23094,13 +23169,14 @@ class MaintenancePortalService(RepairOperationsMixin):
             current_fields = read_source_fields()
 
         # A late end must not close an upcoming cycle of the same source row.
+        early_maintenance = False
         if not start_only:
             plan_start = (
                 self._change_time_range({"display_fields": current_fields})[0]
                 if source_work_type == WORK_TYPE_CHANGE else
                 current_fields.get("计划开始维护时间") or current_fields.get("计划开始时间")
             )
-            for value in (current_fields.get("实际开始时间"), plan_start):
+            for is_plan, value in ((False, current_fields.get("实际开始时间")), (True, plan_start)):
                 value = self._repair_management_plain_text(value)
                 started_ms = self._repair_management_datetime_ms(value)
                 started_at = (dt.datetime.fromtimestamp(started_ms / 1000) if started_ms is not None
@@ -23108,7 +23184,13 @@ class MaintenancePortalService(RepairOperationsMixin):
                 if value and started_at is None:
                     raise PortalError("源记录开始时间无法解析，保留同步任务等待核验。")
                 if started_at and started_at > ended_at:
-                    return False
+                    early_maintenance = (
+                        is_plan and source_work_type == WORK_TYPE_MAINTENANCE
+                        and self._verified_early_maintenance_end(
+                            payload, current_fields, started_at, started_at_ms, ended_at_ms)
+                    )
+                    if not early_maintenance:
+                        return False
 
         def linked_target():
             return canonical_target_record_id(self._state_store.resolve_notice_identity(
@@ -23124,7 +23206,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         if (start_only or (change_times and not read_only)) and not current_target and not guard.get('mock_external'):
             raise NoticeSourcePending('目标通告与源表的关联尚未确认，等待核验。')
         building = self._repair_management_plain_text(current_fields.get('变更楼栋') or current_fields.get('楼栋'))
-        if (start_only or change_times) and building and payload.get('scope') and not self._scope_matches_building(
+        if (start_only or change_times or early_maintenance) and building and payload.get('scope') and not self._scope_matches_building(
             payload['scope'], building
         ):
             raise NoticeSourceSuperseded('源记录楼栋已变化，原任务没有覆盖实际时间。')
@@ -23167,7 +23249,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         if (app_token, table_id) != (default_app, default_table) or (
             not guard.get('mock_external') and (status_field not in meta_by_name
             or verify_start and '实际开始时间' not in meta_by_name
-            or change_times and not start_only and '实际结束时间' not in meta_by_name)
+            or (change_times or early_maintenance) and not start_only and '实际结束时间' not in meta_by_name)
         ):
             metas, meta_by_name = self._load_table_fields(app_token=app_token, table_id=table_id)
             if (app_token, table_id) == (default_app, default_table):
@@ -23198,9 +23280,10 @@ class MaintenancePortalService(RepairOperationsMixin):
         current_end = self._repair_management_datetime_ms(current_fields.get('实际结束时间'))
         same_end = current_end == ended_at_ms
         end_meta = meta_by_name.get('实际结束时间')
-        if change_times and not start_only and not same_end and not read_only and not guard.get('mock_external'):
+        if (early_maintenance or change_times) and not start_only and not same_end and not read_only and not guard.get('mock_external'):
             if not end_meta or end_meta.field_type != 5 or self._field_meta_is_readonly(end_meta):
-                raise NoticeSourcePending('变更计划的实际结束时间尚未确认为可写日期字段。')
+                kind_label = '维保' if early_maintenance else '变更'
+                raise NoticeSourcePending(f'{kind_label}计划的实际结束时间尚未确认为可写日期字段。')
             if self._repair_management_plain_text(current_fields.get('实际结束时间')).strip():
                 raise NoticeSourceSuperseded('变更计划已有不同的实际结束时间，请核对原通告。')
         if same_end or (end_meta and self._field_meta_is_readonly(end_meta)):
@@ -23222,7 +23305,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             raise NoticeSourcePending("源表结束信息仍未同步，后台继续核验。")
         if before_write is not None:
             before_write()
-        if ('实际开始时间' in remote_fields or change_times and remote_fields) and linked_target() != current_target:
+        if ('实际开始时间' in remote_fields or (change_times or early_maintenance) and remote_fields) and linked_target() != current_target:
             raise NoticeSourceSuperseded('源记录关联在同步期间变化，原任务未回写实际时间。')
         if not guard.get("mock_external") and remote_fields:
             kind = str(payload.get('work_type') or source_work_type)
@@ -23257,7 +23340,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             )
         if not guard.get("mock_external"):
             confirmed_fields = read_source_fields() if remote_fields else current_fields
-            if verify_start and self._repair_management_datetime_ms(confirmed_fields.get('实际开始时间')) != started_at_ms:
+            if (verify_start or early_maintenance) and self._repair_management_datetime_ms(confirmed_fields.get('实际开始时间')) != started_at_ms:
                 raise NoticeSourcePending('源表实际开始时间尚未准确读回，等待核验。')
             if start_only and (observed_status := state_text(confirmed_fields, status_field)):
                 local_fields[status_field] = observed_status
@@ -29084,11 +29167,12 @@ class MaintenancePortalService(RepairOperationsMixin):
             for scope in (scopes or [])
             if str(scope or "").strip()
         }
+        repair_reader = lru_cache(maxsize=1)(self._workbench_repair_snapshot)
         for option in SCOPE_OPTIONS:
             scope = self._normalize_scope(option.get("value"))
             if has_scope_filter and scope not in requested_scopes:
                 continue
-            records = self._workbench_records(month=default_month, scope=scope)
+            records = self._workbench_records(month=default_month, scope=scope, repair_reader=repair_reader)
             merged_ongoing = self._project_ongoing_items(scope, ongoing_items or [])
             if professions is not None:
                 records = [item for item in records if professional_record_visible(professions, item)]
@@ -35526,6 +35610,9 @@ class MaintenancePortalService(RepairOperationsMixin):
             "target_active": bool(target_lifecycle.get("active")),
             "target_finished": bool(target_lifecycle.get("finished")),
             "target_actual_start_ms": self._target_record_actual_started_ms(notice_type=notice_type, target_record=target_record) if target_record else None,
+            "_target_maintenance_key": self._maintenance_binding_key(
+                target_record.get('raw_fields') or target_record.get('display_fields') or {}
+            ) if target_record and work_type == WORK_TYPE_MAINTENANCE else None,
             "target_ended_at": (
                 self._target_record_actual_ended_at(
                     notice_type=notice_type,
@@ -37368,6 +37455,15 @@ class MaintenancePortalService(RepairOperationsMixin):
         )
         return maintenance_records + change_records + repair_records
 
+    def _workbench_repair_snapshot(self):
+        snapshot = self._state_store.get_repair_snapshot(REPAIR_SNAPSHOT_SOURCE_PROJECTS)
+        projects = None
+        if (snapshot.get("status") == "active"
+                and snapshot.get("app_token") == REPAIR_SOURCE_APP_TOKEN
+                and snapshot.get("table_id") == REPAIR_MANAGEMENT_TABLE_ID):
+            _, _, projects = self._repair_snapshot_from_local(snapshot)
+        return projects, self._state_store.repair_deleted_record_ids(REPAIR_SNAPSHOT_SOURCE_PROJECTS)
+
     def _workbench_records(
         self,
         *,
@@ -37375,6 +37471,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         specialty: str = "",
         scope: str = "ALL",
         source_snapshot: dict[str, Any] | None = None,
+        repair_reader: Callable | None = None,
     ) -> list[dict[str, Any]]:
         snapshot_records = self._source_snapshot_records(scope, source_snapshot)
         if snapshot_records is not None:
@@ -37382,15 +37479,12 @@ class MaintenancePortalService(RepairOperationsMixin):
         else:
             records = self._workbench_records_from_memory(month=month, specialty=specialty, scope=scope)
         if getattr(self, "_repair_snapshots_enabled", False):
-            repair_snapshot = self._state_store.get_repair_snapshot(REPAIR_SNAPSHOT_SOURCE_PROJECTS)
-            if (repair_snapshot.get("status") == "active"
-                    and repair_snapshot.get("app_token") == REPAIR_SOURCE_APP_TOKEN
-                    and repair_snapshot.get("table_id") == REPAIR_MANAGEMENT_TABLE_ID):
-                # The notice plan and project manager must not use different generations of the same table.
-                _, _, projects = self._repair_snapshot_from_local(repair_snapshot)
+            # Only the unfiltered source is shared within a multi-building read.
+            # None means unavailable, while an empty active snapshot is authoritative.
+            projects, deleted_ids = (repair_reader or self._workbench_repair_snapshot)()
+            if projects is not None:
                 records = [row for row in records if self._record_work_type(row) != WORK_TYPE_REPAIR] + [
-                    row for row in projects if self._scope_matches_buildings(scope, self._repair_record_building_codes(row))]
-            deleted_ids = self._state_store.repair_deleted_record_ids(REPAIR_SNAPSHOT_SOURCE_PROJECTS)
+                    dict(row) for row in projects if self._scope_matches_buildings(scope, self._repair_record_building_codes(row))]
             records = [row for row in records if self._record_work_type(row) != WORK_TYPE_REPAIR
                 or str(row.get("record_id") or "") not in deleted_ids]
         repair_records, _ = self._canonical_repair_management_projects([
@@ -37578,6 +37672,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         desk_list: bool = False,
         notice_list: bool = False,
         notice_record_id: str = "",
+        repair_reader: Callable | None = None,
     ) -> dict[str, Any]:
         from .module_access import profession_visible, professional_record_visible
 
@@ -37642,6 +37737,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             specialty=specialty,
             scope=scope,
             source_snapshot=scope_snapshot,
+            repair_reader=repair_reader,
         ) if include_record_counts else []
         if allowed_work_types is not None:
             scoped_records = [record for record in scoped_records if self._record_work_type(record) in allowed_work_types]

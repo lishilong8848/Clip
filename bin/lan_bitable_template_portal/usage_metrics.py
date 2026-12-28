@@ -122,7 +122,7 @@ def record_usage_events(state_dir, events, *, web_only=False, public_only=False,
 
     root = Path(state_dir)
     root.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(root / _DB_NAME, timeout=0.5 if web_only else 3)) as db:
+    with closing(sqlite3.connect(root / _DB_NAME, timeout=1.5 if web_only else 3)) as db:
         db.executescript(_SCHEMA)
         if any(duration is not None for _, _, duration in rows):
             db.executescript(_ACTIVITY_SCHEMA)

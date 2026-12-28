@@ -24,6 +24,16 @@ from upload_event_module.config import config
 from bin.test_feishu_delivery import TARGET_APP_ID, PREVIOUS_APP_ID, active_config, qt_credentials_fixture
 
 
+def sender_store(directory):
+    """Model the current sender store's exact app + identity lookup."""
+    def get_document(namespace, key):
+        if namespace != 'feishu_assistant_sender':
+            return None
+        rows=directory(namespace, key_prefix=key.partition(':')[0]+':')
+        return next((row['payload'] for row in rows if row['key']==key),None)
+    return SimpleNamespace(list_documents=directory, get_document=get_document)
+
+
 class HandoverTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(qt_credentials_fixture())
@@ -267,7 +277,7 @@ class HandoverTests(unittest.TestCase):
     def test_bot_uses_app_scoped_verified_binding_not_login_open_id(self):
         directory=Mock(return_value=[{'key':'cli_bot:ou_bob','payload':{'open_id':'ou_bob','record_id':'bob','matched_by':'record_id'}}])
         union=Mock(return_value='on_bob')
-        bot=SimpleNamespace(config={'app_id':'cli_bot'},runtime=SimpleNamespace(state_store=SimpleNamespace(list_documents=directory)),
+        bot=SimpleNamespace(config={'app_id':'cli_bot'},runtime=SimpleNamespace(state_store=sender_store(directory)),
             permission_cards=SimpleNamespace(union_id=union))
         cards=HandoverCards(bot)
         self.assertEqual(cards.recipient_id(self.b),('open_id','ou_bob'))
@@ -285,7 +295,7 @@ class HandoverTests(unittest.TestCase):
         post=AsyncMock(return_value=SimpleNamespace(status_code=200,json=lambda:{'code':0,'data':{'message_id':'om_verified'}}))
         bot=SimpleNamespace(config=active_config('cli_bot'),
             permission_cards=SimpleNamespace(union_id=union),
-            runtime=SimpleNamespace(state_store=SimpleNamespace(list_documents=Mock(return_value=[binding])),
+            runtime=SimpleNamespace(state_store=sender_store(Mock(return_value=[binding])),
                 service=SimpleNamespace(_critical_guard_public_base_url=lambda:'https://portal.invalid')),
             messenger=SimpleNamespace(client=AsyncMock(return_value=SimpleNamespace(post=post)),
                                       headers=AsyncMock(return_value={'Authorization':'fixture'})))
@@ -309,7 +319,7 @@ class HandoverTests(unittest.TestCase):
         directory=Mock(return_value=[binding])
         union=Mock(return_value='on_bob')
         cards=HandoverCards(SimpleNamespace(config={'app_id':'cli_bot'},
-            runtime=SimpleNamespace(state_store=SimpleNamespace(list_documents=directory)),
+            runtime=SimpleNamespace(state_store=sender_store(directory)),
             permission_cards=SimpleNamespace(union_id=union)))
         for method in ('name',None,'unknown','record_id','union_id','admin'):
             with self.subTest(method=method):
@@ -333,7 +343,7 @@ class HandoverTests(unittest.TestCase):
             {'key':'cli_bot:ou_bob','payload':{'open_id':'ou_bob','record_id':'bob','matched_by':'record_id'}}])
         union=Mock(side_effect=AssertionError('A unique verified binding needs no union lookup'))
         cards=HandoverCards(SimpleNamespace(config={'app_id':'cli_bot'},
-            runtime=SimpleNamespace(state_store=SimpleNamespace(list_documents=directory)),
+            runtime=SimpleNamespace(state_store=sender_store(directory)),
             permission_cards=SimpleNamespace(union_id=union)))
         self.assertEqual(cards.recipient_id(self.b),('open_id','ou_bob'))
         union.assert_not_called()
@@ -344,7 +354,7 @@ class HandoverTests(unittest.TestCase):
         union=Mock(side_effect=HandoverError('没有可信身份关联',403))
         runtime=SimpleNamespace(auth_manager=SimpleNamespace(directory_person=Mock(
             return_value={'id':'recBob','selectable':True})),
-            state_store=SimpleNamespace(list_documents=Mock(return_value=[binding])))
+            state_store=sender_store(Mock(return_value=[binding])))
         bot=SimpleNamespace(config={'app_id':'cli_bot'},runtime=runtime,
             permission_cards=SimpleNamespace(union_id=union),
             messenger=SimpleNamespace(recipient_open_id=AsyncMock(return_value=None)))
@@ -499,7 +509,7 @@ class HandoverNotificationTests(unittest.TestCase):
         self.bot=SimpleNamespace(config=active_config(),
             runtime=SimpleNamespace(work_handovers=lambda:self.store,
                 work_handover_actor=lambda open_id,_name:self.actors[open_id.removeprefix('ou_')],
-                state_store=SimpleNamespace(list_documents=self.bindings),
+                state_store=sender_store(self.bindings),
                 service=SimpleNamespace(_critical_guard_public_base_url=lambda:'https://portal.invalid')),
             permission_cards=SimpleNamespace(union_id=Mock(return_value='on_verified')),
             messenger=SimpleNamespace(client=AsyncMock(return_value=SimpleNamespace(post=self.post,patch=self.patch)),headers=self.headers))

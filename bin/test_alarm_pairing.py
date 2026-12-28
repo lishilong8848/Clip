@@ -56,6 +56,30 @@ class PairTests(unittest.TestCase):
         return self.client.post('/api/alarm-auto/pair',json=dict(action=action,fingerprint=self.code),
                                 headers={'Origin':origin})
 
+    def test_paired_heartbeat_reads_one_snapshot_without_writing_or_caching_authority(self):
+        key=self.relay.derive(self.get_public(),'push',client=True)
+        self.assertFalse(self.request(key).json()['data']['ready'])
+        self.assertTrue(self.decide().json()['data']['bridge_ready'])
+        connect=self.store._connect
+        statements=[]
+        def traced(*args,**kwargs):
+            conn=connect(*args,**kwargs)
+            conn.set_trace_callback(lambda sql: statements.append(sql.split()[0].upper()))
+            return conn
+        with patch.object(self.store,'_connect',side_effect=traced) as opened:
+            self.assertEqual(self.request(key,flow='1').json()['data'],{'ready':False,'paused':True})
+            self.assertEqual(opened.call_count,1)
+            self.assertFalse({'INSERT','UPDATE','DELETE','REPLACE'}.intersection(statements))
+        self.store.put_document(AUTO,'settings',{'enabled':True})
+        self.assertEqual(self.request(key,flow='1').json()['data'],{'ready':True})
+        saved=self.store.get_alarm_peer_snapshot()
+        with patch.object(self.store,'get_alarm_peer_snapshot',side_effect=[({},{}),saved]):
+            self.assertEqual(self.request(key,flow='1').json()['data'],{'ready':True})
+        self.assertFalse(self.store.get_document(AUTO,pairing.PENDING))
+        self.store.put_document(AUTO,'settings',{'enabled':False})
+        self.assertEqual(self.decide('revoke').status_code,200)
+        self.assertEqual(self.request(key,flow='1').json()['data'],{'ready':False})
+
     def post(self,key,client=None):
         stamp,nonce=str(int(time.time())),secrets.token_hex(16)
         body=json.dumps(dict(version=1,source='fixture',scope='B',sampled_at=time.time(),rows=[])).encode()

@@ -15,7 +15,7 @@
     "check:reliability": "node scripts/check-request-reliability.mjs",
     "check:assistant-workspace": "node scripts/check-assistant-workspace.mjs",
     "check:assistant-stream": "node scripts/check-assistant-concurrent-stream.mjs",
-    "check:read-cache": "node scripts/check-page-read-cache.mjs",
+    "check:read-cache": "node scripts/check-page-read-cache.mjs && node scripts/check-work-item-note-previews.mjs",
     "check:impersonation": "node scripts/check-impersonation.mjs",
     "check:repair-submission": "node scripts/check-repair-submission.mjs && node scripts/check-repair-overview.mjs",
     "check:workspace-repairs": "node scripts/check-workspace-repairs.mjs",

@@ -220,6 +220,8 @@ _ACTION_LABELS = {
     "apply": "应用", "correct": "更正", "resume": "继续处理",
     "reconcile": "核验原操作", "retry-sync": "重试同步", "retry-handoffs": "重试通告联动",
     "rack-power": "机柜功率", "workbench-actions": "发送通告",
+    "desk": "通告工作台", "notice-convergence-preview": "预览通告计划匹配结果",
+    "receipt": "通告办理回执", "bind-wait": "通告关联进度",
     "notice-attachments": "通告图片", "notice-images": "通告图片",
     "remove-local": "移除本地通告", "print-model": "打印预览",
     "bootstrap": "初始化",

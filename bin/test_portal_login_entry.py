@@ -420,6 +420,13 @@ class PortalAuthCallbackSuccessTests(unittest.TestCase):
             self.assertEqual(session["allowed_scopes"], [])
             payload = m._load_permissions_locked()
             self.assertNotIn("ou_hacker", payload.get("users", {}))
+            # Successful OAuth registers only the verified identity locally.
+            # Browser parameters cannot add a role, scope, or module grant.
+            registered = payload['users'].pop('ou_browser_attacker')
+            self.assertTrue(registered['feishu_external'])
+            self.assertEqual(registered['name'], '真实提供方姓名')
+            self.assertEqual((registered['role'], registered['scopes'], registered['modules']), ('building', [], []))
+            self.assertEqual(registered['module_grants_version'], 2)
             self.assertEqual(payload, before)
             for required in REQUIRED_ADMIN_USERS:
                 self.assertEqual(payload["users"][required]["role"], "admin", f"fixed admin {required} must stay admin")

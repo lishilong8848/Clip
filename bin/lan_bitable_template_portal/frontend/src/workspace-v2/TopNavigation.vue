@@ -22,6 +22,7 @@
       </button>
     </div>
     <section v-for="group in sectionPanels" v-show="opened===group.key" :key="group.key" :id="'nav-panel-'+group.key" class="topnav-directory"
+      :class="{'topnav-combined':group.key==='administration' && group.branches?.length===5}"
       :aria-label="group.label" :style="{'--menu-anchor':anchor+'px','--menu-columns':group.branches?.length}" @keydown.tab="onPanelTab(group,$event)">
       <div v-for="branch in group.branches" :key="branch.key" class="topnav-branch" :role="branch.label?'group':undefined" :aria-label="branch.label||undefined">
         <p v-if="branch.label && ((group.branches?.length||0)>1 || ['retiring','stocktake'].includes(branch.key))" class="topnav-subtitle">{{ branch.label }}</p>

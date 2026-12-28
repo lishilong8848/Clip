@@ -2731,11 +2731,12 @@ class DrillManagementService:
         return [doc["payload"] for doc in self.state_store.list_documents(DRILL_EXECUTION_NAMESPACE)
                 if isinstance(doc.get("payload"), dict)]
 
-    def list_definitions(self, month: str = "", *, include_archived: bool = False) -> list[dict[str, Any]]:
+    def list_definitions(self, month: str = "", *, include_archived: bool = False,
+                         execution_rows=None) -> list[dict[str, Any]]:
         normalized_month = str(month or "").strip()
         execution_ids = {
             str(row.get("drill_id") or "")
-            for row in self._execution_status_rows()
+            for row in (self._execution_status_rows() if execution_rows is None else execution_rows)
         }
         items = []
         for document in self.state_store.list_documents(DRILL_DEFINITION_NAMESPACE):
@@ -2755,7 +2756,7 @@ class DrillManagementService:
         return sorted(items, key=lambda item: (int(item.get("year") or 0), int(item.get("month") or 0), str(item.get("created_at") or "")), reverse=True)
 
     def pending_counts(
-        self, definitions: list[dict[str, Any]], scopes: list[str] | tuple[str, ...]
+        self, definitions: list[dict[str, Any]], scopes: list[str] | tuple[str, ...], *, execution_rows=None
     ) -> dict[str, int]:
         published_scopes = {
             str(item.get("drill_id") or ""): drill_assigned_scopes(item)
@@ -2769,7 +2770,7 @@ class DrillManagementService:
                 str(payload.get("drill_id") or ""),
                 str(payload.get("scope") or "").upper(),
             ): payload
-            for payload in self._execution_status_rows()
+            for payload in (self._execution_status_rows() if execution_rows is None else execution_rows)
         }
 
         def needs_attention(execution: dict[str, Any] | None) -> bool:

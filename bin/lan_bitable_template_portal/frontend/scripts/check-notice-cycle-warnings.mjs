@@ -27,6 +27,7 @@ with patch('socket.socket.connect', side_effect=AssertionError('No network in de
  kinds=['maintenance','change','repair','polling','adjust','power']
  manager=object.__new__(NoticePanel)
  manager._owner_modules=lambda doc:set(kinds)
+ manager._owner_professions=lambda doc:None
  panel={}
  for kind in kinds:
   draft={'work_type':kind,'notice_type':'维保通告' if kind=='maintenance' else '变更通告','maintenance_cycle':'每月'}
@@ -133,6 +134,10 @@ try{
     const ok=data=>route.fulfill({json:{ok:true,data}});
     if(url.pathname==='/api/workbench')return ok({records:[{record_id:'recFixture',title:'隔离周期核对',work_type:'maintenance',source_progress:'未开始'}],ongoing:[],records_pagination:{total:1},ongoing_pagination:{total:0}});
     if(url.pathname==='/api/workbench/lite-detail')return ok({fragments:{detail:detail('maintenance',action)}});
+    if(url.pathname==='/api/workbench/notice-convergence-preview'&&request.method()==='POST')return ok({state:'not_found'});
+    if(url.pathname==='/api/personal-calendar'&&url.searchParams.get('view')==='seals'){
+      return ok({day:new Date(Date.now()+8*3600000).toISOString().slice(0,10),seal_status:'ready',seal_windows:[]});
+    }
     if(url.pathname==='/api/workbench/dingtalk-options')return ok({robots:[cycleRobot],selected_robot_ids:[]});
     if(url.pathname==='/api/workbench/draft')return ok({draft:request.method()==='GET'?null:{...request.postDataJSON(),version:1}});
     if(url.pathname==='/api/workbench-actions'){submissions.push(request.postDataJSON());return ok({job_id:'isolated-job',phase:'queued'});}
@@ -140,8 +145,8 @@ try{
     if(request.method()!=='GET')throw new Error('Unexpected write: '+url.pathname);
     return ok({items:[],settings:{},records:[],fields:[]});
    });
-   await page.goto(origin+'/__cycle?mode=workspace');
-   await page.getByRole('button',{name:'隔离周期核对',exact:true}).click();
+   await page.goto(origin+'/__cycle?mode=workspace',{waitUntil:'domcontentloaded',timeout:90000});
+   await page.getByRole('button',{name:/隔离周期核对/}).click();
    const editor=page.locator('.v2-notice-editor'),warnings=editor.locator('[data-cycle-warning]');
    await warnings.first().waitFor();assert.equal(await warnings.count(),2);
    const content=editor.locator('[data-notice-field=content] textarea'),reason=editor.locator('[data-notice-field=reason] textarea'),cycle=editor.locator('[data-notice-field=maintenance_cycle] input');

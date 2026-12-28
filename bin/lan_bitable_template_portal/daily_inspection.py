@@ -4,6 +4,7 @@ import asyncio
 import base64
 import copy
 import datetime as dt
+import gzip
 import hashlib
 import io
 import json
@@ -1619,6 +1620,27 @@ def inspection_templates_for_sheets(templates, allowed):
     return result
 
 
+def inspection_layout_version(scope, professions, allowed=None):
+    if professions is None:
+        return template_version()
+    # A shift may reassign individual sheets. A cached default layout must
+    # never stand in for a different set of visible sheets (or vice versa).
+    if allowed is None:
+        allowed = allowed_inspection_sheets(scope, professions)
+    return digest([template_version(), scope, professions, sorted(allowed)])
+
+
+@lru_cache(maxsize=12)
+def _template_body(scope, professions, version, compressed):
+    """Cache only the packaged layout bytes, never a response, a session or a reading."""
+    templates = display_templates(scope)
+    if professions is not None:
+        templates = inspection_templates_for_sheets(templates, allowed_inspection_sheets(scope, professions))
+    data = {'version': version, 'scope': scope, 'templates': templates}
+    body = JSONResponse({'ok': True, 'data': data}).body
+    return gzip.compress(body, compresslevel=5, mtime=0) if compressed else body
+
+
 def narrow_inspection_progress(data, allowed):
     data['visited_sheets'] = [key for key in data.get('visited_sheets', []) if key in allowed]
     data['presence'] = [value for value in data.get('presence', []) if value.get('sheet') in allowed]
@@ -1632,7 +1654,7 @@ def inspection_history_metadata(row, professions):
 
 
 def narrow_inspection_state(data, scope, professions):
-    data['template_version'] = digest([template_version(), professions])
+    data['template_version'] = inspection_layout_version(scope, professions)
     data['visible_professions'] = list(professions)
     data['history'] = [inspection_history_metadata(row, professions) for row in data.get('history', [])]
     active = data.get('active')
@@ -2375,70 +2397,82 @@ class DailyInspection:
     def sync_active_live(self, scope, *, cached_only=False):
         """Refresh the system's provisional round before an operator starts it."""
         with self.locks[scope]:
-            state = self.load(scope)
-            active = state.get('active')
-            if not active or 'completed' in active:
-                return state
-            if self.source_locked(active):
-                return state
-            old_batch = active['batches'].get(scope) or {}
-            old_marks = old_batch.get('operating_marks', {})
-            marks = unit_pump_marks(old_marks)
-            if marks != old_marks and old_batch.get('operating_template'):
-                apply_operating_marks(scope, old_batch, marks, template=old_batch['operating_template'],
-                                      saved_pressures=state.get('pump_pressures'))
-                active['review_version'] = active.get('review_version', 0) + 1
-                invalidate_professions(active, '本轮水泵运行状态已补齐，请重新核对。', scope)
-                self.store.put_document(NS, 'building:' + scope, state)
-            stored = active.get('live_fp') or {}
-            try:
-                if cached_only:
-                    cached = self.cached_source(scope)
-                    if not cached:
-                        return state
-                    live = copy.deepcopy(cached['batch'])
-                else:
-                    live = self.capture([scope])[scope]
-            except RiskError:
-                return state
-            fp = {'batch': live.get('batch'), 'config_fp': live.get('config_fp')}
-            if stored.get('batch') == fp['batch'] and stored.get('config_fp') == fp['config_fp']:
-                return state
-            if not self.live_batch_belongs_to_round(active, live):
-                if old_batch and fp['batch'] and fp != active.get('handover_checked_source'):
-                    active['handover_checked_source'] = fp
-                    if self.fill_handover_points(scope, active, old_batch, live):
-                        inherit_manual_states(state, active, scope)
-                        active['review_version'] = active.get('review_version', 0) + 1
-                        invalidate_professions(active, '本轮暖通补充读数已更新，请重新核对。', scope)
-                    self.store.put_document(NS, 'building:' + scope, state)
-                return state
-            if (old_batch.get('batch') == fp['batch']
-                    and old_batch.get('config_fp') == fp['config_fp']):
-                active['live_fp'] = fp
-                self.store.put_document(NS, 'building:' + scope, state)
-                return state
-            active['reviews'], orphan_ledger = remap_review_values(
-                [*(old_batch.get('devices') or []), *(old_batch.get('form_devices') or [])],
-                [*(live.get('devices') or []), *(live.get('form_devices') or [])],
-                active.get('reviews') or {}, active.get('review_orphan_identities'))
-            if orphan_ledger:
-                active['review_orphan_identities'] = orphan_ledger
-            else:
-                active.pop('review_orphan_identities', None)
-            active['batches'][scope] = {key: live[key] for key in
-                                        ('batch', 'rows', 'devices', 'config_fp', 'form_devices') if key in live}
-            active['manual_humidifiers'] = True
-            self.freeze_hvac_switches(active, dt.datetime.now(CN))
-            self.fill_handover_points(scope, active, active['batches'][scope], live, state.get('pump_pressures'))
-            adopt_manual_state_overrides(state, active, scope)
-            inherit_manual_states(state, active, scope)
-            active['live_fp'] = fp
+            return self._sync_live_locked(scope, self.load(scope), cached_only=cached_only)
+
+    def current_state(self, scope):
+        """Check the slot and sync its local readings under one building lock."""
+        with self.locks[scope]:
+            state = self.rollover_due(scope)
+            return self._sync_live_locked(scope, state, cached_only=True)
+
+    def _sync_live_locked(self, scope, state, *, cached_only):
+        active = state.get('active')
+        if not active or 'completed' in active:
+            return state
+        if self.source_locked(active):
+            return state
+        old_batch = active['batches'].get(scope) or {}
+        old_marks = old_batch.get('operating_marks', {})
+        marks = unit_pump_marks(old_marks)
+        if marks != old_marks and old_batch.get('operating_template'):
+            apply_operating_marks(scope, old_batch, marks, template=old_batch['operating_template'],
+                                  saved_pressures=state.get('pump_pressures'))
             active['review_version'] = active.get('review_version', 0) + 1
-            active['live_synced_at'] = int(time.time() * 1000)
-            invalidate_professions(active, '源数据或测点配置已更新，请重新核对。', scope)
+            invalidate_professions(active, '本轮水泵运行状态已补齐，请重新核对。', scope)
+            self.store.put_document(NS, 'building:' + scope, state)
+        stored = active.get('live_fp') or {}
+        try:
+            if cached_only:
+                cached = self.cached_source(scope)
+                if not cached:
+                    return state
+                live = cached['batch']
+            else:
+                live = self.capture([scope])[scope]
+        except RiskError:
+            return state
+        fp = {'batch': live.get('batch'), 'config_fp': live.get('config_fp')}
+        if stored.get('batch') == fp['batch'] and stored.get('config_fp') == fp['config_fp']:
+            return state
+        # A poll of an unchanged batch never edits the shared source. Isolate
+        # new readings before handover processing or applying operator marks.
+        if cached_only:
+            live = copy.deepcopy(live)
+        if not self.live_batch_belongs_to_round(active, live):
+            if old_batch and fp['batch'] and fp != active.get('handover_checked_source'):
+                active['handover_checked_source'] = fp
+                if self.fill_handover_points(scope, active, old_batch, live):
+                    inherit_manual_states(state, active, scope)
+                    active['review_version'] = active.get('review_version', 0) + 1
+                    invalidate_professions(active, '本轮暖通补充读数已更新，请重新核对。', scope)
+                self.store.put_document(NS, 'building:' + scope, state)
+            return state
+        if (old_batch.get('batch') == fp['batch']
+                and old_batch.get('config_fp') == fp['config_fp']):
+            active['live_fp'] = fp
             self.store.put_document(NS, 'building:' + scope, state)
             return state
+        active['reviews'], orphan_ledger = remap_review_values(
+            [*(old_batch.get('devices') or []), *(old_batch.get('form_devices') or [])],
+            [*(live.get('devices') or []), *(live.get('form_devices') or [])],
+            active.get('reviews') or {}, active.get('review_orphan_identities'))
+        if orphan_ledger:
+            active['review_orphan_identities'] = orphan_ledger
+        else:
+            active.pop('review_orphan_identities', None)
+        active['batches'][scope] = {key: live[key] for key in
+                                    ('batch', 'rows', 'devices', 'config_fp', 'form_devices') if key in live}
+        active['manual_humidifiers'] = True
+        self.freeze_hvac_switches(active, dt.datetime.now(CN))
+        self.fill_handover_points(scope, active, active['batches'][scope], live, state.get('pump_pressures'))
+        adopt_manual_state_overrides(state, active, scope)
+        inherit_manual_states(state, active, scope)
+        active['live_fp'] = fp
+        active['review_version'] = active.get('review_version', 0) + 1
+        active['live_synced_at'] = int(time.time() * 1000)
+        invalidate_professions(active, '源数据或测点配置已更新，请重新核对。', scope)
+        self.store.put_document(NS, 'building:' + scope, state)
+        return state
 
     def live_batch_belongs_to_round(self, active, live):
         """Never pull another slot's or another shift's batch into an open round.
@@ -2895,19 +2929,17 @@ class DailyInspection:
             self.store.put_document(NS, 'building:' + scope, state)
 
     def rollover_due(self, scope, now=None):
-        """Freeze unfinished work locally at the next slot without claiming a cloud receipt."""
+        """Freeze due work locally and return the resulting building state."""
         now = now or dt.datetime.now(CN)
         with self.locks[scope]:
             state = self.load(scope)
             active = state.get('active')
             if not active:
-                return
+                return state
             cutoff = self.round_cutoff(active['duty'], active['round'])
             if now < cutoff:
-                return
-            active = self.sync_active_live(scope, cached_only=True)['active']
-            state = self.load(scope)
-            frozen = copy.deepcopy(active)
+                return state
+            frozen = self._sync_live_locked(scope, state, cached_only=True)['active']
             if 'completed' not in frozen:
                 # A provisional round saved before an upgrade may lack its stop marks.
                 if 'hvac_stopped_cells' not in frozen and not self.source_locked(frozen):
@@ -2918,6 +2950,7 @@ class DailyInspection:
             state['active'] = None
             self.store.put_documents(NS, {'building:'+scope:state, 'rollover:'+frozen['id']:pending,
                                          'submitted:'+frozen['id']:frozen})
+            return state
 
     def retry_rollovers(self, scope):
         # Remote retries must not hold the current round's editing lock.
@@ -4413,13 +4446,14 @@ def install_daily_inspection(app, controller, runtime):
                 template_scope = request.query_params.get('scope')
                 if template_scope not in history_scopes:
                     raise RiskError('没有该楼栋的巡检权限。',403)
-                templates = display_templates(template_scope)
-                version = template_version()
-                if professions is not None:
-                    templates = inspection_templates_for_sheets(templates, allowed_inspection_sheets(template_scope, professions))
-                    version = digest([version, professions])
-                data = {'version':version,'scope':template_scope,'templates':templates}
-                return JSONResponse({'ok':True,'data':data},headers={'Cache-Control':'private, max-age=3600'})
+                from clipflow_backend.http_compression import encoding_qualities
+                compressed = encoding_qualities(request.headers.get('accept-encoding', '')).get('gzip', 0) > 0
+                version = inspection_layout_version(template_scope, professions)
+                body = await asyncio.to_thread(_template_body, template_scope, professions, version, compressed)
+                headers = {'Cache-Control': 'private, max-age=3600', 'Vary': 'Accept-Encoding'}
+                if compressed:
+                    headers['Content-Encoding'] = 'gzip'
+                return Response(body, media_type='application/json', headers=headers)
             if request.method == 'GET' and action in ('','status') and (viewer or home_scopes and (not selected_scope or selected_scope in home_scopes)):
                 scope = selected_scope or (scopes[0] if viewer else home_scopes[0])
                 if not viewer and scope not in home_scopes:
@@ -4429,8 +4463,7 @@ def install_daily_inspection(app, controller, runtime):
                     data = await asyncio.to_thread(svc.note_target, {'scope': scope, 'date': date, 'shift': shift},
                                                    (viewer or local_write) and not impersonating)
                     return JSONResponse({'ok': True, 'data': data}, headers={'Cache-Control': 'no-store'})
-                await asyncio.to_thread(svc.rollover_due,scope)
-                state = await asyncio.to_thread(svc.sync_active_live, scope, cached_only=True)
+                state = await asyncio.to_thread(svc.current_state, scope)
                 date,shift = duty_period(dt.datetime.now(CN))
                 duty = {'scope':scope,'date':date,'shift':shift}
                 if state.get('active') and duty_key(state['active']['duty'])==duty_key(duty):
@@ -4571,15 +4604,19 @@ def install_daily_inspection(app, controller, runtime):
                                                    if not re.fullmatch(r'[A-Z]+2', cell.get('cell', ''))
                                                    or re.fullmatch(r'\d{4}年|\d{1,2}[月日]|日期：\d{4}-\d{2}-\d{2}|[白夜]班',
                                                                    str(cell.get('value') or ''))]
-                if action=='day-sheet' and report_professions is not None:
+                allowed = None
+                if report_professions is not None:
                     allowed = {form_sheet_key(template['name'], sheet['name']) for template in report['original_templates']
                                for sheet in template['sheets']}
-                    report['original_templates'] = inspection_templates_for_sheets(display_templates(scope), allowed)
-                elif action=='day-sheet' and payload.get('template_version')==template_version():
-                    report.pop('original_templates',None)
-                elif action=='day-sheet':
-                    report['original_templates']=display_templates(scope)
-                report['template_version'] = template_version() if report_professions is None else digest([template_version(), report_professions])
+                version = inspection_layout_version(scope, report_professions, allowed)
+                if action == 'day-sheet':
+                    if payload.get('template_version') == version:
+                        report.pop('original_templates', None)
+                    else:
+                        templates = display_templates(scope)
+                        report['original_templates'] = (templates if allowed is None else
+                                                        inspection_templates_for_sheets(templates, allowed))
+                report['template_version'] = version
                 report['can_edit_history'] = bool(not visit and not browse_professions and (viewer or can_manage or (local_write and scope in home_scopes)) and not impersonating)
                 if action == 'day-sheet':
                     report['can_edit_exemptions'] = bool(not browse_professions and can_manage and not impersonating
@@ -4595,7 +4632,8 @@ def install_daily_inspection(app, controller, runtime):
                     return Response(content, media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                         headers={'Content-Disposition': f"attachment; filename*=UTF-8''{filename}",
                                  'Cache-Control': 'private, no-store'})
-                return JSONResponse({'ok': True, 'data': report}, headers={'Cache-Control': 'private, no-store'})
+                return await asyncio.to_thread(JSONResponse, {'ok': True, 'data': report},
+                                               headers={'Cache-Control': 'private, no-store'})
             if action in {'history', 'history-record', 'history-edit'}:
                 scope = request.query_params.get('scope')
                 if scope not in history_scopes:
@@ -4672,12 +4710,12 @@ def install_daily_inspection(app, controller, runtime):
             if request.method == 'GET' and action == 'status' and request.query_params.get('note_target') == '1':
                 data = await asyncio.to_thread(svc.note_target, duty, can_edit and not impersonating)
                 return JSONResponse({'ok': True, 'data': data}, headers={'Cache-Control': 'no-store'})
-            if action != 'view-sheet':
+            if request.method == 'POST' and action != 'view-sheet':
                 await asyncio.to_thread(svc.rollover_due, scope)
             if request.method == 'POST' and selected_scope and selected_scope != scope:
                 raise RiskError('只能办理本人当班楼栋的巡检。', 403)
             if request.method == 'GET':
-                state = await asyncio.to_thread(svc.sync_active_live, scope, cached_only=True)
+                state = await asyncio.to_thread(svc.current_state, scope)
                 if action == 'source':
                     if not viewer and scope not in home_scopes and not can_manage:
                         raise RiskError('没有当前参考数据的查看权限。', 403)

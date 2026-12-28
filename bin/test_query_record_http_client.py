@@ -23,7 +23,7 @@ class _FakeFeishuClient:
     def __init__(self):
         self.calls = []
 
-    def request_json(self, method, url, *, headers=None, params=None, json_payload=None):
+    def request_json(self, method, url, *, headers=None, params=None, json_payload=None, retries=None):
         self.calls.append(
             {
                 "method": method,
@@ -41,6 +41,43 @@ class _FakeFeishuClient:
 
 
 class QueryRecordHttpClientTests(unittest.TestCase):
+    def test_maintenance_read_retries_only_the_failed_page_and_preserves_complete_snapshot(self):
+        from lan_bitable_template_portal.portal_service import MaintenancePortalService, PortalError
+        calls = []
+        mode = "transient"
+        def respond(request):
+            self.assertEqual(request.method, "GET")
+            self.assertEqual(request.url.params["page_size"], "250")
+            token = request.url.params.get("page_token", "")
+            calls.append(token)
+            if token and (mode == "timeout" or mode == "transient" and calls.count(token) == 1):
+                raise httpx.ReadTimeout("fixture", request=request)
+            identity = "rec1" if not token or mode == "duplicate" else "rec2"
+            data = {"has_more": not token, "total": 2, "page_token": "cursor-private",
+                    "items": [{"record_id": identity, "fields": {}}]}
+            if token and mode == "partial":
+                data["items"] = []
+            return httpx.Response(200, json={"code": 0, "data": data})
+
+        service = object.__new__(MaintenancePortalService)
+        service._http_client = FeishuHttpClient(transport=httpx.MockTransport(respond))
+        self.addCleanup(service._http_client.close)
+        service.app_token, service.table_id = "fixture-app", "fixture-table"
+        service._field_meta_by_name = {}
+        service._auth_headers = lambda: {}
+        service._normalize_record = lambda row, **kwargs: row
+        service._source_record_matches_month_window = lambda row: True
+        with patch.object(client_module.time, "sleep"):
+            previous = service._load_records()
+            self.assertEqual([r["record_id"] for r in previous], ["rec1", "rec2"])
+            self.assertEqual(calls, ["", "cursor-private", "cursor-private"])
+            for mode in ("duplicate", "partial", "timeout"):
+                calls.clear()
+                with self.assertRaises(PortalError):
+                    service._load_records()
+                self.assertIs(service._records, previous)
+                self.assertEqual(calls.count("cursor-private"), 3 if mode == "timeout" else 1)
+
     def test_raw_request_reuses_pool_preserves_status_and_never_retries(self):
         calls = []
         def handle(request):
@@ -148,11 +185,18 @@ class QueryRecordHttpClientTests(unittest.TestCase):
         self.assertIn("elapsed_ms", output)
 
     def test_token_and_record_queries_use_unified_client(self):
+        from upload_event_module.services import feishu_token_manager
         original = query_module._HTTP_CLIENT
         fake = _FakeFeishuClient()
+        manager = feishu_token_manager.FeishuTokenManager(http_client=fake)
         query_module._HTTP_CLIENT = fake
         try:
-            with contextlib.redirect_stdout(io.StringIO()):
+            with contextlib.redirect_stdout(io.StringIO()), \
+                 patch.object(feishu_token_manager, 'token_manager', manager), \
+                 patch.object(manager, '_credentials', return_value=('fixture-current', 'fixture-only')), \
+                 patch.object(manager, 'tenant_token_refresh_needed', return_value=True), \
+                 patch.object(manager, '_request_tenant_token_sdk', side_effect=AssertionError('unexpected SDK fallback')), \
+                 patch.object(manager, '_save_tenant_token', side_effect=lambda token, *_args, **_kwargs: token):
                 token, token_error = query_module.get_tenant_access_token(
                     "app-id", "secret"
                 )
@@ -170,6 +214,7 @@ class QueryRecordHttpClientTests(unittest.TestCase):
         self.assertIsNone(record_error)
         self.assertEqual(data["record"]["record_id"], "rec-1")
         self.assertEqual(fake.calls[0]["method"], "POST")
+        self.assertEqual(fake.calls[0]["json_payload"]["app_id"], "fixture-current")
         self.assertEqual(fake.calls[1]["method"], "GET")
         self.assertEqual(fake.calls[1]["params"]["user_id_type"], "open_id")
 

@@ -48,6 +48,44 @@ class GatewayRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def acquire(self, identity, **kwargs):
         return await self.runtime.acquire(_actor(identity), self.model, _profile(), **kwargs)
 
+    async def test_ready_distinguishes_disconnect_before_and_after_authenticated_hello(self):
+        class Client:
+            def __init__(self, *args): pass
+            async def __aenter__(self):
+                if not connected:
+                    raise GatewayError('DISCONNECTED')
+                return self
+            async def __aexit__(self, *args): pass
+            async def request(self, method, *args, **kwargs):
+                if method != 'models.list':
+                    raise AssertionError(method)
+                raise GatewayError('DISCONNECTED')
+
+        for connected, expected in [(False,'startup_handshake'), (True,'startup_catalog')]:
+            item = dict(process=_FakeProcess(5000), port=19999, token='fixture')
+            with self.assertRaises(AssistantStartupError) as caught:
+                await self.runtime._ready(item, time.monotonic()+.08, Client, GatewayError)
+            self.assertEqual(caught.exception.code, expected)
+
+    async def test_opening_timeout_retries_then_completes_read_only_catalog_check(self):
+        attempts = []
+        class Client:
+            protocol = 4
+            def __init__(self, *args): pass
+            async def __aenter__(self):
+                attempts.append('hello')
+                if len(attempts)==1:
+                    raise asyncio.TimeoutError
+                return self
+            async def __aexit__(self, *args): pass
+            async def request(self, method, *args, **kwargs):
+                attempts.append(method)
+                return {}
+        item = dict(process=_FakeProcess(5000), port=19999, token='fixture')
+        result = await self.runtime._ready(item, time.monotonic()+2, Client, GatewayError)
+        self.assertEqual(result['protocol'], 4)
+        self.assertEqual(attempts, ['hello','hello','models.list'])
+
     async def test_one_bad_account_tool_policy_never_restarts_shared_gateway(self):
         runtime = self.runtime
         bad_agent = runtime_module.agent_id('bad')

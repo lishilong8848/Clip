@@ -2056,6 +2056,7 @@ def _manual_source_binding_panel(
             <button class="btn ghost" type="button" data-manual-binding-mode="bind" aria-pressed="false">{_e(bind_label)}</button>
             {unbound_button}
           </div>
+          <p class="manual-binding-hint" role="status" hidden>先选择办理方式，再填写通告。已有计划可直接关联，系统会带入计划内容。</p>
           <div class="manual-source-recommendations"><span>同楼栋、同类型的可绑定记录</span>{recommendation_html}</div>
         </section>
     """
@@ -3212,6 +3213,7 @@ def render_workbench_lite(
     .manual-source-binding-head span {{ color:#b15d00; font-size:11px; font-weight:900; }}
     .manual-source-binding-head span.ready {{ color:#087443; }}
     .manual-source-binding-actions {{ display:flex; flex-wrap:wrap; gap:7px; }}
+    .manual-binding-hint {{ margin:0; font-size:12px; line-height:1.6; color:#385770; }}
     .manual-source-binding-actions .btn {{ min-height:30px; padding:5px 10px; border-radius:999px; }}
     .manual-source-binding-actions .btn.active {{ color:#fff; border-color:#1f63ff; background:#1f63ff; box-shadow:0 8px 18px rgba(31,99,255,.18); }}
     .manual-source-recommendations {{ display:grid; gap:7px; border-top:1px solid #d7e6f8; padding-top:8px; }}
@@ -6699,6 +6701,8 @@ def render_workbench_lite(
       if (overlay && workType) overlay.dataset.workType = workType;
       overlay?.querySelector('.notice-detail-drawer')?.setAttribute('aria-modal', workType === 'event' ? 'true' : 'false');
       const heading = panel?.querySelector('.manual-source-binding-head strong');
+      const hint = panel?.querySelector('.manual-binding-hint');
+      if (hint) hint.hidden = optionalUpdate || Boolean(selectedSourceId || choice);
       if (heading) heading.textContent = selectedSourceId ? '源表' : optionalUpdate ? '源表事项关联（更新前可选）' : '计划通告关联（必须选择一种）';
       const recommendations = panel?.querySelector('.manual-source-recommendations');
       if (recommendations) recommendations.hidden = Boolean(selectedSourceId);

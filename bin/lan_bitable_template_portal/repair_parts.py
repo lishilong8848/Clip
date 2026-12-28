@@ -17,7 +17,7 @@ from starlette.responses import JSONResponse
 from .bridge_requests import read_limited, same_origin
 from .module_access import (allowed_modules, professional_record_visible, profession_visible,
                             session_engineer_professions)
-from .panorama_peer import ORIGIN, automatic, panorama_tls_context, signing_key
+from .panorama_peer import ORIGIN, automatic, panorama_tls_context, signing_key, transient_read_error
 from .panorama_todos import SCOPES, TABLE_ID, viewer
 from .portal_auth import request_profile_read
 from .portal_service import PortalError, external_real_write_guard
@@ -150,10 +150,9 @@ def project_outbound(store, data):
             reference = {k:part[k] for k in ('repairId','followupId','scope','specialty','name','specification','unit')}
             receipt = dict(reference, lineId=line['id'], used=line['used'], outbound=outbound)
             key = part['repairId']+':'+line['id']
-            if not store.get_document(USAGE,key):
-                receipts[key]=receipt
+            receipts[key]=receipt
     if receipts:
-        store.put_documents(USAGE,receipts)
+        store.put_documents(USAGE,receipts,only_missing=True)
 
 
 def followup_usage(store, repair_id, records, scope, professions):
@@ -179,9 +178,11 @@ def install_repair_parts(app,controller,runtime,peer):
         try:
             if not same_origin(request):
                 return reply(403,'请从灯塔维修页面办理。')
-            if not controller._current_session(request):
+            if not await asyncio.to_thread(controller._current_session,request):
                 return controller._auth_required_response()
-            command=json.loads(await read_limited(request,MAX_BODY))
+            body=await read_limited(request,MAX_BODY)
+            command=await asyncio.to_thread(json.loads,body) if len(body)>65536 else json.loads(body)
+            del body
             validate(command)
             owner,professions=await asyncio.to_thread(actor,controller,runtime,request,command)
         except PermissionError:
@@ -189,6 +190,8 @@ def install_repair_parts(app,controller,runtime,peer):
         except (ValueError,TypeError,RecursionError):
             return reply(400,'请核对需求编号、附件大小及维修跟进记录。')
         write=command['action'] in WRITES
+        started=time.monotonic()
+        stage='link'
         try:
             if write and not external_real_write_guard().get('real_write_allowed'):
                 return reply(403,'当前环境未开启正式业务写入。')
@@ -197,10 +200,13 @@ def install_repair_parts(app,controller,runtime,peer):
             manual=signing_key()
             if not manual and not automatic(controller):
                 return reply(503,'全景通信尚未启用，请联系管理员核对。')
+            stage='peer'
             key=manual or await peer.get()
             args=controller,runtime,request,command
             async with httpx.AsyncClient(verify=await panorama_tls_context(),trust_env=False, follow_redirects=False,timeout=35 if write else 8) as client:
-                for attempt in range(2):
+                for attempt in range(1 if write else 2):
+                    if attempt and (manual!=signing_key() or (not manual and not automatic(controller))):
+                        raise PermissionError
                     if await asyncio.to_thread(actor,*args)!=(owner,professions):
                         raise PermissionError
                     outbound=command.copy()
@@ -209,16 +215,41 @@ def install_repair_parts(app,controller,runtime,peer):
                         previous=token.rsplit('.',1)[0]
                         if token==revision_for(key,owner,professions,command,previous):
                             outbound['ifRevision']=previous
-                    raw,headers=signed_parts(key,owner[1],owner[2],outbound)
-                    response=await client.post(ENDPOINT,content=raw,headers=headers)
-                    if response.status_code!=403 or manual or attempt or write:
+                    stage='request'
+                    if write:
+                        raw,headers=await asyncio.to_thread(signed_parts,key,owner[1],owner[2],outbound)
+                        response=await client.post(ENDPOINT,content=raw,headers=headers)
                         break
-                    key=await peer.get(old=key)
+                    # Reserve time for the final permission check and projection
+                    # before the browser's 15s read deadline.
+                    remaining=12-(time.monotonic()-started)
+                    if remaining<=0:
+                        raise TimeoutError
+                    raw,headers=signed_parts(key,owner[1],owner[2],outbound)
+                    try:
+                        response=await asyncio.wait_for(client.post(ENDPOINT,content=raw,headers=headers),
+                                                        timeout=remaining)
+                        if response.status_code>=500:
+                            response.raise_for_status()
+                    except httpx.HTTPError as exc:
+                        if attempt or not transient_read_error(exc):
+                            raise
+                        await asyncio.sleep(.15)
+                        continue
+                    if response.status_code!=403 or manual or attempt:
+                        break
+                    new_key=await peer.get(old=key)
+                    if new_key==key:
+                        break
+                    key=new_key
             if (await asyncio.to_thread(actor,*args)!=(owner,professions) or manual!=signing_key()
                     or (not manual and not automatic(controller))):
                 raise PermissionError
             if response.status_code in (401,403):
                 raise PermissionError
+            stage='response'
+            if response.status_code>=500:
+                response.raise_for_status()
             payload=response.json()
             if not isinstance(payload,dict):
                 raise ValueError
@@ -246,5 +277,9 @@ def install_repair_parts(app,controller,runtime,peer):
             return reply(200,result)
         except PermissionError:
             return reply(403,'人员、楼栋或办理权限未通过核验。请核对原申请或转交有权人员。')
-        except (TimeoutError,httpx.HTTPError,TypeError,ValueError,KeyError,PortalError,OverflowError,RecursionError):
+        except (TimeoutError,httpx.HTTPError,TypeError,ValueError,KeyError,PortalError,OverflowError,RecursionError) as exc:
+            logging.getLogger(__name__).warning(
+                '全景备件请求失败 action=%s stage=%s error=%s status=%s ms=%d',
+                command['action'],stage,type(exc).__name__,getattr(getattr(exc,'response',None),'status_code',None),
+                (time.monotonic()-started)*1000)
             return reply(503,'办理结果待核对，请保留原申请编号，刷新查看进度。' if write else '全景数据暂不可用，请稍后重试。')

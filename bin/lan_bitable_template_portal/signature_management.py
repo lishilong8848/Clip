@@ -14,6 +14,7 @@ import json
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from urllib.parse import urlencode
 
@@ -151,15 +152,16 @@ class SignatureManagement:
             # Coalesce overlapping explicit refreshes; ordinary searches use existing TTL.
             force = bool(refresh and requested_at > self._last_refresh)
             rows, sources = {}, {}
-            for source, loader, cache_name in (
+            loaders = (
                 ("staff", self.s._load_signature_people, "_signature_people_cache"),
                 ("external", self.s._load_external_signature_people, "_external_signature_people_cache"),
-            ):
-                error = ""
-                before = getattr(self.s, cache_name, None)
+            )
+            before = {source: getattr(self.s, name, None) for source, _, name in loaders}
+
+            def collect(source, loader, cache_name, future=None):
                 try:
-                    rows[source] = loader(force=force)
-                    if force or getattr(self.s, cache_name, None) is not before:
+                    rows[source] = future.result() if future is not None else loader(force=force)
+                    if force or getattr(self.s, cache_name, None) is not before[source]:
                         self._refresh_errors.pop(source, None)
                     error = self._refresh_errors.get(source, "")
                 except Exception as exc:
@@ -168,6 +170,16 @@ class SignatureManagement:
                     rows[source] = copy.deepcopy((getattr(self.s, cache_name, None) or {}).get("people") or [])
                 cache = getattr(self.s, cache_name, None) or {}
                 sources[source] = {"ok": not error, "error": error, "loaded_at": float(cache.get("loaded_ts") or 0)}
+
+            # Only overlap cold reads. The two independent tables keep their
+            # own TTL, failure state and snapshot. Publish the directory together.
+            cold = force or all(time.time() - float((entry or {}).get("loaded_ts") or 0)
+                                >= self.d.SIGNATURE_PEOPLE_CACHE_TTL_SECONDS for entry in before.values())
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="SignatureDirectory") if cold else nullcontext() as pool:
+                external = pool.submit(self.s._load_external_signature_people, force=force) if pool else None
+                staff_loader, external_loader = loaders
+                collect(*staff_loader)
+                collect(*external_loader, future=external)
             if force:
                 self._last_refresh = time.monotonic()
             people, resolved = resolve_directory(rows["staff"], rows["external"])

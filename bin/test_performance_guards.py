@@ -299,13 +299,51 @@ class PerformanceGuardTests(unittest.TestCase):
         store.runtime_queue_details.return_value = details
         store.runtime_queue_counts.return_value = {'message': 3}
         store.get_write_worker_stats.return_value = {}
-        with patch.object(PortalRuntime, 'state_store', store), patch.object(PortalRuntime, 'runtime_limits', return_value={}), \
-                patch.object(PortalRuntime, 'runtime_pressure', return_value={}):
+        with patch.object(PortalRuntime, 'state_store', store), patch.object(PortalRuntime, 'runtime_limits', return_value={}):
             result = _queue_stats()
         store.runtime_queue_details.assert_called_once_with()
+        self.assertEqual(result['runtime_pressure']['message_queue_size'], 3)
+        self.assertEqual(result['runtime_pressure']['qt_queue_size'], 4)
         self.assertEqual(result['runtime_queue_details'], details)
         self.assertEqual(result['message_queue_size'], 3)
         self.assertEqual(result['qt_queue_size'], 4)
+
+    def test_backend_diagnostics_reuse_reads_only_inside_authorized_request(self):
+        from fastapi.testclient import TestClient
+        from clipflow_backend.main import FastAPIPortalController, PortalRuntime
+
+        with tempfile.TemporaryDirectory() as folder:
+            store = LanPortalStateStore(Path(folder) / 'diagnostics.sqlite')
+            store.put_backend_runtime('qt_bridge', {'revision': 1})
+            controller = FastAPIPortalController(host='127.0.0.1', port=18766)
+            with (patch.object(PortalRuntime, 'state_store', store),
+                  patch.object(PortalRuntime.service, 'signature_crypto_status', return_value={}),
+                  patch.object(controller, '_current_session', return_value={'user': {'open_id': 'fixture'}}),
+                  patch.object(PortalRuntime.auth_manager, 'is_admin', return_value=False) as admin,
+                  patch.object(PortalRuntime.auth_manager, 'account_profile', return_value={'modules': ['backend_status']}),
+                  closing(TestClient(controller._build_app())) as client):
+                with patch.object(store, 'get_database_stats', wraps=store.get_database_stats) as db_stats:
+                    self.assertEqual(client.get('/api/backend/stats').status_code, 403)
+                    db_stats.assert_not_called()
+                    admin.return_value = True
+                    for name in ('stats', 'perf', 'queues'):
+                        with self.subTest(name=name), patch.object(store, '_connect', wraps=store._connect) as opened:
+                            result = client.get('/api/backend/' + name)
+                            self.assertEqual(result.status_code, 200)
+                            self.assertEqual(opened.call_count, 1)
+                            data = result.json()['data']
+                            if name == 'stats':
+                                db_stats.assert_called_once_with()
+                                self.assertEqual(data['sqlite'], data['runtime_health']['database'])
+                                self.assertEqual(data['source_snapshot'], data['runtime_health']['source_snapshot'])
+                                self.assertEqual(data['qt_bridge']['revision'], 1)
+                store.put_backend_runtime('qt_bridge', {'revision': 2})
+                with patch.object(store, 'schema_health', side_effect=sqlite3.OperationalError('unavailable')):
+                    data = client.get('/api/backend/stats').json()['data']
+                    self.assertEqual(data['qt_bridge']['revision'], 2)
+                    self.assertEqual(data['schema'], {})
+                    self.assertEqual(data['runtime_health'], {})
+                    self.assertTrue(data['sqlite']['exists'])
 
     def test_sse_heartbeat_reads_database_outside_event_loop(self):
         from clipflow_backend.main import FastAPIPortalController

@@ -51,6 +51,8 @@ try{
    const ok=data=>route.fulfill({json:{ok:true,data}});
    if(url.pathname==='/__legacy')return route.fulfill({contentType:'text/html',body:mode==='legacy-manual'?fixtures.manual.replace(/ data-parsed-keys="[^"]*"/g,''):fixtures.manual});
    if(!url.pathname.startsWith('/api/'))return route.continue();
+   if(url.pathname==='/api/usage/events'&&req.method()==='POST')return ok({accepted:req.postDataJSON().events.length});
+   if(url.pathname==='/api/workbench/notice-convergence-preview'&&req.method()==='POST')return ok({state:'not_found'});
    if(req.method()!=='GET')writes.push({path:url.pathname,body:req.postData()});
    if(url.pathname==='/api/auth/status')return ok({logged_in:true,user:{open_id:'ou_binding_fixture',name:'测试值班员',role:'building',level:'L4',modules:['repair']},scope_options:[{value:'A',label:'A楼'}]});
    if(url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'isolated-binding'}});
@@ -71,6 +73,12 @@ try{
   const page=await context.newPage();page.setDefaultTimeout(15000);page.on('pageerror',e=>errors.push(e.message));
   await page.goto(origin+(legacy?'/__legacy':'/assets/workspace-v2/index.html?scope=A&__page=/workbench-lite&work_type=repair&active_item_id=local-fixture'));
   const field=key=>legacy?page.locator('#lite-notice-form [name="'+key+'"]'):page.locator('[data-notice-field="'+key+'"] input,[data-notice-field="'+key+'"] textarea').first();
+  if(legacy){
+   const hint=page.locator('.manual-binding-hint');
+   await hint.waitFor();
+   await page.locator('[data-manual-binding-mode="unbound"]').click();
+   await hint.waitFor({state:'hidden'});
+  }
   await field('title').waitFor();
   const values={title:'EA118_C01机房A楼用户手填故障检修',location:'用户填写的机房位置',reason:'用户填写的故障原因',progress:'用户填写的进度'};
   for(const [key,value] of Object.entries(values))await field(key).fill(value);
@@ -91,8 +99,8 @@ try{
    const binding=page.locator('[data-notice-section=binding]');
    if(await binding.getByRole('button',{name:'选择办理方式',exact:true}).isVisible())await binding.getByRole('button',{name:'选择办理方式',exact:true}).click();
    await binding.getByText('关联计划',{exact:true}).click();
-   await binding.locator('.n-select').click();
-   await page.locator('.n-base-select-option').getByText(/维修单原始标题/).click();
+   await binding.getByRole('button',{name:'源表计划事项'}).click();
+   await page.getByRole('dialog',{name:'选择计划通告'}).getByRole('button',{name:/维修单原始标题/}).click();
    const before=reads;await binding.getByRole('button',{name:'确认关联',exact:true}).click();
    await binding.getByText('已关联计划',{exact:true}).waitFor();
    assert.equal(reads,before,'binding an unuploaded notice must not reopen the plan');

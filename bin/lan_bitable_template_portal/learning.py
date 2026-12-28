@@ -1129,6 +1129,22 @@ class LearningService:
     def _scope(self, actor, scope=None, write=False):
         return self._access(actor, scope=scope, write=write)["scope"]
 
+    def _question_problem_count(self):
+        # Normal questions use an array. Keep the old truth test for imported
+        # documents, without materializing every question and its attachments.
+        with closing(self._connect()) as conn:
+            return conn.execute("""
+                SELECT count(*) FROM documents
+                WHERE kind='question'
+                  AND CASE json_type(payload,'$.problems')
+                        WHEN 'array' THEN json_array_length(payload,'$.problems') > 0
+                        WHEN 'object' THEN json_extract(payload,'$.problems') != '{}'
+                        WHEN 'text' THEN json_extract(payload,'$.problems') != ''
+                        ELSE json_extract(payload,'$.problems') != 0
+                      END
+                  AND json_extract(payload,'$.status') IS NOT 'deleted'
+            """).fetchone()[0]
+
     def bootstrap(self, scope, actor):
         admin = bool(actor.get("is_admin"))
         duty = bool(actor.get("shared_account"))
@@ -1193,7 +1209,7 @@ class LearningService:
                 "scopes": scopes, "issue_scopes": [{"value": s, "label": f"{s}楼"} for s in SCOPES],
                 "scope": scope, "settings": self.public_settings(), "sync": self.sync_status(include_history_issues=admin),
                 "today": now().date().isoformat(), "silent_manual_publish": True,
-                "question_problem_count": sum(bool(q.get("problems")) and q.get("status") != "deleted" for q in self._all("question")) if admin else 0,
+                "question_problem_count": self._question_problem_count() if admin else 0,
                 "summary": summary, "daily_duty": daily_duty, **delivery}
 
     def _paper(self, paper_id, actor, conn=None, write=False):

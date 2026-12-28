@@ -64,6 +64,7 @@ try{
    if(url.pathname==='/api/workbench/lite-detail')return ok({fragments:{detail:fixture.detail}});
    if(url.pathname==='/api/notice-images/'+'a'.repeat(32))return route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"><rect width="12" height="12" fill="green"/></svg>'});
    if(url.pathname==='/api/workbench/dingtalk-options')return ok({robots:[{id:robotId,name:robotName,types:['变更通告'],scopes:['A']}],selected_robot_ids:[]});
+   if(url.pathname==='/api/workbench/notice-convergence-preview'&&request.method()==='POST')return ok({state:'unmatched'});
    if(url.pathname==='/api/workbench/draft'){
     if(request.method()==='PUT'){assert(legacy,'V2 saves the draft with the submission');const body=request.postDataJSON();draft={...body,version:(draft?.version||0)+1};}
     return ok({exists:Boolean(draft),draft});
@@ -86,23 +87,27 @@ try{
   try{
    await page.goto(origin+(legacy?'/__legacy':'/assets/workspace-v2/index.html?scope=A&__page=/workbench-lite&work_type=change&active_item_id=active_fixture'));
    const field=legacy?page.locator('#lite-notice-form [name=content]'):page.locator('[data-notice-field=content] textarea').first();
-   const seal=legacy?page.locator('#lite-editor-seals'):page.locator('.notice-editor-frame .notice-seal-banner');
+   const seal=legacy?page.locator('#lite-convergence-confirm').filter({hasText:'封网发送确认'}):page.getByRole('dialog',{name:'封网发送确认',exact:true});
    await field.waitFor();
-   if(width===402)await seal.getByText(/隔离测试封网/).waitFor();
-   if(width===1440)assert.equal(await seal.isVisible(),false);
+   assert.equal(await seal.isVisible(),false,'the seal gate belongs to sending, not editing');
    assert.equal(requests.length,0);
    assert((await field.inputValue()).trim(),'opening the editor preserves the original data');
    await page.getByText('此前的现场照片.png',{exact:true}).waitFor();
-   if(width===440)await seal.getByText(/封网信息暂未核实/).waitFor();
    await field.fill('用户手填内容，取消确认后必须保留。');
    if(!legacy)await page.locator('.v2-notice-submit-group .n-radio-button').filter({hasText:label}).click();
    const entry=legacy?page.locator('#lite-notice-form button[value='+action+']'):page.getByRole('button',{name:'预览并确认'+label,exact:true});
    async function submit(){
+    const existing=requests.length;
     await entry.click();
     if(!legacy)await page.getByRole('button',{name:'确认发送'+label,exact:true}).click();
     else if(action==='end')await page.locator('#lite-end-check-confirm').click();
+    if(width!==1440){
+     await seal.getByText(width===402?/隔离测试封网/:/封网信息暂未核实/).waitFor();
+     assert.equal(requests.length,existing,'no business submission before seal confirmation');
+     await seal.getByRole('button',{name:'确认发送',exact:true}).click();
+    }
    }
-   const modal=legacy?page.locator('#lite-convergence-confirm'):page.locator('.n-dialog').filter({hasText:'计划收敛核对待确认'}).last();
+   const modal=legacy?page.locator('#lite-convergence-confirm').filter({hasText:'计划收敛核对待确认'}):page.locator('.n-dialog').filter({hasText:'计划收敛核对待确认'}).last();
    const group=page.getByRole('checkbox',{name:robotName,exact:true});
    await group.waitFor();
    assert.equal(await group.isChecked(),false);

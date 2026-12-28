@@ -59,6 +59,7 @@ try {
   });
   await page.route('**/api/**', async route => {
     const request = route.request(), url = new URL(request.url());
+    if (url.pathname === '/api/usage/events' && request.method() === 'POST') return route.fulfill({ json: { ok: true, data: { accepted: request.postDataJSON().events.length } } });
     assert.equal(request.method(), 'GET', 'navigation tests never write business data');
     if (url.pathname === '/api/health') return route.fallback();
     calls.push(url.pathname);

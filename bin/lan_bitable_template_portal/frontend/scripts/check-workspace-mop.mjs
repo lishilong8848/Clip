@@ -52,6 +52,7 @@ try {
     if (url.pathname === '/assets/vnet-logo.png') return route.fulfill({ contentType: 'image/png', body: await readFile(path.join(root, 'public/assets/vnet-logo.png')) });
     if (url.pathname === '/assets/connection-guard.js') return route.fulfill({ contentType: 'application/javascript', body: '' });
     if (!url.pathname.startsWith('/api/')) return route.continue();
+    if (url.pathname === '/api/usage/events' && req.method() === 'POST') return route.fulfill({ json: { ok: true, data: { accepted: req.postDataJSON().events.length } } });
     if (await layouts.handle(route, 'mop-layout-fixture')) return;
     const ok = data => route.fulfill({ json: { ok: true, data } });
     reads.push(url.pathname + url.search);

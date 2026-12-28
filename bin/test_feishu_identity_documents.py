@@ -584,7 +584,10 @@ class IdentityDocumentTests(unittest.TestCase):
                     self.assertIsNotNone(session)
                     self.assertEqual(session['user'], {'open_id': CURRENT, 'name': PREVIOUS})
                     self.assertEqual((session['role'], session['allowed_scopes']), ('building', ['D']))
-                    self.assertEqual(auth.account_profile(CURRENT)['modules'], ['learning'])
+                    # The migrated grants remain unchanged. The legacy D duty
+                    # profile also derives its pre-shift and inspection access.
+                    self.assertEqual(auth._permission_user(CURRENT)['modules'], ['learning'])
+                    self.assertEqual(auth.account_profile(CURRENT)['modules'], ['learning', 'pre_shift', 'daily_inspection'])
                     self.assertFalse(auth.account_profile(CURRENT)['can_manage_accounts'])
                     self.assertEqual(auth.scopes_for_open_id(PREVIOUS), [])
                     self.assertEqual(auth.current_feishu_open_id(PREVIOUS, TARGET_APP_ID), None)

@@ -73,6 +73,9 @@ const pageStyles: Record<string, string[]> = {
   'RiskInspectionPage.vue': ['drillRiskDesk'],
 };
 export default defineConfig({
+  // PageCanvas imports the form controls on demand. Prebundle this entry with
+  // Vue so opening an embedded page cannot create a second Vue runtime in dev.
+  optimizeDeps: { include: ['naive-ui/es/form'] },
   root, publicDir:false, base: '/assets/workspace-v2/',
   css:{postcss:{plugins:[workspaceNightTheme()]}},
   preview: { proxy: { '/api': 'http://127.0.0.1:18766', '/workbench-lite': 'http://127.0.0.1:18766', '/sop-work-order': 'http://127.0.0.1:18766' } },

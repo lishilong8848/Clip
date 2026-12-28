@@ -9,7 +9,9 @@ from openclaw_service.assistant.lighthouse_sources import SCOPES
 from .module_access import MODULE_IDS, required_modules
 
 SHARED_READ = ContextVar('assistant_shared_business_read', default=None)
-SHARED_MODULES = MODULE_IDS - {'accounts'}
+# Account administration and the internal release log require the caller's
+# own permissions, including when a read is requested by the assistant.
+SHARED_MODULES = MODULE_IDS - {'accounts', 'release_journal'}
 _ACCESS = ('scopes', 'allowed_scopes', 'modules', 'learning_scopes', 'is_admin')
 
 
