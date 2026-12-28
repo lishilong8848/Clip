@@ -13,7 +13,7 @@
           <NDropdown :options="newOptions" trigger="click" @select="newNotice"><NButton type="primary" class="desk-primary" data-v2-navigation aria-label="新建通告"><Plus :size="17" />新建通告</NButton></NDropdown>
         </div>
       </header>
-      <div v-if="types.length>1 || kind!=='event'" class="desk-band">
+      <div v-if="types.length>1 || kind!=='event' || canBindDing" class="desk-band">
         <label v-if="types.length>1" class="desk-kind-picker">
           <select data-native-select :value="kind" aria-label="通告类型" @change="setKind(($event.target as HTMLSelectElement).value)">
             <option v-for="entry in types" :key="entry.id" :value="entry.id">{{ entry.label }}</option>
@@ -23,6 +23,7 @@
           <button v-for="entry in types" :key="entry.id" type="button" data-v2-navigation
             :aria-pressed="kind===entry.id" @click="setKind(entry.id)">{{ entry.label }}</button>
         </nav>
+        <DingBind v-if="canBindDing" :key="kind" :work="kind" @changed="load(true)" />
         <div v-if="kind!=='event'" class="desk-scope">
           <WidgetScopePicker v-if="!selectedScopes&&buildingOptions.length>1"
             :value="selectedBuildings||(['ALL','CAMPUS'].includes(scope)?['ALL']:[scope])" :options="buildingOptions" label="通告楼栋" @change="changeBuildings" />
@@ -235,6 +236,7 @@ import { noticePage } from '../usageRoutes';
 // v2-compact-adapted: this page supplies its own command area and PageCanvas toolbar host.
 import NoticeDeskRecord from './NoticeDeskRecord.vue';
 import NoticeDeskReceipt from './NoticeDeskReceipt.vue';
+import DingBind from './DingBind.vue';
 import { computed,h,nextTick,onBeforeUnmount,onMounted,ref,useId,watch, shallowRef } from 'vue';
 import PageCanvas from './PageCanvas.vue';
 import { NAlert,NButton,NCard,NDropdown,NEmpty,NInput,NModal,NPagination,NSelect,NSkeleton,NSpin,NTag,useDialog,useMessage } from 'naive-ui';
@@ -274,6 +276,7 @@ const eventBoard=ref<{guardNavigation:()=>boolean}>();
 const LighthouseNoticeSop=asyncResourceComponent(()=>import('../components/LighthouseNoticeSop.vue'));
 const editorUi=shallowRef<typeof import('./noticeEditorUi')>();
 const props=defineProps<{url:string;scope:string;scopes:{value:string;label:string}[];selectedScopes?:string[];user:Dict;active:boolean;recordOnly?:boolean}>();
+const canBindDing=computed(()=>props.user.role==='admin' && !props.user.impersonation && ['notice_timeline','notice_time_edit','dingtalk_settings'].every(k=>props.user.modules?.includes(k)));
 const emit=defineEmits<{recordClose:[];listSettled:[]}>();
 const dialog=useDialog(),message=useMessage();
 const params=computed(()=>new URL(props.url,location.origin).searchParams);

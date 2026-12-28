@@ -28,8 +28,10 @@
 库存读取、人员查询、结果回写和提醒共用灯塔 Qt 当前配置的飞书应用。宿主启动子进程时传入这一组凭据。库房多维表、人员表和结果表的标识只用于定位数据。主应用配置缺失时，正式盘点等待灯塔配置恢复。
 
 - `STOCKTAKE_ENGINE_MODE=fixture` 使用合成库存及人员。`readonly` 提供快照预览。`active` 使用灯塔飞书应用和已授权楼栋办理。正式灯塔启用真实写入后，由宿主按已验证的部署主机选择 `active`，沿用原来接入的盘点数据目录；其它实例默认只读。
-- 正式灯塔由宿主提供库存、入库、出库、人员和结果表的默认绑定。结果同步由 `STOCKTAKE_ENGINE_RESULT_SYNC` 控制，自动生成和提醒由各自的显式开关控制。接管时在私有数据目录归档原快照，原平台未完成的任务和投递回执保留供核查，只有灯塔实际接单形成的新任务进入工作队列。
-- `STOCKTAKE_ENGINE_NOTICE_RESPONSIBILITIES` 指向灯塔运维维护的私有责任人文件，格式为 `{"appId":"cli_...","warehouseResponsibleByBuilding":{"A楼":["ou_..."]}}`。宿主每约 30 秒调用 `refresh_reminder_roster(auth, seed_path, snapshot_path, app_id)`，仅为显式责任名单中可用的真实账号生成提醒。查看资格接受旧模块 `inventory_stocktake` 或新仅读模块 `inventory_stocktake_read`，同时核对当前应用、在职状态及显式楼栋授权（含 ALL）。只有 `inventory_stocktake_manage` 的账号没有提醒资格。仅有 CAMPUS 不授予具体楼栋；工程师须有可识别的专业，提醒数量、未确认数量和链接由其可见盘点项决定。把私有快照路径传入子进程的 `STOCKTAKE_ENGINE_NOTICE_PRINCIPALS`。快照 70 秒过期。配置缺失、撤权及应用身份不一致时，提醒按待配置或待核对处理，页面仍可办理盘点。目标 `STOCKTAKE_ENGINE_PUBLIC_URL` 必须是 HTTPS 公开入口。提醒深链为 `/stocktake?scope=focus|review&month=YYYY-MM&building=楼栋&filter=pending`。
+- 正式灯塔由宿主提供库存、入库、出库、人员和结果表的默认绑定。结果同步由 `STOCKTAKE_ENGINE_RESULT_SYNC` 控制，正式写入模式默认启用自动生成和提醒，可分别设置 `STOCKTAKE_ENGINE_AUTO_GENERATE=false` 或 `STOCKTAKE_ENGINE_REMINDERS=false` 关闭。接管时在私有数据目录归档原快照，原平台未完成的任务和投递回执保留供核查，只有灯塔实际接单形成的新任务进入工作队列。
+- 每月 15 日北京时间 09:00 起生成本月清单并通知库房责任人。25 日 09:00 起只对未完成楼栋提醒库房责任人和本楼主管，按账号去重。服务恢复后按当月当前阶段补执行，进入升级阶段后不补发首轮提醒。
+- 有生成清单权限的人员可在库存盘点页选择「发送盘点通知」，选一个或多个授权楼栋，确认后仅通知库房责任人。只处理当月已有的未完成任务，按楼栋显示结果。重试沿用原请求标识，新的手动通知与定时批次独立。
+- 默认从库存多维表「配置楼栋负责人」按「楼栋」读取「库房责任人员」，可用 `STOCKTAKE_ENGINE_NOTICE_RESPONSIBILITIES` 指向灯塔运维维护的私有责任人文件，格式为 `{"appId":"cli_...","warehouseResponsibleByBuilding":{"A楼":["ou_..."]}}`。宿主每约 30 秒调用 `refresh_reminder_roster(auth, seed_path, snapshot_path, app_id)`，仅为名单中通过校验的账号生成提醒。查看资格接受旧模块 `inventory_stocktake` 或新仅读模块 `inventory_stocktake_read`，同时核对当前应用、在职状态及显式楼栋授权（含 ALL）。只有 `inventory_stocktake_manage` 的账号没有提醒资格。仅有 CAMPUS 不授予具体楼栋；工程师须有可识别的专业，提醒数量、未确认数量和链接由其可见盘点项决定。把私有快照路径传入子进程的 `STOCKTAKE_ENGINE_NOTICE_PRINCIPALS`。快照 70 秒过期。配置缺失、撤权及应用身份不一致时，提醒按待配置或待核对处理，页面仍可办理盘点。目标 `STOCKTAKE_ENGINE_PUBLIC_URL` 必须是 HTTPS 公开入口。提醒深链为 `/stocktake?scope=focus|review&month=YYYY-MM&building=楼栋&filter=pending`。
 - 飞书应用需要明确的库房三表配置和在职人员 Base/Wiki 及表绑定，也可使用同源的合法链接。人员配置采用 `FEISHU_ACTIVE_EMPLOYEE_*`，兼容原 `FEISHU_PERSONNEL_MOVEMENT_*`、`FEISHU_ORG_*`、`FEISHU_ORGANIZATION_*` 别名。权限快照、账号、真实数据与照片留在私有持久目录。新照片依赖宿主 Chromium/Edge 和可渲染中文的字体。
 - 同一台机器上的同一实际账本路径只能启动一个写实例。Windows 以独占命名管道实现，Linux 使用抽象本地 socket。进程异常终止也会由操作系统释放。启动另一个实例前必须完成旧进程退出；跨主机不要把同一账本通过网络共享同时写入。
 

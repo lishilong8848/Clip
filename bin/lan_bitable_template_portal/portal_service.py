@@ -48748,6 +48748,8 @@ class MaintenancePortalService(RepairOperationsMixin):
         sent_count = 0
         ordered = sorted(document['recipients'], key=lambda recipient: float(document['results'][recipient].get('attempted_at') or 0)) if recipient_limit else document['recipients']
         for recipient in ordered:
+            if self._state_store.get_document('ding_recalled_notice_jobs',job_id):
+                break
             result = document['results'][recipient]
             if result.get('ok') is True and result.get('message_id'):
                 continue

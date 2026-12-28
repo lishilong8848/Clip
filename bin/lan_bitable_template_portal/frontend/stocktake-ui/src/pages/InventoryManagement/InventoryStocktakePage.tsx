@@ -12,6 +12,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ClipboardCheck,
+  BellRing,
   Download,
   Loader2,
   RefreshCw,
@@ -22,6 +23,13 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Card, CardHeader } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
+import {
+  Dialog,
+  DialogContent,
+  DialogTitle,
+  DialogDescription,
+  DialogFooter,
+} from '@/components/ui/dialog';
 import { StocktakeHeader } from '../../Header';
 import {
   WAREHOUSE_BUILDINGS,
@@ -46,6 +54,10 @@ import {
   getStocktakeSheet,
   getStocktakePendingQuantities,
   generateStocktake,
+  notifyStocktake,
+  isStocktakeTimeout,
+  type StocktakeNotifyRequest,
+  type StocktakeNotifyResult,
   getStocktakeSync,
   retryStocktakeSync,
   type StocktakePhotoTarget,
@@ -78,6 +90,16 @@ import { PROFESSIONAL_SPECIALTIES } from '@shared/professional-access';
 import { canUseStocktakeAction, canUseStocktakeLines, canUndoStocktakeBatch } from './stocktake-action-access';
 
 const PAGE_SIZE = 50;
+const notifyStatusLabels: Record<StocktakeNotifyResult['results'][number]['status'], string> = {
+  sent: '已发送通知',
+  completed: '已完成，未发送',
+  missing: '未生成，未发送',
+  pending: '发送结果待确认，请勿重复发送',
+  review: '回执待核对，请勿重复发送',
+  unavailable: '未能发送，请核对责任人和通知配置',
+};
+const notifyDelivery = (row: StocktakeNotifyResult['results'][number]) =>
+  `${notifyStatusLabels[row.status]}${row.sent > 0 ? ` · 已通知库房责任人 ${row.sent} 人` : ''}`;
 const currentMonth = stocktakeCurrentMonth;
 export default function InventoryStocktakePage({
   onBack,
@@ -182,6 +204,59 @@ export default function InventoryStocktakePage({
   const syncRetryId = useRef<{ key: string; id: string } | null>(null);
   const syncSelection = useRef('');
   const cacheKey = `${scope}:${month}:${building}`;
+  const [notifyOpen, setNotifyOpen] = useState(false);
+  const [notifyMonth, setNotifyMonth] = useState(month);
+  const [notifySelected, setNotifySelected] = useState<WarehouseBuilding[]>([]);
+  const [notifyPhase, setNotifyPhase] = useState<'ready' | 'submitting' | 'error' | 'done'>('ready');
+  const [notifyError, setNotifyError] = useState('');
+  const [notifyResults, setNotifyResults] = useState<StocktakeNotifyResult['results'] | null>(null);
+  const notifyLock = useRef(false);
+  const notifyMounted = useRef(true);
+  const notifyRequest = useRef<StocktakeNotifyRequest | null>(null);
+  const notifySelectionKey = (valueMonth: string, valueBuildings: readonly WarehouseBuilding[]) =>
+    JSON.stringify([valueMonth, [...valueBuildings].sort()]);
+  const [notifyLoadMonth, setNotifyLoadMonth] = useState('');
+  useEffect(() => {
+    notifyMounted.current = true;
+    return () => { notifyMounted.current = false; };
+  }, []);
+  const notifySnapshot = notifyOpen && overview?.month === notifyMonth && notifyLoadMonth === notifyMonth;
+  const notifyRows = useMemo(() => allowedBuildings.map((b) => {
+    const summary = notifySnapshot ? overview?.buildings.find((row) => row.building === b) : undefined;
+    const progress = summary?.review;
+    const status = !notifySnapshot ? undefined : !summary || summary.status === 'not_started' || !progress || progress.status === 'not_started'
+      ? 'missing' as const : progress.status === 'completed' && summary.status === 'completed' ? 'completed' as const : 'open' as const;
+    return {
+      building: b,
+      status,
+      disabled: status !== 'open',
+      progress: summary && progress && status === 'open' ? `抽盘 ${summary.confirmed}/${summary.total} · 核盘 ${progress.confirmed}/${progress.total}` : undefined,
+    };
+  }), [allowedBuildings, notifySnapshot, overview, notifyMonth]);
+  const notifySelectable = notifyRows.filter((row) => !row.disabled);
+  useEffect(() => {
+    if (notifyOpen && notifyPhase === 'done') return;
+    if (!notifyOpen || notifyLock.current) return;
+    let cancelled = false;
+    setNotifyMonth(month);
+    setNotifyLoadMonth('');
+    setNotifyPhase('ready');
+    setNotifyError('');
+    setNotifyResults(null);
+    setNotifySelected([]);
+    void getStocktakeOverview(month).then((summary) => {
+      if (cancelled) return;
+      overviews.current.set(month, summary);
+      setOverview(summary);
+      setNotifyLoadMonth(month);
+    }).catch((caught) => {
+      if (cancelled) return;
+      setNotifyError(`盘点范围读取失败，请重试：${stocktakeError(caught)}`);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [notifyOpen, month]);
   const syncStatus = scopedSync?.key === cacheKey && scopedSync.version === sheet?.version ? scopedSync.status : null;
   const lineStates = useMemo(() => new Map(syncStatus?.lineStates?.map(row => [row[0], row])), [syncStatus]);
   const syncTotal = syncStatus ? syncStatus.pending + syncStatus.syncing + syncStatus.success + syncStatus.error : 0;
@@ -594,6 +669,61 @@ export default function InventoryStocktakePage({
       actionLock.current = false;
     }
   }
+  function toggleNotifyBuilding(target: WarehouseBuilding, checked: boolean) {
+    if (notifyLock.current || notifyMonth !== month || !editable || !canCreate || notifyPhase === 'done') return;
+    const next = checked
+      ? [...new Set([...notifySelected, target])].filter(b => notifySelectable.some(row => row.building === b))
+      : notifySelected.filter(b => b !== target);
+    const buildings = allowedBuildings.filter(b => next.includes(b));
+    setNotifySelected(buildings);
+    if (notifyRequest.current && notifySelectionKey(notifyMonth, notifyRequest.current.buildings) !== notifySelectionKey(month, buildings)) {
+      setNotifyPhase('ready');
+      setNotifyError('');
+      setNotifyResults(null);
+    }
+  }
+  async function submitNotifications() {
+    if (!editable || !canCreate || month !== currentMonth() || notifyLock.current ||
+        notifyPhase === 'submitting' || notifyPhase === 'done' || !notifySnapshot || !overview ||
+        overview.month !== month) return;
+    const buildings = allowedBuildings.filter(b => notifySelected.includes(b) && notifySelectable.some(row => row.building === b));
+    if (!buildings.length) return;
+    const key = notifySelectionKey(month, buildings);
+    const previous = notifyRequest.current;
+    const request = previous && notifySelectionKey(previous.month, previous.buildings) === key
+      ? previous : { month, buildings, clientMutationId: stocktakeMutationId() };
+    notifyRequest.current = request;
+    notifyLock.current = true;
+    setNotifyPhase('submitting');
+    setNotifyError('');
+    setNotifyResults(null);
+    try {
+      const response = await notifyStocktake(request);
+      const byBuilding = new Map(response.results.map(row => [row.building, row]));
+      if (byBuilding.size !== response.results.length || buildings.some(b => !byBuilding.has(b)))
+        throw new Error('返回的楼栋与本次选择不一致');
+      if (!notifyMounted.current) return;
+      notifyRequest.current = null;
+      setNotifyResults(response.results);
+      setNotifySelected([]);
+      setNotifyPhase('done');
+    } catch (caught) {
+      if (!notifyMounted.current) return;
+      const timeout = isStocktakeTimeout(caught);
+      setNotifyError(timeout
+        ? '请求超时，发送结果未确认。对相同楼栋重试会沿用本次请求编号。'
+        : `发送结果未确认或请求失败：${stocktakeError(caught)}`);
+      setNotifyPhase('error');
+    } finally {
+      notifyLock.current = false;
+    }
+  }
+  const notifyAllChecked = !!notifySelectable.length && notifySelectable.every(row => notifySelected.includes(row.building));
+  const notifySelectedBuildings = allowedBuildings.filter(b => notifySelected.includes(b));
+  const notifySelectionChanged = !!notifyRequest.current &&
+    notifySelectionKey(notifyRequest.current.month, notifyRequest.current.buildings) !== notifySelectionKey(month, notifySelectedBuildings);
+  const notifyCanSend = editable && canCreate && month === currentMonth() && notifySnapshot && overview?.month === month &&
+    notifySelectedBuildings.length > 0;
   async function finish() {
     if (!canConfirm || !sheet || actionLock.current || busy.size) return;
     if (confirmed !== sheet.lines.length) {
@@ -799,6 +929,24 @@ export default function InventoryStocktakePage({
                       : generating
                         ? '生成中'
                         : '生成本月清单'}
+                  </Button>
+                )}
+                {editable && canCreate && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={navigationDisabled || phase === 'loading'}
+                    onClick={() => {
+                      setNotifyMonth(month);
+                      setNotifySelected([]);
+                      setNotifyPhase('ready');
+                      setNotifyError('');
+                      setNotifyResults(null);
+                      setNotifyOpen(true);
+                    }}
+                  >
+                    <BellRing className="h-4 w-4" />
+                    发送盘点通知
                   </Button>
                 )}
               </div>
@@ -1216,6 +1364,89 @@ export default function InventoryStocktakePage({
             }}
           />
         )}
+      {notifyOpen && editable && canCreate && (
+        <Dialog open onOpenChange={(value) => { if (!value && !notifyLock.current) setNotifyOpen(false); }}>
+          <DialogContent className="max-h-[90dvh] max-w-[min(32rem,calc(100vw-2rem))] overflow-y-auto border-blue-100 bg-white">
+            <DialogTitle className="break-words">发送盘点通知</DialogTitle>
+            <DialogDescription className="text-sm text-slate-600">
+              选择 {notifyMonth} 的已授权楼栋，向所选楼栋的<strong>库房责任人</strong>发送盘点通知。
+            </DialogDescription>
+            {!notifySnapshot ? (
+              <div role="status" className="flex flex-wrap items-center gap-2 rounded-lg bg-slate-50 p-3 text-sm">
+                {notifyError ? <><span role="alert" className="break-words">{notifyError}</span><Button size="sm" variant="outline" onClick={() => {
+                  if (overview?.month !== notifyMonth) return;
+                  setNotifyError('');
+                  setNotifyLoadMonth('');
+                  const valueMonth = notifyMonth;
+                  void getStocktakeOverview(valueMonth).then((summary) => {
+                    if (!notifyMounted.current || notifyMonth !== valueMonth) return;
+                    overviews.current.set(valueMonth, summary); setOverview(summary); setNotifyLoadMonth(valueMonth);
+                  }).catch((caught) => {
+                    if (notifyMounted.current && notifyMonth === valueMonth)
+                      setNotifyError(`盘点范围读取失败，请重试：${stocktakeError(caught)}`);
+                  });
+                }}>重试读取</Button></> : <><Loader2 className="h-4 w-4 animate-spin" />正在读取楼栋盘点范围…</>}
+              </div>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                  <label className="flex items-center gap-2">
+                    <input type="checkbox" checked={notifyAllChecked} disabled={!notifySelectable.length || notifyPhase === 'submitting' || notifyPhase === 'done'}
+                      onChange={(event) => {
+                        if (notifyLock.current || notifyPhase === 'done') return;
+                        const next = event.target.checked ? notifySelectable.map(row => row.building) : [];
+                        const buildings = allowedBuildings.filter(b => next.includes(b));
+                        setNotifySelected(buildings);
+                        if (notifySelectionChanged) { setNotifyPhase('ready'); setNotifyError(''); setNotifyResults(null); }
+                      }} />
+                    全选可通知楼栋
+                  </label>
+                  <span role="status">已选 {notifySelectedBuildings.length} 栋</span>
+                </div>
+                <div className="max-h-[min(18rem,40vh)] overflow-y-auto rounded-lg border border-blue-100">
+                  {notifyRows.map((row) => {
+                    const statusText = row.status === 'open' ? '未完成' :
+                      row.status === 'completed' ? '两项均已完成' :
+                        row.status === 'missing' ? '尚未生成完整清单' : '正在读取盘点状态';
+                    return (
+                      <div key={row.building} className="flex min-h-11 items-center gap-3 border-b border-blue-50 px-3 py-2 last:border-0">
+                        <input type="checkbox" aria-label={`选择${row.building}`} checked={notifySelected.includes(row.building)}
+                          disabled={row.disabled || notifyPhase === 'submitting' || notifyPhase === 'done'}
+                          onChange={(event) => toggleNotifyBuilding(row.building, event.target.checked)} />
+                        <span className="min-w-0 flex-1 break-words text-sm">
+                          <strong className="mr-2">{row.building}</strong>
+                          <span className="text-slate-600">{statusText}{row.progress ? ` · ${row.progress}` : ''}</span>
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+                {notifyPhase === 'done' && notifyResults && (
+                  <div role="status" className="rounded-lg border border-blue-100 bg-blue-50/50 p-3 text-sm">
+                    <p className="mb-2 font-medium">本次实际发送结果（按楼栋）</p>
+                    <ul className="space-y-1">
+                      {notifyResults.map((row) => <li key={row.building} className="break-words">
+                        <strong>{row.building}</strong>：{notifyDelivery(row)}
+                      </li>)}
+                    </ul>
+                  </div>
+                )}
+                {notifyError && <p role="alert" className="break-words text-sm text-red-600">{notifyError}</p>}
+              </>
+            )}
+            <DialogFooter className="flex flex-wrap gap-2">
+              <Button variant="outline" disabled={notifyPhase === 'submitting'} onClick={() => setNotifyOpen(false)}>
+                {notifyPhase === 'done' ? '关闭' : '取消'}
+              </Button>
+              {notifyPhase !== 'done' && (
+                <Button disabled={!notifyCanSend || notifyPhase === 'submitting' || navigationDisabled} onClick={() => void submitNotifications()}>
+                  {notifyPhase === 'submitting' ? '发送中…' : notifyPhase === 'error' && notifyRequest.current && !notifySelectionChanged ? '使用相同楼栋重试' : '发送通知'}
+                </Button>
+              )}
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
       {scope === 'review' &&
         sheet?.scope === scope &&
         sheet.month === month && sheet.building === building && (

@@ -62,6 +62,7 @@ export function usageRoute(path: string, p: URLSearchParams, legacy = false): st
     case '/work-handover': return 'work_handover';
     case '/notice-timeline': return 'notice_timeline/main';
     case '/dingtalk-sync': return 'dingtalk_sync/main';
+    case '/dingtalk-messages': return 'dingtalk_messages/main';
     case '/stocktake': case '/stocktake/':
       return p.get('scope') === 'review' ? 'inventory_stocktake/review' : 'inventory_stocktake/focus';
     default: return '';

@@ -124,6 +124,7 @@ NOTICE_MODULES = frozenset({"maintenance", "change", "repair", "polling", "adjus
 STOCKTAKE_VIEW_MODULES = frozenset({"inventory_stocktake", "inventory_stocktake_read", "inventory_stocktake_manage"})
 PREFIXES = (
     ("/api/dingtalk-notices", "dingtalk_settings"),
+    ("/api/dingtalk-messages", "dingtalk_settings"), ("/dingtalk-messages", "dingtalk_settings"),
     ("/api/risk-inspections", "risk_inspection"), ("/risk-inspections", "risk_inspection"),
     ("/api/tool-self-check", "tool_management"),
     ("/api/work-handovers", "work_handover"), ("/work-handover", "work_handover"),

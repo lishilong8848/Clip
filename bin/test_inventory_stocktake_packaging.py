@@ -77,6 +77,72 @@ class StocktakePackagingTests(unittest.TestCase):
         manifest = (update / "patch_manifest.txt").read_text(encoding="utf8").replace("\\", "/")
         self.assertFalse(any(Path(name).as_posix() in manifest for name in PRIVATE))
 
+    def test_connector_full_patch_and_client_data_boundary(self):
+        from bin.lan_bitable_template_portal import dingtalk_runtime as dws
+        from upload_event_module.services import patch_mirror
+        from upload_event_module.services.remote_patch_updater import RemotePatchUpdater
+        from upload_event_module.ui.main_window_patch import PatchUpdateMixin
+
+        # Use the real pinned archive if prepared. Clean checkout tests stay offline.
+        asset = ROOT / dws.ARCHIVE
+        if not asset.exists():
+            asset = self.base / 'standin.zip'
+            asset.write_bytes(b'isolated-distribution')
+            self.enterContext(patch.object(dws, 'ZIP_SHA', pack._hash_file(asset)))
+        portal = Path('bin/lan_bitable_template_portal')
+        shutil.copyfile(ROOT / portal / 'dingtalk_connector.py', self.project / portal / 'dingtalk_connector.py')
+        source = self.project / dws.ARCHIVE
+        source.parent.mkdir(exist_ok=True)
+        shutil.copyfile(asset, source)
+        pack._prepare_dws()
+        private = ('.dws/config.json', 'bin/.dws/session', 'bin/dws-runtime-cache/hash/dws.exe',
+                   'bin/data/state.sqlite3', 'bin/data/dingtalk_inbox.sqlite3')
+        full = self.base / 'installed'
+        for name in private:
+            path = self.project / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'not for distribution')
+        pack.copy_project(full)
+        self.assertTrue(dws.checked(full / dws.ARCHIVE, dws.ZIP_SHA))
+        for name in private:
+            path = full / name
+            self.assertFalse(path.exists())
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'existing user data')
+        pack.build_patch(full, self.project, 'dws')
+        update = pack.BUILD_DIR / 'dws_patch_only'
+        archive = pack._zip_patch_dir(update, recompress=False)
+        _, manifest = pack._write_latest_patch_manifest(update, archive)
+        class Mirror:
+            parts = {}
+            def __init__(self, **kwargs): pass
+            def close(self): pass
+            def publish(self, spec, folder, journal, **kwargs):
+                for part in spec['parts']:
+                    self.parts[part['index']] = (folder / part['name']).read_bytes()
+                    part.update(record_id='rec' + str(part['index']), file_token='fixture' + str(part['index']))
+                return spec
+            def download_part(self, part, target):
+                target.write_bytes(self.parts[part['index']])
+        manifest['feishu_patch'] = patch_mirror.publish_patch(
+            archive, manifest, self.base / 'journal.json', mirror_factory=Mirror)
+        remote = RemotePatchUpdater(full, full / 'bin/data', '')
+        real_download = patch_mirror.download_patch
+        with patch.object(patch_mirror, 'download_patch',
+                          lambda m, dst: real_download(m, dst, mirror_factory=Mirror)):
+            stage = remote.prepare_remote_patch(manifest)
+        updater = PatchUpdateMixin()
+        self.assertTrue(dws.checked(stage / dws.ARCHIVE, dws.ZIP_SHA))
+        (full / dws.ARCHIVE).write_bytes(b'old version')
+        for name in private:
+            self.assertFalse((stage / name).exists())
+            self.assertTrue(updater._is_runtime_data_patch_path(Path(name)))
+        for src in updater._collect_patch_files(stage):
+            self.assertTrue(updater._copy_with_retry(src, full / src.relative_to(stage)))
+        self.assertTrue(dws.checked(full / dws.ARCHIVE, dws.ZIP_SHA))
+        for name in private:
+            self.assertEqual((full / name).read_bytes(), b'existing user data')
+
     def test_portable_patch_reuses_only_a_published_matching_runtime(self):
         pack.build_patch(self.base / "full", None, "baseline")
         full = pack.BUILD_DIR / "baseline_patch_only"

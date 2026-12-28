@@ -1,0 +1,1200 @@
+"""No real DWS, Feishu or Bitable calls."""
+import copy
+import json
+from pathlib import Path
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+from lan_bitable_template_portal import dingtalk_connector as cli, dingtalk_inbox as chat
+from lan_bitable_template_portal import dingtalk_reconcile as sync, dingtalk_events as events
+from lan_bitable_template_portal import dingtalk_import as importer
+from lan_bitable_template_portal.event_notice_web import repair_decision
+from lan_bitable_template_portal import event_notice_delivery as delivery
+from lan_bitable_template_portal.portal_service import MaintenancePortalService
+from lan_bitable_template_portal.state_store import LanPortalStateStore
+from lan_bitable_template_portal import server
+from upload_event_module.config import EVENT_NOTICE_FIELDS as fields
+from upload_event_module.services import service_registry as remote
+
+
+class InboxTests(unittest.TestCase):
+    def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.store = LanPortalStateStore(Path(tmp) / 'state.sqlite3')
+        self.addCleanup(self.store.shutdown_write_worker, timeout=2)
+        self.service = object.__new__(MaintenancePortalService)
+        self.service.clear_target_record_cache = Mock()
+        self.runtime = SimpleNamespace(service=self.service, state_store=self.store, auth_manager=Mock(), clear_payload_cache=Mock())
+        auth = self.runtime.auth_manager
+        auth.account_profile.return_value = dict(enabled=True,role='admin',modules=['dingtalk_settings','event','maintenance','notice_time_edit'])
+        auth.scopes_for_open_id.return_value = ['ALL']
+        self.ctrl = Mock()
+        self.inbox = chat.Inbox(self.ctrl,self.runtime)
+        self.inbox.connector = Mock(spec=cli.Connector)
+        self.inbox.connector.authenticated.return_value = True
+        self.inbox.connector.group.return_value='my-id'
+        self.inbox.connector.images.side_effect=cli.Connector.images
+        self.inbox.connector.directory.return_value={'me':'my-id','groups':[{'id':'cid1','name':'测试群'}]}
+        self.inbox.connector.members.return_value=[{'id':'owner'},{'id':'approver'}]
+        self.inbox.save('admin',dict(profile='a:u',revision=0))
+        self.rule = dict(time=True,approval=True,photos=True,events=True,forward=True,publishers=['owner'],approvers=['approver'])
+        with patch.object(chat.time,'time',return_value=int(time.time())-600):
+            self.inbox.save('admin',dict(profile='a:u',revision=1,rules={'cid1':self.rule}))
+        self.worker=sync.Reconcile(self.inbox,self.inbox.config(),'cid1')
+        self.manager=delivery.EventNoticeDelivery(self.runtime)
+        self.now=int(time.time())-300
+        self.text='【事件通告】状态：新增\n【标题】EA118_C01机房B楼I3级事件通报；\n【时间】2026年12月21日13：56分\n【来源】巡检发现；\n【概述】B-221-HUM-01温湿度显示异常；\n【进度】已通知。'
+        self.guard=self.enterContext(patch.object(sync,'external_real_write_guard',return_value={'real_write_allowed':True}))
+        self.enterContext(patch.object(delivery,'external_real_write_guard',return_value={'real_write_allowed':True}))
+        self.enterContext(patch.object(delivery.config,'group_name_event_i3','模拟事件群'))
+        self.enterContext(patch.object(delivery,'dispatch'))
+        self.enterContext(patch.object(events.bot,'_find_chat_id_by_name',return_value=('oc_fixture','')))
+        self.delivery=self.enterContext(patch.object(events.bot,'_deliver_many',return_value=(True,'',[{'message_id':'om_fixture','sender_app_id':'app'}])))
+        self.enterContext(patch('requests.sessions.Session.request',side_effect=AssertionError('network')))
+        self.cloud={}
+        def create(kind, data, **kwargs):
+            self.cloud.update(data)
+            return True,'recEvent'
+        def write(record, kind, changed):
+            self.assertEqual(record,'recEvent')
+            self.cloud.update(changed)
+            return True,{}
+        self.create=self.enterContext(patch.object(remote,'create_bitable_record_fields',side_effect=create))
+        self.update=self.enterContext(patch.object(remote,'update_bitable_record_fields',side_effect=write))
+        self.enterContext(patch.object(remote,'query_record_by_id',side_effect=lambda *a,**kw:(True,{'record_id':'recEvent','fields':copy.deepcopy(self.cloud)})))
+
+    def msg(self, mid='first', offset=0, text=None):
+        return dict(messageId=mid,createTime=cli.formatted(self.now+offset),text=text or self.text,sender='B楼值班',
+                    senderId='owner',messageType='text',conversationId='cid1',_edits=[])
+
+    def test_auth_status_requires_selected_identity_and_explicit_failure(self):
+        adapter = cli.Connector()
+        with patch.object(cli, 'call') as call:
+            call.return_value = dict(authenticated=True, token_valid=True, corp_id='a', user_id='u')
+            self.assertIs(adapter.authenticated('a:u'), True)
+            call.assert_called_once_with('auth', 'status', profile='a:u', timeout=12)
+            self.assertIsNone(adapter.authenticated('other:u'))
+            call.return_value = dict(authenticated=False)
+            self.assertIs(adapter.authenticated('a:u'), False)
+            call.return_value = dict(authenticated=True, token_valid=False, refresh_token_valid=True)
+            self.assertIsNone(adapter.authenticated('a:u'))
+            call.side_effect = cli.DingTalkError('群权限不足',403)
+            self.assertIsNone(adapter.authenticated('a:u'))
+        with patch.object(cli,'command',return_value=['dws']), patch.object(cli.subprocess,'run') as run:
+            for reason, retry, expected in [('auth_refresh_failed',False,False),('forbidden',False,None),
+                                             ('auth_refresh_failed',True,None),('network',True,None)]:
+                error = dict(reason=reason,retryable=retry,next_retry_at=123)
+                run.return_value = SimpleNamespace(returncode=1,stderr=json.dumps(dict(error=error)).encode())
+                self.assertIs(adapter.authenticated('a:u'), expected)
+
+    def auth_setup(self):
+        self.enterContext(patch('lan_bitable_template_portal.dingtalk_deadlines.external_real_write_guard',
+                                return_value={'mock_external': True}))
+        self.enterContext(patch('lan_bitable_template_portal.portal_service.external_real_write_guard',self.guard))
+        self.enterContext(patch('lan_bitable_template_portal.portal_service.BUILDING_OPEN_ID_MAP',{'H':'ou_h','B':'ou_b'}))
+        self.enterContext(patch('lan_bitable_template_portal.portal_service.LI_SHILONG_OPEN_ID','ou_li'))
+        self.alert = self.enterContext(patch('upload_event_module.services.robot_webhook.send_interactive_to_open_ids',
+                                             return_value=(True,'',[])))
+        self.connector = self.inbox.connector
+        self.connector.authenticated.return_value = False
+        self.connector.messages.return_value = []
+        self.inbox.cache_images = Mock()
+
+    def poll_at(self, offset):
+        with patch.object(chat.time, 'time', return_value=self.now+offset):
+            self.inbox.tick()
+
+    def test_expired_profile_reminds_once_per_person_not_per_room_across_restart(self):
+        self.auth_setup()
+        cfg = self.inbox.config()
+        cfg['accounts']['a:u']['cid2'] = self.rule
+        self.store.put_document(chat.NS, 'settings', cfg)
+        self.poll_at(0)
+        self.assertEqual([c.args[1] for c in self.alert.call_args_list], [['ou_h'],['ou_li']])
+        self.assertIn('扫码', str(self.alert.call_args.args[0]))
+        self.inbox = chat.Inbox(self.ctrl, self.runtime)
+        self.inbox.connector = self.connector
+        self.poll_at(1799)
+        self.assertEqual(self.alert.call_count,2)
+        self.poll_at(1800)
+        self.assertEqual(self.alert.call_count,4)
+        self.assertEqual(len({c.kwargs['message_uuid'] for c in self.alert.call_args_list}),4)
+        self.connector.messages.assert_not_called()
+        self.connector.authenticated.return_value = True
+        self.poll_at(1840)
+        self.poll_at(3640)
+        self.assertEqual(self.alert.call_count,4)
+        self.assertEqual(set(self.inbox.status('a:u')), {'cid1','cid2'})
+        self.assertFalse(any('error' in row for row in self.inbox.status('a:u').values()))
+        self.connector.authenticated.return_value = False
+        self.poll_at(3650)
+        self.assertEqual(self.alert.call_count,6)
+
+    def test_auth_retry_only_definite_failure_and_no_false_alerts(self):
+        self.auth_setup()
+        self.connector.authenticated.return_value = None
+        self.connector.messages.side_effect = cli.DingTalkError('连接超时',504)
+        self.poll_at(0)
+        self.alert.assert_not_called()
+        self.connector.authenticated.return_value = False
+        self.guard.return_value = dict(mock_external=True)
+        self.poll_at(10)
+        self.alert.assert_not_called()
+        self.guard.return_value = dict(real_write_allowed=True)
+        self.alert.side_effect = [TimeoutError(),(False,'',[{'failure_kind':'not_sent'}]),(True,'',[])]
+        self.poll_at(20)
+        self.poll_at(319)
+        self.assertEqual(self.alert.call_count,2)
+        self.poll_at(320)
+        self.assertEqual(self.alert.call_count,3)
+        self.assertEqual(self.alert.call_args_list[1],self.alert.call_args_list[2])
+        self.assertEqual(self.alert.call_args.args[1],['ou_li'])
+        self.connector.authenticated.return_value = None
+        self.connector.directory.side_effect = cli.DingTalkError('连接超时',504)
+        self.poll_at(1820)
+        self.assertEqual(self.alert.call_count,3)
+        self.assertIn('since', self.store.get_document(chat.NS,'auth:'+chat.digest('a:u')))
+
+    def test_short_auth_gap_archives_without_replaying_and_new_notice_only_once(self):
+        self.auth_setup()
+        missed = self.msg('missed',5)
+        new = self.msg('new',90,text=self.text.replace('B-221','B-222'))
+        self.poll_at(0)
+        self.connector.authenticated.return_value = True
+        self.connector.messages.return_value = [missed]
+        self.poll_at(60)
+        self.assertIsNotNone(self.inbox.archive.get(self.worker.room,'missed'))
+        self.create.assert_not_called()
+        self.connector.messages.return_value = [missed,new]
+        for offset in (120,180):
+            self.poll_at(offset)
+            self.manager.process_messages()
+            self.manager.process_metadata()
+        self.create.assert_called_once()
+        self.delivery.assert_called_once()
+        self.assertIn('B-222',str(self.create.call_args))
+        self.assertNotIn('B-221',str(self.create.call_args))
+        self.assertEqual(self.alert.call_count,2)
+
+    def test_first_sync_expired_catches_up_multiple_days_even_after_partial_read(self):
+        self.auth_setup()
+        self.poll_at(0)
+        self.inbox.started_at = self.now+180000
+        self.connector.authenticated.return_value = True
+        messages = [self.msg('old',20),self.msg('mid',86420),self.msg('recent',179000)]
+        failed = []
+        def restore(profile,cid,start,end):
+            if end-start > 3600 and not failed:
+                failed.append(start)
+                raise cli.DingTalkError('不完整',502)
+            return [m for m in messages if start<=cli.timestamp(m['createTime'])<=end]
+        self.connector.messages.side_effect = restore
+        with patch.object(sync.Reconcile,'process') as reconcile:
+            self.poll_at(180000)
+            cursor = self.inbox.status('a:u')['cid1']
+            self.assertTrue(cursor['gap_error'])
+            self.assertEqual(cursor['gap_from'],failed[0])
+            for offset in (180060,180120,180180,180240):
+                self.poll_at(offset)
+            reconcile.assert_not_called()
+        self.assertNotIn('gap_from',self.inbox.status('a:u')['cid1'])
+        for m in messages:
+            self.assertIsNotNone(self.inbox.archive.get(self.worker.room,m['messageId']))
+        self.inbox.cache_images.assert_called_with('admin','a:u','cid1')
+        self.delivery.assert_not_called()
+
+    def test_login_backfill_only_syncs_known_times_even_when_target_already_correct(self):
+        self.auth_setup()
+        self.poll_at(0)
+        self.connector.authenticated.return_value = True
+        msg = self.msg('missed',10)
+        self.connector.messages.return_value = [msg]
+        target = (self.now+10)*1000
+        name = sync.field_name('event','start')
+        timeline = self.worker.timeline
+        timeline.detail.return_value = {'editable':True,'revision':'r','groups':[{'fields':[
+            {'name':name,'id':'response','value':target,'editable':True,
+             'linked_times':[{'value':target-1000}]}]}]}
+        timeline.save.return_value = {'status':'completed'}
+        op = dict(operation_id='old',created_at=self.now,request={'action':'start'},
+                  result={'robot_payload':{'text':msg['text']}},target_record_id='recEvent')
+        with patch.object(self.store,'list_notice_remote_operations',return_value=[op]), \
+                patch.object(events.DingEvents,'ingest') as event, patch.object(importer,'ingest') as normal:
+            self.poll_at(60)
+            self.poll_at(120)
+            event.assert_not_called()
+            normal.assert_not_called()
+        timeline.save.assert_called_once()
+        self.assertEqual(timeline.save.call_args.args[1]['changes'],{'target':{'response':target}})
+        self.assertTrue(timeline.save.call_args.kwargs['sync_actual'])
+        self.assertEqual(self.inbox.archive.get(self.worker.room,'missed')['messageId'],'missed')
+        self.assertTrue(self.store.get_document(importer.BIND,chat.digest(self.worker.room,'missed'))['done'])
+        self.delivery.assert_not_called()
+        self.create.assert_not_called()
+
+    def test_backfill_without_local_receipt_matches_only_unique_event(self):
+        from lan_bitable_template_portal.event_notice_web import parse_event_metadata
+        from lan_bitable_template_portal.event_notice_delivery import SCOPES
+        meta = parse_event_metadata(self.service,self.text,SCOPES)
+        sent = self.now * 1000
+        raw = {fields['occurrence_time']:cli.timestamp('2026-12-21 13:56:00')*1000,
+               fields['level']:meta['level'],fields['building']:'B楼',fields['alarm_desc']:meta['summary'],
+               fields['response_time']:sent+90000}
+        dest = {'record_id':'recExisting','raw_fields':raw}
+        timeline = self.worker.timeline
+        timeline.detail.return_value = {'revision':'v','editable':True,'groups':[{'fields':[
+            {'id':'response','name':fields['response_time'],'editable':True,'value':sent+90000}]}]}
+        timeline.save.return_value = {'status':'completed'}
+        with patch.object(importer,'_target_rows',return_value=[dest]) as matcher, \
+                patch.object(importer,'query_record_by_id',return_value=(True,{'record_id':'recExisting','fields':raw})):
+            for mid,expected in [('unique','synced'),('ambiguous','review')]:
+                msg = self.msg(mid)
+                self.inbox.archive.merge(self.worker.room,[msg],time.time_ns())
+                self.worker.queue_times([msg])
+                self.assertEqual(self.worker.backfill_times({mid:msg},self.now),{expected:1})
+                matcher.return_value = [dest,dict(dest,record_id='recOther')]
+        timeline.save.assert_called_once()
+        self.assertEqual(timeline.save.call_args.args[1]['record_id'],'recExisting')
+        self.assertEqual(timeline.save.call_args.args[1]['changes'],{'target':{'response':sent}})
+        self.create.assert_not_called()
+        self.delivery.assert_not_called()
+
+    def test_history_progress_changes_only_one_verified_entry(self):
+        self.runtime._acquire_event_operation_lock=Mock(return_value=('lock','token',''))
+        self.runtime._release_event_operation_lock=Mock()
+        stamp = cli.timestamp('2026-12-21 14:01:36')
+        name = sync.field_name('event','update')
+        original = '1、2026/12/21 14:01\n2、2026/12/21 14:08'
+        updated = original.replace('14:01','14:01:36')
+        hit=dict(work='event',record='recEvent',action='update',op='backfill:mid',created=stamp,
+                 baseline=original,field=name)
+        rows = [(True,dict(record_id='recEvent',fields={name:text})) for text in (original,updated,original)]
+        with patch.object(sync,'query_record_by_id',side_effect=rows), \
+                patch.object(sync,'update_bitable_record_fields',return_value=(True,{})) as write:
+            self.assertTrue(self.worker.correct_update(hit,stamp,historical=True))
+            self.store.put_document('ding_manual_binding','slot:'+chat.digest('event','recEvent','update',0),{'key':'other'})
+            self.assertFalse(self.worker.correct_update(hit,stamp,historical=True))
+            write.assert_called_once_with('recEvent','事件通告',{name:updated})
+
+    def test_backfill_trust_settings_and_fresh_message_required(self):
+        msg=self.msg()
+        self.inbox.archive.merge(self.worker.room,[msg],time.time_ns())
+        self.worker.queue_times([dict(msg,senderId='stranger'),dict(msg,conversationId='other')])
+        self.assertFalse(self.inbox.archive.due_times(self.worker.room,self.now))
+        self.worker.queue_times([msg])
+        self.inbox.connector.messages.return_value = []
+        self.assertEqual(self.worker.backfill_times({},self.now),{'review':1})
+        self.worker.timeline.save.assert_not_called()
+        self.worker.rule['time']=False
+        self.worker.queue_times([msg])
+        self.assertFalse(self.inbox.archive.due_times(self.worker.room,self.now))
+
+    def test_backfill_only_repair_times_retry_linked_rows_without_resending(self):
+        from test_notice_timeline import TimelineTests, stamp, EVENT_END, REPAIR_END, portal
+        example = TimelineTests()
+        example.setUp()
+        self.addCleanup(example.doCleanups)
+        repair, project, _, ends = example.seed_repair_chain()
+        event = example.runtime.records['eventtable']['recEvent']['fields']
+        self.worker.timeline,self.worker.runtime,self.worker.session = example.page,example.runtime,example.session
+        self.worker.store = example.store
+        self.worker.guard = Mock()
+        self.worker.cfg['enabled_at'] = {}
+        self.store.put_document(chat.NS,'settings',self.worker.cfg)
+        text='【设备检修】状态：结束\n【标题】EA118_C01机房A楼设备检修\n【时间】2026-12-01 09:00\n【进度】已恢复正常。'
+        msg=dict(self.msg('missed',text=text),createTime='2026-12-01 12:34:56')
+        op=dict(operation_id='oldRepair',created_at=stamp(11)/1000,request={'action':'end'},
+                result={'robot_payload':{'text':text},'written_fields':{'实际结束时间':stamp(11)}},
+                target_record_id='recRepair')
+        self.inbox.archive.merge(self.worker.room,[msg],time.time_ns())
+        self.worker.queue_times([msg])
+        self.inbox.connector.messages.return_value=[msg]
+        example.runtime.blocked_table = portal.REPAIR_FOLLOWUP_TABLE_ID
+        with patch.object(example.store,'list_notice_remote_operations',return_value=[op]):
+            self.assertEqual(self.worker.backfill_times({'missed':msg},self.now),{'pending':1})
+            self.assertEqual(self.worker.backfill_times({},self.now+299),{})
+            example.runtime.blocked_table = ''
+            self.assertEqual(self.worker.backfill_times({},self.now+301),{'synced':1})
+            writes=len(example.runtime.writes)
+            self.worker.queue_times([msg])
+            self.assertEqual(self.worker.backfill_times({},self.now+400),{'synced':1})
+            self.assertEqual(len(example.runtime.writes),writes)
+        desired = cli.timestamp(msg['createTime'])*1000
+        self.assertEqual([repair['实际结束时间'],project[REPAIR_END],event[EVENT_END]],[desired]*3)
+        for row in example.runtime.records[portal.REPAIR_FOLLOWUP_TABLE_ID].values():
+            self.assertEqual([row['fields'][name] for name in ends],[desired]*2)
+        self.assertEqual([repair['期望完成时间'],repair['发生故障时间'],event[example.event['end_time']]],
+                         [stamp(16),stamp(9),stamp(11)])
+        self.delivery.assert_not_called()
+        self.create.assert_not_called()
+
+    def set_sources(self):
+        self.inbox.connector.directory.return_value['groups'].append({'id':'cid2','name':'测试群'})
+        self.runtime.auth_manager.account_profile.return_value['modules'].append('repair')
+        self.inbox.save('admin',dict(profile='a:u',revision=2,rules={'cid1':self.rule,'cid2':self.rule},
+                                    sources={'event':'cid1','repair':'cid2'}))
+
+    def test_source_assignment_is_per_profile_and_must_be_joined(self):
+        self.set_sources()
+        sources={'event':'cid1','repair':'cid2'}
+        self.assertEqual(self.inbox.settings('admin')['sources'],sources)
+        for wrong in [{'event':'not-joined'},{'unknown':'cid1'},{'repair':['cid2']},None]:
+            with self.assertRaises(cli.DingTalkError):
+                self.inbox.save('admin',dict(profile='a:u',revision=3,sources=wrong))
+        self.assertEqual(self.inbox.save('admin',dict(profile='b:v',revision=3))['sources'],{})
+        self.assertEqual(self.inbox.save('admin',dict(profile='a:u',revision=4))['sources'],sources)
+        cfg=self.inbox.config()
+        self.assertTrue(chat.source_allowed(cfg,'cid1','maintenance'))
+        self.assertFalse(chat.source_allowed(cfg,'cid1','repair'))
+        self.assertFalse(chat.source_allowed(cfg,'cid2','event'))
+        self.assertFalse(chat.source_allowed(cfg,'cid1','event',self.now))
+
+    def test_all_categories_ignore_copies_in_the_wrong_room(self):
+        with patch.object(chat.time,'time',return_value=self.now-120):
+            self.set_sources()
+            kinds={**sync.NOTICE_TYPE_BY_WORK_TYPE,'event':'事件通告'}
+            self.assertEqual(set(kinds),{'event','maintenance','repair','change','power','polling','adjust'})
+            routes={k:'cid1' if k=='event' else 'cid2' for k in kinds}
+            self.inbox.save('admin',dict(profile='a:u',revision=3,sources=routes))
+        cfg=self.inbox.config()
+        for work,kind in kinds.items():
+            with self.subTest(work=work):
+                text=f'【{kind}】状态：结束\n【标题】EA118_C01机房A楼测试{kind}\n【时间】2026-12-01 09:00\n【进度】完工。'
+                self.assertEqual(sync.notice(text)[:2],(work,'end'))
+                dest=routes[work]
+                wrong='cid2' if dest=='cid1' else 'cid1'
+                self.assertEqual(sync.Reconcile(self.inbox,cfg,wrong).accepts(self.msg(work,text=text),work),False)
+                worker=sync.Reconcile(self.inbox,cfg,wrong)
+                msg=dict(self.msg(work,text=text),conversationId=wrong)
+                worker.queue_times([msg])
+                with patch.object(events.DingEvents,'ingest') as evt,patch.object(importer,'ingest') as normal, \
+                     patch.object(importer,'observe') as seen, patch.object(worker,'correct') as correct:
+                    self.assertFalse(any(worker.process([msg]).values()))
+                    for hook in (evt,normal,seen,correct):
+                        hook.assert_not_called()
+                self.assertTrue(sync.Reconcile(self.inbox,cfg,dest).accepts(dict(msg,conversationId=dest),work))
+                with self.inbox.archive.db() as db:
+                    self.assertFalse(db.execute('SELECT 1 FROM time_jobs WHERE room=?',(worker.room,)).fetchone())
+
+    def test_source_change_cancels_pending_forward(self):
+        self.worker.process([self.msg()])
+        self.inbox.connector.directory.return_value['groups'].append({'id':'cid2','name':'新群'})
+        self.inbox.save('admin',dict(profile='a:u',revision=2,sources={'event':'cid2'}))
+        self.manager.process_messages()
+        self.delivery.assert_not_called()
+        self.assertEqual(self.store.list_documents(delivery.OPS)[0]['payload']['state'],'failed')
+
+    def test_source_selection_live_text_prior_time_manual_and_switch(self):
+        from lan_bitable_template_portal.dingtalk_binding import source
+        with patch.object(chat.time,'time',return_value=self.now-60):
+            self.set_sources()
+        cfg=self.inbox.config()
+        assigned=sync.Reconcile(self.inbox,cfg,'cid1')
+        other=sync.Reconcile(self.inbox,cfg,'cid2')
+        msg=self.msg()
+        copymsg=dict(msg,conversationId='cid2',createTime=cli.formatted(self.now+30))
+        for worker,row in ((assigned,msg),(other,copymsg)):
+            self.inbox.archive.merge(worker.room,[row],time.time_ns())
+        with patch.object(events.DingEvents,'ingest',return_value='event') as ingest:
+            other.process([copymsg])
+            ingest.assert_not_called()
+            assigned.process([msg])
+            ingest.assert_called_once_with(msg,'start')
+            self.assertEqual(importer.earlier(self.runtime,self.text,'start')['sent'],self.now)
+            with self.assertRaises(cli.DingTalkError):
+                source(self.inbox,'admin','a:u','cid2','first')
+            self.assertTrue(self.inbox.history('admin','a:u','cid2',copymsg['createTime'][:10],False)['messages'][0]['otherSource'])
+            self.inbox.save('admin',dict(profile='a:u',revision=3,sources={'event':'cid2','repair':'cid2'}))
+            self.assertIsNone(importer.earlier(self.runtime,self.text,'start'))
+            sync.Reconcile(self.inbox,self.inbox.config(),'cid2').process([copymsg])
+            ingest.assert_called_once()
+
+    def test_two_rooms_expiry_qr_recovery_across_midnight_repair_chain(self):
+        from test_notice_timeline import TimelineTests, stamp, EVENT_END, REPAIR_END, portal
+        from bin.test_dingtalk_portable import Process
+        self.auth_setup()
+        example=TimelineTests()
+        example.setUp()
+        self.addCleanup(example.doCleanups)
+        repair,project,_,ends=example.seed_repair_chain()
+        event=example.runtime.records['eventtable']['recEvent']['fields']
+        self.ctrl._ding_timeline_manager.return_value=example.page
+        self.now=stamp(23)//1000
+        cfg=self.inbox.config()
+        cfg['enabled_at'][chat.digest('a:u','cid1')]=self.now-600
+        self.store.put_document(chat.NS,'settings',cfg)
+        with patch.object(chat.time,'time',return_value=self.now-120):
+            self.set_sources()
+        text='【设备检修】状态：结束\n【标题】EA118_C01机房A楼设备检修\n【时间】2026-12-01 09:00\n【进度】已恢复正常。'
+        msg=dict(self.msg('right',321,text),conversationId='cid2')
+        wrong=self.msg('wrong',142,text)
+        untrusted=dict(msg,messageId='other',senderId='unknown',createTime=cli.formatted(self.now+40))
+        op=dict(operation_id='repairEnd',created_at=stamp(11)/1000,request={'action':'end'},
+                result={'robot_payload':{'text':text},'written_fields':{'实际结束时间':stamp(11)}},
+                target_record_id='recRepair')
+        self.enterContext(patch.object(self.store,'list_notice_remote_operations',return_value=[op]))
+        expired=True
+        def transport(*args,profile=None,**kwargs):
+            if args==('profile','list'):
+                return dict(profiles=[dict(profile='a:u',lastLoginAt=1 if expired else 2)])
+            self.assertEqual(profile,'a:u')
+            if args==('auth','status'):
+                return dict(authenticated=not expired,token_valid=not expired,corp_id='a',user_id='u')
+            if args==('contact','user','get-self'):
+                return {'result':{'orgEmployeeModel':dict(corpId='a',userId='u',openDingTalkId='me')}}
+            if args[:2]==('chat','+my-groups'):
+                return dict(complete=True,hasMore=False,groups=[dict(conversationId=c) for c in ('cid1','cid2')])
+            self.assertEqual(args[:2],('chat','+chat-messages'))
+            cid=args[args.index('--open-conversation-id')+1]
+            start,end=(args[args.index(flag)+1] for flag in ('--start','--end'))
+            return dict(complete=True,hasMore=False,messages=[m for m in (untrusted,wrong,msg)
+                        if m['conversationId']==cid and start<=m['createTime']<end])
+        self.inbox.connector=cli.Connector(on_login=self.inbox.wake.set)
+        self.addCleanup(self.inbox.connector.close)
+        self.enterContext(patch.object(cli,'call',side_effect=transport))
+        self.enterContext(patch.object(cli,'command',return_value=['fixture.exe']))
+        proc=Process()
+        self.enterContext(patch.object(cli.subprocess,'Popen',return_value=proc))
+        for offset,count in ((0,2),(1799,2),(1800,4),(3600,6)):
+            self.poll_at(offset)
+            self.assertEqual(self.alert.call_count,count)
+        self.assertEqual([c.args[1] for c in self.alert.call_args_list],[['ou_h'],['ou_li']]*3)
+        self.assertEqual(example.runtime.writes,[])
+        challenge=self.inbox.connector.login('admin')['id']
+        expired=False
+        proc.finish()
+        self.assertTrue(self.inbox.wake.wait(3))
+        for _ in range(100):
+            state=self.inbox.connector.login_status('admin',challenge)['state']
+            if state=='done':break
+            time.sleep(.01)
+        self.assertEqual(state,'done')
+        self.inbox.wake.clear()
+        with patch.object(events.DingEvents,'ingest') as ingest,patch.object(importer,'ingest') as other:
+            self.poll_at(3900)
+            self.poll_at(3960)
+            self.poll_at(5760)
+            ingest.assert_not_called()
+            other.assert_not_called()
+        self.assertEqual(self.alert.call_count,6)
+        self.assertEqual(len(example.runtime.writes),5,self.inbox.status('a:u'))
+        desired=(self.now+321)*1000
+        self.assertEqual([repair['实际结束时间'],project[REPAIR_END],event[EVENT_END]],[desired]*3)
+        for row in example.runtime.records[portal.REPAIR_FOLLOWUP_TABLE_ID].values():
+            self.assertEqual([row['fields'][name] for name in ends],[desired]*2)
+        self.assertEqual((repair['期望完成时间'],event[example.event['end_time']]),(stamp(16),stamp(11)))
+        for item in (wrong,untrusted,msg):
+            room=chat.digest('a:u',item['conversationId'])
+            self.assertIsNotNone(self.inbox.archive.get(room,item['messageId']),item['messageId'])
+            self.assertEqual(bool(self.store.get_document(importer.BIND,chat.digest(room,item['messageId']))),item==msg)
+        self.create.assert_not_called()
+        self.delivery.assert_not_called()
+
+    def test_recent_window_dedup_edit_and_profile_separation(self):
+        first=self.msg()
+        first['senderId']='my-id'
+        with patch.object(chat.time,'time',return_value=self.now+123):
+            self.inbox.connector.messages.return_value=[first]
+            self.inbox.tick()
+            self.inbox.connector.messages.assert_called_once_with('a:u','cid1',self.now+123-3600,self.now+123)
+        self.inbox.tick()
+        self.inbox.connector.messages.return_value=[{**first,'text':'新版'}]
+        self.inbox.tick()
+        result=self.inbox.history('admin','a:u','cid1',first['createTime'][:10],False)['messages']
+        self.assertEqual(len(result),1)
+        self.assertTrue(result[0]['mine'])
+        self.assertEqual(result[0]['edits'][0]['text'],self.text)
+        self.inbox.save('admin',dict(profile='b:v',revision=2))
+        self.assertEqual(self.inbox.history('admin','b:v','cid1',first['createTime'][:10],False)['messages'],[])
+        with self.assertRaises(cli.DingTalkError):
+            self.inbox.check('admin','a:u')
+        with self.assertRaises(cli.DingTalkError):
+            self.inbox.check('different','b:v')
+        self.assertFalse(self.inbox.config()['accounts'].get('b:v'))
+        self.delivery.assert_not_called()
+
+    def test_restart_after_switch_retains_each_accounts_rules(self):
+        initial = self.inbox.config()
+        self.inbox.save('admin',dict(profile='b:v',revision=initial['revision']))
+        other = chat.Inbox(self.ctrl, self.runtime)
+        other.connector = self.inbox.connector
+        self.assertEqual(other.settings('admin')['profile'], 'b:v')
+        self.assertEqual(other.settings('admin')['rules'], {})
+        restored = other.save('admin',dict(profile='a:u',revision=other.config()['revision']))
+        self.assertEqual(restored['rules'], initial['accounts']['a:u'])
+        self.assertGreater(other.cutoff(other.config(),'a:u','cid1'),self.now)
+        other.connector.messages.return_value=[self.msg()]
+        with patch.object(sync.Reconcile,'process') as reconcile:
+            other.tick()
+            reconcile.assert_not_called()
+        self.delivery.assert_not_called()
+
+    def test_update_and_reenable_archive_old_messages_without_replay(self):
+        msg = self.msg()
+        self.inbox.started_at = self.now+1
+        self.inbox.connector.messages.return_value = [msg]
+        with patch.object(sync.Reconcile,'process') as reconcile:
+            self.inbox.tick()
+            reconcile.assert_not_called()
+            self.inbox.started_at = 0
+            self.inbox.save('admin',dict(profile='a:u',revision=2,rules={}))
+            self.inbox.save('admin',dict(profile='a:u',revision=3,rules={'cid1':self.rule}))
+            self.inbox.tick()
+            reconcile.assert_not_called()
+        self.assertEqual(self.inbox.archive.get(self.worker.room,'first')['text'], self.text)
+        self.delivery.assert_not_called()
+
+    def test_missed_window_archived_only_and_retry_keeps_cursor(self):
+        before=self.now-8000
+        msg=self.msg('missed',-7200)
+        self.store.put_document(chat.NS,'status:'+chat.digest('a:u'),{'cid1':{'at':before}})
+        self.inbox.connector.messages.side_effect=[[],cli.DingTalkError('partial',502),[],[msg]]
+        with patch.object(sync.Reconcile,'process') as reconcile:
+            self.inbox.tick()
+            self.assertEqual(self.inbox.status('a:u')['cid1']['gap_from'],before)
+            self.inbox.tick()
+            self.assertNotIn('gap_from',self.inbox.status('a:u')['cid1'])
+            reconcile.assert_not_called()
+        self.assertEqual(self.inbox.archive.get(self.worker.room,'missed')['text'],self.text)
+
+    def test_restart_uses_local_history_and_picture_after_incomplete_refresh(self):
+        msg=self.msg()
+        args={'resource-id':'image1','message-id':'pic','open-conversation-id':'cid1','type':'mediaId'}
+        pic=dict(self.msg('pic',1),messageType='image',resourceRefs=[dict(resourceId='image1',
+                 resourceIdType='mediaId',download=dict(ready=True,arguments=args))])
+        self.inbox.archive.merge(self.worker.room,[msg,pic],time.time_ns())
+        self.inbox.connector.photo.return_value=(b'original','image/png')
+        self.inbox.image('admin','a:u','cid1','pic',0)
+        other=chat.Inbox(self.ctrl,self.runtime)
+        other.started_at=self.now+2
+        other.connector=self.inbox.connector
+        other.connector.messages.side_effect=cli.DingTalkError('incomplete',502)
+        result=other.history('admin','a:u','cid1',msg['createTime'][:10],True)
+        self.assertTrue(result['localOnly'])
+        self.assertEqual(result['messages'][0]['archivedField'],sync.field_name('event','start'))
+        self.assertEqual(other.image('admin','a:u','cid1','pic',0),(b'original','image/png'))
+        other.connector.photo.assert_called_once()
+        self.assertIsNone(other.archive.cached_photo(chat.digest('b:v','cid1'),'pic','image1'))
+        other.connector.group.side_effect=cli.DingTalkError('removed',403)
+        with self.assertRaises(cli.DingTalkError):
+            other.image('admin','a:u','cid1','pic',0)
+
+    def test_history_range_midnight_is_inclusive_and_view_only(self):
+        start='2026-12-12 23:59:00'
+        end='2026-12-13 00:00:59'
+        stamps=['2026-12-12 23:58:59',start,end,'2026-12-13 00:01:00']
+        rows=[dict(self.msg('r'+str(i)),createTime=t) for i,t in enumerate(stamps)]
+        self.inbox.connector.messages.return_value=rows
+        data=self.inbox.history('admin','a:u','cid1',None,True,start,end)
+        self.assertEqual([m['createTime'] for m in data['messages']],[start,end])
+        self.assertEqual(data['messages'][0]['work'],'event')
+        self.assertEqual(data['messages'][0]['action'],'start')
+        self.inbox.connector.messages.assert_called_once_with('a:u','cid1',cli.timestamp(start),cli.timestamp(end)+1)
+        for bad in [(end,start),('bad',end),(start,None),('2026-12-01 00:00:00',end)]:
+            with self.assertRaises(cli.DingTalkError):
+                self.inbox.history('admin','a:u','cid1',None,False,*bad)
+        self.delivery.assert_not_called()
+        self.update.assert_not_called()
+        self.create.assert_not_called()
+
+    def test_incomplete_never_accepted(self):
+        for bad in ({'complete':False},{'hasMore':True},{'failures':[{}]},{'partial':True},{'decryptFailedCount':1}):
+            with self.assertRaises(cli.DingTalkError):
+                cli.complete({'complete':True,'hasMore':False,**bad})
+
+    def test_only_exact_trusted_quote_is_approval(self):
+        first=self.msg()
+        yes={**self.msg('reply',40,'@B楼值班 可以操作。'),'messageType':'reply','quotedMessage':first,'senderId':'approver'}
+        self.assertTrue(sync.approval(yes,first,self.rule))
+        for diff in ({'text':'稍后可以操作'},{'text':'可以操作？'},{'text':'收到'},{'senderId':'owner'},
+                     {'text':'@A楼值班 可以操作'},{'messageType':'text'},{'_edits':[{}]},
+                     {'quotedMessage':{**first,'messageId':'wrong'}},{'conversationId':'other'}):
+            self.assertFalse(sync.approval({**yes,**diff},first,self.rule))
+
+    def test_sync_verified_time_once_with_timeline(self):
+        text='【设备轮巡】状态：开始\n【标题】EA118_C01机房B楼辅助区域精密空调轮巡\n【时间】2026-12-28 09:30'
+        first=self.msg(text=text)
+        timeline=self.worker.timeline
+        timeline.detail.return_value={'revision':'1','editable':True,'groups':[{'fields':[
+            {'id':'start','name':'实际开始时间','editable':True,'value':(self.now+60)*1000}]}]}
+        timeline.save.return_value={'status':'completed'}
+        item=dict(operation_id='entry',created_at=self.now+60,request={'action':'start'},result={
+            'robot_payload':{'text':text},'written_fields':{'实际开始时间':(self.now+60)*1000}},target_record_id='recA')
+        with patch.object(self.store,'list_notice_remote_operations',return_value=[item]):
+            self.assertEqual(self.worker.process([first])['synced'],1)
+            self.worker.process([first])
+            self.assertEqual(timeline.save.call_args.args[1]['changes'],{'target':{'start':self.now*1000}})
+            timeline.save.assert_called_once()
+        self.delivery.assert_not_called()
+
+    def test_lighthouse_end_then_ding_only_corrects_once(self):
+        self.runtime.auth_manager.account_profile.return_value['modules']+=list(sync.NOTICE_TYPE_BY_WORK_TYPE)
+        self.worker.rule['notices']=True
+        self.store.put_document(chat.NS,'settings',self.worker.cfg)
+        for work,kind in [*sync.NOTICE_TYPE_BY_WORK_TYPE.items(),('event','事件通告')]:
+            text=f'【{kind}】状态：结束\n【标题】EA118_C01机房B楼设备检修\n【时间】2026-12-28 09:30\n【进度】已恢复正常。'
+            msg=self.msg(work,text=text)
+            field=sync.field_name(work,'end')
+            timeline=self.worker.timeline
+            timeline.reset_mock()
+            stamp=(self.now-90)*1000
+            timeline.detail.return_value={'revision':'v','editable':True,'groups':[{'fields':[
+                {'id':'end','name':field,'editable':True,'value':stamp}]}]}
+            timeline.save.return_value={'status':'completed'}
+            op=dict(operation_id=work+'Close',created_at=self.now-90,request={'action':'end'},result={
+                'robot_payload':{'text':text},'written_fields':{field:stamp}},target_record_id='rec'+work)
+            with self.subTest(work=work),patch.object(self.store,'list_notice_remote_operations',return_value=[op]), \
+                    patch.object(events.DingEvents,'ingest') as event_import,patch.object(importer,'ingest') as normal_import:
+                self.assertEqual(self.worker.process([msg])['synced'],1)
+                self.worker.process([msg])
+                self.worker.process([{**msg,'messageId':'copy'+work}])
+                timeline.save.assert_called_once()
+                request=timeline.save.call_args.args[1]
+                self.assertEqual(request['record_id'],'rec'+work)
+                self.assertEqual(request['changes'],{'target':{'end':self.now*1000}})
+                event_import.assert_not_called()
+                normal_import.assert_not_called()
+        self.manager.process_messages()
+        self.delivery.assert_not_called()
+        self.create.assert_not_called()
+        self.assertEqual(self.store.list_outbox_events('notice_dingtalk'),[])
+
+    def test_ended_remote_notice_does_not_repeat_projection(self):
+        self.runtime._acquire_event_operation_lock=Mock(return_value=('key','token',''))
+        self.runtime._release_event_operation_lock=Mock()
+        day=cli.formatted(self.now)[:10]
+        text=f'【维保通告】状态：结束\n【名称】EA118_C01机房B楼机房维保\n【时间】{day} 09:30~{day} 18:30\n【位置】B楼\n【进度】维护完成'
+        msg=self.msg(text=text)
+        values={'实际开始时间':(self.now-120)*1000,'实际结束时间':self.now*1000,'维保状态':'结束'}
+        self.worker.timeline.detail.return_value={'groups':[{'fields':[{'name':'实际结束时间','value':self.now*1000}]}]}
+        with patch.object(importer,'resolve',return_value='recFirst') as resolve, \
+                patch.object(importer,'read',return_value=values),patch.object(importer,'projection') as projection, \
+                patch.object(importer,'create_bitable_record_fields') as create,patch.object(importer,'update_bitable_record_fields') as update:
+            self.assertEqual(importer.ingest(self.worker,msg),'bound')
+            self.assertEqual(importer.ingest(self.worker,msg),'bound')
+            resolve.return_value=None
+            self.assertEqual(importer.ingest(self.worker,dict(msg,messageId='ambiguous')),'review')
+            resolve.return_value=''
+            self.assertEqual(importer.ingest(self.worker,dict(msg,messageId='unknown')),'review')
+            projection.assert_not_called()
+            create.assert_not_called()
+            update.assert_not_called()
+            self.worker.timeline.save.assert_not_called()
+        self.delivery.assert_not_called()
+
+    def test_second_group_pending_end_manual_fix_and_rollback_are_not_overwritten(self):
+        msg=self.msg('end')
+        timeline=self.worker.timeline
+        hit=dict(work='maintenance',record='recClosed',action='end',field='实际结束时间',
+                 op='original',created=self.now-10,baseline=(self.now-10)*1000)
+        timeline.detail.return_value={'revision':'a','editable':True,'groups':[{'fields':[
+            {'id':'end','name':'实际结束时间','editable':True,'value':(self.now-10)*1000}]}]}
+        timeline.save.return_value={'status':'completed'}
+        with patch.object(self.store,'list_notice_remote_operations_for_target',
+                          return_value=[{'operation_type':'end','status':'executing'}]):
+            self.assertEqual(self.worker.correct(hit,msg),'pending')
+        with patch.object(self.store,'list_notice_undo_actions',return_value=[{
+                'target_record_id':'recClosed','action_type':'end','applied_at':self.now+10}]):
+            self.assertEqual(self.worker.correct(hit,msg),'review')
+        self.store.put_document(sync.NAMESPACE,'record:maintenance:recClosed',{'operation_id':'manual'})
+        self.store.put_document(sync.NAMESPACE,'operation:manual',{'operation_id':'manual',
+                                'steps':[{'key':'target','fields':{'实际结束时间':1}}]})
+        self.assertEqual(self.worker.correct(hit,msg),'review')
+        timeline.save.assert_not_called()
+        self.store.put_document(sync.NAMESPACE,'record:maintenance:recClosed',{})
+        self.assertEqual(self.worker.correct(hit,msg),'synced')
+        self.worker.room=chat.digest('a:u','other')
+        self.assertEqual(self.worker.correct({**hit,'op':'other'},self.msg('second',30)),'review')
+        timeline.save.assert_called_once()
+        self.delivery.assert_not_called()
+
+    def test_prior_binding_blocks_a_new_target_and_same_minute_is_not_identity(self):
+        msg=self.msg()
+        link=chat.digest(self.worker.room,msg['messageId'])
+        self.store.put_document(importer.BIND,link,{'record':'recOld','done':True})
+        with patch.object(sync,'unique',return_value={'record':'recDifferent'}):
+            self.assertEqual(self.worker.process([msg])['review'],1)
+        self.assertEqual(self.store.get_document(importer.BIND,link)['record'],'recOld')
+        intake=events.DingEvents(self.worker)
+        meta=intake.parse(msg)
+        meta['occurrence_time']+=':14'
+        row={'state':'active','metadata':meta,'operations':[]}
+        with patch.object(self.store,'list_documents',return_value=[{'payload':row}]), \
+                patch.object(intake.manager,'accept') as accept:
+            self.assertEqual(intake.ingest(self.msg('second'),'start'),'review')
+            self.assertEqual(intake.ingest(self.msg('last',text=self.text.replace('新增','结束')),'end'),'review')
+            accept.assert_not_called()
+        self.worker.timeline.save.assert_not_called()
+        self.delivery.assert_not_called()
+
+    def test_recall_listener_scoped_to_configured_group(self):
+        from lan_bitable_template_portal import dingtalk_recall as recall
+        cfg=self.inbox.config()
+        event=dict(type=recall.EVENT,event_id='evt',recall_time=self.now,
+                   recaller_open_dingtalk_id='person',conversation_id='cid1',message_id='test')
+        payload=json.dumps(event).encode()
+        proc=Mock(stderr=[],stdout=[b'not json',json.dumps(dict(event,conversation_id='cid2')).encode(),payload,payload])
+        with patch.object(recall,'command',return_value=['mock_dws']), patch.object(recall.subprocess,'Popen') as spawn:
+            spawn.return_value.__enter__.return_value=proc
+            state={}
+            recall.listen(self.inbox,cfg,'cid1',state)
+            argv=spawn.call_args.args[0]
+            self.assertEqual(argv[argv.index('--group')+1],'cid1')
+            self.assertEqual(argv[argv.index('--profile')+1],cfg['profile'])
+            self.assertTrue(state['finished'])
+        self.assertEqual(len(self.store.list_documents(recall.NS)),1)
+        job=self.store.get_document(recall.NS,chat.digest(self.worker.room,'test'))
+        self.assertEqual(job['status'],'pending')
+
+    def test_withdraw_only_verifies_original_chat_and_message(self):
+        from lan_bitable_template_portal import dingtalk_recall as recall
+        from upload_event_module.services import robot_webhook as bot
+        with patch.object(bot,'current_app_credentials',return_value=('test_app','')), \
+             patch.object(bot,'_get_tenant_access_token',return_value=('fake','')), \
+             patch.object(bot,'_request_json') as api:
+            for mid,chat_id in [('om_group','oc_group'),('om_private','oc_private')]:
+                proof=dict(message_id=mid,chat_id=chat_id,sender_app_id='test_app')
+                item=dict(message_id=mid,chat_id=chat_id,sender={'sender_type':'app'})
+                read={'code':0,'data':{'items':[item]}}
+                api.reset_mock()
+                api.side_effect=[read,{'code':0},read,read,read]
+                recall.withdraw(proof)
+                self.assertEqual([c.args[0] for c in api.call_args_list],['GET','DELETE'])
+                self.assertTrue(all(c.args[1].endswith('/'+mid) for c in api.call_args_list))
+                with self.assertRaises(recall.Review):
+                    recall.withdraw(dict(proof,chat_id='oc_unrelated'))
+                item['sender']['sender_type']='user'
+                with self.assertRaises(recall.Review):
+                    recall.withdraw(proof)
+                item.update(deleted=True,sender={'sender_type':'app'})
+                recall.withdraw(proof)
+                self.assertEqual([c.args[0] for c in api.call_args_list[2:]],['GET']*3)
+
+    def recalled(self,msg,**kwargs):
+        from lan_bitable_template_portal import dingtalk_recall as recall
+        cfg=self.inbox.config()
+        data={'type':recall.EVENT,'event_id':'eid','recall_time':self.now+250,
+              'recaller_open_dingtalk_id':msg['senderId'],'conversation_id':'cid1',
+              'message_id':msg['messageId'],**kwargs}
+        recall.receive(self.inbox,cfg,'cid1',data)
+        recall.drain(self.inbox,cfg,self.now+500)
+        return self.store.get_document(recall.NS,chat.digest(self.worker.room,msg['messageId']))
+
+    def setup_event_recall(self,n):
+        messages=[self.msg(str(i),60*i,self.text.replace('新增',stage)) for i,stage in enumerate(['新增','更新','结束'][:n])]
+        self.delivery.side_effect=[(True,'',[{'message_id':'om_'+m['messageId'],'sender_app_id':'cli_fixture'}]) for m in messages]
+        for msg in messages:
+            self.inbox.archive.merge(self.worker.room,[msg],time.time_ns())
+            self.assertEqual(self.worker.process([msg])['event'],1)
+            self.manager.process_messages()
+            self.manager.process_metadata()
+        self.event=self.store.list_documents(delivery.NS)[0]['payload']['event_id']
+        return messages
+
+    def test_confirmed_recall_update_restores_previous_and_never_redelivers(self):
+        from lan_bitable_template_portal import dingtalk_recall as recall
+        start,update=self.setup_event_recall(2)
+        key=chat.digest(self.worker.room,update['messageId'])
+        self.store.put_document('ding_deadline_receipts',key,{'items':[{'message_id':'om_private','chat_id':'oc_private'}]})
+        with patch.object(recall,'withdraw') as retract:
+            self.assertIsNone(self.recalled(update,conversation_id='wrong'))
+            self.assertIsNone(self.recalled(update,type='read'))
+            result=self.recalled(update)
+            self.assertEqual(result['status'],'completed',result)
+            self.recalled(update)
+            self.assertEqual([c.args[0]['message_id'] for c in retract.call_args_list],['om_1','om_private'])
+        self.assertEqual(self.manager.get(self.event)['text'],start['text'])
+        self.assertFalse(self.cloud[fields['progress_update']])
+        self.worker.process([update])
+        self.manager.process_messages()
+        self.assertEqual(self.delivery.call_count,2)
+
+    def test_confirmed_end_recall_preserves_target_and_reopens_event(self):
+        from lan_bitable_template_portal import dingtalk_recall as recall
+        start,update,end=self.setup_event_recall(3)
+        with patch.object(recall,'withdraw') as retract:
+            result=self.recalled(end)
+            self.assertEqual(result['status'],'completed',result)
+            retract.assert_called_once()
+        row=self.manager.get(self.event)
+        self.assertEqual((row['target_record_id'],row['state'],row['text']),('recEvent','active',update['text']))
+        self.assertFalse(self.cloud[fields['end_time']])
+
+    def test_start_recall_deletes_only_bound_event_once_and_retries_only_feishu(self):
+        from lan_bitable_template_portal import dingtalk_recall as recall
+        start,=self.setup_event_recall(1)
+        self.runtime.execute_local_delete_active_item=Mock(return_value={'ok':True,'remote_deleted':True,'local_deleted':True,'record_id':'recEvent'})
+        with patch.object(recall,'withdraw',side_effect=[RuntimeError('timeout'),None]) as retract:
+            result=self.recalled(start)
+            self.assertTrue(result.get('rolled_back'),result)
+            recall.drain(self.inbox,self.inbox.config(),self.now+600)
+            self.assertEqual(self.recalled(start)['status'],'completed')
+            self.assertEqual(retract.call_count,2)
+        self.runtime.execute_local_delete_active_item.assert_called_once()
+        self.assertEqual(self.manager.get(self.event)['state'],'deleted')
+
+    def test_recalling_older_stage_never_deletes_newer_event(self):
+        start,update=self.setup_event_recall(2)
+        self.assertEqual(self.recalled(start)['status'],'review')
+        self.assertEqual(self.manager.get(self.event)['text'],update['text'])
+
+    def test_recall_normal_uses_exact_checkpoint_and_its_private_receipt(self):
+        from lan_bitable_template_portal import dingtalk_recall as recall
+        cfg=self.inbox.config()
+        cfg['accounts']['a:u']['cid1']['notices']=True
+        self.store.put_document(chat.NS,'settings',cfg)
+        msg=self.msg('m',text='【维保通告】状态：结束\n【名称】EA118_C01机房A楼维护\n【时间】2026-12-01 09:00\n【进度】完工。')
+        self.inbox.archive.merge(self.worker.room,[msg],time.time_ns())
+        undo=self.store.create_notice_undo_action({'work_type':'maintenance','action_type':'end',
+            'identity_key':'testKey','target_record_id':'recTarget','job_id':'job','expires_at':time.time()+3600})
+        self.store.put_document(importer.BIND,chat.digest(self.worker.room,'m'),dict(work='maintenance',action='end',
+            record='recTarget',op='source',undo_id=undo,done=True))
+        self.store.put_document('notice_personal_delivery','job',{'results':{'ou_test':{'ok':True,'message_id':'om_person'}}})
+        self.runtime.execute_notice_undo=Mock(return_value={'ok':True})
+        with patch.object(recall,'withdraw') as retract,patch.object(self.service,'paired_notice_undo',return_value=({},None)):
+            result=self.recalled(msg)
+            self.assertEqual(result['status'],'completed',result)
+            self.recalled(msg)
+            self.runtime.execute_notice_undo.assert_called_once_with(undo,requested_by='admin')
+            retract.assert_called_once()
+            self.assertEqual(retract.call_args.args[0]['message_id'],'om_person')
+
+    def test_event_import_edit_followup_and_close(self):
+        msg=self.msg()
+        self.assertEqual(self.worker.process([msg])['event'],1)
+        self.manager.process_messages()
+        self.manager.process_metadata()
+        self.assertEqual(self.cloud[fields['response_time']],self.now*1000)
+        self.delivery.assert_called_once()
+        self.worker.process([msg])
+        self.manager.process_messages()
+        self.delivery.assert_called_once()
+        changed={**msg,'text':self.text.replace('显示异常','显示异常，已核验'),'_edits':[{'text':self.text}]}
+        with patch.object(events,'update_feishu') as edit:
+            result=self.worker.process([changed])
+            self.assertEqual(result['edited'],1,result)
+            self.worker.process([changed])
+            edit.assert_called_once()
+            proof,old,new=edit.call_args.args
+            self.assertEqual((proof['message_id'],old,new),('om_fixture',msg['text'],changed['text']))
+        self.manager.process_metadata()
+        self.assertIn('已核验',self.cloud[fields['alarm_desc']])
+        for n,action in enumerate(('更新','结束'),1):
+            row=self.msg(action,60*n,changed['text'].replace('新增',action))
+            result=self.worker.process([row])
+            self.assertEqual(result['event'],1,result)
+            self.manager.process_messages()
+            self.manager.process_metadata()
+        self.assertEqual(self.cloud[fields['end_time']],(self.now+120)*1000)
+        self.assertEqual(len(self.store.list_documents(delivery.NS)),1)
+        self.create.assert_called_once()
+        self.assertEqual(self.delivery.call_count,3)
+        self.assertEqual(self.store.list_outbox_events('notice_dingtalk'),[])
+
+    def test_repair_intent_and_post_close_supplement(self):
+        prefix='【事件通告】状态：结束\n【进度】'
+        for conclusion in ('待确认是否转检修','建议转检修','无需转检修','如有异常，转检修','后续转检修？','不转检修','先转检修，暂不转检修'):
+            with self.subTest(conclusion=conclusion):
+                self.assertIsNone(repair_decision(prefix+conclusion))
+        for conclusion in ('后续转检修处理，请知晓','已转入检修','【是否转检修】是'):
+            self.assertIs(repair_decision(prefix+conclusion),True)
+        self.runtime.enqueue_event_repair_project=Mock()
+        for index,action in enumerate(('新增','更新','结束')):
+            raw=self.text.replace('新增',action)
+            if action=='结束':
+                raw+='后续转检修处理，请知晓。'
+            msg=self.msg(action,index*60,raw)
+            self.worker.process([msg])
+            self.manager.process_messages()
+            self.manager.process_metadata()
+            if action!='结束':
+                self.runtime.enqueue_event_repair_project.assert_not_called()
+        self.assertTrue(self.cloud[fields['transfer_to_overhaul']])
+        self.runtime.enqueue_event_repair_project.assert_called_once()
+        row=self.store.list_documents(delivery.NS)[0]['payload']
+        self.manager.save_metadata(row['event_id'],'admin',['B'],{'specialty':'暖通'},row['metadata'])
+        self.manager.process_metadata()
+        self.assertEqual(self.cloud['专业'],'暖通')
+        self.assertEqual(self.delivery.call_count,3)
+        self.create.assert_called_once()
+
+    def test_quote_aliases_share_content_not_approval(self):
+        original=self.msg(text=self.text+'\n@设施甲 @设施乙')
+        quote={**original,'text':self.text+'\n@member1 @member2'}
+        reply={**self.msg('r',50,'@B楼值班 可以操作'),'senderId':'approver','messageType':'reply','quotedMessage':quote}
+        self.assertTrue(sync.approval(reply,original,self.rule))
+        quote['text']=quote['text'].replace('异常','正常')
+        self.assertFalse(sync.approval(reply,original,self.rule))
+
+    def test_ali_reply_upload_and_confirm_one_original(self):
+        from test_ali_confirmation_paths import DualPathTests,Runtime,feishu_service
+        self.enterContext(patch.object(server,'query_record_by_id',feishu_service.query_record_by_id))
+        self.enterContext(patch.object(server,'update_bitable_record_fields',feishu_service.update_bitable_record_fields))
+        env=DualPathTests()
+        env.setUp()
+        self.addCleanup(env.doCleanups)
+        env.select_case('Ding','polling',True)
+        title='EA118_C01机房E楼辅助区域精密空调轮巡'
+        env.add_row({'楼栋':['E楼'],'标题（名称）':title,'轮巡状态':'开始','实际开始时间':self.now*1000})
+        original=self.msg(text='【设备轮巡】状态：开始\n【标题】'+title+'\n【进度】是否可以操作？')
+        reply={**self.msg('reply',40,'可以操作'),'senderId':'approver','messageType':'reply','quotedMessage':original}
+        hit={'work':'polling','record':env.rid,'action':'start','title':title}
+        self.worker.runtime=Runtime
+        self.worker.guard=Mock()
+        self.assertEqual(self.worker.approve(hit,original,reply),'confirmed')
+        self.assertEqual(self.worker.approve(hit,original,reply),'confirmed')
+        self.assertEqual(env.checked,[('设备轮巡',env.rid)])
+        self.assertEqual(len(env.media),1)
+        self.assertEqual(env.posted,[])
+
+    def test_photo_retries_append_preserving_old_and_ambiguous_ocr_refused(self):
+        self.runtime._acquire_event_operation_lock=Mock(return_value=('lock','owner',''))
+        self.runtime._release_event_operation_lock=Mock()
+        title='EA118_C01机房B楼空调点检维护'
+        hit=dict(work='maintenance',record='recM',title=title)
+        msg=self.msg('img',10,'[图片]')
+        self.inbox.connector.images.side_effect=None
+        self.inbox.connector.images.return_value=['file']
+        self.inbox.connector.photo.return_value=(b'fixture','image/png')
+        current={'名称':title, '过程现场图片':[{'file_token':'old'}]}
+        def save(target, kind, patch):
+            current.update(patch)
+            return True,{}
+        with patch.object(sync,'read_photo',return_value=title), \
+                patch.object(sync,'query_record_by_id',return_value=(True,{'record_id':'recM','fields':current})), \
+                patch.object(sync,'upload_media_to_feishu',return_value=(True,'new')) as upload, \
+                patch.object(sync,'update_bitable_record_fields',side_effect=save) as write:
+            self.assertEqual(self.worker.photo(msg,[(self.msg(),hit),(self.msg(),dict(hit,record='recX'))]),'review')
+            upload.assert_not_called()
+            self.assertEqual(self.worker.photo(msg,[(self.msg(),hit)]),'photo')
+            self.assertEqual(self.worker.photo(msg,[(self.msg(),hit)]),'photo')
+            self.assertEqual(current['过程现场图片'],[{'file_token':'old'},{'file_token':'new'}])
+            upload.assert_called_once()
+            write.assert_called_once()
+
+    def test_group_first_lookup_and_recheck_original(self):
+        msg=self.msg()
+        self.inbox.archive.merge(self.worker.room,[msg],time.time_ns())
+        importer.observe(self.worker,msg,sync.notice(msg['text']))
+        first=importer.earlier(self.runtime,msg['text'],'start')
+        self.assertEqual(first['at'],msg['createTime'])
+        self.assertIsNone(importer.earlier(self.runtime,msg['text'],'end'))
+        self.inbox.archive.merge(self.worker.room,[dict(msg,text='已更正')],time.time_ns())
+        self.assertIsNone(importer.earlier(self.runtime,msg['text'],'start'))
+
+    def test_manual_preview_refresh_confirm_and_repeat(self):
+        from lan_bitable_template_portal import dingtalk_binding as b
+        msg=self.msg()
+        self.inbox.archive.merge(self.worker.room,[msg],time.time_ns())
+        self.inbox.connector.messages.return_value=[msg]
+        t=self.worker.timeline
+        t.detail.return_value={'revision':'v1','record':{'building':'B楼','title':'B楼事件'},
+            'groups':[{'fields':[{'name':'事件进展响应时间','value':(self.now-30)*1000,'editable':True,'id':'reply'}]}],
+            'warnings':[],'editable':True}
+        t.save.return_value={'status':'completed'}
+        args=dict(profile='a:u',cid='cid1',mid=msg['messageId'],target='recEvent')
+        def call(action):
+            return b.bind(self.inbox,{'user':{'open_id':'admin'}},'binding-'+action,args)
+        preview=call('preview')
+        self.assertEqual(preview['sent'],msg['createTime'])
+        t.save.assert_not_called()
+        args.update(proof=preview['proof'],confirm=True)
+        with patch.object(b,'external_real_write_guard',return_value={'real_write_allowed':True}):
+            t.detail.return_value['revision']='v2'
+            with self.assertRaises(cli.DingTalkError):call('apply')
+            t.save.assert_not_called()
+            args.update(proof=call('preview')['proof'])
+            self.inbox.connector.messages.return_value=[]
+            with self.assertRaises(cli.DingTalkError):call('apply')
+            self.inbox.connector.messages.return_value=[msg]
+            self.assertTrue(call('apply')['done'])
+            self.assertTrue(call('apply')['done'])
+            self.worker.process([msg])
+            t.save.assert_called_once()
+            self.assertEqual(t.save.call_args.args[1]['changes'],{'target':{'reply':self.now*1000}})
+            args['target']='recAnother'
+            with self.assertRaises(cli.DingTalkError):call('apply')
+        self.delivery.assert_not_called()
+
+    def test_progress_only_changes_selected_time(self):
+        from lan_bitable_template_portal.dingtalk_match import replace_progress,progress_times
+        text='1、2026/12/01 09:01   2、2026/12/01 09:05'
+        updated=replace_progress(text,1,cli.timestamp('2026-12-01 09:05:22'))
+        self.assertEqual(updated,text+':22')
+        self.assertEqual(len(progress_times(updated)),2)
+
+    def test_notice_first_reconciles_plan_to_the_second_preserving_planned_time(self):
+        from test_notice_timeline import TimelineTests, field, stamp, portal
+        example=TimelineTests()
+        example.setUp()
+        self.addCleanup(example.doCleanups)
+        example.profile['modules'].append('maintenance')
+        service=example.runtime.service
+        service.app_token,service.table_id='sourcebase','sourcetable'
+        with patch.object(portal.config,'app_token','targetbase'),patch.object(portal.config,'table_id_weibao','targettable'):
+            target={'楼栋':'A楼','名称':'隔离冷机维保','专业':'暖通','维保周期':'月度',
+                    '计划开始时间':stamp(9),'计划结束时间':stamp(15),'实际开始时间':stamp(10),'实际结束时间':stamp(12)}
+            plan={'楼栋':'A楼','专业类别':'暖通','计划维护月份':'12月','维护周期':'月度','计划开始维护时间':stamp(0),
+                  '计划结束维护时间':stamp(15),'实际开始时间':stamp(10),'实际结束时间':stamp(12)}
+            for table,rid,values in [('targettable','recNotice',target),('sourcetable','recPlan',plan)]:
+                example.runtime.records[table]={rid:{'record_id':rid,'fields':values}}
+                example.runtime.schemas[table]=[field(k,5 if '时间' in k else 1) for k in values]
+            next(m for m in example.runtime.schemas['sourcetable'] if m['field_name']=='计划开始维护时间')['property']={'date_formatter':'yyyy/MM/dd'}
+            example.store.upsert_notice_identity(dict(work_type='maintenance',source_work_type='maintenance',
+                target_record_id='recNotice',target_app_token='targetbase',target_table_id='targettable',source_record_id='recPlan',
+                source_app_token='sourcebase',source_table_id='sourcetable',start_time=stamp(9),plan_month='12月',maintenance_cycle='月度'))
+            self.worker.timeline,self.worker.runtime,self.worker.session=example.page,example.runtime,example.session
+            self.worker.store=example.store
+            self.worker.guard=Mock()
+            hit=dict(work='maintenance',record='recNotice',field='实际开始时间',op='original',action='start',
+                     baseline=stamp(10),created=stamp(10)/1000)
+            msg={'messageId':'source','createTime':'2026-12-01 10:03:41'}
+            with patch.object(service,'_request_json',side_effect=lambda route,*,app_token,table_id:
+                    {'data':{'record':copy.deepcopy(example.runtime.records[table_id][route.split('/')[-1]])}}), \
+                 patch.object(service,'_load_raw_table_fields',side_effect=lambda *,app_token,table_id:example.runtime.schemas[table_id]):
+                self.assertEqual(self.worker.correct(hit,msg),'synced')
+                self.assertEqual(self.worker.correct(hit,msg),'synced')
+                self.assertEqual(target['实际开始时间'],stamp(10)+221000)
+                self.assertEqual(plan['实际开始时间'],stamp(10)+221000)
+                self.assertEqual(plan['计划开始维护时间'],stamp(0))
+                self.assertEqual(len(example.runtime.writes),2)
+                plan['实际开始时间']=stamp(10)
+                self.assertEqual(self.worker.correct({**hit,'op':'second-receipt'},msg),'synced')
+                self.assertEqual(plan['实际开始时间'],stamp(10)+221000)
+                self.assertEqual(len(example.runtime.writes),3)
+                self.delivery.assert_not_called()
+
+    def test_other_notice_types_dedupe_or_ingest_one_start(self):
+        self.runtime.auth_manager.account_profile.return_value['modules']+=list(sync.NOTICE_TYPE_BY_WORK_TYPE)
+        self.runtime._acquire_event_operation_lock=Mock(return_value=('key','token',''))
+        self.runtime._release_event_operation_lock=Mock()
+        self.service._state_store=self.store
+        self.service._field_meta_by_name={}
+        day=cli.formatted(self.now)[:10]
+        for work,kind in [*sync.NOTICE_TYPE_BY_WORK_TYPE.items(),('power','下电通告'),('power','上下电通告')]:
+            text=f'【{kind}】状态：开始\n【名称】EA118_C01机房B楼测试操作\n【时间】{day} 09:30~{day} 18:30\n【位置】B楼\n【发现故障时间】{day} 09:01\n【进度】现场操作中'
+            msg=self.msg(kind,text=text)
+            item=importer.parse(self.service,msg)
+            target='rec'+work+str(len(kind))
+            with self.subTest(work=work),patch.object(importer,'resolve',return_value='') as resolve, \
+                patch.object(importer,'create_bitable_record_fields',return_value=(True,target)) as create, \
+                patch.object(importer,'query_record_by_id',return_value=(True,{'record_id':target,'fields':item['fields']})):
+                self.assertEqual(importer.ingest(self.worker,msg),'bound')
+                self.assertEqual(importer.ingest(self.worker,msg),'bound')
+                create.assert_called_once()
+                resolve.return_value=target
+                field=sync.field_name(work,'start')
+                self.worker.timeline.detail.return_value={'groups':[{'fields':[{'name':field,'value':self.now*1000}]}]}
+                self.assertEqual(importer.ingest(self.worker,dict(msg,messageId='second'+kind)),'bound')
+                create.assert_called_once()
+                resolve.return_value=None
+                self.assertEqual(importer.ingest(self.worker,dict(msg,messageId='ambiguous'+kind)),'review')
+                create.assert_called_once()
+
+    def test_each_step_edit_patches_only_its_own_message_and_retries_without_sending(self):
+        receipts = ['om_start','om_update','om_end']
+        self.delivery.side_effect=[(True,'',[{'message_id':mid,'sender_app_id':'app'}]) for mid in receipts]
+        for i, action in enumerate(('新增','更新','结束')):
+            text=self.text.replace('新增',action)
+            original=self.msg(str(i),i*60,text)
+            self.assertEqual(self.worker.process([original])['event'],1)
+            self.manager.process_messages()
+            self.manager.process_metadata()
+            edited={**original,'_edits':[{'text':text}],'text':text.replace('已通知','已沟通')}
+            with patch.object(events,'update_feishu',side_effect=[TimeoutError(),None]) as update:
+                self.assertEqual(self.worker.process([edited])['edit_wait'],1)
+                self.assertEqual(self.worker.process([edited])['edited'],1)
+                self.worker.process([edited])
+                self.assertEqual([c.args[0]['message_id'] for c in update.call_args_list],[receipts[i]]*2)
+                self.assertTrue(all(c.args[1]==text for c in update.call_args_list))
+        self.create.assert_called_once()
+        self.assertEqual(self.delivery.call_count,3)
+        self.assertEqual(self.store.list_documents(delivery.NS)[0]['payload']['state'],'ended')
+
+    def test_untrusted_wrong_building_and_unknown_event_never_send(self):
+        for m in (dict(self.msg(),senderId='outsider'),self.msg(text=self.text.replace('B楼I3级','')),
+                  self.msg(text=self.text.replace('新增','结束')),self.msg(text=self.text.replace('【时间】','【未给】'))):
+            self.worker.process([m])
+        self.assertFalse(self.store.list_documents(delivery.NS))
+        self.assertFalse(self.store.list_outbox_events(delivery.CHANNEL))
+        self.delivery.assert_not_called()
+
+    def test_account_change_before_delivery_suppresses_send(self):
+        self.worker.process([self.msg()])
+        self.inbox.save('admin',{'profile':'b:v','revision':2})
+        self.manager.process_messages()
+        self.delivery.assert_not_called()
+        self.assertEqual(self.store.list_documents(delivery.OPS)[0]['payload']['state'],'failed')
+
+    def test_incomplete_window_and_late_edit(self):
+        msg=self.msg()
+        self.inbox.connector.messages.return_value=[msg]
+        self.inbox.tick()
+        self.manager.process_messages()
+        self.manager.process_metadata()
+        self.inbox.connector.messages.side_effect=cli.DingTalkError('读取不完整')
+        success=self.inbox.status('a:u')['cid1']['at']
+        self.inbox.tick()
+        self.assertEqual(self.inbox.status('a:u')['cid1']['at'],success)
+        self.assertIn('error',self.inbox.status('a:u')['cid1'])
+        self.inbox.connector.messages.side_effect=None
+        self.inbox.connector.messages.return_value=[]
+        self.inbox.archive.merge(self.worker.room,[dict(msg,text=msg['text']+'补充信息')],time.time_ns())
+        with patch.object(chat.time,'time',return_value=self.now+3900),patch.object(events,'update_feishu') as edit:
+            self.inbox.tick()
+            self.inbox.tick()
+            edit.assert_called_once()
+        self.delivery.assert_called_once()
+
+    def test_inbox_routes_require_real_owner_and_same_origin(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from lan_bitable_template_portal import dingtalk_inbox_routes as routes
+        app=FastAPI()
+        self.ctrl._current_session.return_value={'user':{'open_id':'admin'}}
+        self.ctrl._request_base_url.return_value='http://testserver'
+        self.inbox.connector.profiles.return_value=[]
+        with patch.object(routes,'Inbox',return_value=self.inbox),patch.object(routes,'topic_execution',return_value=None):
+            routes.install_inbox(app,self.ctrl,self.runtime)
+            client=TestClient(app)
+            self.assertEqual(client.get(routes.API+'/settings').status_code,200)
+            self.assertEqual(client.post(routes.API+'/login',headers={'Origin':'http://external.invalid'}).status_code,403)
+            self.assertEqual(client.get(routes.API+'/login').status_code,405)
+            self.inbox.connector.login.assert_not_called()
+            headers = {'Origin':'http://testserver'}
+            client.cookies.set(routes.AUTH_COOKIE_NAME,'first-session')
+            self.ctrl._read_json_request = AsyncMock(return_value={'id':'test'})
+            self.inbox.connector.login.return_value = {'id':'test','state':'starting'}
+            self.inbox.connector.login_status.return_value = {'id':'test','state':'waiting'}
+            result = client.post(routes.API+'/login',headers=headers,json={})
+            self.assertEqual(result.status_code, 200)
+            self.assertIn('no-store', result.headers['cache-control'])
+            key = self.inbox.connector.login.call_args.args[0]
+            for action in ['login-status','login-cancel']:
+                self.assertEqual(client.get(routes.API+'/'+action).status_code,405)
+                self.assertEqual(client.post(routes.API+'/'+action,headers=headers,json={'id':'test'}).status_code,200)
+                self.inbox.connector.login_status.assert_called_with(key,'test',action=='login-cancel')
+            client.cookies.set(routes.AUTH_COOKIE_NAME,'second-session')
+            client.post(routes.API+'/login-status',headers=headers,json={'id':'test'})
+            self.assertNotEqual(self.inbox.connector.login_status.call_args.args[0],key)
+            self.ctrl._current_session.return_value={'user':{'open_id':'admin'},'impersonation':True}
+            self.assertEqual(client.get(routes.API+'/settings').status_code,403)
+            self.ctrl._current_session.return_value={'user':{'open_id':'other'}}
+            self.assertEqual(client.get(routes.API+'/settings').status_code,403)
+            client.close()
+
+    def test_feishu_in_place_verify_and_uncertain_retry(self):
+        proof={'message_id':'om_A','chat_id':'oc_A','sender_app_id':'app'}
+        def read(text):
+            return {'code':0,'data':{'items':[{'message_id':'om_A','chat_id':'oc_A',
+                    'msg_type':'text','body':{'content':json.dumps({'text':text})}}]}}
+        with patch.object(events.bot,'current_app_credentials',return_value=('app','')), \
+                patch.object(events.bot,'_get_tenant_access_token',return_value=('fixture','')), \
+                patch.object(events.bot,'_request_json',side_effect=[read('old'),{'code':0},read('new'),read('new')]) as req:
+            events.update_feishu(proof,'old','new')
+            events.update_feishu(proof,'old','new')
+            self.assertEqual([r.args[0] for r in req.call_args_list],['GET','PUT','GET','GET'])
+        self.delivery.assert_not_called()

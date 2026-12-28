@@ -37,6 +37,7 @@ export const modules: ModuleEntry[] = [
   { id: 'documents', label: '南通文件', group: '学习与资料', path: '/document-library', icon: 'documents' },
   { id: 'links', label: '多维表导航', group: '学习与资料', path: '/link-directory', icon: 'link' },
   { id: 'dingtalk_sync', label: '钉钉文档同步', group: '专项功能', path: '/dingtalk-sync', icon: 'documents' },
+  { id: 'dingtalk_messages', label: '钉钉群消息', group: '系统管理', path: '/dingtalk-messages', icon: 'notice', permission: 'dingtalk_settings' },
   { id: 'life_guide', label: '参考人生指南', group: '学习与资料', path: '/life-guide', icon: 'book' },
   { id: 'signatures', label: '签名管理', group: '账号与协作', path: '/signature-management', icon: 'signature' },
   { id: 'handover', label: '交接班审核', group: '账号与协作', path: '/?view=handover', icon: 'task' },
@@ -67,6 +68,7 @@ export function availableForUser(user:PageUser, id:string):boolean {
   if (user.impersonation && !impersonationPages.has(id)) return false;
   switch (id) {
     case 'accounts': return allowedSettingsFor(user).includes('permissions');
+    case 'dingtalk_messages':
     case 'notice_history': return user.role === 'admin';
     case 'handover': return canReviewHandover(user);
     case 'tool_management': return user.tool_management_enabled === true;

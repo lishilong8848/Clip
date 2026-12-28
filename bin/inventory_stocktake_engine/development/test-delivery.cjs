@@ -71,7 +71,7 @@ async function testDelivery(folder) {
       return 'om_fixture';
     } },
     { enabled: () => true, appId: () => 'cli_fixture', publicBaseUrl: () => 'https://inventory.example.test',
-      now: () => Date.parse(month + '-02T08:00:00+08:00') });
+      now: () => Date.parse(month + '-15T09:00:00+08:00') });
   await reminder().runPending(month);
   await reminder().runPending(month);
   assert.equal(deliveries.length, 1);

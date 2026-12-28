@@ -47,7 +47,7 @@ async function verify() {
   hiddenSheet.review.lines[0].inventory.specialty = '暖通';
   assert.equal(buildStocktakeReminderCard(hiddenSheet, 'initial', roster.principals.ou_a, base), null);
 
-  let now = Date.parse(month + '-02T08:00:00+08:00');
+  let now = Date.parse(month + '-15T09:00:00+08:00');
   const calls = [], delivered = new Map();
   const worker = () => new InventoryStocktakeReminderService(new InventoryStocktakeStore(ledger),
     { resolveApprovers: async building => roster.warehouseResponsibleByBuilding[building].map(openId => ({ openId })) },
@@ -59,7 +59,13 @@ async function verify() {
       if (id === 'ou_a' && calls.filter(call => call.id === id).length === 1) throw new Error('fixture lost acknowledgement');
       return receipt;
     } },
-    { enabled: () => true, now: () => now, appId: () => roster.appId, publicBaseUrl: () => base.href });
+    { enabled: () => true, now: () => now, appId: () => roster.appId, publicBaseUrl: () => base.href,
+      escalationRecipients:async()=>[{openId:'ou_a'},{openId:'ou_admin'},{openId:'ou_manager'}] });
+  roster.principals.ou_manager=structuredClone(roster.principals.ou_admin);
+  now -= 1;
+  await worker().runPending(month);
+  assert.equal(calls.length,0);
+  now += 1;
   await worker().runPending(month);
   const batch = () => store.read().reminderBatches.find(row => row.period === 'initial' && row.building === 'A楼');
   const failed = batch().deliveries.find(row => row.openId === 'ou_a');
@@ -76,6 +82,23 @@ async function verify() {
   assert.equal(calls.filter(call => call.id === 'ou_admin').length, 1);
   assert.equal(delivered.size, 2);
   assert.equal(batch().deliveries.find(row => row.openId === 'ou_a').messageId, 'om_fixture_ou_a');
+  const scheduledCount=calls.length;
+  now=Date.parse(month+'-25T08:59:59+08:00');
+  await worker().runPending(month);
+  assert.equal(calls.length,scheduledCount);
+  now+=1000;
+  await worker().runPending(month);
+  await worker().runPending(month);
+  assert.equal(calls.length,scheduledCount+3);
+  assert.match(JSON.stringify(calls.at(-1).payload),/升级提醒/);
+  const manual=await worker().manual(month,['A楼','B楼'],'manual-test');
+  assert.deepEqual(manual.results.map(r=>r.status),['sent','missing']);
+  assert.equal(manual.results[0].sent,2);
+  await worker().manual(month,['A楼','B楼'],'manual-test');
+  assert.equal(calls.length,scheduledCount+5);
+  const done=structuredClone(sheet);
+  done.status=done.review.status='completed';
+  assert.equal(buildStocktakeReminderCard(done,'escalation',roster.principals.ou_admin,base),null);
   console.log(JSON.stringify({ month, electric: [0, 1], full: [1, 2], attempts: calls.length,
     distinctFixtureDeliveries: delivered.size, externalCalls: 0 }));
 }

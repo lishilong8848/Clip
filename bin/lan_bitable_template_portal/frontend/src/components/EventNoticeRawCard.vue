@@ -3,6 +3,10 @@
     <Teleport to="body"><div data-v2-inline-feedback data-notice-send-confirmation style="--cf-z-confirm:5300"><ConfirmDialog v-bind="sealConfirmation" @resolve="resolveSealConfirmation" /></div></Teleport>
   <article class="raw-event-card" :style="{height:creation&&!composerOpen?'auto':cardHeight+'px'}">
     <header><button type="button" aria-label="缩小事件卡片" :disabled="cardHeight<=360" @click="cardHeight=Math.max(360,cardHeight-120)">−</button><button type="button" aria-label="放大事件卡片" :disabled="cardHeight>=960" @click="cardHeight=Math.min(960,cardHeight+120)">＋</button><div><h3>{{ creation?'新建事件通告':title }}</h3><small>{{ stateLabel }}<span v-if="!creation&&unfilled.length"> · 待补充 {{ unfilled.length }} 项资料</span></small></div><button v-if="!creation&&options.can_delete" class="danger" :disabled="busy" @click="deleteOpen=true">删除</button></header>
+    <div v-if="current.ding_origin" class="feedback">钉钉群接入{{current.ding_edited?' · 原消息已修改':''}}
+      <span v-if="current.repair_review">转检修结论有变或不明确，请人工核对。</span>
+      <button v-if="current.state==='ended'" type="button" @click="metadataOpen=true">补充事件资料</button>
+    </div>
     <div v-if="current.auto_alarm" class="feedback">{{ alarmDeliveryLabel(current) }}
       <button v-if="!focused && isAlarmEventId(current.event_id)" type="button" :disabled="busy" @click="openOriginal">打开原单</button>
     </div>
@@ -38,6 +42,7 @@
           <label class="wide inline"><input v-model="metadata.transfer_to_overhaul" type="checkbox" @change="markManual('transfer_to_overhaul')" />转检修</label>
         </div>
         <p v-if="unfilled.length" class="muted">待补充：{{ unfilled.join('、') }}</p>
+        <p v-if="current.state==='ended'" class="muted">修改后自动保存到原事件，不重新推送通告。</p>
         <p role="status" class="metadata-status">{{ saving?'正在保存资料…':saveError||syncLabel }}</p>
         <p v-for="(message,key) in current.metadata_issues||{}" :key="key" class="danger">{{ fields[String(key)]||key }}：{{ message }}</p>
       </details>

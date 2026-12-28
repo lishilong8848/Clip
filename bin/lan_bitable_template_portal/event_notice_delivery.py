@@ -188,14 +188,24 @@ class EventNoticeDelivery:
             if (row.get('end_rollback') or {}).get('state')=='pending':
                 raise PortalError('事件回退结果待核验，请先完成原回退。')
             self._apply_metadata(row,scopes,patch,base)
+            if 'transfer_to_overhaul' in patch and 'transfer_to_overhaul' not in row.get('metadata_issues',{}):
+                row['manual_repair_decision']=True
             self.store.put_document(NS,event_id,row)
             return self.public(row)
 
-    def accept(self,event_id,operation_id,actor,scopes,action,text,*,mention_buildings=None,prepare_metadata=None,listing_check=None,automatic=None):
+    def accept(self,event_id,operation_id,actor,scopes,action,text,*,mention_buildings=None,prepare_metadata=None,listing_check=None,automatic=None,from_ding=None):
         if action not in ('start','update','end'):raise PortalError('请选择新增、更新或结束。')
         if not isinstance(text,str) or not text.strip() or len(text.encode('utf-8'))>15000:raise PortalError('请粘贴事件通告原文，单条不超过15000字节。')
         if not re.fullmatch(r'[a-f0-9]{32}',operation_id):raise PortalError('发送操作标识无效。')
         intent={'event_id':event_id,'actor':actor,'action':action,'text':text}
+        if not automatic and not from_ding:
+            from .dingtalk_import import earlier
+            match=earlier(self.runtime,text,action)
+            if match and match.get('event'):
+                existing=self.get(match['event'])
+                if existing and not set(existing['access_scopes'])-set(scopes):
+                    return self.public(existing)
+                raise PortalError('钉钉原通告已经登记，请核对原事件。')
         def accepted(row,dependencies=None):
             data=self.public(row,dependencies=dependencies)
             if listing_check is not None:
@@ -237,8 +247,8 @@ class EventNoticeDelivery:
                 if missing(row['metadata']) or row.get('metadata_issues'):
                     raise PortalError('自动首报资料未核实。')
                 row.update(auto_alarm=automatic['source'],auto_count=1,auto_delivery='待投递',state='active')
-            selected=automatic['routes'] if automatic else self.preference(actor)['robot_ids']
-            if not selected:raise PortalError('请至少选择一个默认钉钉机器人后发送。')
+            selected=[] if from_ding else automatic['routes'] if automatic else self.preference(actor)['robot_ids']
+            if not selected and not from_ding:raise PortalError('请至少选择一个默认钉钉机器人后发送。')
             selection={'buildings':list(scopes),'mention_buildings':mention_buildings or [],'dingtalk_robot_ids':selected}
             try:
                 frozen={r['id']:r for r in self.ding.snapshot('事件通告',selection)}
@@ -254,13 +264,20 @@ class EventNoticeDelivery:
                         target={'id':identity,'name':robots.get(identity,{}).get('name','已失效机器人'),'invalid':str(exc)}
                 targets.append({'channel':'dingtalk',**target})
             feishu=automatic.get('feishu') if automatic else feishu_destination(text,info)
+            if from_ding:
+                feishu=from_ding.get('feishu')
             if feishu is not None:targets.append({'channel':'feishu',**feishu})
-            if not targets:raise PortalError('非I3事件不发飞书群，请先在右上角设置默认钉钉机器人。')
+            if not targets and not from_ding:raise PortalError('非I3事件不发飞书群，请先在右上角设置默认钉钉机器人。')
             row['sequence']+=1
             op={'operation_id':operation_id,'intent':intent,'access_scopes':list(scopes),'sequence':row['sequence'],'targets':targets,'dingtalk_selection':list(selected),'receipts':{},'state':'pending','created_at':time.time()}
             row['operations'].append(operation_id);row.update(text=text,updated_at=time.time(),sync_next_at=0)
+            if not automatic and not from_ding and match:
+                op['verified_group_time']=match['sent']
             if action=='start':row['start_requested_at']=op['created_at']
             documents={(NS,event_id):row,(OPS,operation_id):op}
+            if from_ding:
+                from .dingtalk_events import register_receipt
+                register_receipt(self, row, op, from_ding, documents)
             if automatic:
                 from .alarm_automation import AUTO, legacy_links
                 pointer={'event_id':event_id}
@@ -271,9 +288,12 @@ class EventNoticeDelivery:
             elif check_auto:
                 from .alarm_automation import manual_start
                 manual_start(self.runtime,text,row['access_scopes'],documents,event_id)
-            queued=self.store.enqueue_outbox_event(CHANNEL,{'operation_id':operation_id,'event_id':event_id,'idempotency_key':operation_id},
-                documents=documents,require_new_key=True)
-            if not queued:raise PortalError('发送操作编号已用于其他任务，请核对原任务。')
+            if from_ding and not targets:
+                self.store.put_documents_atomic(documents)
+            else:
+                queued=self.store.enqueue_outbox_event(CHANNEL,{'operation_id':operation_id,'event_id':event_id,'idempotency_key':operation_id},
+                    documents=documents,require_new_key=True)
+                if not queued:raise PortalError('发送操作编号已用于其他任务，请核对原任务。')
         deps=None if row.get('target_record_id') else ({operation_id:op},{},{})
         return {**accepted(row,deps), **warnings}
 
@@ -289,6 +309,10 @@ class EventNoticeDelivery:
             if dependencies[2].get(row['target_record_id'])=='completed':
                 value['state']='deleted'
         value['missing']=missing(row.get('metadata') or {})
+        if row.get('ding_origin'):
+            value['ding_origin']=True
+            value['ding_edited']=bool(row.get('ding_edited'))
+            value['repair_review']=bool(row.get('repair_review'))
         if row.get('auto_alarm'):
             value.update(auto_alarm=True,auto_delivery=row['auto_delivery'],auto_count=row['auto_count'],
                          alarm_trigger=row['auto_alarm'].get('trigger','auto'))
@@ -432,7 +456,9 @@ class EventNoticeDelivery:
             apply_receipt=receipt.get('state')=='sent' and not self._closed_for_delivery(row,op)
             if apply_receipt:
                 before=self.system_fields(row)
-                stamp=receipt.get('sent_at') or time.time()
+                stamp=op.get('verified_group_time') or receipt.get('sent_at') or time.time()
+                if op.get('verified_group_time') and op['intent']['action']=='start':
+                    row['dingtalk_start_at']=stamp
                 row['first_delivery_at']=min(row.get('first_delivery_at') or stamp,stamp)
                 if op['intent']['action']=='start':row['first_sent_at']=min(row.get('first_sent_at') or stamp,stamp)
                 if op['intent']['action']=='update':
@@ -507,6 +533,11 @@ class EventNoticeDelivery:
             save(target,{'state':result['state'],'reason':result.get('reason',''),'sent_at':result.get('first_sent_at'), 'delivery_id':digest})
             return
         from upload_event_module.services import robot_webhook as bot
+        if op.get('ding_source'):
+            from .dingtalk_events import can_forward
+            if not can_forward(self.runtime,op['ding_source'],target):
+                save(target,{'state':'failed','reason':'来源账号、监听配置或事件群已变更，未发送。'})
+                return
         if not target.get('name'):
             save(target,{'state':'failed','reason':f"尚未配置飞书{target['id'].upper()}事件群。"});return
         chat_id=previous.get('chat_id')
@@ -515,7 +546,9 @@ class EventNoticeDelivery:
             identity=str(uuid.uuid5(uuid.NAMESPACE_URL,'web-event:'+op['operation_id']+':feishu:'+chat_id+':'+str(target.get('attempt',0))))
             saved=self.store.get_document('feishu_public_delivery',PublicFeishuSender.route_key(chat_id,'chat_id',identity)) or {}
             if saved.get('status')=='sent':
-                save(target,{'state':'sent','chat_id':chat_id,'sent_at':(saved.get('receipt') or {}).get('accepted_at') or time.time()});return
+                proof=saved.get('receipt') or {}
+                save(target,{'state':'sent','chat_id':chat_id,'sent_at':proof.get('accepted_at') or time.time(),
+                             'message_uuid':identity,'message_id':proof.get('message_id'),'sender_app_id':proof.get('sender_app_id')});return
             if saved.get('status')!='not_sent':
                 save(target,{'state':'uncertain','reason':'上次群消息结果未确认，请先核对群消息。'});return
         if not chat_id:
@@ -526,6 +559,7 @@ class EventNoticeDelivery:
         ok,_,results=bot._deliver_many('text',{'text':op['intent']['text']},[chat_id],'chat_id',identity)
         attempt=results[0] if results else {};state='sent' if ok else 'failed' if attempt.get('failure_kind') in ('not_sent','blocked','bot_unavailable') else 'uncertain'
         save(target,{'state':state,'chat_id':chat_id,'sent_at':time.time() if ok else None,
+            'message_id':attempt.get('message_id'),'sender_app_id':attempt.get('sender_app_id'),
             'reason':'' if ok else '飞书群消息未送达，请检查应用和群权限后重试原消息。','message_uuid':identity})
 
     def claim_messages(self,limit=5):

@@ -18,7 +18,7 @@ const scopes=[{value:'ALL',label:'全部授权楼栋'},...['A','B','C','D','E','
 modules.push('backend_status','handover_settings','mop_settings','feishu_settings','dingtalk_settings','release_journal','backend_diagnostics');
 const user={open_id:'ou_responsive_fixture',name:'演示管理员',tool_management_enabled:true,level:'L0',category:'manager',category_label:'经理',role:'admin',can_manage_accounts:true,can_delete_business:true,modules,home_scope:'A',scopes:scopes.map(s=>s.value),login_method:'password'};
 const layouts=new Map();
-modules.push('notice_timeline','dingtalk_sync','usage_statistics','alarm_scan_status');
+modules.push('notice_timeline','notice_time_edit','dingtalk_sync','usage_statistics','alarm_scan_status');
 modules.push('inventory_stocktake','inventory_stocktake_manage');
 const stocktake = createStocktakeFixture();
 const panorama = process.env.RESPONSIVE_TODO_FIXTURE
@@ -54,6 +54,24 @@ const api={name:'isolated-responsive-fixtures',configurePreviewServer(host){host
     if(url.pathname==='/api/usage/summary')return ok({start:'2026-12-01',end:'2026-12-07',rows:[]});
     if(url.pathname==='/api/notice-timeline')return ok({items:[],total:0,page:1,page_size:20,scope_options:scopes,profession_options:[],types:[],warnings:[]});
     if(url.pathname==='/api/dingtalk-sync')return ok({can_automate:false,preview:null,source:'',target:''});
+    if(url.pathname.startsWith('/api/dingtalk-messages/')){
+      const action=url.pathname.split('/').pop();
+      const people=[{id:'fixture1',name:'演示值班员',org:'南通数据中心'},{id:'fixture2',name:'演示主管',org:'南通数据中心'}];
+      const groups=['IDC 运维通告群','暖通设备维护','变更与检修协作','交接班工作群','园区巡检'].map((name,i)=>({id:'cid'+i,name,count:45-i*3}));
+      const config={profiles:people,profile:body?.profile||'fixture1',rules:body?.rules||{cid0:{publishers:[],approvers:[]}},groups,revision:1,status:{cid0:{at:Date.now()/1000}}};
+      if(action==='settings'||action==='groups'||action==='configure')return ok(config);
+      if(action==='login'||action==='login-status')return ok({id:'fixture',state:'waiting',url:'https://example.invalid/fixture-only'});
+      if(action==='login-cancel')return ok({state:'cancelled'});
+      if(action==='members')return ok({members:people.map(p=>({...p,bot:false}))});
+      if(action==='history'){
+        const messages=['【设备轮巡】状态：开始\n【标题】B 楼辅助区域精密空调轮巡\n【内容】核对机组运行状态及回风温湿度。','可以操作。','收到，已通知现场值班人员。','【维保通告】状态：开始\n【名称】空调系统点检维护\n【进度】准备工作已完成，人员已就位。','现场检查中，预计 11:30 完成。'].map((text,i)=>({
+          text,messageId:'m'+i,createTime:url.searchParams.get('day')+' '+['09:10:31','09:15:08','09:15:23','09:34:12','10:25:09'][i],
+          sender:['B 楼值班员','设施工程师','演示值班员','A 楼值班员','演示值班员'][i],edits:i===4?[{text:'现场检查中',detected:'10:26:11'}]:[],mine:i===2||i===4,images:0}));
+        messages[0].archivedField='实际开始时间';
+        messages[1].quotedMessage=messages[0];return ok({messages,status:config.status});
+      }
+      return ok({});
+    }
     if(url.pathname==='/api/admin/alarm-scan/status' && req.method==='GET')return ok({
       ready:true,reason:'隔离预览',signing_key_configured:true,feishu_configured:true,feishu_send_enabled:false,
       records_status:'available',sent_total:0,pending_total:0,recent_sent:[],recent_pending:[]});

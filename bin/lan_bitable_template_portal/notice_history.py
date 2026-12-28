@@ -441,7 +441,7 @@ class NoticeHistory:
         if start_ms is not None and end_ms is not None and end_ms < start_ms:
             raise AssistantError('实际结束时间不能早于实际开始时间。')
 
-    def save(self, session, payload):
+    def save(self, session, payload, *, sync_actual=False):
         self._write_access(session)
         if not isinstance(payload, dict) or set(payload) - {'scope', 'work_type', 'record_id', 'operation_id', 'expected_revision', 'changes', 'reason'}:
             raise AssistantError('历史修改参数无效。')
@@ -486,7 +486,7 @@ class NoticeHistory:
                         value = validated_notice_title(value, codes)
                     except ValueError as exc:
                         raise AssistantError(str(exc)) from exc
-                if comparable(field, value) != comparable(field, groups[0]['raw']['fields'].get(field['field_name'])):
+                if sync_actual or comparable(field, value) != comparable(field, groups[0]['raw']['fields'].get(field['field_name'])):
                     patch[field['field_name']] = value
             patch = self._expand_target_patch(work, groups[0], patch)
             if not patch:
@@ -503,6 +503,8 @@ class NoticeHistory:
                     for destination in (destinations if isinstance(destinations, list) else [destinations])}
                 normalized_fields = {}
                 for name, value in desired.items():
+                    if sync_actual and '计划' in name:
+                        continue
                     field = schema.get(name)
                     if not field or field.get('is_computed') or field.get('type') not in WRITABLE:
                         raise AssistantError(f'关联字段“{name}”不可直接更新，未修改任何记录。', 409)

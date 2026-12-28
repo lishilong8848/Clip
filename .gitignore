@@ -163,3 +163,6 @@ bin/upload_event_module/app_log.txt
 /*.aac
 /*.srt
 /*.ass
+.dws/
+dws-runtime-cache/
+/bin/dingtalk_runtime/dws-windows-amd64.zip

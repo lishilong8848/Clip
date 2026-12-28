@@ -853,6 +853,8 @@ class FastAPIPortalController:
         install_message_delivery_routes(app, self, PortalRuntime)
         from lan_bitable_template_portal.dingtalk_notice_routes import install_dingtalk_notice_routes
         install_dingtalk_notice_routes(app,self,PortalRuntime)
+        from lan_bitable_template_portal.dingtalk_inbox_routes import install_inbox
+        self._dingtalk_inbox = install_inbox(app, self, PortalRuntime)
         from lan_bitable_template_portal.event_notice_web import install_event_notice_web
         install_event_notice_web(app,self,PortalRuntime)
         from lan_bitable_template_portal.notice_panel_routes import install_notice_panel_routes
@@ -14030,7 +14032,8 @@ class FastAPIPortalController:
         digest = getattr(self, '_group_digest', None)
         if digest is None or digest.service is not learning:
             from lan_bitable_template_portal.learning_group_digest import GroupDigest
-            digest = self._group_digest = GroupDigest(PortalRuntime, learning, zhihang=self._zhihang_data.digests)
+            digest = self._group_digest = GroupDigest(PortalRuntime, learning, zhihang=self._zhihang_data.digests,
+                                                      inbox=self._dingtalk_inbox)
         digest.tick(dt.datetime.now(dt.timezone(dt.timedelta(hours=8))))
 
     def _run_scheduled_daily_report_recipient_refresh(self) -> None:

@@ -216,6 +216,7 @@ const pages: Record<string, any> = {
   [zhihangDataModule.id]: lazy(() => import('./ZhihangDataPage.vue')),
   [usageStatisticsModule.id]: lazy(() => import('./UsageStatistics.vue')),
   dingtalk_sync: lazy(() => import('./DingtalkSyncPage.vue')),
+  dingtalk_messages: lazy(() => import('./DingMessages.vue')),
 };
 const navigationQuery=window.matchMedia('(min-width:761px) and (hover:hover), (min-width:1025px)'),desktopNavigation=ref(navigationQuery.matches);
 const phoneQuery=window.matchMedia('(max-width:760px), (hover:none) and (max-width:1024px) and (max-height:500px)'),phoneViewport=ref(phoneQuery.matches);
@@ -567,6 +568,7 @@ const componentProps = computed(() => {
     case 'pre_shift': return {user:user.value,fixedScope:p.get('scope')||undefined};
     case zhihangDataModule.id: return {};
     case usageStatisticsModule.id: return {};
+    case 'dingtalk_messages':
     case 'dingtalk_sync': return {};
     case 'inventory_stocktake': return {impersonationId:user.value.impersonation?.id || ''};
     case 'work_handover': return {handoverId:p.get('id')||''};

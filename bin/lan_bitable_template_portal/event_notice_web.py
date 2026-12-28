@@ -12,6 +12,24 @@ from upload_event_module.config import EVENT_LEVEL_OPTIONS, EVENT_SOURCE_OPTIONS
 EVENT_ID=re.compile(r'(?:web_[a-f0-9]{32}|remote_rec[A-Za-z0-9_-]+)')
 
 
+def repair_decision(text):
+    """Only an affirmative, unconditional conclusion can open a repair."""
+    if not re.match(r'^\s*【事件通告】\s*状态\s*[：:]\s*结束(?:[；;。\s【]|$)', text or ''):
+        return None
+    lines = re.findall(r'【(?:进度|进展|处理结果|后续处理|结论|是否转检修)】[：:\s]*([^【]*)', text)
+    relevant = [s.strip() for s in lines if '转检修' in s or '转入检修' in s]
+    explicit = re.findall(r'【是否转检修】[：:\s]*(是|否)(?=[\s，,；;。【]|$)', text)
+    if '否' in explicit or re.search(r'不(?:用|需|再|必|能)?转入?检修|无需转入?检修|暂不|取消转|未转|不需要转|是否需|待定|待确认|待核实|待审批|拟转|视情况|可能转|如(?:果|有|需|再|仍)|若|假如|建议转|暂缓|不予|暂未|尚未|[?？]', ''.join(relevant)):
+        return None
+    if explicit == ['是']:
+        return True
+    for line in relevant:
+        for clause in re.split(r'[；;，,。！!\n]', line):
+            if re.fullmatch(r'(?:\d+[、.])?(?:后续|故障|本次|该事件|本事件|已|确定|决定|需要|需|将)*转入?检修(?:处理|跟进|办理|工单|继续跟进|进行处理)?', re.sub(r'\s+', '', clause)):
+                return True
+    return None
+
+
 def parse_event_metadata(service, text, scopes, info=None, *, max_bytes=15000):
     """Extract only identifiable event details; never invent missing values."""
     from upload_event_module.core.parser import extract_event_info
@@ -35,6 +53,8 @@ def parse_event_metadata(service, text, scopes, info=None, *, max_bytes=15000):
     specialty=section('专业','专业类别','所属专业')
     choices=[value for value in SPECIALTY_OPTIONS if value!='/' and value in specialty]
     if len(choices)==1:result['specialty']=choices[0]
+    if repair_decision(text):
+        result['transfer_to_overhaul'] = True
     # A year and time are required; an incomplete date must not be guessed.
     for key,labels in (('occurrence_time',('事件发生时间','发生时间','时间')),('recover_time',('事件恢复时间','恢复时间'))):
         value=section(*labels)

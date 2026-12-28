@@ -14,6 +14,10 @@ def sync_start_time(runtime,operation,acknowledged_at):
     if not target:return 'pending'
     notice_type=result.get('robot_notice_type') or ''
     payload=result.get('robot_payload') or {}
+    from .dingtalk_import import earlier
+    verified=earlier(runtime,payload.get('text'),'start',target)
+    if verified:
+        acknowledged_at=verified['sent']
     field_config=get_field_config(notice_type)
     field=field_config.get('actual_start') or field_config.get('response_time' if notice_type=='事件通告' else 'start_time')
     if not field:return 'unchanged'

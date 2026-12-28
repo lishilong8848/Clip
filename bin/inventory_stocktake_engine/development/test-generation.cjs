@@ -13,9 +13,28 @@ const { InventoryStocktakeService } = load('inventory-stocktake.service');
 const { InventoryStocktakeStore } = load('inventory-stocktake.store');
 const { selectStocktakeItems, stocktakeMonth, nextStocktakeGenerationAt, stocktakeFingerprint } = load('inventory-stocktake.rules');
 
+test('automatic task starts at 09:00 Beijing on the 15th, including restart catchup', async t => {
+  const folder=mkdtempSync(join(tmpdir(),'monthly-auto-'));
+  t.after(()=>rmSync(folder,{recursive:true,force:true}));
+  const ledger=new InventoryStocktakeStore(join(folder,'ledger.json'));
+  const month=stocktakeMonth();
+  const now=Date.now;
+  t.after(()=>{Date.now=now});
+  const tick=async stamp=>{
+    Date.now=()=>Date.parse(month+stamp+'+08:00');
+    const worker=new InventoryStocktakeGenerationService(ledger,{}, {});
+    await worker.onModuleInit();
+    await worker.onModuleDestroy();
+    return ledger.read().generationJobs;
+  };
+  assert.equal((await tick('-15T08:59:59')).length,0);
+  assert.equal((await tick('-15T09:00:00')).length,1);
+  assert.equal((await tick('-26T12:00:00')).length,1);
+});
+
 test('January checks December movements and excludes the three prior sampling months', () => {
   assert.equal(stocktakeMonth(new Date('2026-12-31T16:00Z')), '2027-01');
-  assert.equal(nextStocktakeGenerationAt(new Date('2026-12-31T15:59Z')).toISOString(), '2026-12-31T18:30:00.000Z');
+  assert.equal(nextStocktakeGenerationAt(new Date('2026-12-31T15:59Z')).toISOString(), '2027-01-15T01:00:00.000Z');
   const items = ['M','N','O','P'].map(sku => ({ building: 'A楼', sku, recordId: 'rec'+sku, quantity: 1 }));
   const movement = (item, id, time) => ({ ...item, recordId: id, ledgerRecordId: item.recordId,
     occurredAt: time, type: 'outbound', status: '已出库' });

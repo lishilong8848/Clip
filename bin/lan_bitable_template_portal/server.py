@@ -2480,6 +2480,7 @@ class PortalRuntime:
         actor_name: str,
         allowed_scopes: list[str] | tuple[str, ...] | None,
         privileged: bool,
+        ding_proof_id: str = "",
     ) -> dict:
         target_record_id = str(target_record_id or "").strip()
         upload_id = str(upload_id or "").strip()
@@ -2606,6 +2607,10 @@ class PortalRuntime:
                 [file_token],
             )
             newly_written = file_token not in current_tokens
+            if ding_proof_id and newly_written and (
+                current_tokens or cls._change_confirmation_checked(fields.get(ALI_CONFIRMATION_FIELDS['h_confirmation']))
+            ):
+                raise PortalConflictError('已存在其它许可凭证或确认结果，请人工核对。')
             verified_record = record
             verified_fields = fields
             if newly_written:
@@ -2684,7 +2689,11 @@ class PortalRuntime:
                     "last_error": "",
                 }
             )
-            if newly_written:
+            if ding_proof_id:
+                task['ding_proof_id'] = ding_proof_id
+                task.pop('ai_pending_fingerprint', None)
+            elif newly_written:
+                task.pop('ding_proof_id', None)
                 task["ai_pending_fingerprint"] = task["screenshot_fingerprint"]
             cls._put_change_confirmation_task(task)
             cls._patch_change_confirmation_projection(
@@ -2956,7 +2965,10 @@ class PortalRuntime:
         )
         if auto_task:
             task["ai_review"] = {**auto_task["ai_review"], "status": "approved"}
-        task.setdefault("confirmation_method", "ai" if auto_task else "manual")
+        if task.get('ding_proof_id') and actor_name == '钉钉引用回复核验':
+            task['confirmation_method'] = 'dingtalk_reply'
+        else:
+            task.setdefault("confirmation_method", "ai" if auto_task else "manual")
         task.update(
             {
                 "confirmed_at": float(existing.get("confirmed_at") or time.time()),
@@ -9828,6 +9840,10 @@ class PortalRuntime:
             try:
                 operation = cls._get_notice_remote_operation(operation_id) or {}
                 previous = operation.get("result") or {}
+                if (operation_id.startswith("notice_action:") and cls.state_store.get_document(
+                        'ding_recalled_notice_jobs',operation_id.removeprefix('notice_action:'))):
+                    cls.state_store.mark_outbox_event(task["id"], "done")
+                    continue
                 if previous.get("robot_notice_type") != "事件通告":
                     from .event_priority import delivery_waits_for_event
                     if delivery_waits_for_event(cls.state_store, operation_id):
@@ -13369,6 +13385,7 @@ class PortalRuntime:
                 cls._mark_notice_remote_operation(remote_operation_id, status="remote_written",
                     target_record_id=record_id, observed_record_version="" if reuse_checkpoint else None,
                     result={"record_id": record_id, "written_fields": dict(getattr(payload, "_clipflow_written_fields", {}) or {}),
+                            **({"undo_checkpoint_id": start_undo_id} if start_undo_id else {}),
                             **({"message": str(result or "")} if reuse_checkpoint else {})})
                 if reuse_checkpoint:
                     prepared["_backend_write_checkpoint"] = (remote_operation_id, record_id)
@@ -13593,6 +13610,7 @@ class PortalRuntime:
                 cls._mark_notice_remote_operation(remote_operation_id, status="remote_written",
                     target_record_id=record_id, observed_record_version="" if reuse_checkpoint else None,
                     result={"record_id": record_id, "written_fields": written,
+                            **({"undo_checkpoint_id": checkpoint_id} if checkpoint_id else {}),
                             **({"message": str(result or "")} if reuse_checkpoint else {})})
                 if reuse_checkpoint:
                     prepared["_backend_write_checkpoint"] = (remote_operation_id, record_id)
@@ -14558,6 +14576,13 @@ class PortalRuntime:
                     data["record_id"] = target_record_id
                     data["_is_placeholder_record"] = False
                     data["binding_status"] = "bound"
+        if not previous_attempt and action_type in {'upload','update','end'}:
+            from .dingtalk_import import earlier
+            proof = earlier(cls,data.get('text'),'start' if action_type=='upload' else action_type,target_record_id)
+            if proof:
+                if action_type=='upload' and (proof.get('record') or proof.get('event')):
+                    raise PortalError('这条钉钉通告已关联原记录，请刷新进行中列表，勿重复上传。')
+                payload['response_time'] = proof['at']
         # Read cumulative fields only while owning the same lock used for writing.
         lock_target = target_record_id or record_id
         if action_type in {"update", "end", "upload_replace"} and lock_target and not is_local_record_id(lock_target):
@@ -17433,6 +17458,13 @@ class PortalRuntime:
                 frozen_time = (previous_operation.get("request") or {}).get("response_time")
                 if frozen_time:
                     prepared["response_time"] = frozen_time
+                elif not previous_operation:
+                    from .dingtalk_import import earlier
+                    proof = earlier(cls,prepared.get('text'),prepared.get('action'),canonical_target_record_id(prepared))
+                    if proof:
+                        if prepared.get('action')=='start' and proof.get('record'):
+                            raise PortalError('钉钉原通告已登记并绑定，请刷新列表后从原记录继续办理。')
+                        prepared['response_time'] = prepared['actual_action_time'] = proof['at']
                 message_signature = cls.service._action_message_signature(prepared)
                 prepared["message_signature"] = message_signature
                 prepared["message_sent"] = bool(current_job.get("message_sent")) and (

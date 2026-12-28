@@ -98,7 +98,42 @@ def _write_atomic(path, data):
         candidate.unlink(missing_ok=True)
 
 
-def refresh_reminder_roster(auth, seed_path, snapshot_path, app_id, *, now_ms=None):
+def assigned_roster(auth, app_id, base, table, service):
+    from lan_bitable_template_portal.personnel_source import read_records
+    rows = read_records(service, base=base, table=table, fields=['楼栋', '库房责任人员'])
+    duties = {}
+    for row in rows:
+        fields = row['fields']
+        name = fields.get('楼栋')
+        if name not in BUILDINGS.values():
+            continue
+        if name in duties:
+            raise ValueError('库存楼栋存在重复责任配置')
+        people = fields.get('库房责任人员') or []
+        duties[name] = [item['id'] for item in people]
+    return {'appId':app_id, 'warehouseResponsibleByBuilding':duties}
+
+
+def supervisors(auth, app_id):
+    from lan_bitable_template_portal.notice_recipients import notification_directory, categorize_position
+    assigned = {name:set() for name in BUILDINGS.values()}
+    with notification_directory(auth) as (active_app, people):
+        if active_app != app_id:
+            raise ValueError('盘点主管目录应用不一致')
+        for row in people:
+            if (not row.get('selectable') or row.get('inactive')
+                    or categorize_position(row.get('position')) != 'supervisor'):
+                continue
+            ids = row.get('login_ids') or []
+            if len(ids) != 1 or not auth.current_feishu_open_id(ids[0], app_id):
+                continue
+            for code in row.get('scopes') or []:
+                if code in BUILDINGS:
+                    assigned[BUILDINGS[code]].add(ids[0])
+    return {name:sorted(ids) for name,ids in assigned.items()}
+
+
+def refresh_reminder_roster(auth, seed_path, snapshot_path, app_id, *, now_ms=None, source=None, escalation=False):
     """Replace the private snapshot; known validation failure removes all recipients."""
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
     snapshot = Path(snapshot_path)
@@ -106,13 +141,29 @@ def refresh_reminder_roster(auth, seed_path, snapshot_path, app_id, *, now_ms=No
     if seed is not None and seed.resolve() == snapshot.resolve():
         raise ValueError("Stocktake input and output files must differ")
     try:
-        if seed is None:
+        if seed is not None:
+            with seed.open("rb") as stream:
+                raw = stream.read(MAX_BYTES + 1)
+            if len(raw) > MAX_BYTES:
+                raise ValueError("Stocktake warehouse responsibility is too large")
+            assignments = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_pairs)
+        elif source:
+            assignments = source()
+        else:
             raise FileNotFoundError("Stocktake warehouse responsibility is not configured")
-        with seed.open("rb") as source:
-            raw = source.read(MAX_BYTES + 1)
-        if len(raw) > MAX_BYTES:
-            raise ValueError("Stocktake warehouse responsibility is too large")
-        roster = build_reminder_roster(auth, json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_pairs), app_id, now_ms)
+        roster = build_reminder_roster(auth, assignments, app_id, now_ms)
+        if escalation:
+            original = {k:list(v) for k,v in roster['warehouseResponsibleByBuilding'].items()}
+            extra = build_reminder_roster(auth, {'appId':app_id,
+                'warehouseResponsibleByBuilding':supervisors(auth,app_id)}, app_id, now_ms)
+            for name,ids in extra['warehouseResponsibleByBuilding'].items():
+                roster['warehouseResponsibleByBuilding'][name] = sorted(set(ids) | set(
+                    roster['warehouseResponsibleByBuilding'].get(name, [])))
+            # Merge duties before restricting a recipient who has both roles to their buildings.
+            roster = build_reminder_roster(auth, roster, app_id, now_ms)
+            roster['escalationByBuilding'] = roster['warehouseResponsibleByBuilding']
+            roster['warehouseResponsibleByBuilding'] = original
+        roster['period'] = 'escalation' if escalation else 'initial'
         _write_atomic(snapshot, roster)
     except Exception as failure:
         # Replace any previously usable routing. A blocked snapshot cannot be used even within the previous TTL.

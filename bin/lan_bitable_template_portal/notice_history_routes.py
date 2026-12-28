@@ -30,6 +30,9 @@ def install_notice_history_routes(app, controller, runtime, *, timeline=False):
                     manager = NoticeHistory(controller, runtime)
         return manager
 
+    if timeline:
+        controller._ding_timeline_manager = get_manager
+
     async def endpoint(request: Request):
         try:
             session = controller._current_session(request)

@@ -36,6 +36,35 @@ class Controller:
         return {'user': {'open_id':name, 'name':'隔离员工'}} if name else None
 
 class InventoryStocktakePortalTest(unittest.TestCase):
+    def test_responsible_column_only_and_supervisors_per_building_on_escalation(self):
+        from inventory_stocktake_engine import reminder_authority as authority
+        auth=Mock()
+        auth.current_feishu_app_id.return_value='cli_fixture'
+        auth.directory_block_reason.return_value=None
+        auth.scopes_for_open_id.return_value=['ALL']
+        auth.account_profile.return_value={'enabled':True,'modules':['inventory_stocktake_read']}
+        auth.current_feishu_open_id.side_effect=lambda who,app:who
+        auth._account_directory_refresh_failed=False
+        auth._account_directory_provider.return_value={'schema':4,'loaded_at':time.time(),'app_id':'cli_fixture','people':{
+            k:{'selectable':True,'position':'运维主管','login_ids':[k],'scopes':[b],'inactive':k=='ou_left'}
+            for k,b in [('ou_headA','A'),('ou_headB','B'),('ou_left','A')]}}
+        rows=[{'fields':{'楼栋':b,'库房责任人员':[{'id':person}],'库房管理人':[{'id':'ou_other'}]}}
+              for b,person in [('A楼','ou_A'),('B楼','ou_B')]]
+        with tempfile.TemporaryDirectory() as temp, patch('lan_bitable_template_portal.personnel_source.read_records',return_value=rows):
+            path=Path(temp)/'roster.json'
+            for escalation in (False,True):
+                authority.refresh_reminder_roster(auth,None,path,'cli_fixture',
+                    source=lambda:authority.assigned_roster(auth,'cli_fixture','testbase','testtable',Mock()),
+                    escalation=escalation)
+                data=json.loads(path.read_text('utf8'))
+                self.assertEqual(data['warehouseResponsibleByBuilding'],{'A楼':['ou_A'],'B楼':['ou_B']})
+                self.assertNotIn('ou_other',data['principals'])
+                if escalation:
+                    self.assertEqual(data['escalationByBuilding']['A楼'],['ou_A','ou_headA'])
+                    self.assertEqual(data['escalationByBuilding']['B楼'],['ou_B','ou_headB'])
+                else:
+                    self.assertNotIn('ou_headA',data['principals'])
+
     def test_released_history_installs_at_startup_for_designated_host_only(self):
         sample = b'{"version":1,"sheets":[]}'
         checksum = hashlib.sha256(sample).hexdigest()
@@ -416,6 +445,8 @@ class InventoryStocktakePortalTest(unittest.TestCase):
                     old.poll.return_value=0
                     self.assertNotEqual(engine.connect(),first)
                     child_env=launches.call_args.kwargs['env']
+                    self.assertEqual(child_env['STOCKTAKE_ENGINE_AUTO_GENERATE'],'true')
+                    self.assertEqual(child_env['STOCKTAKE_ENGINE_REMINDERS'],'true')
                     self.assertEqual(child_env['LIGHTHOUSE_QT_FEISHU_APP_ID'],app)
                     self.assertEqual(child_env['LIGHTHOUSE_QT_FEISHU_APP_SECRET'],secret)
                     self.assertNotIn('FEISHU_APP_ID',child_env)

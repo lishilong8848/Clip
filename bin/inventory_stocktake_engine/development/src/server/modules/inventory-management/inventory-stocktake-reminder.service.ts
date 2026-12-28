@@ -9,7 +9,7 @@ import { createProcessLockOwner, processLockOwnerMayBeAlive } from '../../common
 import { InventoryOutboundApprovalGateway } from '../inventory-outbound-approval/inventory-outbound-approval.gateway';
 import { InventoryWarehouseRoleDirectory } from '../inventory-outbound-approval/inventory-warehouse-role-directory';
 import {
-  buildStocktakeReminderCard, hasOutstandingStocktake, OPEN_ID, STOCKTAKE_RECIPIENT_SOURCE, stocktakeReminderWeek,
+  buildStocktakeReminderCard, hasOutstandingStocktake, OPEN_ID, STOCKTAKE_RECIPIENT_SOURCE, reminderPeriod,
   type StocktakeReminderBatch, type StocktakeReminderDelivery,
 } from './inventory-stocktake-reminder.model';
 import { stocktakeBuildings, stocktakeGenerationDueAt, stocktakeMonth } from './inventory-stocktake.rules';
@@ -18,13 +18,10 @@ import { InventoryStocktakeStore, type StocktakeLedger } from './inventory-stock
 const RETRY_MS = 5 * 60_000;
 // Feishu deduplicates the same UUID for one hour. Keep a margin for in-flight requests.
 const SAFE_SEND_RETRY_MS = 50 * 60_000;
-const INITIAL = 'initial';
 const findBatch = (state: StocktakeLedger, month: string, building: WarehouseBuilding, period: string) =>
   state.reminderBatches?.find(row => row.month === month && row.building === building && row.period === period);
 const awaitingDelivery = (batch: StocktakeReminderBatch, row: StocktakeReminderDelivery) =>
   batch.routedOpenIds?.includes(row.openId) && !row.messageId && !row.needsReview;
-const hasPending = (batch?: StocktakeReminderBatch) => batch?.routingSource !== STOCKTAKE_RECIPIENT_SOURCE ||
-  !batch.routingComplete || batch.deliveries.some(row => awaitingDelivery(batch, row));
 const mayRetry = (batch: StocktakeReminderBatch | undefined, now: number) => batch?.routingSource !== STOCKTAKE_RECIPIENT_SOURCE ||
   (batch.retryRoutingAt <= now && (!batch.routingComplete || batch.deliveries.some(row =>
     awaitingDelivery(batch, row) && row.retryAt <= now)));
@@ -35,6 +32,7 @@ interface ReminderRuntime {
   enabled(): boolean;
   appId(): string;
   publicBaseUrl(): string;
+  escalationRecipients?(building: WarehouseBuilding): Promise<{ openId: string }[]>;
 }
 const runtime: ReminderRuntime = {
   now: Date.now,
@@ -68,16 +66,44 @@ export class InventoryStocktakeReminderService {
 
   private async drain(month: string, now: number): Promise<void> {
     const state = this.store.read();
-    const week = stocktakeReminderWeek(now, month);
+    // Catch up only the current phase. A late restart must not post two cards together.
+    const period = reminderPeriod(now, month);
     const due = state.sheets.flatMap(sheet => {
       if (sheet.month !== month || !hasOutstandingStocktake(sheet)) return [];
-      const initial = findBatch(state, month, sheet.building, INITIAL);
-      const period = hasPending(initial) ? INITIAL :
-        week && !initial?.deliveries.some(row => initial.routedOpenIds?.includes(row.openId) &&
-          Math.max(row.firstAttemptAt, row.sentAt ?? 0) >= week.startsAt) ? week.period : null;
-      return period && mayRetry(findBatch(state, month, sheet.building, period), now) ? [{ building: sheet.building, period }] : [];
+      return mayRetry(findBatch(state, month, sheet.building, period), now) ? [{ building: sheet.building, period }] : [];
     });
     if (!due.length) return;
+    await this.route(month, due);
+  }
+
+  async manual(month: string, buildings: WarehouseBuilding[], requestId: string) {
+    const period = 'manual:' + createHash('sha256').update(requestId).digest('hex');
+    const now = this.options.now();
+    const state = this.store.read();
+    const results = buildings.map(building => {
+      const sheet = state.sheets.find(s => s.month === month && s.building === building);
+      const status = !sheet?.review ? 'missing' : hasOutstandingStocktake(sheet) ? 'pending' : 'completed';
+      return {building, status, sent:0};
+    });
+    const due = results.filter(r => r.status === 'pending' && mayRetry(findBatch(state,month,r.building,period),now))
+      .map(r => ({building:r.building,period}));
+    if (due.length) await this.route(month,due);
+    const latest = this.store.read();
+    for (const item of results) {
+      if (item.status !== 'pending') continue;
+      const batch = findBatch(latest,month,item.building,period);
+      const sheet = latest.sheets.find(s => s.month === month && s.building === item.building);
+      item.sent = batch?.deliveries.filter(row => row.messageId).length ?? 0;
+      item.status = sheet && !hasOutstandingStocktake(sheet) ? 'completed' :
+        !batch || batch.routingError ? 'unavailable' :
+        batch.deliveries.some(row => row.needsReview) ? 'review' :
+        batch.routingComplete && item.sent && batch.routedOpenIds?.every(id =>
+          batch.deliveries.some(row => row.openId === id && row.messageId)) ? 'sent' : 'pending';
+    }
+    return {results};
+  }
+
+  private async route(month: string, due: {building: WarehouseBuilding; period: string}[]) {
 
     let baseUrl: URL;
     try {
@@ -89,7 +115,9 @@ export class InventoryStocktakeReminderService {
     }
 
     // Parallel lookups coalesce onto the directory's single fresh source read.
-    const lookups = await Promise.allSettled(due.map(entry => this.directory.resolveApprovers(entry.building, true)));
+    const lookups = await Promise.allSettled(due.map(entry =>
+      entry.period === 'escalation' && this.options.escalationRecipients
+        ? this.options.escalationRecipients(entry.building) : this.directory.resolveApprovers(entry.building, true)));
     for (const [index, entry] of due.entries()) {
       if (!this.options.enabled()) return;
       const lookup = lookups[index];
@@ -148,7 +176,8 @@ export class InventoryStocktakeReminderService {
 
     return this.store.update(state => {
       const sheet = state.sheets.find(row => row.month === month && row.building === building);
-      if (!sheet || month !== stocktakeMonth(new Date(now))) return null;
+      if (!sheet || month !== stocktakeMonth(new Date(now)) ||
+          (!period.startsWith('manual:') && period !== reminderPeriod(now,month))) return null;
       const card = buildStocktakeReminderCard(sheet, period, principal, baseUrl);
       if (!card) return null;
       const payloadSha256 = createHash('sha256').update(JSON.stringify([appId, card])).digest('hex');

@@ -605,7 +605,7 @@ class PatchUpdateMixin:
             return True
         if len(parts) >= 2 and parts[0] == "bin" and parts[1] == "data":
             return True
-        if "tool_management_archives" in parts[:-1]:
+        if {"tool_management_archives", ".dws", "dws-runtime-cache"}.intersection(parts):
             return True
         return rel.name.lower().endswith(RUNTIME_PATCH_DATA_SUFFIXES)
 

@@ -22,7 +22,7 @@ export function stocktakeMonth(date = new Date()): string {
 }
 export function stocktakeGenerationDueAt(month: string): Date {
   validateStocktakeMonth(month);
-  return new Date(`${month}-01T02:30:00+08:00`);
+  return new Date(`${month}-15T09:00:00+08:00`);
 }
 export function nextStocktakeGenerationAt(now = new Date()): Date {
   const month = stocktakeMonth(now);

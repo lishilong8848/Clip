@@ -321,7 +321,8 @@ class NoticeTimeline(NoticeHistory):
             work = row['work_type']
             sent = (receipts.get(row['record_id'], []) if work == 'event' else
                     notice_receipts.get(row['record_id'], []) if work in WORK_TYPE_LABELS else [])
-            row['sent_at'] = min((item['at'] for item in sent if item['label'].endswith('开始')), default='')
+            sent, verified = self._verified_receipts(work, row['record_id'], sent)
+            row['sent_at'] = verified or min((item['at'] for item in sent if item['label'].endswith('开始')), default='')
             row['receipts'] = sent
             row['time_fields'] = self._preview_times(fields, snapshots[work].get('fields') or [])
         _, all_types, _ = self._user(session)
@@ -808,6 +809,16 @@ class NoticeTimeline(NoticeHistory):
                     receipt['after'][name] = after
                 self.store.put_document(namespace, key, receipt)
 
+    def _verified_receipts(self, work, target, receipts):
+        values = self.store.get_document('dingtalk_message_receipts', 'record:' + work + ':' + target) or {}
+        if not values:
+            return receipts, ''
+        labels = {'start': '钉钉开始', 'update': '钉钉更新', 'end': '钉钉结束'}
+        verified = {labels[k]: datetime_text(v * 1000, seconds=True) for k, v in values.items() if k in labels}
+        return ([r for r in receipts if r['label'] not in verified]
+                + [{'label': label, 'at': at, 'verified': True} for label, at in verified.items()],
+                verified.get('钉钉开始', ''))
+
     def _notice_receipts(self, record_id):
         record_id = str(record_id or '').strip()
         return self._notice_receipts_by_target([record_id]).get(record_id, [])
@@ -864,6 +875,12 @@ class NoticeTimeline(NoticeHistory):
                                     for mapped in [item.get('mappings', {}).get(name, [])]
                                     for destination in ([mapped] if isinstance(mapped, str) else mapped)] if group['key'] == 'target' else []
                 if group['key'] == 'target':
+                    field['linked_times'] = [
+                        {'label':item['label'], 'field':destination,'record_id':item['record_id'],
+                         'value':ledger_timestamp(self.service,item['raw']['fields'].get(destination))}
+                        for item in groups[1:] for mapped in [item.get('mappings',{}).get(name,[])]
+                        for destination in ([mapped] if isinstance(mapped,str) else mapped)
+                        if '计划' not in destination]
                     field['affects'].extend(f"{item['label']} · {item['derived_mappings'][name]}（自动计算）" for item in groups[1:]
                         if name in item.get('derived_mappings', {}))
                 if group['key'] == 'target' and name in blocked:
@@ -877,4 +894,5 @@ class NoticeTimeline(NoticeHistory):
                         attachment['preview_url'] = attachment['url'] + '&preview=1'
         record_id = normalized['record_id']
         data['deliveries'] = self._event_receipts({record_id}).get(record_id, []) if work == 'event' else self._notice_receipts(record_id) if work in WORK_TYPE_LABELS else []
+        data['deliveries'], _ = self._verified_receipts(work, record_id, data['deliveries'])
         return data

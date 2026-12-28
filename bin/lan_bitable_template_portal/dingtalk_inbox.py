@@ -1,0 +1,616 @@
+"""Account-scoped message history, revision tracking and one-minute polling."""
+from contextlib import closing, contextmanager
+import datetime as dt
+import hashlib
+import json
+import logging
+from pathlib import Path
+import sqlite3
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+
+from .dingtalk_connector import Connector, DingTalkError, ZONE, timestamp, formatted
+
+NS = 'notice_ding_inbox'
+RECALLS = 'ding_recall_v1'
+AUTH_REMINDER_SECONDS = 30 * 60
+LOG = logging.getLogger(__name__)
+
+
+def digest(*parts):
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def source_since(cfg, work):
+    return cfg.get('source_since', {}).get(digest(cfg['profile'],work), 0)
+
+
+def source_allowed(cfg, cid, work, sent=None):
+    selected = cfg.get('sources', {}).get(cfg['profile'], {}).get(work)
+    return (not selected or selected == cid) and (sent is None or sent >= source_since(cfg,work))
+
+
+def allowed(runtime, owner):
+    auth = runtime.auth_manager
+    profile = auth.account_profile(owner) if owner else {}
+    scopes = auth.scopes_for_open_id(owner) if owner else []
+    return (profile.get('enabled') and profile.get('role') == 'admin'
+            and 'dingtalk_settings' in (profile.get('modules') or [])
+            and ('ALL' in scopes or auth._has_full_scope_access(list(scopes))))
+
+
+def visible(msg):
+    return {k: msg.get(k) for k in ('messageId', 'sender', 'senderId', 'text', 'createTime', 'messageType')}
+
+
+def version(msg):
+    q = msg.get('quotedMessage') or {}
+    return {'text': msg.get('text', ''), 'type': msg.get('messageType'), 'quote': q.get('messageId'),
+            'images': digest(Connector.images(msg))}
+
+
+class Archive:
+    def __init__(self, path):
+        self.path = Path(path).with_name('dingtalk_inbox.sqlite3')
+
+    @contextmanager
+    def db(self):
+        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("""CREATE TABLE IF NOT EXISTS messages(
+                room TEXT, mid TEXT, stamp INTEGER, observed INTEGER, raw TEXT, revisions TEXT,
+                PRIMARY KEY(room,mid))""")
+            db.execute("CREATE INDEX IF NOT EXISTS chat_time ON messages(room,stamp)")
+            db.execute("""CREATE TABLE IF NOT EXISTS changed(
+                room TEXT, mid TEXT, observed INTEGER, PRIMARY KEY(room,mid))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS outcomes(
+                room TEXT, mid TEXT, version TEXT, result TEXT, PRIMARY KEY(room,mid))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS time_jobs(
+                room TEXT, mid TEXT, fingerprint TEXT, due INTEGER, PRIMARY KEY(room,mid))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS media(
+                room TEXT, mid TEXT, ref TEXT, mime TEXT, content BLOB, retry INTEGER DEFAULT 0,
+                PRIMARY KEY(room,mid,ref))""")
+            db.execute("""CREATE INDEX IF NOT EXISTS missing_media ON media(room,retry)
+                          WHERE content IS NULL""")
+
+            yield db
+
+    def merge(self, room, messages, observed):
+        changed = []
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            for msg in messages:
+                mid = msg['messageId']
+                old = db.execute('SELECT * FROM messages WHERE room=? AND mid=?', (room, mid)).fetchone()
+                if old and old['observed'] > observed:
+                    continue
+                db.executemany('INSERT OR IGNORE INTO media(room,mid,ref) VALUES(?,?,?)',
+                               [(room,mid,digest(ref)) for ref in Connector.images(msg)])
+                revisions = []
+                if old:
+                    before = json.loads(old['raw'])
+                    revisions = json.loads(old['revisions'])
+                    if version(before) != version(msg):
+                        db.execute('INSERT OR REPLACE INTO changed VALUES(?,?,?)',(room,mid,observed))
+                        revisions.append({'detected': formatted(observed // 1000000000),
+                                          'text': before.get('text'), 'type': before.get('messageType')})
+                        changed.append(mid)
+                    elif before == msg:
+                        db.execute('UPDATE messages SET observed=? WHERE room=? AND mid=?',(observed,room,mid))
+                        continue
+                db.execute('INSERT OR REPLACE INTO messages VALUES (?,?,?,?,?,?)',
+                           (room, mid, timestamp(msg['createTime']), observed, json.dumps(msg, ensure_ascii=False),
+                            json.dumps(revisions, ensure_ascii=False)))
+        return changed
+
+    def cached_photo(self, room, mid, ref):
+        with self.db() as db:
+            row = db.execute('SELECT content,mime FROM media WHERE room=? AND mid=? AND ref=?',
+                             (room, mid, digest(ref))).fetchone()
+        return (row['content'], row['mime']) if row and row['content'] else None
+
+    def store_photo(self, room, mid, ref, content, mime):
+        with self.db() as db:
+            db.execute('INSERT OR REPLACE INTO media(room,mid,ref,content,mime) VALUES(?,?,?,?,?)',
+                       (room,mid,digest(ref),content,mime))
+
+    def missing(self, room):
+        with self.db() as db:
+            return db.execute('''SELECT mid,ref FROM media WHERE room=? AND content IS NULL
+                                 AND retry<=? ORDER BY retry LIMIT 32''',(room,int(time.time()))).fetchall()
+
+    def defer_photo(self, room, mid, key):
+        with self.db() as db:
+            db.execute('UPDATE media SET retry=? WHERE room=? AND mid=? AND ref=?',
+                       (int(time.time())+300,room,mid,key))
+
+    def changed(self, room):
+        with self.db() as db:
+            return dict(db.execute('SELECT mid, observed FROM changed WHERE room=? ORDER BY observed LIMIT 100',(room,)))
+
+    def checked(self, room, changes):
+        with self.db() as db:
+            db.executemany('DELETE FROM changed WHERE room=? AND mid=? AND observed=?',
+                           [(room,mid,stamp) for mid,stamp in changes.items()])
+
+    def results(self, room, updates):
+        with self.db() as db:
+            db.executemany('INSERT OR REPLACE INTO outcomes VALUES (?,?,?,?)',
+                           [(room,mid,ver,state) for mid,(ver,state) in updates.items()])
+
+    def pending(self, room, now):
+        with self.db() as db:
+            return [row['mid'] for row in db.execute("""SELECT m.mid FROM messages AS m
+                JOIN outcomes AS o USING(room,mid) WHERE m.room=? AND m.stamp BETWEEN ? AND ?
+                AND o.result IN ('pending','edit_wait') ORDER BY m.stamp LIMIT 50""",
+                (room, now-86400, now-3601))]
+
+    def queue_times(self, room, tasks):
+        with self.db() as db:
+            db.executemany('INSERT OR IGNORE INTO time_jobs VALUES (?,?,?,0)',
+                           [(room, mid, fingerprint) for mid, fingerprint in tasks])
+
+    def due_times(self, room, now):
+        with self.db() as db:
+            return db.execute('''SELECT j.mid,j.fingerprint,m.stamp FROM time_jobs j
+                JOIN messages m USING(room,mid) WHERE j.room=? AND j.due<=?
+                ORDER BY j.due,m.stamp LIMIT 12''',(room,now)).fetchall()
+
+    def finish_time(self, room, mid, revision, result, now):
+        with self.db() as db:
+            db.execute('INSERT OR REPLACE INTO outcomes VALUES (?,?,?,?)',(room,mid,revision,result))
+            if result == 'pending':
+                db.execute('UPDATE time_jobs SET due=? WHERE room=? AND mid=?',(now+300,room,mid))
+            else:
+                db.execute('DELETE FROM time_jobs WHERE room=? AND mid=?',(room,mid))
+
+    def rows(self, room, start, end):
+        with self.db() as db:
+            entries = db.execute('''SELECT messages.*,o.version,o.result FROM messages LEFT JOIN outcomes AS o
+                                   USING(room,mid) WHERE room=? AND stamp>=? AND stamp<? ORDER BY stamp, messages.rowid''',
+                                 (room, start, end))
+            return [{**json.loads(row['raw']), '_edits': json.loads(row['revisions']),
+                     '_outcome': row['result'], '_version': row['version']} for row in entries]
+
+    def get(self, room, mid):
+        with self.db() as db:
+            row = db.execute('SELECT * FROM messages WHERE room=? AND mid=?', (room, mid)).fetchone()
+            if row:
+                return {**json.loads(row['raw']), '_edits': json.loads(row['revisions'])}
+
+
+class Inbox:
+    def __init__(self, controller, runtime):
+        self.runtime, self.store = runtime, runtime.state_store
+        self.wake = threading.Event()
+        self.connector = Connector(on_login=self.wake.set)
+        self.controller = controller
+        self.archive = Archive(self.store.db_path)
+        self.stop = threading.Event()
+        self.lock = threading.RLock()
+        self.busy = threading.Lock()
+        self.worker = None
+        self.started_at = 0
+        self.downloading = set()
+        self.recall_streams = {}
+        self.photo_locks = [threading.Lock() for _ in range(12)]
+
+    def cutoff(self, cfg, profile, cid):
+        recovery = self.store.get_document(NS, 'auth:' + digest(profile)) or {}
+        return max(self.started_at, recovery.get('resume_at', 0),
+                   cfg.get('enabled_at', {}).get(digest(profile,cid), 0))
+
+    def remind_login(self, cfg, key, state, now):
+        from .portal_service import BUILDING_OPEN_ID_MAP, LI_SHILONG_OPEN_ID, external_real_write_guard
+        from upload_event_module.services.robot_webhook import send_interactive_to_open_ids
+
+        recipients = dict.fromkeys((BUILDING_OPEN_ID_MAP.get('H'), LI_SHILONG_OPEN_ID))
+        card = {'schema': '2.0', 'header': {'template': 'orange',
+                'title': {'tag': 'plain_text', 'content': '钉钉授权失效 · 请重新扫码'}},
+                'body': {'elements': [
+                    {'tag': 'markdown', 'content': f"**群消息同步已暂停**　{formatted(state['since'])} 起"},
+                    {'tag': 'markdown', 'content': '请联系灯塔管理员打开「钉钉群消息」，点击「扫码登录」，使用原监听账号授权。'},
+                    {'tag': 'markdown', 'content': '恢复后自动补拉消息，按配置校正关联记录时间，不重发通告。未恢复前每 30 分钟提醒一次。'}]}}
+        for oid in recipients:
+            if not oid or not oid.startswith('ou_'):
+                continue
+            target = digest(oid)
+            last = state['attempts'].get(target, {})
+            if now < last.get('next', 0):
+                continue
+            guard = external_real_write_guard()
+            if (self.stop.is_set() or self.wake.is_set() or self.config() != cfg or not allowed(self.runtime, cfg['owner'])
+                    or guard.get('mock_external') or not guard.get('real_write_allowed')):
+                return
+            # Reserve before posting. Unknown receipts and restarts must not cause another alert.
+            uid = last.get('retry') or str(uuid.uuid5(uuid.NAMESPACE_URL, digest(key,state['since'],target,now)))
+            state['attempts'][target] = {'next': now + AUTH_REMINDER_SECONDS}
+            self.store.put_document(NS, key, state)
+            try:
+                ok, _, results = send_interactive_to_open_ids(card, [oid], message_uuid=uid)
+                if not ok and results and results[0].get('failure_kind') in ('blocked', 'not_sent', 'bot_unavailable'):
+                    state['attempts'][target] = {'next': now + 300, 'retry': uid}
+                    self.store.put_document(NS, key, state)
+            except Exception as exc:
+                LOG.warning('钉钉扫码提醒回执未核实 %s', type(exc).__name__)
+
+    def check_login(self, cfg, status, now):
+        profile = cfg['profile']
+        key = 'auth:' + digest(profile)
+        state = self.store.get_document(NS, key) or {}
+        active = self.connector.authenticated(profile)
+        if self.stop.is_set() or self.config() != cfg:
+            return False
+        if active is False:
+            if not state.get('since'):
+                state.update(since=now, attempts={})
+                self.store.put_document(NS, key, state)
+            for cid in cfg['accounts'][profile]:
+                row = status.setdefault(cid, {})
+                if not row.get('gap_from') and not row.get('at'):
+                    row['gap_from'] = cfg.get('enabled_at', {}).get(digest(profile,cid)) or state['since']-3600
+                row.update(error='钉钉授权已失效，请使用原账号重新扫码。', failed=now)
+            self.store.put_document(NS, 'status:' + digest(profile), status)
+            self.remind_login(cfg, key, state, now)
+            return False
+        if state.get('since'):
+            if active is not True:
+                # A fresh, identity-checked read also proves recovery if status is inconclusive.
+                try:
+                    if not self.connector.directory(profile, refresh=True).get('me'):
+                        return False
+                except DingTalkError:
+                    return False
+                if self.stop.is_set() or self.config() != cfg:
+                    return False
+            # Keep this boundary after restart and across every overlapping one-hour poll.
+            self.store.put_document(NS, key, {'resume_at': now})
+        return True
+
+    def fill_gap(self, profile, cid, previous, until, *, worker=None, recent=()):
+        # Read one missed day per cycle. These rows must never enter the live dispatch batch.
+        start = previous.get('gap_from') or previous.get('at')
+        if not start and self.started_at:
+            start = timestamp(formatted(self.started_at)[:10] + ' 00:00:00')
+        if not start or start >= until:
+            return {}, {}
+        window = previous.get('gap_window', 86400)
+        end = min(start+window, until)
+        observed = time.time_ns()
+        try:
+            if recent and start >= recent[0]:
+                rows = recent[1]
+            else:
+                rows = self.connector.messages(profile,cid,start,end)
+                self.archive.merge(digest(profile,cid),rows,observed)
+            fresh = {m['messageId']:m for m in rows if start <= timestamp(m['createTime']) < end}
+            if worker:
+                worker.queue_times(fresh.values())
+        except Exception:
+            # Retry a shorter range if the connector cannot return a busy day in full.
+            return {'gap_from': start, 'gap_error': True, 'gap_window': max(300, window//2)}, {}
+        gap = {'gap_from': end, 'gap_window': min(86400, window*2)} if end < until else {}
+        return gap, fresh
+
+    def config(self):
+        return self.store.get_document(NS, 'settings') or {'revision': 0, 'profile': '', 'accounts': {}}
+
+    def check(self, owner, profile=None):
+        cfg = self.config()
+        if not allowed(self.runtime, owner) or cfg.get('owner', owner) != owner:
+            raise DingTalkError('仅绑定该连接器的全域管理员本人可用。', 403)
+        if profile is not None and (not profile or cfg['profile'] != profile):
+            raise DingTalkError('钉钉账号已切换，请刷新。', 409)
+        return cfg
+
+    def settings(self, owner):
+        cfg = self.check(owner)
+        p = cfg['profile']
+        accounts = self.connector.profiles()
+        return {'profiles': accounts, 'profile': p, 'revision': cfg['revision'],
+                'sources': cfg.get('sources', {}).get(p, {}),
+                'rules': cfg['accounts'].get(p, {}), 'status': self.status(p)}
+
+    def status(self, profile):
+        return self.store.get_document(NS, 'status:' + digest(profile)) or {}
+
+    def save(self, owner, body):
+        profile, rules = body.get('profile'), body.get('rules')
+        cfg = self.check(owner)
+        if not isinstance(profile, str) or not profile:
+            raise DingTalkError('请选择登录账号。')
+        directory = self.connector.directory(profile, refresh=True)
+        joined = {g['id'] for g in directory['groups']}
+        if 'sources' in body:
+            from .dingtalk_reconcile import WORK
+            sources = body['sources']
+            if profile != cfg['profile'] or not isinstance(sources,dict):
+                raise DingTalkError('请核对当前账号与通告来源。')
+            previous = cfg.setdefault('sources', {}).get(profile, {})
+            for work, cid in sources.items():
+                if (work not in WORK.values() or not isinstance(cid,str) or not cid
+                        or cid not in joined and previous.get(work) != cid):
+                    raise DingTalkError('请选择有效的通告分类和当前账号已加入的群。')
+            for work in previous.keys() | sources.keys():
+                if previous.get(work) != sources.get(work):
+                    cfg.setdefault('source_since', {})[digest(profile,work)] = int(time.time()) + 1
+            cfg['sources'][profile] = sources
+        if rules is not None:
+            if profile != cfg['profile'] or not isinstance(rules, dict):
+                raise DingTalkError('请先选定当前账号。')
+            clean = {}
+            for cid, rule in rules.items():
+                if not isinstance(rule, dict) or cid not in joined:
+                    raise DingTalkError('有群不属于当前账号，请重新选择。')
+                row = {k: rule.get(k) is True for k in ('time', 'approval', 'photos', 'events', 'forward','notices')}
+                if 'deadlines' in rule and (rule['deadlines'] is True)!=row['events']:
+                    row['deadlines']=rule['deadlines'] is True
+                if 'recalls' in rule and rule['recalls'] is False:
+                    row['recalls']=False
+                if row['forward'] and not row['events']:
+                    raise DingTalkError('请先启用钉钉事件接入。')
+                if (row['events'] or row.get('deadlines')) and 'event' not in self.runtime.auth_manager.account_profile(owner).get('modules', []):
+                    raise DingTalkError('当前账号缺少事件通告权限。', 403)
+                for name in ('publishers', 'approvers'):
+                    ids = rule.get(name, [])
+                    if not isinstance(ids, list) or any(not isinstance(x, str) or not x for x in ids):
+                        raise DingTalkError('群成员选择无效。')
+                    row[name] = sorted(set(ids))
+                if not row['approval']:
+                    row['approvers'] = []
+                if any(row.get(k) for k in ('time','approval','photos','events','notices','deadlines')) and not row['publishers']:
+                    raise DingTalkError('请指定可信通告发布人。')
+                if row['approval'] and (not row['approvers'] or set(row['approvers']) & set(row['publishers'])):
+                    raise DingTalkError('请选择与发布人不同的阿里确认人员。')
+                if row != cfg['accounts'].get(profile, {}).get(cid) and (row['approvers'] or row['publishers']):
+                    members = self.connector.members(profile, cid)
+                    valid = {x['id'] for x in members}
+                    if set(row['approvers']) & {x['id'] for x in members if x.get('bot')}:
+                        raise DingTalkError('机器人不能作为许可确认人。')
+                    if not set(row['approvers'] + row['publishers']) <= valid:
+                        raise DingTalkError('部分成员已不在本群，请刷新成员列表。')
+                clean[cid] = row
+            starts = cfg.setdefault('enabled_at', {})
+            previous = cfg['accounts'].get(profile,{})
+            for group, settings in clean.items():
+                if previous.get(group) != settings:
+                    starts[digest(profile,group)] = int(time.time()) + 1
+            cfg['accounts'][profile] = clean
+        if cfg.get('profile') != profile:
+            # Messages sent while this account was inactive belong to history.
+            for group in cfg['accounts'].get(profile, {}):
+                cfg.setdefault('enabled_at', {})[digest(profile,group)] = int(time.time()) + 1
+        with self.lock:
+            if self.check(owner)['revision'] != body.get('revision') or cfg['revision'] != body.get('revision'):
+                raise DingTalkError('配置已变化，请刷新后再保存。', 409)
+            cfg.update(profile=profile, owner=owner, revision=cfg['revision'] + 1)
+            self.store.put_document(NS, 'settings', cfg)
+        return {'profile': profile, 'rules': cfg['accounts'].get(profile, {}), 'revision': cfg['revision'],
+                'sources': cfg.get('sources', {}).get(profile, {}),
+                'status': self.status(profile), **directory}
+
+    def history(self, owner, profile, cid, day, refresh, since=None, until=None):
+        cfg = self.check(owner, profile)
+        me = self.connector.group(profile, cid)
+        try:
+            if since is not None or until is not None:
+                start = timestamp(since)
+                finish = timestamp(until)
+                if not start or finish < start or finish-start >= 3*86400:
+                    raise DingTalkError('时间区间无效，请检查起止时间。')
+                finish += 1
+            else:
+                start = int(dt.datetime.strptime(day, '%Y-%m-%d').replace(tzinfo=ZONE).timestamp())
+                finish = start + 86400
+        except (ValueError, TypeError):
+            raise DingTalkError('请选择日期。') from None
+        end = min(finish, int(time.time()))
+        if end < start:
+            raise DingTalkError('不能查询未来日期。')
+        room = digest(profile, cid)
+        warning = ''
+        if refresh:
+            observed = time.time_ns()
+            try:
+                messages = self.connector.messages(profile, cid, start, end)
+            except DingTalkError as exc:
+                if exc.status not in (502,503,504):
+                    raise
+                warning = str(exc)
+            else:
+                self.check(owner, profile)
+                self.archive.merge(room, messages, observed)
+                self.cache_images(owner,profile,cid)
+        rows = self.archive.rows(room, start, finish)
+        if warning and not rows:
+            raise DingTalkError(warning,502)
+        historical_before = max(self.cutoff(cfg,profile,cid), int(time.time())-3600)
+        watching = cid in cfg['accounts'].get(profile,{})
+        recalls = {r['payload']['mid']:r['payload'] for r in self.store.list_documents(RECALLS)
+                   if r['payload'].get('room')==room}
+        from .dingtalk_reconcile import notice, field_name
+        result = []
+        for m in rows:
+            msg = visible(m)
+            if m['messageId'] in recalls:
+                recalled=recalls[m['messageId']]
+                msg['recall']=recalled['status']
+                msg['rolledBack']=bool(recalled.get('rolled_back'))
+            parsed = notice(m.get('text')) if m.get('messageType') in ('text','richText') else None
+            if parsed:
+                msg.update(work=parsed[0],action=parsed[1],timeField=field_name(*parsed[:2]))
+            if parsed and not source_allowed(cfg,cid,parsed[0]):
+                msg['otherSource'] = True
+            if parsed and (not watching or timestamp(m['createTime']) < historical_before):
+                msg['archivedField'] = field_name(*parsed[:2]) or '发送时间'
+            msg.update(mine=m.get('senderId') == me, images=len(self.connector.images(m)),
+                       outcome=m['_outcome'] if m['_version']==digest(version(m)) else '',
+                       edits=m['_edits'], quotedMessage=visible(m['quotedMessage']) if m.get('quotedMessage') else None)
+            result.append(msg)
+        return {'messages': result, 'status': self.status(profile), 'day': day, 'localOnly': bool(warning)}
+
+    def cache_images(self, owner, profile, cid):
+        room = digest(profile, cid)
+        pending = self.archive.missing(room)
+        if not pending:
+            return
+        with self.lock:
+            if room in self.downloading:
+                return
+            self.downloading.add(room)
+
+        def download():
+            batch = pending
+            try:
+                while batch:
+                    for mid, key in batch:
+                        if self.stop.is_set() or self.config()['profile'] != profile:
+                            return
+                        try:
+                            m = self.archive.get(room,mid)
+                            i = [digest(ref) for ref in Connector.images(m)].index(key)
+                            self.image(owner,profile,cid,mid,i)
+                        except Exception:
+                            self.archive.defer_photo(room,mid,key)
+                    batch = self.archive.missing(room)
+            finally:
+                with self.lock:
+                    self.downloading.discard(room)
+        threading.Thread(target=download, daemon=True, name='ding-local-images').start()
+
+    def image(self, owner, profile, cid, mid, index):
+        self.check(owner, profile)
+        self.connector.group(profile, cid)
+        m = self.archive.get(digest(profile, cid), mid)
+        if not m:
+            raise DingTalkError('未找到原消息。', 404)
+        room = digest(profile,cid)
+        refs = self.connector.images(m)
+        if not 0 <= index < len(refs):
+            raise DingTalkError('图片引用已失效。',404)
+        ref = refs[index]
+        with self.photo_locks[hash((room,mid,ref)) % len(self.photo_locks)]:
+            image = self.archive.cached_photo(room,mid,ref)
+            if not image:
+                image = self.connector.photo(profile,m,index)
+                self.archive.store_photo(room,mid,ref,*image)
+        self.check(owner, profile)
+        return image
+
+    def start(self):
+        if self.worker and self.worker.is_alive():
+            return
+        self.stop.clear()
+        self.started_at = int(time.time()) + 1
+        self.worker = threading.Thread(target=self.loop, daemon=True, name='ding-chat-poll')
+        self.worker.start()
+
+    def shutdown(self):
+        self.stop.set()
+        self.wake.set()
+        from .dingtalk_recall import subscriptions
+        subscriptions(self,{})
+
+    def loop(self):
+        while not self.stop.is_set():
+            self.wake.clear()
+            start = time.monotonic()
+            try:
+                self.tick()
+            except Exception:
+                LOG.warning('钉钉群消息同步未完成，稍后核验。')
+            if not self.stop.is_set():
+                self.wake.wait(max(2, 60 - (time.monotonic() - start)))
+
+    def tick(self):
+        cfg = self.config()
+        from .dingtalk_recall import subscriptions, drain
+        if self.worker:
+            subscriptions(self,cfg)
+        p, owner = cfg['profile'], cfg.get('owner')
+        rules = cfg['accounts'].get(p, {})
+        if not rules or not self.busy.acquire(blocking=False):
+            return
+        lock = 'dingtalk:inbox:poll'
+        lease = None
+        try:
+            if not allowed(self.runtime, owner):
+                return
+            acquired, token = self.store.acquire_notice_operation_lock(lock, action='chat-read', ttl_seconds=600)
+            if not acquired:
+                return
+            lease = token
+            now = int(time.time())
+            status = self.status(p)
+            drain(self,cfg,now)
+            if not self.check_login(cfg, status, now):
+                return
+            resumed = (self.store.get_document(NS, 'auth:' + digest(p)) or {}).get('resume_at', 0)
+            def pull(cid):
+                room = digest(p, cid)
+                observed = time.time_ns()
+                rows = self.connector.messages(p, cid, now-3600, now)
+                withdrawn = {r['payload']['mid'] for r in self.store.list_documents(RECALLS)
+                             if r['payload'].get('room')==room}
+                rows = [m for m in rows if m['messageId'] not in withdrawn]
+                self.archive.merge(room, rows, observed)
+                cutoff = self.cutoff(cfg,p,cid)
+                # Never process a message missing from a fresh complete window (e.g. recalled).
+                present = {m['messageId'] for m in rows}
+                pending = self.archive.changed(room)
+                current = [m for m in self.archive.rows(room, now-3600, now+1) if m['messageId'] in present]
+                for mid in (pending.keys() | set(self.archive.pending(room,now))) - present:
+                    m = self.archive.get(room, mid)
+                    # Only resume an old edit tied to an existing event, never publish stale new events.
+                    if (m and timestamp(m['createTime']) < now-3600
+                            and self.store.get_document('ding_event_sources',digest(room,mid))):
+                        current.append(m)
+                return sorted((m for m in current if m['messageId'] not in withdrawn and timestamp(m['createTime']) >= cutoff),
+                              key=lambda m:m['createTime']), pending, rows
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                futures = {cid: pool.submit(pull, cid) for cid in rules}
+                for cid, future in futures.items():
+                    try:
+                        rows, changes, received = future.result()
+                        if self.stop.is_set() or cfg != self.config():
+                            return
+                        rule = rules[cid]
+                        counts = {}
+                        alerts = {}
+                        if rule.get('deadlines',rule.get('events')):
+                            from .dingtalk_deadlines import check
+                            try:
+                                alerts=check(self,cfg,cid,received,now)
+                            except Exception as exc:
+                                LOG.warning('事件时限提醒待重试 %s',type(exc).__name__)
+                                alerts={'deadline_error':True}
+                        if rows and any(rule.get(key) for key in ('time','photos','approval','events','notices')):
+                            from .dingtalk_reconcile import Reconcile
+                            counts = Reconcile(self, cfg, cid).process(rows)
+                        if not counts.get('pending'):
+                            self.archive.checked(digest(p, cid), changes)
+                        # The last hour may also contain missed messages from a short outage.
+                        worker = None
+                        if rule.get('time') and rule.get('publishers'):
+                            from .dingtalk_reconcile import Reconcile
+                            worker = Reconcile(self, cfg, cid)
+                        until = max(now-3600, resumed, min(self.started_at, now))
+                        gap, fresh = self.fill_gap(p, cid, status.get(cid,{}), until,
+                                                   worker=worker, recent=(now-3600,received))
+                        self.cache_images(owner,p,cid)
+                        if worker:
+                            for name, total in worker.backfill_times(fresh, now).items():
+                                counts[name] = counts.get(name, 0) + total
+                        status[cid] = {'at': now, 'count': len(received), **counts, **gap, **alerts}
+                        if cid in self.recall_streams:
+                            status[cid]['recallReady']=bool(self.recall_streams[cid].get('ready'))
+                    except Exception as exc:
+                        status[cid] = {**status.get(cid, {}), 'failed': now, 'error':
+                            str(exc) if isinstance(exc, DingTalkError) else '同步未完成，请检查账号、群权限或关联记录。'}
+                    self.store.put_document(NS, 'status:' + digest(p), status)
+        finally:
+            if lease:
+                self.store.release_notice_operation_lock(lock, lease)
+            self.busy.release()

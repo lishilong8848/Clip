@@ -1100,7 +1100,7 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
         actor = {'id':'ou_Test','channel':'feishu:oc_Chat','scopes':['E']}
         self.channel._request_context = AsyncMock(return_value=(request,actor))
         self.channel._call = AsyncMock(return_value={'conversation_id':'fixture','turns':[]})
-        card = ('灯塔运维与学练汇总\n智航数据同步\n维保通告到期未发 · 3 项\n'
+        card = ('灯塔运维与学练汇总\n智航数据同步\n昨日事件通告超时\nE楼水泵故障\n维保通告到期未发 · 3 项\n'
                 'B楼 · 1 项\nB楼维护（联系E楼）　已过截止 · 12月06日\n'
                 'E楼 · 2 项\nE楼电池　已过截止 · 12月06日\n'
                 'E楼冷机　今日到期 · 12月07日 17:00\n已完成\n'
@@ -1110,14 +1110,14 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
         result = (await self.channel.answer(message))['text']
         for part in ('E楼电池','E楼冷机','17:00','2 项','出卡时'):
             self.assertIn(part,result)
-        for part in ('B楼','不相关内容','其他同事'):
+        for part in ('B楼','不相关内容','其他同事','E楼水泵故障'):
             self.assertNotIn(part,result)
         self.channel._call.assert_awaited_once()
         invocation = self.channel._call.await_args
         self.assertEqual(invocation.args[2], 'conversation')
         self.assertRegex(invocation.kwargs['params']['operation_id'], r'^feishu_[a-f0-9]{40}$')
         info = (await self.channel.answer({**message,'question':'这是啥'}))['text']
-        for section in ('昨日学练汇总','每周学练汇总','智航数据同步','维保通告到期未发'):
+        for section in ('昨日学练汇总','每周学练汇总','智航数据同步','昨日事件通告超时','维保通告到期未发'):
             self.assertIn(section,info)
         self.assertNotIn('分享会练习',info)
         read.return_value = ('interactive',card.replace('3 项','12 项'))

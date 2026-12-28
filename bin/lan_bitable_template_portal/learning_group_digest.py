@@ -20,7 +20,7 @@ from .zhihang_data_digest import DAILY as ZHIHANG_DAILY
 LOG = logging.getLogger(__name__)
 RETRY_SECONDS = 300
 RETRY_WINDOW = 3000
-DIGEST_SECTIONS = ('maintenance', 'daily', 'weekly', 'sharing', 'zhihang', 'monthly_issues')
+DIGEST_SECTIONS = ('maintenance', 'daily', 'weekly', 'sharing', 'zhihang', 'monthly_issues', 'event_overdue')
 
 
 def digest_key(day):
@@ -113,6 +113,13 @@ def render_digest(job, *, remaining=None, preview=False):
             content.append(markdown('\n'.join(lines)))
         section('智航数据同步', content)
 
+    if report := job.get('event_overdue'):
+        content = [markdown(f'<font color="orange">**{report["summary"]}**</font>')]
+        # Keep user-supplied incident names out of Feishu markdown and mentions.
+        content.extend({'tag': 'div', 'text': {'tag': 'plain_text', 'content': detail}}
+                       for detail in report['details'])
+        section('昨日事件通告超时', content)
+
     if maintenance := job.get('maintenance'):
         items = list(maintenance['snapshot'].values()) if remaining is None else remaining
         if items:
@@ -175,9 +182,10 @@ def render_digest(job, *, remaining=None, preview=False):
 
 
 class GroupDigest:
-    def __init__(self, runtime, service, *, zhihang=None):
+    def __init__(self, runtime, service, *, zhihang=None, inbox=None):
         self.runtime, self.service = runtime, service
         self.zhihang = zhihang
+        self.inbox = inbox
         self.sharing_exercises = SharingExercises(service)
 
     def prior_share_attempt(self, job):
@@ -281,6 +289,16 @@ class GroupDigest:
                     if report:
                         job['sharing'] = report
 
+        if self.inbox:
+            from .dingtalk_deadlines import daily_report
+            try:
+                if report := daily_report(self.inbox, current.timestamp(), WEEKLY_CHAT_ID):
+                    job['event_overdue'] = report
+            except Exception as exc:
+                if waiting:
+                    raise
+                LOG.warning('昨日事件通告未完整核对，本次群卡略过该栏目 %s', type(exc).__name__)
+
     def collect_zhihang(self, job, current):
         job.pop('zhihang', None)
         job['zhihang_followup'] = None
@@ -366,7 +384,11 @@ class GroupDigest:
             remove_weekly = not weekly_due and ('weekly' in job or 'sharing' in job)
             remove_monthly = current.day != 1 and 'monthly_issues' in job
             stale_zhihang = any(item.get('error') for item in (job.get('zhihang') or {}).get('sections', []))
-            if job.get('card') and (remove_maintenance or remove_weekly or remove_monthly or stale_zhihang):
+            remove_events = False
+            if report := job.get('event_overdue'):
+                from .dingtalk_deadlines import report_allowed
+                remove_events = not report_allowed(self.inbox, report, WEEKLY_CHAT_ID)
+            if job.get('card') and (remove_maintenance or remove_weekly or remove_monthly or stale_zhihang or remove_events):
                 # The sender saves its route before posting, so only an unclaimed payload can change safely.
                 if self.delivery_status(job['uuid']) is not None:
                     job.update(status='needs_review', error='旧群卡含不符合本次发送条件的内容，请核对原回执；已停止重试。')
@@ -377,6 +399,8 @@ class GroupDigest:
                     job.pop('sharing', None)
                 if remove_monthly:
                     job.pop('monthly_issues', None)
+                if remove_events:
+                    job.pop('event_overdue')
                 if stale_zhihang:
                     self.collect_zhihang(job, current)
                 if remove_maintenance:
@@ -408,6 +432,9 @@ class GroupDigest:
             settings = service.settings()
             disabled = ('daily' in job and not settings['enabled']) or (
                 any(k in job for k in ('weekly', 'sharing', 'monthly_issues')) and not settings['weekly_report_enabled'])
+            if report := job.get('event_overdue'):
+                from .dingtalk_deadlines import report_allowed
+                disabled = disabled or not report_allowed(self.inbox, report, WEEKLY_CHAT_ID)
             if report := job.get('zhihang'):
                 disabled = disabled or not self.zhihang or not self.zhihang.joins_group() or (
                     {item['kind'] for item in report['sections']} - set(self.zhihang.members(ZHIHANG_DAILY)))

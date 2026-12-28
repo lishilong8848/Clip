@@ -1,6 +1,7 @@
 """Authenticated Lighthouse endpoints for the private stocktake engine."""
 import asyncio
 import base64
+import datetime as dt
 import hashlib
 import json
 import logging
@@ -24,8 +25,10 @@ from .stocktake_history_release import HISTORY_BYTES, HISTORY_SHA256, SEED_PATH,
 from inventory_stocktake_engine.stocktake_authority import bounded_buildings, stocktake_specialties
 
 PREFIX = "/api/inventory-management/stocktake"
+WAREHOUSE_BASE = "QmxAbhXNJaA9YKsbfZyclzhGnSd"
+RESPONSIBILITY_TABLE = "tblWg8gr341c0HzF"
 READ = ("overview", "sheet", "export", "people", "photo", "bulk-status", "sync-status", "pending-quantities")
-WRITE = {"generate":"create", "start":"update", "draft":"update", "confirm":"confirm",
+WRITE = {"generate":"create", "notify":"create", "start":"update", "draft":"update", "confirm":"confirm",
          "refresh-line":"update", "complete":"confirm", "bulk-confirm":"confirm",
          "bulk-undo":"delete", "retry-sync":"update", "photo":"update"}
 HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
@@ -194,22 +197,43 @@ class Engine:
         self.port = None
         self.secret = None
         self.effective_mode = None
+        self._assignment_cache = None
         self.closed = False
 
     def _drain_current(self):
         if self.process and self.process.poll() is None and not self.process.stdin.closed:
             self.process.stdin.close()
 
-    def maintain(self):
+    def _assignments(self):
+        from inventory_stocktake_engine.reminder_authority import assigned_roster
+        now = time.monotonic()
+        app = self.app_id
+        base = os.environ.get('FEISHU_WAREHOUSE_MANAGER_APP_TOKEN') or os.environ.get('FEISHU_WAREHOUSE_APP_TOKEN') or WAREHOUSE_BASE
+        table = os.environ.get('FEISHU_WAREHOUSE_MANAGER_TABLE_ID') or RESPONSIBILITY_TABLE
+        key = (app, base, table)
+        previous = self._assignment_cache
+        if previous and previous[0] == key and now < previous[1]:
+            return previous[2]
+        value = assigned_roster(self.runtime.auth_manager, app, base, table, self.runtime.service)
+        self._assignment_cache = (key, now+240, value)
+        return value
+
+    def maintain(self, *, manual=False):
         _, _, effective_mode = self.connect()
-        if effective_mode == "active" and os.environ.get("STOCKTAKE_ENGINE_REMINDERS") == "true":
+        if effective_mode == "active" and os.environ.get("STOCKTAKE_ENGINE_REMINDERS", "true") == "true":
             from inventory_stocktake_engine.reminder_authority import refresh_reminder_roster
+            local = dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
+            if not manual and local.day < 15 and 'STOCKTAKE_ENGINE_REMINDERS' not in os.environ:
+                return
             # Roster validation and atomic publication run off the request path.
             # The child rejects a missing, expired or other-app roster.
             try:
-                refresh_reminder_roster(self.runtime.auth_manager,
+                result = refresh_reminder_roster(self.runtime.auth_manager,
                     os.environ.get("STOCKTAKE_ENGINE_NOTICE_RESPONSIBILITIES"),
-                    self.ledger.parent / "stocktake-reminder-authority.json", self.app_id)
+                    self.ledger.parent / "stocktake-reminder-authority.json", self.app_id,
+                    source=self._assignments, escalation=(local.day,local.hour) >= (25,9))
+                if result['state'] != 'ready' or not result['recipients']:
+                    logger.warning("盘点提醒暂无已授权接收人，请检查楼栋责任人和盘点查看权限")
             except Exception as exc:
                 logger.warning("盘点提醒名单暂不可用 (%s)", type(exc).__name__)
 
@@ -258,9 +282,11 @@ class Engine:
                     "FEISHU_ORGANIZATION_", "INVENTORY_INBOUND_PHOTO_")))}
             if self.mode == "active":
                 from . import personnel_source
-                warehouse_base = "QmxAbhXNJaA9YKsbfZyclzhGnSd"
+                warehouse_base = WAREHOUSE_BASE
                 defaults = {
                     "STOCKTAKE_ENGINE_FEISHU_READ": "true",
+                    "STOCKTAKE_ENGINE_AUTO_GENERATE": "true",
+                    "STOCKTAKE_ENGINE_REMINDERS": "true",
                     "STOCKTAKE_ENGINE_RESULT_SYNC": "true",
                     "FEISHU_WAREHOUSE_INVENTORY_TABLE_ID": "tblpVtCm9X0YYcdN",
                     "FEISHU_WAREHOUSE_INBOUND_TABLE_ID": "tblZh4wODXl6u3oD",
@@ -277,6 +303,12 @@ class Engine:
                     defaults["FEISHU_ACTIVE_EMPLOYEE_TABLE_ID"] = personnel_source.TABLE_ID
                 for key, value in defaults.items():
                     env.setdefault(key, value)
+                if env['STOCKTAKE_ENGINE_REMINDERS'] == 'true' and not env.get('STOCKTAKE_ENGINE_PUBLIC_URL'):
+                    try:
+                        from public_access.provisioning import read_deployment
+                        env['STOCKTAKE_ENGINE_PUBLIC_URL'] = read_deployment()[1].public_url
+                    except (OSError, KeyError, ValueError):
+                        logger.warning("盘点卡片缺少 HTTPS 地址，仍正常调度盘点生成")
             env.update(credentials)
             env.update(STOCKTAKE_ENGINE_MODE=self.mode, STOCKTAKE_ENGINE_PORT="0", STOCKTAKE_ENGINE_KEY=secret,
                        STOCKTAKE_ENGINE_RUNTIME=str(runtime), STOCKTAKE_ENGINE_STORE=str(self.ledger),
@@ -486,6 +518,8 @@ def install_inventory_stocktake_portal(app, controller, runtime, *, engine=None,
                 headers["content-type"] = request.headers.get("content-type", "")
             try:
                 port, secret, effective = await connect_after_history()
+                if action == 'notify' and effective == 'active':
+                    await asyncio.to_thread(engine.maintain, manual=True)
                 if method == "POST" and effective == "readonly":
                     return error(403, "历史盘点账本仅可查看，尚未核验接管")
                 # Uploading a photo or waiting for the engine can outlive a read, export or write grant.

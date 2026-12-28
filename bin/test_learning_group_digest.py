@@ -294,14 +294,72 @@ class GroupDigestTests(unittest.TestCase):
         self.assertNotIn('note', {item['tag'] for item in preview['body']['elements']})
         self.assertTrue(card_requires_agent(group.render_digest(job)))
 
+    def connect_events(self, *, late=True):
+        from lan_bitable_template_portal import dingtalk_deadlines as dd
+        from lan_bitable_template_portal.portal_service import MaintenancePortalService
+        inbox = self.digest.inbox = Mock(store=self.plans.store)
+        inbox.runtime.service = object.__new__(MaintenancePortalService)
+        inbox.runtime.auth_manager.account_profile.return_value = dict(
+            role='admin', enabled=True, modules=['event', 'dingtalk_settings'])
+        inbox.runtime.auth_manager.scopes_for_open_id.return_value = ['ALL']
+        inbox.stop.is_set.return_value = False
+        inbox.config.return_value = dict(owner='admin', profile='p', accounts={
+            'p': {'cid': {'publishers': ['publisher'], 'deadlines': True}}})
+        inbox.connector.messages.return_value = [dict(
+            messageId='id', messageType='text', senderId='publisher',
+            createTime='2026-12-06 09:02:01' if late else '2026-12-06 09:02:00',
+            text='【事件通告】状态：新增\n【标题】EA118机房B楼I3级事件通报水泵\n'
+                 '【时间】2026-12-06 09:00:00\n【概述】水泵故障\n【进度】检查中')]
+        self.enterContext(patch.object(dd, 'external_real_write_guard', self.guard))
+        return inbox
+
+    def test_no_late_notices_leave_no_section(self):
+        self.add_content()
+        self.connect_events(late=False)
+        sent = self.tick()
+        self.assertNotIn('event_overdue', sent)
+        self.assertNotIn('昨日事件通告超时', str(sent['card']))
+        self.assertIn('昨日学练汇总', str(sent['card']))
+        self.send.assert_called_once()
+
+    def test_unclaimed_retry_removes_events_if_monitor_disabled(self):
+        self.add_content()
+        inbox = self.connect_events()
+        self.send.side_effect = TimeoutError
+        self.assertIn('event_overdue', self.tick())
+        inbox.config.return_value['accounts']['p']['cid']['deadlines'] = False
+        self.plans.advance()
+        self.send.side_effect = self.receipt
+        sent = self.tick()
+        self.assertEqual(sent['status'], 'sent')
+        self.assertNotIn('昨日事件通告超时', str(sent['card']))
+        self.assertIn('昨日学练汇总', str(sent['card']))
+
+    def test_incomplete_event_scan_does_not_block_other_sections_indefinitely(self):
+        self.add_content()
+        inbox = self.connect_events()
+        inbox.connector.messages.side_effect = TimeoutError
+        self.tick()
+        self.send.assert_not_called()
+        self.plans.advance(10)
+        sent = self.tick()
+        self.assertNotIn('event_overdue', sent)
+        self.assertIn('昨日学练汇总', str(sent['card']))
+        self.send.assert_called_once()
+
     def test_one_card_all_sections_and_completion_keeps_learning(self):
         self.add_content()
+        inbox = self.connect_events()
         self.assertIsNone(self.digest.tick(self.plans.current.replace(hour=8)))
+        inbox.connector.messages.assert_not_called()
         self.send.assert_not_called()
         receipt = self.tick()
         self.assertEqual(receipt['status'], 'sent')
         card = receipt['card']
         raw = json.dumps(card, ensure_ascii=False)
+        self.assertEqual(raw.count('昨日事件通告超时'), 1)
+        self.assertIn('12-06 · 1 起事件，1 条通告超时', raw)
+        self.assertIn('09:02:01 新增通告 超1秒', raw)
         for phrase in ('维保通告到期未发', '昨日学练汇总', '每周学练汇总', '本周发布分享会', '75%'):
             self.assertIn(phrase, raw)
         self.assertIn('<font color=\\"grey\\">2026-12-07（北京时间）</font>', raw)
@@ -322,6 +380,8 @@ class GroupDigestTests(unittest.TestCase):
         updated = json.dumps(deadlines.complete_from_card(self.runtime, payload, 'cli_fixture')['card'], ensure_ascii=False)
         self.assertNotIn('recFixture', updated)
         self.assertIn('本卡维保提醒已处理。', updated)
+        self.assertIn('昨日事件通告超时', updated)
+        self.assertIn('水泵故障', updated)
         self.assertIn('昨日学练汇总', updated)
         self.assertIn('本周发布分享会', updated)
         self.assertEqual(self.service._get('sharing_delivery', 'weekly:2026-11-30:group')['message_id'], 'om_fixture')
@@ -535,6 +595,7 @@ class GroupDigestTests(unittest.TestCase):
 
     def test_retry_after_restart_reuses_frozen_payload_and_uuid(self):
         self.add_content()
+        inbox = self.connect_events()
         self.send.side_effect = TimeoutError
         first = self.tick()
         self.assertEqual(first['status'], 'pending')
@@ -542,10 +603,12 @@ class GroupDigestTests(unittest.TestCase):
         self.daily_report['completed'].clear()
         self.plans.records.clear()
         self.plans.advance()
-        restarted = group.GroupDigest(self.runtime, self.service)
+        restarted = group.GroupDigest(self.runtime, self.service, inbox=inbox)
         restarted.deliver = Mock(side_effect=self.receipt)
         self.digest = restarted
         sent = self.tick()
+        inbox.connector.messages.assert_called_once()
+        self.assertIn('昨日事件通告超时', str(sent['card']))
         self.assertEqual((sent['uuid'], sent['card']), (first['uuid'], first['card']))
         self.assertEqual(sent['status'], 'sent')
         self.tick()

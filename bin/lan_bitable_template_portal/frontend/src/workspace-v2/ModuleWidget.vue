@@ -46,6 +46,7 @@ pages.daily_inspection=lazy(()=>import('../components/DailyInspectionPage.vue'))
 pages.cold_source=lazy(()=>import('../components/ColdSourceMonitorPage.vue'));
 pages.notice_timeline=lazy(()=>import('./NoticeTimeline.vue'));
 pages.dingtalk_sync=lazy(()=>import('./DingtalkSyncPage.vue'));
+pages.dingtalk_messages=lazy(()=>import('./DingMessages.vue'));
 pages.documents=lazy(()=>import('../components/DocumentLibraryPage.vue'));
 function initial(){const entry=userNavigationModules(props.user).find(module=>module.id===props.item.module);const url=new URL(entry?.path||'/',location.origin);if(props.item.module!=='inventory_stocktake')url.searchParams.set('scope',props.scope);if(props.item.module==='water')url.searchParams.set('water_view','records');if(props.initialUrl){const target=new URL(props.initialUrl,location.origin);const kind=moduleForRoute(target);if(target.origin===location.origin&&(kind===props.item.module||props.item.module==='notices'&&(NOTICE_IDS.includes(kind)||kind==='all'))&&(!target.searchParams.get('scope')||props.scopes.some(s=>s.value===target.searchParams.get('scope'))))return target;}return url;}
 const route=ref(initial()),history=ref<URL[]>([]),filterTarget=ref<HTMLElement|null>(null),error=ref('');
@@ -94,6 +95,7 @@ const pageProps=computed(()=>{
   const common={scope:localScope.value,scopeOptions:viewScopeOptions.value,isAdmin:admin,checking:false,loggedIn:true,loginUrl:'/api/auth/login'};
   switch(pageName.value){
     case 'notice_timeline':return {...common,user:props.user};
+    case 'dingtalk_messages':
     case 'dingtalk_sync':return {};
     case 'water':return {...common,initialView:p.get('water_view')==='overview'?'overview':'records'};
     case 'risk_inspection':return {...common,releaseId:p.get('id')||'',view:p.get('view')||''};

@@ -131,6 +131,7 @@ EXCLUDE_TOP_LEVEL = {
 
 
 EXCLUDE_DIR_NAMES = {
+    ".dws", "dws-runtime-cache",
     "dingtalk_automation",
     ".deepcode",
     ".agents",
@@ -471,6 +472,18 @@ SMOKE_IMPORT_MODULES = [
     "lan_bitable_template_portal.plan_convergence",
     "lan_bitable_template_portal.zhihang_data_routes",
     "lan_bitable_template_portal.dingtalk_sync_routes",
+    "lan_bitable_template_portal.dingtalk_connector",
+    "lan_bitable_template_portal.dingtalk_runtime",
+    "lan_bitable_template_portal.dingtalk_login",
+    "lan_bitable_template_portal.dingtalk_match",
+    "lan_bitable_template_portal.dingtalk_binding",
+    "lan_bitable_template_portal.dingtalk_deadlines",
+    "lan_bitable_template_portal.dingtalk_recall",
+    "lan_bitable_template_portal.dingtalk_inbox",
+    "lan_bitable_template_portal.dingtalk_inbox_routes",
+    "lan_bitable_template_portal.dingtalk_import",
+    "lan_bitable_template_portal.dingtalk_events",
+    "lan_bitable_template_portal.dingtalk_reconcile",
     "lan_bitable_template_portal.dingtalk_auto",
     "lan_bitable_template_portal.dingtalk_export",
     "lan_bitable_template_portal.dingtalk_sync",
@@ -1632,6 +1645,8 @@ def _is_runtime_data_path(path: Path, root: Path | None = None, *, relative_path
         return True
 
     lowered_parts = tuple(str(part).lower() for part in parts)
+    if {".dws", "dws-runtime-cache"}.intersection(lowered_parts):
+        return True
 
     if {"inventory-stocktake-photos", "stocktake-runtime-cache", "stocktake-local-authority"}.intersection(lowered_parts):
         return True
@@ -2892,6 +2907,38 @@ def _publish_patch(patch_zip: Path, manifest_path: Path, manifest: dict) -> None
     log("飞书补丁上传、下载及发布清单回读核验通过；后续仅从飞书多维表检查和下载更新。")
 
 
+def _prepare_dws():
+    """Only the pinned, unmodified Windows asset (includes LICENSE/NOTICE)."""
+    from bin.lan_bitable_template_portal import dingtalk_runtime as dws
+    dest = PROJECT_ROOT / dws.ARCHIVE
+    if not dws.checked(dest, dws.ZIP_SHA):
+        local = (Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming")
+                 / "npm/node_modules/dingtalk-workspace-cli/assets" / dest.name)
+        if dws.checked(local, dws.ZIP_SHA):
+            payload = local.read_bytes()
+        else:
+            import tarfile
+            import urllib.request
+            log(f"正在获取钉钉连接器 Windows 版 {dws.VERSION}")
+            url = f"https://registry.npmjs.org/dingtalk-workspace-cli/-/dingtalk-workspace-cli-{dws.VERSION}.tgz"
+            with urllib.request.urlopen(url, timeout=90) as response, tarfile.open(fileobj=response, mode="r|gz") as tar:
+                for entry in tar:
+                    if entry.name == "package/assets/" + dest.name and entry.isfile() and entry.size < 40 * 1024**2:
+                        payload = tar.extractfile(entry).read()
+                        break
+                else:
+                    raise RuntimeError("未找到钉钉连接器 Windows 安装包。")
+        dws.install(dest, payload, dws.ZIP_SHA)
+    log(f"钉钉连接器 {dws.VERSION} 校验通过，将随灯塔更新。")
+
+
+def _check_dws_output(output):
+    if (PROJECT_ROOT / 'bin/lan_bitable_template_portal/dingtalk_connector.py').is_file():
+        from bin.lan_bitable_template_portal import dingtalk_runtime as dws
+        if not dws.checked(output / dws.ARCHIVE, dws.ZIP_SHA):
+            raise RuntimeError("更新包缺少有效的钉钉连接器。")
+
+
 def copy_project(dist_dir: Path, *, stocktake_history_seed: bytes | None = None,
                  alarm_scan_seed: bytes | None = None) -> None:
 
@@ -2940,6 +2987,7 @@ def copy_project(dist_dir: Path, *, stocktake_history_seed: bytes | None = None,
     _assert_no_runtime_data_in_output(dist_dir, "完整构建产物")
     _assert_no_development_files_in_output(dist_dir, "完整构建产物")
     _assert_stocktake_engine_in_output(dist_dir)
+    _check_dws_output(dist_dir)
 
 
 
@@ -3199,6 +3247,7 @@ def build_patch(
         proof_path.write_text(json.dumps({**proof, "archive_source": stocktake_archive_source}, ensure_ascii=False), encoding="utf-8")
         log("盘点运行包与已发布版本一致，本补丁复用原运行包；缺失时从原飞书发布获取。")
     _assert_stocktake_engine_in_output(patch_dir, archive_source=stocktake_archive_source)
+    _check_dws_output(patch_dir)
 
     deleted = 0
 
@@ -3688,6 +3737,7 @@ def main() -> None:
 
         log("未找到可用的打包解释器，跳过运行时依赖安装。")
 
+    _prepare_dws()
     _ensure_lighthouse_distribution(build_python or sys.executable)
     _ensure_photo_location_distribution(build_python or sys.executable, publish=not args.skip_upload)
 

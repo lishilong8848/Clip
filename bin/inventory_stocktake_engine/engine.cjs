@@ -190,26 +190,27 @@ function instantiate(options, authority) {
                'Lighthouse recipient registry unavailable or expired');
       return roster;
     };
-    const publicUrl = new URL(process.env.STOCKTAKE_ENGINE_PUBLIC_URL);
-    required(publicUrl.protocol === 'https:' && !publicUrl.search && !publicUrl.hash &&
-             !publicUrl.username && !publicUrl.password, 'Reminder URL must be a trusted HTTPS origin/path');
     const sender = new InventoryOutboundApprovalGateway(http);
     const access = { feishuPrincipal: (openId, appId) => {
       const { principals } = readRoster();
       const principal = Object.hasOwn(principals, openId) ? principals[openId] : null;
       return appId === process.env.FEISHU_APP_ID && validPrincipal(principal) ? principal : null;
     } };
-    const directory = { async resolveApprovers(building) {
-      const { warehouseResponsibleByBuilding } = readRoster();
+    const recipients = async (building, escalation) => {
+      const roster = readRoster();
+      const warehouseResponsibleByBuilding = escalation ? roster.escalationByBuilding : roster.warehouseResponsibleByBuilding;
+      required(warehouseResponsibleByBuilding, 'Stocktake escalation roster is not ready');
       const ids = Object.hasOwn(warehouseResponsibleByBuilding, building) ? warehouseResponsibleByBuilding[building] : [];
       required(Array.isArray(ids) && ids.every(value => typeof value === 'string' && /^ou_[A-Za-z0-9_-]+$/.test(value)),
                'Invalid trusted Lighthouse warehouse recipients');
       return ids.map(openId => ({ openId }));
-    } };
+    };
+    const directory = { resolveApprovers: building => recipients(building,false) };
     reminders = new InventoryStocktakeReminderService(store,
       directory, access, sender, {
         now: Date.now, enabled: () => options.reminders && !options.stopping,
-        appId: () => process.env.FEISHU_APP_ID, publicBaseUrl: () => publicUrl.toString(),
+        escalationRecipients: building => recipients(building,true),
+        appId: () => process.env.FEISHU_APP_ID, publicBaseUrl: () => process.env.STOCKTAKE_ENGINE_PUBLIC_URL,
       });
   }
   const generation = new InventoryStocktakeGenerationService(store, source, sheets, reminders);
@@ -352,6 +353,17 @@ function routes(app, options, services, inflight) {
     const summary = typeof sync.summarize === 'function' && month >= '2026-10'
       ? sync.summarize(sheet?.lines || []) : sync.summary(month, building, scope, p);
     return { ...summary, workerEnabled: options.sync };
+  });
+  post('notify', 'create', (input, p, actor) => {
+    const { stocktakeMonth } = moduleOf('inventory-stocktake.rules');
+    const {month, buildings, clientMutationId} = input;
+    const allowed = businessBuildingsForAction(p, {module:'stocktake',action:'create'});
+    if (month !== stocktakeMonth() || !Array.isArray(buildings) || !buildings.length ||
+        buildings.length > allowed.length || new Set(buildings).size !== buildings.length ||
+        buildings.some(b => !allowed.includes(b)) || typeof clientMutationId !== 'string' ||
+        !/^[a-zA-Z0-9_-]{8,128}$/.test(clientMutationId)) throw new ForbiddenException('请核对本月盘点楼栋和操作权限');
+    if (!services.reminders || options.mode !== 'active') throw new ServiceUnavailableException('盘点提醒未启用');
+    return services.reminders.manual(month,buildings,JSON.stringify([actor,month,clientMutationId]));
   });
   post('generate', 'create', (input, p, actor) => {
     const receipt = generation.request(input, p, actor);

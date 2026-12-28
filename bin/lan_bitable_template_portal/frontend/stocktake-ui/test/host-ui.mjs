@@ -58,6 +58,10 @@ export function fixture() {
         return send(200,photo);
       }
       const payload=JSON.parse(body.toString());state.writes.push({action,id:payload.clientMutationId,body:payload});
+      if(action==='notify'){
+        assert.ok(payload.month===month && payload.buildings.length && payload.buildings.every(b=>state.buildings.includes(b)));
+        return send(200,{results:payload.buildings.map(building=>({building,status:'sent',sent:1}))});
+      }
       if(action==='generate'){
         state.unstarted=false;
         return send(202,{id:'fixture-generation',month,status:'success',attempts:1,createdAt:at,updatedAt:at,retryAt:null,buildings:[]});

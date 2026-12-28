@@ -26,6 +26,18 @@ export interface StocktakePhotoTarget {
   recordId: string;
   scope: StocktakeScope;
 }
+export interface StocktakeNotifyRequest {
+  month: string;
+  buildings: WarehouseBuilding[];
+  clientMutationId: string;
+}
+export interface StocktakeNotifyResult {
+  results: Array<{
+    building: WarehouseBuilding;
+    status: 'sent' | 'completed' | 'missing' | 'pending' | 'review' | 'unavailable';
+    sent: number;
+  }>;
+}
 
 export function stocktakePhotoUrl(target: StocktakePhotoTarget, id: string, variant: 'thumbnail' | 'original') {
   const query = new URLSearchParams({ ...target, id, variant, browse: '1' });
@@ -113,6 +125,20 @@ export const startStocktake = (request: StocktakeWriteRequest) =>
   write<StocktakeSheet>('start', request);
 export const generateStocktake = (request: StocktakeGenerationRequest) =>
   write<StocktakeGeneration>('generate', request);
+export function isStocktakeTimeout(error: unknown) {
+  const failure = error as { code?: string; name?: string; response?: { status?: number } } | null;
+  return ['ECONNABORTED', 'ETIMEDOUT', 'ERR_NETWORK'].includes(failure?.code || '') ||
+    failure?.name === 'TimeoutError';
+}
+export async function notifyStocktake(request: StocktakeNotifyRequest): Promise<StocktakeNotifyResult> {
+  const response = await write<StocktakeNotifyResult>('notify', request);
+  const statuses: Array<StocktakeNotifyResult['results'][number]['status']> = ['sent', 'completed', 'missing', 'pending', 'review', 'unavailable'];
+  if (!Array.isArray(response?.results) || response.results.some(row =>
+    !row || typeof row.building !== 'string' || !statuses.includes(row.status) ||
+    !Number.isSafeInteger(row.sent) || row.sent < 0))
+    throw new Error('通知结果返回格式异常，请重试');
+  return response;
+}
 export const getStocktakeBulkTask = (
   task: Pick<StocktakeBulkTask, 'id' | 'month' | 'building'>,
 ) =>
