@@ -21,9 +21,10 @@ def install_inbox(app, controller, runtime):
     app.add_event_handler('shutdown', inbox.connector.close)
 
     def handle(owner, action, p, args, body, session_key, session):
-        inbox.check(owner)
         if action == 'settings':
             return inbox.settings(owner)
+        if action not in ('groups', 'history', 'image'):
+            inbox.check(owner)
         if action == 'login':
             return inbox.connector.login(session_key)
         if action in ('login-status', 'login-cancel'):
@@ -48,15 +49,21 @@ def install_inbox(app, controller, runtime):
                 if lease:
                     inbox.store.release_notice_operation_lock('dingtalk:inbox:poll',lease)
                 inbox.busy.release()
-        inbox.check(owner, p)
         cid = args.get('cid', '')
         if action == 'groups':
+            cfg, manage = inbox.view_access(owner, p)
             data = inbox.connector.directory(p, refresh=True)
+            if not manage:
+                current, _ = inbox.view_access(owner, p)
+                if current != cfg:
+                    raise DingTalkError('监听设置已变更，请刷新。', 409)
+                return {'groups': [g for g in data['groups'] if g['id'] in cfg['accounts'].get(p, {})]}
         elif action == 'members':
+            inbox.check(owner, p)
             data = {'members': [dict(x) for x in inbox.connector.members(p, cid)]}
         elif action == 'history':
-            data = inbox.history(owner, p, cid, args.get('day'), args.get('cached') != '1',
-                                 args.get('since'),args.get('until'))
+            return inbox.history(owner, p, cid, args.get('day'), args.get('cached') != '1',
+                                 args.get('since'), args.get('until'))
         elif action == 'image':
             index = args.get('index', '0')
             if not index.isdecimal() or len(index) > 3:
@@ -80,9 +87,9 @@ def install_inbox(app, controller, runtime):
                     or request.cookies.get(COOKIE) or getattr(request.state, 'admin_impersonation_session', None)
                     or session.get('source') == 'admin_impersonation'
                     or topic_execution(runtime.auth_manager, session) is not None):
-                raise DingTalkError('请使用管理员本人账号。', 403)
+                raise DingTalkError('请使用本人账号登录。', 403)
             if request.url.path == PAGE:
-                await asyncio.to_thread(inbox.check, owner)
+                await asyncio.to_thread(inbox.view_access, owner)
                 return RedirectResponse('/assets/workspace-v2/index.html?' + urlencode({'__page': PAGE}), 302)
             action = request.path_params['action']
             body = {}

@@ -1149,6 +1149,58 @@ class InboxTests(unittest.TestCase):
             edit.assert_called_once()
         self.delivery.assert_called_once()
 
+    def test_view_module_only_reads_listened_group_denies_post_and_revocation(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from lan_bitable_template_portal import dingtalk_inbox_routes as routes
+        from lan_bitable_template_portal.module_access import module_denial
+        app=FastAPI()
+        session={'user':{'open_id':'viewer'}}
+        self.ctrl._current_session.return_value=session
+        self.ctrl._request_base_url.return_value='http://testserver'
+        self.ctrl._read_json_request = AsyncMock(return_value={})
+        self.runtime.auth_manager.account_profile.return_value=dict(enabled=True,role='building',level='L4',modules=['dingtalk_messages'])
+        self.inbox.connector.directory.return_value=dict(self.inbox.connector.directory.return_value,
+            groups=[{'id':'cid1','name':'测试群'},{'id':'cid2','name':'非监听群'},{'id':'cid3','name':'其他群'}])
+        self.inbox.connector.messages.return_value=[]
+        self.inbox.save = Mock(side_effect=AssertionError('configure forbidden'))
+        headers={'Origin':'http://testserver'}
+        with patch.object(routes,'Inbox',return_value=self.inbox),patch.object(routes,'topic_execution',return_value=None):
+            routes.install_inbox(app,self.ctrl,self.runtime)
+            @app.middleware('http')
+            async def guard(request,call_next):
+                denied=await module_denial(request,self.ctrl,self.runtime)
+                return denied if denied is not None else await call_next(request)
+            client=TestClient(app)
+            page=client.get(routes.PAGE,follow_redirects=False)
+            self.assertEqual(page.status_code,302)
+            groups=client.get(routes.API+'/groups',params={'profile':'a:u'})
+            self.assertEqual(groups.status_code,200)
+            self.inbox.connector.directory.side_effect=cli.DingTalkError('changed',409)
+            self.assertEqual(client.get(routes.API+'/groups',params={'profile':'a:u'}).status_code,409)
+            self.inbox.connector.directory.side_effect=None
+            groups=client.get(routes.API+'/groups',params={'profile':'a:u'})
+            self.assertEqual(groups.status_code,200)
+            self.assertEqual([g['id'] for g in groups.json()['data']['groups']],['cid1'])
+            message=self.msg()
+            self.inbox.archive.merge(self.worker.room,[message],time.time_ns())
+            result=client.get(routes.API+'/history',params={'profile':'a:u','cid':'cid1','day':message['createTime'][:10]})
+            self.assertEqual(result.status_code,200)
+            self.assertEqual(result.json()['data']['messages'][0]['messageId'],message['messageId'])
+            self.inbox.connector.messages.assert_not_called()
+            self.assertEqual(client.get(routes.API+'/members',params={'profile':'a:u','cid':'cid1'}).status_code,403)
+            self.assertEqual(client.get(routes.API+'/history',params={'profile':'a:u','cid':'cid2'}).status_code,403)
+            self.assertEqual(client.get(routes.API+'/history',params={'profile':'a:u','cid':'cid3'}).status_code,403)
+            self.runtime.auth_manager.account_profile.return_value['modules']=['dingtalk_settings']
+            self.assertEqual(client.get(routes.API+'/history',params={'profile':'a:u','cid':'cid1'}).status_code,403)
+            self.assertEqual(client.post(routes.API+'/configure',params={'profile':'a:u'},headers=headers,json={}).status_code,403)
+            self.assertEqual(client.get(routes.API+'/groups').status_code,403)
+            self.inbox.save.assert_not_called()
+            self.runtime.auth_manager.account_profile.return_value['modules']=[]
+            self.assertEqual(client.get(routes.PAGE,follow_redirects=False).status_code,403)
+            self.assertEqual(client.get(routes.API+'/history',params={'profile':'a:u','cid':'cid1'}).status_code,403)
+            client.close()
+
     def test_inbox_routes_require_real_owner_and_same_origin(self):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient

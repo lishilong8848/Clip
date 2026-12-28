@@ -19,7 +19,7 @@ const branches = {
   administration: [
     ['人员与权限', ['settings:permissions', 'signatures']],
     ['业务配置', ['settings:mop']],
-    ['消息推送', ['settings:feishu', 'settings:dingtalk', 'settings:alarm-scan', 'settings:alarm-auto', 'dingtalk_sync']],
+    ['消息推送', ['settings:feishu', 'settings:dingtalk', 'dingtalk_messages', 'settings:alarm-scan', 'settings:alarm-auto', 'dingtalk_sync']],
     ['数据与系统', ['usage_statistics', 'zhihang_data', 'notice_history', 'settings:development']],
     ['待下架功能', ['plan_convergence', 'daily']],
   ],

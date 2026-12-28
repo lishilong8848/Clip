@@ -114,45 +114,67 @@ def _manifest_spec(manifest):
     return spec
 
 
+def _read_verified_parts(spec, folder, mirror_factory, output=None):
+    """Recalculate the whole archive from remote bytes, keeping only one part on disk."""
+    mirror = mirror_factory(table=PATCH_TABLE)
+    digest = hashlib.sha256()
+    size = 0
+    downloaded = folder / 'part.bin'
+    try:
+        for part in spec['parts']:
+            logging.info('飞书补丁下载：分片 %s/%s', part['index'], len(spec['parts']))
+            for attempt in range(3):
+                try:
+                    mirror.download_part(part, downloaded)
+                    if downloaded.stat().st_size != part['size'] or checksum(downloaded) != part['sha256']:
+                        raise ValueError('飞书补丁分片校验失败。')
+                    break
+                except Exception as exc:
+                    received = downloaded.stat().st_size if downloaded.exists() else 0
+                    logging.warning('飞书补丁分片下载未完成（%s/3）：分片 %s/%s，已接收 %.2f/%.2f MiB，原因=%s%s',
+                                    attempt + 1, part['index'], len(spec['parts']),
+                                    received / 1024 ** 2, part['size'] / 1024 ** 2,
+                                    type(exc).__name__, '，稍后重试' if attempt < 2 else '，保留原补丁')
+                    downloaded.unlink(missing_ok=True)
+                    if attempt == 2:
+                        raise
+                    time.sleep(2 * (attempt + 1))
+            logging.info('飞书补丁分片校验通过：%s/%s', part['index'], len(spec['parts']))
+            with downloaded.open('rb') as source:
+                while chunk := source.read(1024 * 1024):
+                    digest.update(chunk)
+                    size += len(chunk)
+                    if output is not None:
+                        output.write(chunk)
+            downloaded.unlink()
+        if size != spec['size'] or digest.hexdigest() != spec['sha256']:
+            raise ValueError('飞书补丁整包校验失败。')
+    finally:
+        mirror.close()
+
+
 def download_patch(manifest, target, *, mirror_factory=FeishuRuntimeMirror):
     spec = _manifest_spec(manifest)
     target = Path(target)
-    mirror = mirror_factory(table=PATCH_TABLE)
-    try:
-        with tempfile.TemporaryDirectory(prefix='.feishu-patch-', dir=target.parent) as temp:
-            folder = Path(temp)
-            assembled = folder / 'patch.zip'
-            with assembled.open('wb') as output:
-                for part in spec['parts']:
-                    downloaded = folder / 'part.bin'
-                    logging.info('飞书补丁下载：分片 %s/%s', part['index'], len(spec['parts']))
-                    for attempt in range(3):
-                        try:
-                            mirror.download_part(part, downloaded)
-                            if downloaded.stat().st_size != part['size'] or checksum(downloaded) != part['sha256']:
-                                raise ValueError('飞书补丁分片校验失败。')
-                            break
-                        except Exception as exc:
-                            received = downloaded.stat().st_size if downloaded.exists() else 0
-                            logging.warning('飞书补丁分片下载未完成（%s/3）：分片 %s/%s，已接收 %.2f/%.2f MiB，原因=%s%s',
-                                            attempt + 1, part['index'], len(spec['parts']),
-                                            received / 1024 ** 2, part['size'] / 1024 ** 2,
-                                            type(exc).__name__, '，稍后重试' if attempt < 2 else '，保留原补丁')
-                            downloaded.unlink(missing_ok=True)
-                            if attempt == 2:
-                                raise
-                            time.sleep(2 * (attempt + 1))
-                    logging.info('飞书补丁分片校验通过：%s/%s', part['index'], len(spec['parts']))
-                    with downloaded.open('rb') as source:
-                        shutil.copyfileobj(source, output, 1024 * 1024)
-                    downloaded.unlink()
-            if assembled.stat().st_size != spec['size'] or checksum(assembled) != spec['sha256']:
-                raise ValueError('飞书补丁整包校验失败。')
-            assembled.replace(target)
-            logging.info('飞书补丁整包大小及 SHA256 校验通过')
-    finally:
-        mirror.close()
+    with tempfile.TemporaryDirectory(prefix='.feishu-patch-', dir=target.parent) as temp:
+        folder = Path(temp)
+        assembled = folder / 'patch.zip'
+        with assembled.open('wb') as output:
+            _read_verified_parts(spec, folder, mirror_factory, output)
+        if assembled.stat().st_size != spec['size'] or checksum(assembled) != spec['sha256']:
+            raise ValueError('飞书补丁整包校验失败。')
+        assembled.replace(target)
+        logging.info('飞书补丁整包大小及 SHA256 校验通过')
     return target
+
+
+def _publish_temp_dir(archive):
+    # Upload needs the local parts. Verification only needs one part after they are removed.
+    required = archive.stat().st_size + 8 * 1024 ** 2
+    for folder in (Path(tempfile.gettempdir()), archive.parent):
+        if shutil.disk_usage(folder).free >= required:
+            return folder
+    raise OSError(28, f'飞书补丁临时目录可用空间不足，至少需要 {required / 1024 ** 2:.1f} MiB。')
 
 
 def publish_patch(archive, manifest, journal, *, mirror_factory=FeishuRuntimeMirror):
@@ -163,7 +185,8 @@ def publish_patch(archive, manifest, journal, *, mirror_factory=FeishuRuntimeMir
             'platform': 'windows_amd64', 'base': BASE, 'table': PATCH_TABLE,
             'sha256': manifest['zip_sha256'], 'size': manifest['zip_size'], 'parts': []}
     journal.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='.publish-feishu-patch-', dir=archive.parent) as temp:
+    staging = _publish_temp_dir(archive)
+    with tempfile.TemporaryDirectory(prefix='.publish-feishu-patch-', dir=staging) as temp:
         folder = Path(temp)
         with archive.open('rb') as source:
             while content := source.read(PART_BYTES):
@@ -183,5 +206,8 @@ def publish_patch(archive, manifest, journal, *, mirror_factory=FeishuRuntimeMir
             spec = mirror.publish(spec, folder, journal, component='portal_patch')
         finally:
             mirror.close()
-        download_patch({**manifest, 'feishu_patch': spec}, folder / 'verified.zip', mirror_factory=mirror_factory)
+    verified = _manifest_spec({**manifest, 'feishu_patch': spec})
+    with tempfile.TemporaryDirectory(prefix='.feishu-patch-', dir=staging) as temp:
+        _read_verified_parts(verified, Path(temp), mirror_factory)
+        logging.info('飞书补丁整包大小及 SHA256 校验通过')
     return spec

@@ -67,6 +67,7 @@ interface TenantTokenState {
 interface BatchReadOptions {
   allowMissing?: boolean;
   allowForbidden?: boolean;
+  onUnavailable?: (absent: string[], forbidden: string[]) => void;
   signal?: AbortSignal;
 }
 
@@ -316,7 +317,7 @@ export class InventoryWorkflowGateway {
     tableId: string,
     recordIds: readonly string[],
     tableName: string,
-    { allowMissing = false, allowForbidden = false, signal }: BatchReadOptions = {},
+    { allowMissing = false, allowForbidden = false, signal, onUnavailable }: BatchReadOptions = {},
   ): Promise<BitableRecordItem[]> {
     assertTableConfig(tableName, appToken, tableId);
     const token = await this.getTenantAccessToken();
@@ -406,6 +407,7 @@ export class InventoryWorkflowGateway {
       byId.set(record.record_id, record as BitableRecordItem);
     }
     if (pending.size) throw new Error(`读取${tableName}记录失败：响应缺少目标记录`);
+    onUnavailable?.(absent, forbidden);
     return recordIds.map(id => byId.get(id)).filter((record): record is BitableRecordItem => record !== undefined);
   }
 

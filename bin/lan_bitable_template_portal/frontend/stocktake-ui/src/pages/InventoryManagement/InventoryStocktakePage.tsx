@@ -290,6 +290,10 @@ export default function InventoryStocktakePage({
       manualInventoryKey.current = '';
       try {
         const result = await getStocktakePendingQuantities(month, building, scope, request.signal, force);
+        if (!request.signal.aborted && result.sheetVersion && result.sheetVersion !== sheet?.version) {
+          await refresh(true);
+          return;
+        }
         if (!request.signal.aborted) setInventory({ key: inventoryKey, value: result, unavailable: false });
       } catch {
         if (!request.signal.aborted) setInventory(previous => ({
@@ -307,7 +311,7 @@ export default function InventoryStocktakePage({
       clearInterval(timer);
       document.removeEventListener('visibilitychange', refreshInventory);
     };
-  }, [canReadPendingInventory, inventoryKey, inventoryEpoch, month, building, scope]);
+  }, [canReadPendingInventory, inventoryKey, inventoryEpoch, month, building, scope, sheet?.version]);
   useEffect(() => {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1230,7 +1234,10 @@ export default function InventoryStocktakePage({
                   <p className="stocktake-photo-hint">可将照片拖到对应记录，或选中记录后按 Ctrl+V 粘贴。</p>}
                 {liveInventory?.unavailable && <p className="stocktake-shortfall" role="status">台账暂未更新，显示最近可用的数量。</p>}
                 {!liveInventory?.unavailable && !!liveInventory?.value?.unavailable &&
-                  <p className="stocktake-shortfall" role="status">{liveInventory.value.unavailable} 项暂未取得可用的剩余库存，请核对库存条目或单位。</p>}
+                  <p className="stocktake-shortfall" role="status">
+                    {liveInventory.value.unavailable} 项待核对
+                    {Object.entries(liveInventory.value.reasons || {}).map(([reason, n]) => ` · ${reason} ${n} 项`)}
+                  </p>}
                 <div
                   className="stocktake-row stocktake-column-head"
                   aria-hidden="true"
@@ -1260,6 +1267,7 @@ export default function InventoryStocktakePage({
                       return <InventoryStocktakeRow
                         key={`${scope}:${sheet.month}:${sheet.building}:${line.inventory.recordId}:${line.inventory.unit}:${line.lastUndoneAt || ''}`}
                         line={line}
+                        inventoryIssue={line.status === 'draft' ? liveInventory?.value?.issues?.[line.inventory.recordId] : undefined}
                         scope={scope}
                         month={month}
                         syncState={receipt?.[1] === line.version ? receipt[2] : undefined}

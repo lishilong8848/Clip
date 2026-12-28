@@ -540,7 +540,7 @@ const MODULE_LABELS: Record<string, string> = {
   pre_shift: "班前检查", daily_inspection: "日常巡检", tool_management: "工具管理",
   documents: "南通文件", eop_scenarios: "EOP 场景维护", notice_history: "通告历史记忆",
   backend_status: "后台状态", backend_diagnostics: "高级诊断", release_journal: "开发问题与更新记录",
-  handover_settings: "交接班链接配置", mop_settings: "MOP 配置", feishu_settings: "飞书智能体", dingtalk_settings: "钉钉推送",
+  handover_settings: "交接班链接配置", mop_settings: "MOP 配置", feishu_settings: "飞书智能体", dingtalk_settings: "钉钉推送", dingtalk_messages: "钉钉群消息",
   maintenance: "维护管理", change: "变更管理", repair: "检修通告管理", polling: "设备轮巡",
   adjust: "设备调整", power: "上/下电通告", event: "事件管理", engineer_mop: "维护单管理",
   repair_management: "检修管理", cabinet: "机柜上下电", daily: "每日任务", water: "水耗管理",

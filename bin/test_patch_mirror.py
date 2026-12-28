@@ -161,6 +161,45 @@ class PatchMirrorTests(unittest.TestCase):
             self.assertFalse(list(root.glob('.feishu-patch-*')))
             self.assertFalse(list(root.glob('.publish-feishu-patch-*')))
 
+    def test_publish_verification_uses_one_part_on_available_temp_volume(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            archive = root / 'patch.zip'
+            scratch = root / 'scratch'
+            scratch.mkdir()
+            data = b'patch-content'
+            archive.write_bytes(data)
+            uploaded = {}
+            mirror = MagicMock()
+            def publish(spec, folder, journal, **kwargs):
+                self.assertEqual(folder.parent, scratch)
+                for part in spec['parts']:
+                    uploaded[part['index']] = (folder / part['name']).read_bytes()
+                    part.update(record_id='rec'+str(part['index']), file_token='file'+str(part['index']))
+                return spec
+            def download(part, path):
+                self.assertEqual(path.parent.parent, scratch)
+                self.assertEqual(list(path.parent.iterdir()), [])
+                path.write_bytes(uploaded[part['index']])
+            mirror.publish.side_effect = publish
+            mirror.download_part.side_effect = download
+            with patch.object(patch_mirror, 'PART_BYTES', 4), \
+                    patch.object(tempfile, 'gettempdir', return_value=str(scratch)), \
+                    patch.object(patch_mirror.shutil, 'disk_usage') as space:
+                space.side_effect = lambda folder: MagicMock(free=16*1024**2 if folder==scratch else 0)
+                patch_mirror.publish_patch(archive, self.manifest(data), root/'journal.json',
+                                           mirror_factory=lambda **kw: mirror)
+                self.assertEqual(mirror.download_part.call_count, 4)
+                self.assertEqual(list(scratch.iterdir()), [])
+                space.side_effect = None
+                space.return_value.free = 0
+                with self.assertRaises(OSError) as exc:
+                    patch_mirror.publish_patch(archive, self.manifest(data), root/'journal.json',
+                                               mirror_factory=lambda **kw: mirror)
+                self.assertEqual(exc.exception.errno, 28)
+                self.assertEqual(mirror.publish.call_count, 1)
+            self.assertEqual(archive.read_bytes(), data)
+
     def test_untrusted_spec_never_constructs_mirror(self):
         manifest = self.manifest(b'patch')
         spec = {'format': 1, 'component': 'portal_patch', 'version': manifest['target_version'],

@@ -21,6 +21,7 @@ MODULE_OPTIONS = [{"value": key, "label": label} for key, label in (
     ("eop_scenarios", "EOP 场景维护"), ("documents", "南通文件"), ("sops", "SOP 步骤编辑"),
     ("pre_shift", "班前检查"), ("zhihang_data", "智航数据拉取"), ("dingtalk_settings", "钉钉推送"),
     ("alarm_scan_status", "告警扫码中转"), ("dingtalk_sync", "钉钉文档同步"),
+    ("dingtalk_messages", "钉钉群消息"),
     ("handover_settings", "交接班链接配置"), ("mop_settings", "MOP 配置"), ("feishu_settings", "飞书智能体配置"),
     ("release_journal", "开发问题与更新记录"), ("notice_history", "通告历史记忆"),
     ("notice_timeline", "通告时间台账"), ("notice_time_edit", "通告时间更正"),
@@ -118,13 +119,12 @@ for option in MODULE_OPTIONS:
         option["admin_only"] = True
     option["group"] = ("通告办理" if option["value"] in {"maintenance", "change", "power", "polling", "adjust", "repair"}
                        else "协作与资料" if option["value"] in {"assistant", "knowledge", "links", "signatures", "life_guide", "handover", "work_handover"}
-                       else "系统管理" if option["value"] in SYSTEM_MODULES | {"accounts"} else "业务管理")
+                       else "系统管理" if option["value"] in SYSTEM_MODULES | {"accounts", "dingtalk_messages"} else "业务管理")
 MODULE_IDS = frozenset(item["value"] for item in MODULE_OPTIONS)
 NOTICE_MODULES = frozenset({"maintenance", "change", "repair", "polling", "adjust", "power"})
 STOCKTAKE_VIEW_MODULES = frozenset({"inventory_stocktake", "inventory_stocktake_read", "inventory_stocktake_manage"})
 PREFIXES = (
     ("/api/dingtalk-notices", "dingtalk_settings"),
-    ("/api/dingtalk-messages", "dingtalk_settings"), ("/dingtalk-messages", "dingtalk_settings"),
     ("/api/risk-inspections", "risk_inspection"), ("/risk-inspections", "risk_inspection"),
     ("/api/tool-self-check", "tool_management"),
     ("/api/work-handovers", "work_handover"), ("/work-handover", "work_handover"),
@@ -172,6 +172,13 @@ PREFIXES = (
 
 def required_modules(path, work_type="", *, view="", tab="", method="GET"):
     path = path.rstrip("/") or "/"
+    if path == "/dingtalk-messages" or path.startswith("/api/dingtalk-messages/"):
+        if method in {"GET", "HEAD"} and path in {
+            "/dingtalk-messages", "/api/dingtalk-messages/settings", "/api/dingtalk-messages/groups",
+            "/api/dingtalk-messages/history", "/api/dingtalk-messages/image",
+        }:
+            return frozenset({"dingtalk_messages", "dingtalk_settings"})
+        return frozenset({"dingtalk_settings"})
     if path in {"/api/workbench/item-note", "/api/workbench/item-note/previews"}:
         # The note resolver checks the original business route and record.
         return frozenset()

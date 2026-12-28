@@ -9,6 +9,9 @@ export type StocktakeScope = 'sample' | 'review';
 export interface StocktakePendingQuantities {
   rows: { recordId: string; stockFingerprint: string; quantity: number }[];
   unavailable: number;
+  sheetVersion?: number;
+  reasons?: Record<string, number>;
+  issues?: Record<string, string>;
 }
 export const STOCKTAKE_PHOTO_LIMIT = 6;
 export const STOCKTAKE_PHOTO_MAX_BYTES = 10 * 1024 * 1024;
@@ -71,6 +74,8 @@ export interface StocktakeDraft {
   note: string;
 }
 export interface StocktakeLine extends StocktakeDraft {
+  /** Last revision produced solely by a verified inventory renumbering. */
+  autoInventoryVersion?: number;
   /** A unit change requires an explicit quantity in the new unit before confirmation. */
   quantityReviewRequired?: true;
   photos?: StocktakePhoto[];
@@ -87,6 +92,7 @@ export interface StocktakeLine extends StocktakeDraft {
   operatorFingerprint: string | null;
 }
 export interface StocktakeSheet {
+  removedInventory?: { recordId: string; at: string }[];
   bulkTask?: StocktakeBulkTask;
   latestBulk?: StocktakeBulkSummary;
   scope?: StocktakeScope;

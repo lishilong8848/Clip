@@ -39,6 +39,7 @@ export interface StocktakeLocalDraft {
 }
 export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
   line,
+  inventoryIssue,
   month,
   scope = 'sample',
   readOnly,
@@ -51,6 +52,7 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
   drafts,
 }: {
   line: StocktakeLine;
+  inventoryIssue?: string;
   month: string;
   scope?: StocktakeScope;
   readOnly: boolean;
@@ -264,7 +266,7 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
       </div>
       <div className="stocktake-number">
         <span className="stocktake-mobile-label">台账</span>
-        {line.inventory.quantity}
+        {inventoryIssue ? <small title="请核对库存台账">{inventoryIssue}</small> : line.inventory.quantity}
         <small>{line.inventory.unit}</small>
       </div>
       <div className="stocktake-actual">

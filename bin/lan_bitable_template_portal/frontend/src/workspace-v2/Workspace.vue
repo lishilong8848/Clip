@@ -127,7 +127,7 @@ import { Activity, ArrowLeft, Building2, ChevronDown, ChevronRight, ClipboardLis
 import { AUTH_EXPIRED_EVENT, ApiError, requestJson, setReadCacheIdentity, setImpersonationContext, invalidateReadCache, waitWithSignal, type Dict } from './client';
 import { NOTICE_LIST_TIMEOUT_MS, noticeListFilters, noticeListInitialQuery, noticeListPath } from './noticeListQuery';
 import { ACCOUNT_GRANTS_CHANGED, allowedSettingsFor, canReadStocktake, setModulePermissions } from '../api/modulePermissions';
-import { modules, moduleIcons, modulePermission, navigationModules, userNavigationModules, availableForUser, moduleForRoute, moduleUrl, NOTICE_IDS, SOP_IDS, beijingDate, canManageZhihangData, canReviewHandover, zhihangDataModule, usageStatisticsModule } from './modules';
+import { modules, moduleIcons, modulePermission, navigationGrants, navigationModules, userNavigationModules, availableForUser, moduleForRoute, moduleUrl, NOTICE_IDS, SOP_IDS, beijingDate, canManageZhihangData, canReviewHandover, zhihangDataModule, usageStatisticsModule } from './modules';
 import { mopBuildingOptions } from '../mopSelectionUtils';
 import { personaFor } from './persona';
 import { sidebarGroups, sidebarRole } from './sidebarSections';
@@ -257,7 +257,7 @@ function checkNavigationAccess() {
 function onAccountGrantsChanged(event:StorageEvent){if(event.key===ACCOUNT_GRANTS_CHANGED&&loggedIn.value)refreshAuth();}
 const watermarkDay=beijingDate();
 function preventSignatureDrag(event:DragEvent){const image=(event.target as Element)?.closest?.('img');if(image&&(image.src.includes('/api/signatures/')||image.alt.includes('签名')))event.preventDefault();}
-const granted = computed<string[]>(() => Array.isArray(user.value.modules) ? user.value.modules : []);
+const granted = computed<string[]>(() => navigationGrants(user.value));
 const identityKey = computed(() => JSON.stringify([user.value.open_id, user.value.role, user.value.level, user.value.category,
   user.value.specialties, [...granted.value].sort(), scopes.value, impersonationIdentity(user.value),
   user.value.tool_management_full_access, user.value.can_manage_accounts, user.value.can_delete_business]));
@@ -482,7 +482,8 @@ const mobileTabs = computed(() => [
   ...(!user.value.impersonation&&granted.value.includes('assistant')?[{value:'assistant',label:'助手',icon:MessageCircle}]:[]),{value:'my',label:'我的',icon:UserRound},
 ]);
 function selectMobileTab(value:string){
- if(value==='functions')checkNavigationAccess();
+ // Opening or tapping the directory again explicitly requests the latest grants.
+ if(value==='functions')refreshAuth();
  const current=route.value;
  if(current.pathname==='/' && view.value===value && !current.searchParams.has('mode') && !current.searchParams.has('account'))return;
  const url=new URL('/',current);

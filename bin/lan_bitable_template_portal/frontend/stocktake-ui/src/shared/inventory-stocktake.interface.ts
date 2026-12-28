@@ -9,6 +9,9 @@ export type StocktakeScope = 'sample' | 'review';
 export interface StocktakePendingQuantities {
   rows: { recordId: string; stockFingerprint: string; quantity: number }[];
   unavailable: number;
+  sheetVersion?: number;
+  reasons?: Record<string, number>;
+  issues?: Record<string, string>;
 }
 export const STOCKTAKE_PHOTO_LIMIT = 6;
 export const STOCKTAKE_PHOTO_MAX_BYTES = 10 * 1024 * 1024;

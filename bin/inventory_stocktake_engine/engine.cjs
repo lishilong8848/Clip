@@ -169,6 +169,7 @@ function instantiate(options, authority) {
   }
 
   const sheets = new InventoryStocktakeService(store, source, people);
+  sheets.autoReconcile = options.mode === 'active';
   const bulk = new InventoryStocktakeBulkService(store, sheets);
   const sync = new InventoryStocktakeResultsSync(store, new InventoryStocktakeResultsGateway(http, gateway));
   if (options.sync) sheets.onResultsQueued = () => setImmediate(() => {
@@ -441,12 +442,13 @@ async function main() {
     server.once('error', fail);
     server.listen(options.port, '127.0.0.1', ok);
   });
-  const { generation, bulk, sync, renderer, reminders } = services;
-  let recover;
+  const { generation, bulk, sync, renderer, reminders, sheets } = services;
+  let recover, inventoryTimer;
   async function stop() {
     if (options.stopping) return;
     options.stopping = true;
     clearInterval(recover);
+    clearInterval(inventoryTimer);
     const listenerClosed = new Promise(resolve => server.close(resolve));
     await Promise.allSettled([bulk.onModuleDestroy(), generation.onModuleDestroy(), sync.onModuleDestroy()]);
     await Promise.allSettled([...inflight, listenerClosed]);
@@ -470,6 +472,19 @@ async function main() {
         recover.unref();
       }
       if (options.sync) await sync.onModuleInit();
+      if (sheets.autoReconcile) {
+        const checkInventory = () => {
+          if (options.stopping) return;
+          const job = sheets.reconcileCurrentMonth()
+            .catch(() => console.warn('库存核对未完成，下次重新读取'))
+            .finally(() => {
+              inflight.delete(job);
+              if (!options.stopping) inventoryTimer = setTimeout(checkInventory, 30 * 60_000);
+            });
+          inflight.add(job);
+        };
+        inventoryTimer = setTimeout(checkInventory, 30_000);
+      }
     }
   } catch (error) {
     await stop();

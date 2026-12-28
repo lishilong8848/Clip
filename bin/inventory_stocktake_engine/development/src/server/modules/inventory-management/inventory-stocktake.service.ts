@@ -51,12 +51,21 @@ export interface StocktakeLineResult {
   sheetVersion: number;
 }
 
+type InventoryCheck = Awaited<ReturnType<InventoryStocktakeSource['inspectPending']>>;
+
+function untouched(line: StocktakeLine) {
+  return line.status === 'draft' && (line.version === 1 || line.version === line.autoInventoryVersion) && !line.photos?.length &&
+    line.actualQuantity === null && !line.confirmer && !line.note && !line.lastUndoneAt &&
+    !line.quantityReviewRequired && line.sync?.status !== 'syncing';
+}
+
 @Injectable()
 export class InventoryStocktakeService {
   onResultsQueued?: () => void;
+  autoReconcile = false;
   private readonly pendingInventoryReads = new Map<string, {
     expiresAt: number;
-    data: ReturnType<InventoryStocktakeSource['currentMany']>;
+    data: Promise<InventoryCheck>;
   }>();
 
   constructor(
@@ -75,7 +84,7 @@ export class InventoryStocktakeService {
     const sheet = this.get(month, building, principal, scope);
     const pending = sheet?.status === 'open' && month === stocktakeMonth()
       ? sheet.lines.filter(line => line.status === 'draft') : [];
-    if (!pending.length) return { rows: [], unavailable: 0 };
+    if (!pending.length) return { rows: [], unavailable: 0, sheetVersion: sheet?.version };
 
     const inventoryRevisions = pending.map(line => [line.inventory.recordId, line.stockFingerprint]).sort();
     const key = JSON.stringify([month, building, scope, inventoryRevisions]);
@@ -86,26 +95,124 @@ export class InventoryStocktakeService {
     let read = this.pendingInventoryReads.get(key);
     // Explicit refresh bypasses a completed cache entry while still sharing in-flight reads.
     if (!read || (refresh && read.expiresAt !== Infinity)) {
-      const data = this.lineDependency('库存', () => this.source.currentMany(
-        pending.map(line => line.inventory), undefined, {
-          allowMissing: true, allowForbidden: true, skipInvalid: true, signal: AbortSignal.timeout(24_000),
-        },
-      ));
+      const data = this.lineDependency('库存', async () => {
+        const inventory = pending.map(line => line.inventory);
+        const signal = AbortSignal.timeout(24_000);
+        if (this.source.inspectPending) return this.source.inspectPending(inventory, signal);
+        const items = await this.source.currentMany(inventory, undefined, {
+          allowMissing: true, allowForbidden: true, skipInvalid: true, signal,
+        });
+        return {
+          items: new Map(items.map(item => [item.recordId, item])),
+          missing: new Set<string>(), forbidden: new Set<string>(),
+          invalid: new Set<string>(), renumbered: new Set<string>(),
+        };
+      });
       const attempt = { expiresAt: Infinity, data };
       this.pendingInventoryReads.set(key, attempt);
       void data.then(() => { attempt.expiresAt = Date.now() + 15_000; }, () => { attempt.expiresAt = Date.now() + 5_000; });
       read = attempt;
     }
-    const live = new Map((await read.data).map(item => [item.recordId, item]));
+    const check = await read.data;
+    const reasons: Record<string, number> = {};
+    const issues: Record<string, string> = Object.create(null);
     const rows = pending.flatMap(line => {
-      const item = live.get(line.inventory.recordId);
-      // Changes to the counting unit or record identity require a separate review.
-      if (!item || item.specialty !== line.inventory.specialty || !Number.isFinite(item.quantity) || item.quantity < 0 ||
-          stocktakeFingerprint(line.inventory) !== line.stockFingerprint ||
-          stocktakeFingerprint(item) !== stocktakeFingerprint({ ...line.inventory, quantity: item.quantity })) return [];
-      return [{ recordId: item.recordId, stockFingerprint: line.stockFingerprint, quantity: item.quantity }];
+      const old = line.inventory;
+      const id = old.recordId;
+      const item = check.items.get(id);
+      let reason = '';
+      if (check.missing.has(id)) reason = '源记录已删除';
+      else if (check.forbidden.has(id)) reason = '无读取权限';
+      else if (check.invalid.has(id) || !item || !Number.isFinite(item.quantity) || item.quantity < 0) reason = '库存数量无效';
+      else if (item.building !== old.building || item.location !== old.location) reason = '楼栋或库位变更';
+      else if (item.unit !== old.unit) reason = '单位变更';
+      else if (item.specialty !== old.specialty) reason = '专业变更';
+      else if (item.sku !== old.sku) reason = '类别号变更';
+      else if (stocktakeFingerprint(old) !== line.stockFingerprint) reason = '盘点记录待核对';
+      if (reason || !item) {
+        issues[id] = reason;
+        reasons[reason] = (reasons[reason] || 0) + 1;
+        return [];
+      }
+      return [{ recordId: id, stockFingerprint: line.stockFingerprint, quantity: item.quantity }];
     });
-    return { rows, unavailable: pending.length - rows.length };
+    if (this.autoReconcile && (check.missing.size || check.renumbered.size)) {
+      await this.reconcileInventory(month, pending, check);
+    }
+    const latest = this.store.read().sheets.find(s => s.month === month && s.building === building);
+    const sheetVersion = scope === 'review' ? latest?.review?.version : latest?.version;
+    return { rows, unavailable: pending.length - rows.length, reasons, issues, sheetVersion };
+  }
+
+  async reconcileCurrentMonth() {
+    const month = stocktakeMonth();
+    const pending = this.store.read().sheets.filter(sheet => sheet.month === month)
+      .flatMap(sheet => [sheet, sheet.review])
+      .flatMap(section => section?.status === 'open' ? section.lines.filter(line => line.status === 'draft') : []);
+    if (!pending.some(untouched)) return;
+    const check = await this.source.inspectPending(pending.map(line => line.inventory), AbortSignal.timeout(180_000));
+    await this.reconcileInventory(month, pending, check);
+  }
+
+  private async reconcileInventory(month: string, pending: StocktakeLine[], check: InventoryCheck) {
+    if (month !== stocktakeMonth()) return;
+    const candidates = pending.filter(line => untouched(line) &&
+      (check.missing.has(line.inventory.recordId) || check.renumbered.has(line.inventory.recordId)));
+    if (!candidates.length) return;
+    // Require a readable source and an independent second check before removing a draft.
+    const missing = candidates.filter(line => check.missing.has(line.inventory.recordId));
+    const verified = missing.length && check.items.size
+      ? (await this.source.inspectPending(missing.map(line => line.inventory), AbortSignal.timeout(24_000))).missing
+      : new Set<string>();
+    const originals = new Map(candidates.map(line => [line.inventory.recordId, line]));
+    if (!verified.size && !check.renumbered.size) return;
+    const changed = this.store.update(state => {
+      let changed = false;
+      const now = new Date().toISOString();
+      if (month !== stocktakeMonth()) return false;
+      for (const sheet of state.sheets) {
+        if (sheet.month !== month || state.bulkJobs?.some(job => job.month === month &&
+            job.building === sheet.building && ['queued', 'running'].includes(job.status))) continue;
+        for (const section of [sheet, sheet.review]) {
+          if (!section || section.status !== 'open') continue;
+          let updated = false;
+          section.lines = section.lines.filter(line => {
+            const id = line.inventory.recordId;
+            const before = originals.get(id);
+            if (!before || !untouched(line) || line.version !== before.version ||
+                line.stockFingerprint !== before.stockFingerprint || line.inventory.building !== sheet.building ||
+                stocktakeFingerprint(line.inventory) !== line.stockFingerprint) return true;
+            if (verified.has(id)) {
+              if (state.resultCreation?.ids.includes(id) ||
+                  section.latestBulk?.failures?.some(failure => failure.recordId === id)) return true;
+              (sheet.removedInventory ??= []).push({ recordId: id, at: now });
+              sheet.inventoryCount = Math.max(0, sheet.inventoryCount - 1);
+              updated = true;
+              return false;
+            }
+            if (check.renumbered.has(id)) {
+              line.inventory = check.items.get(id)!;
+              line.stockFingerprint = stocktakeFingerprint(line.inventory);
+              line.updatedAt = now;
+              line.version++;
+              line.autoInventoryVersion = line.version;
+              queueStocktakeResult(line);
+              updated = true;
+            }
+            return true;
+          });
+          if (!updated) continue;
+          section.version++;
+          if (!section.lines.length) {
+            section.status = 'completed';
+            section.completedAt = now;
+          }
+          changed = true;
+        }
+      }
+      return changed;
+    });
+    if (changed) this.onResultsQueued?.();
   }
 
   private bookQuantity(line: StocktakeLine, expected?: number): number {

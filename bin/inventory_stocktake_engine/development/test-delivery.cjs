@@ -342,9 +342,13 @@ async function testPendingInventoryTransport() {
   gateway.getTenantAccessToken = async () => 'fixture-token';
   const ids = [readable.record_id,'fixture-restricted','fixture-missing'];
   await assert.rejects(gateway.getRecords('fixture-base','fixture-table',ids,'库存台账',{allowMissing:true}), /无权读取/);
+  const absent = [], forbidden = [];
   assert.deepEqual(await gateway.getRecords('fixture-base','fixture-table',ids,'库存台账',{
     allowMissing:true,allowForbidden:true,
+    onUnavailable: (a,f) => { absent.push(...a); forbidden.push(...f); },
   }),[readable]);
+  assert.deepEqual(absent,['fixture-missing']);
+  assert.deepEqual(forbidden,['fixture-restricted']);
 
   const abort = new AbortController();
   let attempts = 0;
@@ -361,12 +365,72 @@ async function testPendingInventoryTransport() {
   console.log('PASS inventory preview skips explicitly unavailable records and cancels the remaining transport work');
 }
 
+async function testLiveInventoryReconciliation(folder) {
+  const store = new InventoryStocktakeStore(join(folder, 'reconcile-inventory.json'));
+  const building = 'A楼', month = stocktakeMonth();
+  const principal = { role:'admin', accountId:'fixture-quantity' };
+  const snapshot = await source.snapshot(building);
+  const { InventoryStocktakeSource } = load('inventory-stocktake.source');
+  const records = new Map(snapshot.items.map(item => [item.recordId, {
+    record_id: item.recordId, fields: {
+      '物品类别号':item.sku, '原物品类别号':item.sku, '名称':item.name, '楼栋':building,
+      '计数单位':item.unit, '存放位置（程序）':item.location, '剩余库存':item.quantity, '所属设备':'电气',
+    },
+  }]));
+  const denied = new Set();
+  const live = new InventoryStocktakeSource({}, {getRecords:async (_base,_table,ids,_label,options) => {
+    options.onUnavailable(ids.filter(id => !records.has(id)),ids.filter(id => denied.has(id)));
+    return ids.filter(id => records.has(id) && !denied.has(id)).map(id => records.get(id));
+  }});
+  live.config=async()=>({appToken:'fixture'});
+  process.env.FEISHU_WAREHOUSE_INVENTORY_TABLE_ID='fixture';
+  const sheets = new InventoryStocktakeService(store,live,people);
+  const original = await live.inspectPending(snapshot.items);
+  snapshot.items = [...original.items.values()];
+  const sheet = sheets.generateMissing(month,building,snapshot);
+  const removed = sheet.lines[0].inventory.recordId;
+  const [renamed,restricted] = sheet.review.lines.map(line => line.inventory.recordId);
+  records.delete(removed);
+  records.get(renamed).fields['物品类别号']='NEW-01';
+  denied.add(restricted);
+  const preview=await sheets.pendingQuantities(month,building,principal,'review');
+  assert.deepEqual(preview.reasons,{'类别号变更':1,'无读取权限':1});
+  await sheets.reconcileCurrentMonth();
+  await sheets.reconcileCurrentMonth();
+  const saved=store.read().sheets[0];
+  assert.equal(saved.inventoryCount,2);
+  assert.deepEqual(saved.removedInventory.map(row=>row.recordId),[removed]);
+  assert.equal(saved.lines.length,0);
+  assert.equal(saved.review.lines.length,2);
+  assert.equal(saved.review.lines[0].inventory.sku,'NEW-01');
+  assert.equal(saved.review.lines[1].inventory.sku,sheet.review.lines[1].inventory.sku);
+  assert.equal(sheets.overview(month,principal).buildings.find(row=>row.building===building).total,0);
+  denied.clear();
+  records.get(restricted).fields['剩余库存']=null;
+  assert.deepEqual((await sheets.pendingQuantities(month,building,principal,'review',true)).reasons,{'库存数量无效':1});
+  records.get(restricted).fields['剩余库存']=0;
+  store.update(state => {state.sheets[0].review.lines[1].note='已填写';return true;});
+  records.delete(restricted);
+  await sheets.reconcileCurrentMonth();
+  assert.equal(store.read().sheets[0].review.lines[1].note,'已填写');
+  const first=records.get(renamed);
+  records.delete(renamed);
+  records.set(restricted, {record_id:restricted,fields:{...first.fields,'物品类别号':'OTHER'}});
+  const after=await sheets.pendingQuantities(month,building,principal,'review',true);
+  assert.equal(after.issues[renamed],'源记录已删除');
+  assert.equal(after.issues[restricted],'类别号变更');
+  await sheets.reconcileCurrentMonth();
+  assert.equal(store.read().sheets[0].review.lines.length,1);
+  console.log('PASS missing records, verified renumbering, permission, invalid quantity and saved draft protection');
+}
+
 const folder = mkdtempSync(join(tmpdir(), 'lighthouse-delivery-'));
 testMonthField().then(() => testDelivery(folder))
   .then(() => testLegacyTimeoutRecovery(folder))
   .then(() => testHistoryAndImmediateDelivery(folder))
   .then(() => testPendingQuantities(folder))
   .then(testPendingInventoryTransport)
+  .then(() => testLiveInventoryReconciliation(folder))
   .then(() => console.log('PASS result schema, 55+488 old timeouts, bounded retry, both scopes, uncertain creation, restart and reminder deduplication'))
   .catch(error => { console.error(error); process.exitCode = 1; })
   .finally(() => rmSync(folder, { recursive: true, force: true }));

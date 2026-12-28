@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue';
-import { ArrowLeft, ChevronLeft, ChevronRight, CircleCheck, MessagesSquare, RefreshCw, Search, SlidersHorizontal, X, UserPlus, BellRing } from 'lucide-vue-next';
+import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, CircleCheck, MessagesSquare, RefreshCw, Search, SlidersHorizontal, X, UserPlus, BellRing } from 'lucide-vue-next';
 import { requestJson } from './client';
 import { NQrCode } from 'naive-ui';
 
@@ -19,6 +19,7 @@ const error=ref(''), note=ref(''), loading=ref(false), busy=ref(false), setting=
 const draft=ref<Rule>(), lightbox=ref(''), viewport=ref<HTMLElement>(), failedImages=ref(new Set<string>());
 const memberQuery=ref('');
 const localOnly=ref(false), archivedOnly=ref(false);
+const canManage=ref(false);
 const searchOpen=ref(false),titleQuery=ref(''),sender=ref(''),category=ref(''),action=ref(''),media=ref('');
 const since=ref(today()+'T00:00'),until=ref(today()+'T23:59'),range=ref<{from:string;to:string}>();
 const limit=ref(100);
@@ -26,13 +27,42 @@ const categories:Record<string,string>={event:'事件通告',maintenance:'维保
 const actions:Record<string,string>={start:'开始 / 首报',update:'更新',end:'结束'};
 const sourceTypes=['event','repair','maintenance','change','polling','adjust','power'];
 const sources=ref<Record<string,string>>({}), sourceDraft=ref<Record<string,string>>({}), sourceDialog=ref<HTMLDialogElement>();
+const activeSource=ref(''), sourceSearch=ref('');
 const sourceGroups=computed(()=>{
   const names=new Set<string>(), repeated=new Set<string>();
   for(const g of groups.value){if(names.has(g.name))repeated.add(g.name);names.add(g.name)}
   return groups.value.map(g=>({...g,label:repeated.has(g.name)?g.name+' · '+g.id:g.name}));
 });
+const matchingSources=computed(()=>{
+  const query=sourceSearch.value.trim().toLowerCase();
+  return sourceGroups.value.filter(g=>(g.name+' '+g.id).toLowerCase().includes(query));
+});
+function sourceLabel(work:string){
+  const id=sourceDraft.value[work];
+  if(!id)return '沿用原监听群';
+  return sourceGroups.value.find(g=>g.id===id)?.label || '原群不可用';
+}
+function toggleSource(work:string){
+  activeSource.value=activeSource.value===work?'':work;
+  sourceSearch.value='';
+}
+function pickSource(work:string,id:string){
+  sourceDraft.value[work]=id;
+  activeSource.value='';
+  document.getElementById('source-'+work)?.focus();
+}
+async function loadGroups(){
+  const data=await api('groups?'+new URLSearchParams({profile:profile.value}));
+  if(!Array.isArray(data.groups))throw Error('群列表读取失败，请重新刷新。');
+  groups.value=data.groups;
+}
+function refreshSourceGroups(){
+  void run(loadGroups);
+}
 function showSources(){
+  activeSource.value='';
   sourceDraft.value={...sources.value};note.value=error.value='';sourceDialog.value?.showModal();
+  refreshSourceGroups();
 }
 function sourceHint(work:string){
   const id=sourceDraft.value[work], r=rules.value[id];
@@ -137,9 +167,10 @@ async function accounts(){
   await run(async()=>{
     const old=cid.value;reset();
     const data=await api('settings');
+    canManage.value=data.canManage===true;
     profiles.value=data.profiles;accept(data);
-    if(profile.value && profiles.value.some(p=>p.id===profile.value)){
-      groups.value=(await api('groups?'+new URLSearchParams({profile:profile.value}))).groups;
+    if(profile.value && (!canManage.value || profiles.value.some(p=>p.id===profile.value))){
+      await loadGroups();
       const open=groups.value.find(g=>g.id===old)||groups.value.find(g=>!!rules.value[g.id]);
       if(open)select(open.id);
     }else profile.value='';
@@ -163,6 +194,7 @@ function select(id:string){
 }
 async function read(cached=false){
   if(!cid.value)return;
+  if(!canManage.value)cached=true;
   const request=++seq;
   const list=viewport.value;
   const stick=!list || list.scrollHeight-list.scrollTop-list.clientHeight<90 || !messages.value.length;
@@ -197,7 +229,10 @@ async function read(cached=false){
     messages.value=data.messages;status.value=data.status;error.value='';
     await nextTick();
     if(stick && viewport.value)viewport.value.scrollTop=viewport.value.scrollHeight;
-  }catch(e){if(request===seq)error.value=problem(e)}
+  }catch(e){if(request===seq){
+    error.value=problem(e);
+    if(!canManage.value){messages.value=[];lightbox.value='';}
+  }}
   finally{if(request===seq)loading.value=false}
 }
 function go(date:string){
@@ -277,24 +312,25 @@ onBeforeUnmount(()=>{++seq;cancelLogin();abort.abort();clearInterval(timer)});
   <div class="ding-chat" :class="{conversation:cid}">
     <aside>
       <header><h2>钉钉群消息</h2>
-        <button class="icon" title="刷新账号与群列表" :disabled="busy" @click="accounts"><RefreshCw :size="16"/></button>
-        <button class="scan" :disabled="busy" @click="scan()"><UserPlus :size="15"/>扫码登录</button>
+        <button class="icon" title="刷新群列表" :disabled="busy" @click="accounts"><RefreshCw :size="16"/></button>
+        <button v-if="canManage" class="scan" :disabled="busy" @click="scan()"><UserPlus :size="15"/>扫码登录</button>
       </header>
-      <select aria-label="切换钉钉账号" :value="profile" :disabled="busy" @change="choose(($event.target as HTMLSelectElement).value)">
+      <select v-if="canManage" aria-label="切换钉钉账号" :value="profile" :disabled="busy" @change="choose(($event.target as HTMLSelectElement).value)">
         <option value="" disabled>选择钉钉账号</option>
         <option v-for="p in profiles" :key="p.id" :value="p.id">{{p.name}} · {{p.org}}</option>
       </select>
-      <p v-if="!profile && !busy && !profiles.length" class="muted">点击「扫码登录」添加钉钉账号，再选择需要监听的群。</p>
+      <p v-if="canManage && !profile && !busy && !profiles.length" class="muted">点击「扫码登录」添加钉钉账号，再选择需要监听的群。</p>
+      <p v-if="!canManage && !busy" class="muted">仅查看已同步的监听群消息</p>
       <label class="search"><Search :size="16"/><input v-model="filter" placeholder="搜索群名或粘贴群 ID" aria-label="搜索群名或粘贴群 ID" @keydown.enter="visible.length===1&&select(visible[0].id)"></label>
-      <button v-if="profile" class="source-entry" :disabled="busy" @click="showSources"><SlidersHorizontal :size="15"/>通告来源群<span>{{Object.keys(sources).length}} / 7 已指定</span></button>
-      <div class="counts"><span>已加入 {{groups.length}}</span><span>监听中 {{Object.keys(rules).length}}</span></div>
+      <button v-if="canManage && profile" class="source-entry" :disabled="busy" @click="showSources"><SlidersHorizontal :size="15"/>通告来源群<span>{{Object.keys(sources).length}} / 7 已指定</span></button>
+      <div class="counts"><span v-if="canManage">已加入 {{groups.length}}</span><span>监听中 {{Object.keys(rules).length}}</span></div>
       <nav>
         <button v-for="g in visible" :key="g.id" :class="{active:cid===g.id}" :disabled="busy" @click="select(g.id)">
           <span class="symbol"><MessagesSquare :size="19"/></span>
           <span class="entry"><b>{{g.name}}</b><small>{{g.count??'—'}} 人{{rules[g.id]?'　·　监听中':''}}</small></span>
           <BellRing v-if="rules[g.id]" :size="14" class="watch"/>
         </button>
-        <p v-if="!visible.length && filter" class="muted">没有匹配的群，请检查群 ID 或切换账号。</p>
+        <p v-if="!visible.length && filter" class="muted">没有匹配的群，请检查群名或群 ID。</p>
       </nav>
     </aside>
     <main>
@@ -304,7 +340,7 @@ onBeforeUnmount(()=>{++seq;cancelLogin();abort.abort();clearInterval(timer)});
           <div class="groupname"><h3>{{group.name}}</h3>
             <small>{{group.count??'—'}} 人 · {{rules[cid]?'每分钟回查近 60 分钟':'仅浏览'}}{{info.at?' · 上次同步 '+time(info.at):''}}</small>
           </div>
-          <button @click="config" :disabled="busy"><SlidersHorizontal :size="15"/>监听设置</button>
+          <button v-if="canManage" @click="config" :disabled="busy"><SlidersHorizontal :size="15"/>监听设置</button>
         </header>
         <div class="tools">
           <button class="filter-toggle" :class="{on:filtersActive||searchOpen}" :aria-expanded="searchOpen" @click="searchOpen=!searchOpen"><SlidersHorizontal :size="15"/>筛选</button>
@@ -379,20 +415,30 @@ onBeforeUnmount(()=>{++seq;cancelLogin();abort.abort();clearInterval(timer)});
           </article>
         </div>
       </template>
-      <div v-else class="empty pick"><MessagesSquare :size="43"/><h3>{{busy?'正在读取钉钉账号…':profile?'选择一个群查看消息':'选择钉钉账号'}}</h3><p>可按日期浏览群消息、图片和引用回复。</p></div>
+      <div v-else class="empty pick"><MessagesSquare :size="43"/><h3>{{busy?'正在读取群列表…':groups.length?'选择一个群查看消息':canManage?'选择钉钉账号':'暂无可查看的监听群'}}</h3><p>可按日期浏览群消息、图片和引用回复。</p></div>
     </main>
     <dialog ref="sourceDialog" class="source-dialog" aria-label="通告来源群" @click.self="sourceDialog?.close()">
       <section class="settings source-panel">
         <header><h3>通告来源群</h3><button class="icon" title="关闭" @click="sourceDialog?.close()"><X :size="19"/></button></header>
-        <p>每类只从指定群读取通告原文和发送时间。未指定的分类沿用原监听设置。</p>
+        <div class="source-list-status">
+          <span>{{busy?'正在读取群列表…':groups.length?'可选 '+groups.length+' 个群':'暂无可选群，请检查钉钉账号或刷新'}}</span>
+          <button :disabled="busy" @click="refreshSourceGroups">刷新群列表</button>
+        </div>
         <div class="source-row" v-for="work in sourceTypes" :key="work">
           <label :for="'source-'+work">{{work==='repair'?'检修通告':categories[work]}}</label>
-          <select :id="'source-'+work" :value="sourceDraft[work]||''" :disabled="busy"
-            @change="sourceDraft[work]=($event.target as HTMLSelectElement).value">
-            <option value="">沿用原监听群</option>
-            <option v-if="sourceDraft[work]&&!groups.some(g=>g.id===sourceDraft[work])" :value="sourceDraft[work]" disabled>原群不可用</option>
-            <option v-for="g in sourceGroups" :key="g.id" :value="g.id">{{g.label}}</option>
-          </select>
+          <button class="source-select" :id="'source-'+work" :aria-expanded="activeSource===work" @click="toggleSource(work)">
+            <span>{{sourceLabel(work)}}</span><ChevronDown :size="16"/>
+          </button>
+          <div class="source-picker" v-if="activeSource===work" @keydown.esc.stop.prevent="toggleSource(work)">
+            <label class="search"><Search :size="15"/><input v-model="sourceSearch" placeholder="搜索群名或群 ID" aria-label="搜索来源群"></label>
+            <div class="source-options">
+              <button :aria-pressed="!sourceDraft[work]" @click="pickSource(work,'')">沿用原监听群</button>
+              <button v-for="g in matchingSources" :key="g.id" :aria-pressed="sourceDraft[work]===g.id" @click="pickSource(work,g.id)">
+                <span>{{g.label}}</span><small v-if="rules[g.id]">监听中</small>
+              </button>
+              <p v-if="!matchingSources.length && !busy">{{sourceSearch?'没有匹配的群':'暂无可选群'}}</p>
+            </div>
+          </div>
           <div v-if="sourceHint(work)" class="source-hint">
             {{sourceHint(work)}}
             <button v-if="groups.some(g=>g.id===sourceDraft[work])" :disabled="busy" @click="saveSources(sourceDraft[work])">保存并设置监听</button>
@@ -521,7 +567,14 @@ onBeforeUnmount(()=>{++seq;cancelLogin();abort.abort();clearInterval(timer)});
 .source-error{flex:1;font-size:12px;overflow-wrap:anywhere;color:#a21a2f}
 .source-row{display:grid;grid-template-columns:6em minmax(0,1fr);align-items:center;gap:4px 10px;padding:9px 0;border-bottom:1px solid #edf1f7}
 .source-row label{font-weight:600}
-.ding-chat .source-row select{width:100%;height:38px;padding:4px 8px;text-overflow:ellipsis}
+.source-list-status{display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--muted);font-size:13px}
+.ding-chat .source-select,.ding-chat .source-options button{width:100%;min-width:0;justify-content:space-between;text-align:left;gap:8px}
+.source-select span,.source-options span{overflow-wrap:anywhere;min-width:0}
+.source-select svg,.source-options small{flex-shrink:0}
+.source-picker{grid-column:1/-1;min-width:0;border:1px solid var(--line);border-radius:9px;padding:8px;background:#f6f9fe}
+.source-options{max-height:min(240px,34dvh);overflow:auto;overscroll-behavior:contain;margin-top:6px}
+.ding-chat .source-options button{border:0;min-height:38px;margin-block:2px;white-space:normal}
+.ding-chat .source-options button[aria-pressed=true],.ding-chat .source-select[aria-expanded=true]{color:var(--blue);background:#e7f1ff}
 .source-hint{grid-column:2;display:flex;align-items:center;justify-content:space-between;gap:4px;flex-wrap:wrap;color:#95540b;font-size:12px}
 .source-hint button{color:var(--blue);padding:2px 6px;min-height:28px;font-size:12px}
 .source-panel footer{margin-top:0}

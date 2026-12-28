@@ -305,11 +305,28 @@ class Inbox:
             raise DingTalkError('钉钉账号已切换，请刷新。', 409)
         return cfg
 
+    def view_access(self, owner, profile=None, cid=None):
+        cfg = self.config()
+        if owner == cfg.get('owner', owner) and allowed(self.runtime, owner):
+            return self.check(owner, profile), True
+        account = self.runtime.auth_manager.account_profile(owner)
+        if not account.get('enabled') or 'dingtalk_messages' not in (account.get('modules') or []):
+            raise DingTalkError('当前账号未获授钉钉群消息权限。', 403)
+        if profile is not None and (not profile or profile != cfg['profile']):
+            raise DingTalkError('钉钉账号已切换，请刷新。', 409)
+        if cid is not None and cid not in cfg['accounts'].get(cfg['profile'], {}):
+            raise DingTalkError('仅可查看已配置监听的群。', 403)
+        return cfg, False
+
     def settings(self, owner):
-        cfg = self.check(owner)
+        cfg, manage = self.view_access(owner)
         p = cfg['profile']
+        if not manage:
+            watched = cfg['accounts'].get(p, {})
+            return {'canManage': False, 'profiles': [], 'profile': p, 'revision': cfg['revision'],
+                    'rules': {cid: {} for cid in watched}, 'status': {}}
         accounts = self.connector.profiles()
-        return {'profiles': accounts, 'profile': p, 'revision': cfg['revision'],
+        return {'canManage': True, 'profiles': accounts, 'profile': p, 'revision': cfg['revision'],
                 'sources': cfg.get('sources', {}).get(p, {}),
                 'rules': cfg['accounts'].get(p, {}), 'status': self.status(p)}
 
@@ -392,7 +409,8 @@ class Inbox:
                 'status': self.status(profile), **directory}
 
     def history(self, owner, profile, cid, day, refresh, since=None, until=None):
-        cfg = self.check(owner, profile)
+        cfg, manage = self.view_access(owner, profile, cid)
+        refresh = manage and refresh
         me = self.connector.group(profile, cid)
         try:
             if since is not None or until is not None:
@@ -449,7 +467,10 @@ class Inbox:
                        outcome=m['_outcome'] if m['_version']==digest(version(m)) else '',
                        edits=m['_edits'], quotedMessage=visible(m['quotedMessage']) if m.get('quotedMessage') else None)
             result.append(msg)
-        return {'messages': result, 'status': self.status(profile), 'day': day, 'localOnly': bool(warning)}
+        if not manage:
+            if self.view_access(owner, profile, cid)[0] != cfg:
+                raise DingTalkError('监听设置已变更，请刷新。', 409)
+        return {'messages': result, 'status': self.status(profile) if manage else {}, 'day': day, 'localOnly': bool(warning)}
 
     def cache_images(self, owner, profile, cid):
         room = digest(profile, cid)
@@ -481,7 +502,7 @@ class Inbox:
         threading.Thread(target=download, daemon=True, name='ding-local-images').start()
 
     def image(self, owner, profile, cid, mid, index):
-        self.check(owner, profile)
+        _, manage = self.view_access(owner, profile, cid)
         self.connector.group(profile, cid)
         m = self.archive.get(digest(profile, cid), mid)
         if not m:
@@ -494,9 +515,11 @@ class Inbox:
         with self.photo_locks[hash((room,mid,ref)) % len(self.photo_locks)]:
             image = self.archive.cached_photo(room,mid,ref)
             if not image:
+                if not manage:
+                    raise DingTalkError('图片尚未同步到本地。', 404)
                 image = self.connector.photo(profile,m,index)
                 self.archive.store_photo(room,mid,ref,*image)
-        self.check(owner, profile)
+        self.view_access(owner, profile, cid)
         return image
 
     def start(self):
