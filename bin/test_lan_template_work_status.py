@@ -32915,7 +32915,7 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
             )
         )
         service._load_repair_management_target_records_by_ids = (  # type: ignore[method-assign]
-            lambda _record_ids: (
+            lambda _record_ids, **_kwargs: (
                 [],
                 {},
                 [
@@ -32964,7 +32964,7 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
 
         with patch.object(service, "_request_json", return_value={"data": {"record": {
             "record_id": "rec_summary",
-            "fields": {"关联事件单-L": "rec_event", "当前维修进度-L": 0.61,
+            "fields": {"关联事件单-L": "rec_event", "设备检修关联-L": "rec_target", "当前维修进度-L": 0.61,
                        "维修结束时间（2026）-L": 1791536700000},
         }}}):
             result = service._sync_repair_relation_business_fields(
@@ -32996,6 +32996,60 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
                 }
             ],
         )
+
+    def test_repair_followup_emergency_retries_with_diagnosis_and_ignores_old_snapshot(self):
+        service = _TestMaintenancePortalService()
+        summary = {"record_id": "rec_p", "raw_fields": {
+            "关联事件单-L": "rec_e", "设备检修关联-L": "rec_t", "事件应急措施": "旧措施"}}
+        target = {"record_id": "rec_t", "raw_fields": {
+            "维修汇总记录ID-L": "rec_p", "故障原因": "传感器故障", "解决方案": "更换传感器"}}
+        event = {"record_id": "rec_e", "display_fields": {"事件应急措施": "旧措施"}}
+        def schema(*names):
+            metas = {n: FieldMeta(str(i), n, "Text", 1, False, {}, [], False) for i,n in enumerate(names)}
+            return list(metas.values()), metas, []
+        events = schema("事件发生原因", "事件应急措施", "事件解决措施")
+        events[1]["检修进展"] = FieldMeta("progress", "检修进展", "Progress", 2, False, {}, [], False)
+        events[1]["检修完成时间"] = FieldMeta("end", "检修完成时间", "DateTime", 5, False, {}, [], False)
+        service._ensure_repair_management_record_in_scope = Mock(return_value=summary)
+        service._load_repair_management_project_records = Mock(return_value=schema("故障维修原因","事件应急措施"))
+        service._load_repair_management_target_records_by_ids = Mock(return_value=([], {}, [target]))
+        service._event_snapshot_record_for_repair = Mock(return_value=event)
+        service._load_repair_management_event_records = Mock(return_value=events)
+        service._event_source_config = Mock(return_value=("event_app","event_table","events"))
+        live = {"关联事件单-L": "rec_e", "设备检修关联-L": "rec_t", "当前维修进度-L": 0.75}
+        service._request_json = Mock(return_value={"data":{"record":{"record_id":"rec_p","fields":live}}})
+        service._patch_record_fields = Mock(side_effect=lambda **kw: summary["raw_fields"].update(kw["fields"]))
+        service._patch_record_fields_exact = Mock()
+        service._upsert_repair_snapshot_fields = Mock()
+        service._invalidate_repair_management_event_cache = Mock()
+        payload = service._repair_emergency_task_payload(summary, "启用备用机")
+        operation = {"operation_type":"relation_field_sync","summary_record_id":"rec_p",
+                     "result":{"task_payload":payload}}
+        self.assertFalse(service._execute_repair_sync_task(operation))
+        service._sync_repair_relation_business_fields(summary_record_id="rec_p")
+        self.assertEqual(summary["raw_fields"]["事件应急措施"], "启用备用机")
+        for call in service._patch_record_fields_exact.call_args_list:
+            self.assertEqual(call.kwargs["record_id"], "rec_e")
+            self.assertEqual(call.kwargs["fields"], {"事件应急措施":"启用备用机","检修进展":0.75,
+                              "事件发生原因":"传感器故障","事件解决措施":"更换传感器"})
+        self.assertTrue(service._patch_record_fields_exact.called)
+        service._patch_record_fields_exact.reset_mock()
+        service._patch_record_fields.reset_mock()
+        target["raw_fields"]["维修汇总记录ID-L"] = "rec_other"
+        with self.assertRaises(PortalError):
+            service._execute_repair_sync_task(operation)
+        target["raw_fields"]["维修汇总记录ID-L"] = "rec_p"
+        live["设备检修关联-L"] = "rec_other"
+        with self.assertRaises(PortalError):
+            service._execute_repair_sync_task(operation)
+        live["设备检修关联-L"] = "rec_t"
+        live["关联事件单-L"] = "rec_other"
+        with self.assertRaises(PortalError):
+            service._execute_repair_sync_task(operation)
+        summary["raw_fields"]["关联事件单-L"] = "rec_other"
+        self.assertIn("改绑", service._execute_repair_sync_task(operation)[0])
+        service._patch_record_fields_exact.assert_not_called()
+        service._patch_record_fields.assert_not_called()
 
     def test_repair_event_reconciliation_uses_current_owner_and_cleared_writable_values(self):
         service = _TestMaintenancePortalService()
@@ -33247,7 +33301,7 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
         )
 
         service._load_repair_management_target_records_by_ids = (  # type: ignore[method-assign]
-            lambda _record_ids: (_ for _ in ()).throw(
+            lambda _record_ids, **_kwargs: (_ for _ in ()).throw(
                 PortalError("飞书接口失败: code=1254043, msg=RecordIdNotFound")
             )
         )
@@ -35377,6 +35431,7 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
 
     def test_repair_management_event_resolver_uses_saved_fields_for_stale_relation(self):
         service = _TestMaintenancePortalService()
+        service._event_source_config = Mock(return_value=("app_event", "tbl_current_event", "event"))
         service._load_repair_management_event_records = (  # type: ignore[method-assign]
             lambda: ([], {}, [])
         )
@@ -38335,6 +38390,7 @@ class LanTemplateWorkStatusTests(unittest.TestCase):
 
     def test_repair_followup_select_options_are_added_before_record_write(self):
         service = _TestMaintenancePortalService()
+        service._auth_headers = Mock(return_value={})
         initial = FieldMeta(
             "fld_specialty",
             "所属专业",

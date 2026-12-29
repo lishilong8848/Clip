@@ -393,6 +393,63 @@ class RepairProgressNotificationTests(unittest.TestCase):
         self.scan([record(codes=('D', 'E'))], 4000.0)
         self.assertEqual(self.sends, [], '原楼栋不重复通知')
 
+    def test_daily_engineer_copies_use_exact_scope_and_specialty_and_retry_only_failure(self):
+        rows = [{**record(rid='recFan'), 'specialty':'暖通'},
+                {**record(rid='recUPS', title='电源维修'), 'specialty':'电气'},
+                {**record(rid='recOther', title='未分类维修'), 'specialty':''}]
+        engineer = dict(position='暖通专业工程师', scopes=['D'], selectable=True, open_id='ou_fan')
+        people = [engineer, dict(engineer), dict(engineer, open_id='ou_other', scopes=['E']),
+                  dict(engineer, open_id='ou_inactive', selectable=False),
+                  dict(engineer, open_id='ou_leader', position='运维主管', specialties=['暖通']),
+                  dict(engineer, open_id='ou_ambiguous', specialties=['电气']),
+                  dict(engineer, open_id='ou_ups', position='专业工程师', specialties=['强电'])]
+        private = []
+        def send(card, oid, message_uuid):
+            private.append((oid, card, message_uuid))
+            return oid != 'ou_fan' or len(private)>2, '模拟超时'
+        def scan(now):
+            return process(self.store, records=rows, base_url=BASE, send=self.send, chat_ids=CHATS,
+                           now=now, directory=lambda: people, send_person=send)
+        scan(1000)
+        at = 1000+REMINDER_INTERVAL_SECONDS
+        self.assertFalse(private)
+        self.assertEqual(scan(at)['engineer_reminded'], 1)
+        self.assertEqual([item[0] for item in private], ['ou_fan','ou_ups'])
+        self.assertIn('冷却泵检修',str(private[0][1]))
+        self.assertNotIn('电源维修',str(private[0][1]))
+        self.assertNotIn('冷却泵检修',str(private[1][1]))
+        self.assertNotIn('未分类维修',str(private))
+        self.assertEqual(self.header(private[0][1]),REMINDER_TITLE)
+        rows[0]['repair_title']='后续名称'
+        scan(at+1)
+        self.assertEqual(len(private),2)
+        self.assertEqual(scan(at+RETRY_BACKOFF_SECONDS)['engineer_reminded'],1)
+        self.assertEqual(private[0],private[2])
+        self.assertEqual(len(self.sends),1)
+        self.assertEqual(len({self.sends[0]['uuid'],private[0][2],private[1][2]}),3)
+        self.assertIn('维修中 3 项',self.body(self.sends[0]['card']))
+
+    def test_engineer_directory_failure_does_not_repeat_group_or_reroute_after_reassignment(self):
+        rows=[{**record(), 'specialty':'暖通'}]
+        people=[dict(position='暖通工程师',scopes=['D'],selectable=True,open_id='ou_a')]
+        from unittest.mock import Mock
+        service=Mock()
+        service.get_repair_management_status.return_value={'records':rows}
+        service._critical_guard_public_base_url.return_value=BASE
+        service.get_permission_directory_people.side_effect=[TimeoutError(),{'items':people},{'items':[]}]
+        with patch.object(robot_webhook,'send_interactive_to_chat_id',self.send), \
+                patch.object(robot_webhook,'send_interactive_to_open_ids',return_value=(False,'超时',[])) as private:
+            module.run(self.store,service,now=1000)
+            service.get_permission_directory_people.assert_not_called()
+            at=1000+REMINDER_INTERVAL_SECONDS
+            self.assertEqual(module.run(self.store,service,now=at)['reminded'],1)
+            private.assert_not_called()
+            for step in (1,2,3):
+                module.run(self.store,service,now=at+step*RETRY_BACKOFF_SECONDS)
+            self.assertEqual(len(self.sends),1)
+            private.assert_called_once()
+            self.assertEqual(private.call_args.args[1],['ou_a'])
+
     def test_run_pages_status_and_routes_through_the_real_building_group_map(self):
         rows = [record(workflow='未开始', rid='recA'), record(workflow='未开始', rid='recB')]
         calls = []

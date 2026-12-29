@@ -9,7 +9,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .dingtalk_connector import Connector, DingTalkError, ZONE, timestamp, formatted
 
@@ -45,7 +45,7 @@ def has_publishers(rule):
 
 def is_publisher(rule, sender):
     # Only use senderId from the verified group message, never a nickname or quoted text.
-    if not isinstance(sender, str) or not sender.strip() or sender in rule.get('approvers', ()):
+    if not isinstance(sender, str) or not sender or sender != sender.strip():
         return False
     return rule.get('allPublishers') is True or sender in rule.get('publishers', ())
 
@@ -442,12 +442,15 @@ class Inbox:
                     row[name] = sorted(set(ids))
                 if not row['approval']:
                     row['approvers'] = []
+                elif rule.get('allApprovers') is True:
+                    row['allApprovers'] = True
+                    row['approvers'] = []
+                elif not row['approvers']:
+                    raise DingTalkError('请选择阿里确认人，或明确选择全部群成员。')
                 if row.get('allPublishers'):
                     row['publishers'] = []
                 if any(row.get(k) for k in ('time','approval','photos','events','notices','deadlines')) and not has_publishers(row):
                     raise DingTalkError('请指定可信通告发布人。')
-                if row['approval'] and (not row['approvers'] or set(row['approvers']) & set(row['publishers'])):
-                    raise DingTalkError('请选择与发布人不同的阿里确认人员。')
                 if row != cfg['accounts'].get(profile, {}).get(cid) and (row['approvers'] or row['publishers']):
                     members = self.connector.members(profile, cid)
                     valid = {x['id'] for x in members}
@@ -592,6 +595,8 @@ class Inbox:
                 self.check(owner, profile)
                 self.archive.merge(room, messages, observed)
                 self.cache_images(owner,profile,cid)
+                if cid in cfg['accounts'].get(profile,{}) and end >= time.time()-3600:
+                    self.wake.set()
         rows = self.archive.rows(room, start, finish)
         if warning and not rows:
             raise DingTalkError(warning,502)
@@ -600,6 +605,8 @@ class Inbox:
         recalls = {r['payload']['mid']:r['payload'] for r in self.store.list_documents(RECALLS)
                    if r['payload'].get('room')==room}
         from .dingtalk_reconcile import notice, field_name
+        from .dingtalk_import import BIND
+        rule = cfg['accounts'].get(profile,{}).get(cid,{})
         result = []
         for m in rows:
             msg = visible(m)
@@ -617,6 +624,24 @@ class Inbox:
             msg.update(mine=manage and m.get('senderId') == directory['me'], images=len(self.connector.images(m)),
                        outcome=m['_outcome'] if m['_version']==digest(version(m)) else '',
                        edits=m['_edits'], quotedMessage=visible(m['quotedMessage']) if m.get('quotedMessage') else None)
+            if parsed and parsed[0]!='event' and not msg.get('otherSource') and not msg.get('recall'):
+                if msg['outcome']=='pending' and msg.get('archivedField'):
+                    msg['syncStage']='history'
+                elif not msg['outcome'] and manage and watching and not msg.get('archivedField'):
+                    if not rule.get('notices'):
+                        msg['intakeHint']='disabled'
+                    elif not is_publisher(rule,m.get('senderId')):
+                        msg['intakeHint']='publisher'
+                    else:
+                        msg['intakeHint']='new'
+            if parsed and parsed[0]!='event' and msg['outcome']=='bound':
+                link = self.store.get_document(BIND,digest(room,m['messageId'])) or {}
+                if job_id := link.get('personal_job'):
+                    job = self.runtime.service.get_job(job_id) or {}
+                    msg['personalState'] = job.get('message_delivery_state') or 'unknown'
+            if parsed and msg['outcome']=='pending' and not msg.get('syncStage'):
+                receipt = self.store.get_document(NS,'action:'+digest(room,m['messageId'],rule)) or {}
+                msg['syncStage'] = receipt.get('stage','')
             result.append(msg)
         if self.view_access(owner, profile, cid) != (cfg,manage):
             raise DingTalkError('监听设置已变更，请刷新。', 409)
@@ -751,8 +776,9 @@ class Inbox:
                 return sorted((m for m in current if m['messageId'] not in withdrawn and timestamp(m['createTime']) >= cutoff),
                               key=lambda m:m['createTime']), pending, rows
             with ThreadPoolExecutor(max_workers=3) as pool:
-                futures = {cid: pool.submit(pull, cid) for cid in rules}
-                for cid, future in futures.items():
+                futures = {pool.submit(pull, cid):cid for cid in rules}
+                for future in as_completed(futures):
+                    cid = futures[future]
                     try:
                         rows, changes, received = future.result()
                         if self.stop.is_set() or cfg != self.config():

@@ -8,10 +8,14 @@ import DingListenerSettings, { type ListenerRule as Rule } from './DingListenerS
 
 type Person = { id:string; name:string; bot?:boolean };
 type Group = Person & { count:number };
-type Message = { messageId:string; sender:string; createTime:string; text:string; messageType:string; mine:boolean; images:number; outcome?:string;
-  work?:string;action?:string;quotedMessage?:Message; archivedField?:string; otherSource?:boolean;recall?:string;rolledBack?:boolean; edits:{text:string;detected:string}[] };
+type Message = { messageId:string; sender:string; createTime:string; text:string; messageType:string; mine:boolean; images:number; outcome?:string; syncStage?:string; personalState?:string;
+  work?:string;action?:string;quotedMessage?:Message; archivedField?:string; otherSource?:boolean;recall?:string;rolledBack?:boolean; intakeHint?:string; edits:{text:string;detected:string}[] };
 const base='/api/dingtalk-messages/';
 const stateLabels:Record<string,string>={synced:'发送时间已核对',confirmed:'许可已确认',photo:'照片已归档',event:'事件已接入',edited:'原文已更正',bound:'已绑定灯塔通告',review:'需人工核对',pending:'等待同步',edit_wait:'灯塔原文已更正，飞书原消息待核验'};
+const stages:Record<string,string>={parse:'通告解析待重试',access:'请核对接入权限',lookup:'正在核对已有通告',busy:'同一通告办理中',create:'多维登记待核验',verify:'目标记录待核验',update:'更新写入待核验',plan:'关联计划待核验',projection:'活动列表同步中',personal:'飞书接收人或通知队列待核验'};
+const personal:Record<string,string>={sent:'已登记 · 飞书已送达',pending:'已登记 · 飞书投递中',blocked:'已登记 · 飞书投递已停止',verification_required:'已登记 · 飞书回执待核验',unknown:'已登记 · 无可用投递回执'};
+const intake:Record<string,string>={disabled:'未开启自动接入',publisher:'不在发布人范围内',new:'已识别 · 待核对通告'};
+stages.history='历史通告 · 请在通告办理中核对';
 const today=()=>new Date(Date.now()+28800000).toISOString().slice(0,10);
 const day=ref(today()), profile=ref(''), profiles=ref<(Person & {org:string;current:boolean})[]>([]), rev=ref(0);
 const groups=ref<Group[]>([]), cid=ref(''), filter=ref(''), word=ref(''), messages=ref<Message[]>([]), reviewOnly=ref(false);
@@ -84,7 +88,7 @@ function sourceHint(work:string){
     if(r.events&&r.forward)enabled.push('飞书转发');
     if(r.deadlines??r.events)enabled.push('超时提醒');
   }else{
-    if(r.notices)enabled.push('通告关联');
+    if(r.notices)enabled.push('通告接入和飞书私信');
     if(r.photos)enabled.push('现场照片');
     if(work!=='power'&&r.approval)enabled.push('许可确认');
   }
@@ -143,7 +147,7 @@ function togglePin(id:string){
     if(account===profile.value)pinned.value=data.pinned;
   });
 }
-const needsReview=(m:Message)=>['review','pending','edit_wait'].includes(m.outcome||'');
+const needsReview=(m:Message)=>['review','pending','edit_wait'].includes(m.outcome||'') || ['blocked','verification_required'].includes(m.personalState||'');
 const reviewCount=computed(()=>messages.value.filter(needsReview).length);
 const displayed=computed(()=>messages.value.filter(m=>{
   if(archivedOnly.value&&!m.archivedField||reviewOnly.value&&!needsReview(m))return false;
@@ -292,7 +296,10 @@ async function read(cached=false,reuseRecent=false){
       reset();
     }else if(messages.value.length)localOnly.value=true;
   }}
-  finally{if(request===seq)loading.value=false}
+  finally{
+    if(historyRead?.signal===signal)historyRead=undefined;
+    if(request===seq)loading.value=false
+  }
 }
 function go(date:string){
   if(!date||date>today())return;
@@ -335,10 +342,13 @@ function save(rule:Rule|null,routes:Record<string,string>){
 }
 onMounted(()=>{
   void accounts();
+  let lastCheck=0;
   timer=window.setInterval(()=>{
     if(document.hidden||loading.value||busy.value||setting.value||!rules.value[cid.value])return;
-    if(!range.value&&day.value===today())void read(true);
-  },20000);
+    const pending=messages.value.some(m=>m.personalState==='pending'||m.intakeHint==='new'||(m.outcome==='pending'&&!m.archivedField));
+    if(!pending && Date.now()-lastCheck<20000)return;
+    if(!range.value&&day.value===today()&&!historyRead){lastCheck=Date.now();void read(true);}
+  },5000);
 });
 type Login={id:string;state:'starting'|'waiting'|'done'|'expired'|'failed';url?:string;message?:string};
 const dialog=ref<HTMLDialogElement>(), login=ref<Login>();
@@ -481,7 +491,8 @@ onBeforeUnmount(()=>{++seq;historyRead?.abort();cancelLogin();abort.abort();clea
                 <span v-if="m.edits.length" class="edited">已修改</span>
                 <span v-if="m.recall" class="edited">已撤回{{m.recall==='completed'?' · 已同步':m.recall==='ignored'?'':m.rolledBack?' · 已回退，飞书待核对':m.recall==='review'?' · 需人工核对':' · 处理中'}}</span>
                 <span v-else-if="m.otherSource">非指定来源 · 仅浏览</span>
-                <span v-else-if="m.outcome" :class="{edited:needsReview(m)}">{{stateLabels[m.outcome]}}</span>
+                <span v-else-if="m.intakeHint">{{intake[m.intakeHint]}}</span>
+                <span v-else-if="m.outcome" :class="{edited:needsReview(m)}">{{personal[m.personalState||''] || stages[m.syncStage||''] || stateLabels[m.outcome]}}</span>
                 <span v-else-if="m.archivedField" :title="m.archivedField+' · 钉钉发送于 '+m.createTime">历史通告</span>
               </div>
               <div class="bubble">

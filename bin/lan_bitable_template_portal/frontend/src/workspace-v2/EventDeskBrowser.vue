@@ -84,12 +84,14 @@ const lists=computed(()=>[
       <div class="evt-index-rows" :aria-busy="loading" :aria-label="list.label+'列表'">
         <button v-for="row in list.rows" :key="row.event_id" type="button" :aria-current="selected===row.event_id?'true':undefined" @click="choose(row)">
           <span class="evt-index-title"><strong>{{titleOf(row)}}</strong>
-            <b v-if="delivery(row.delivery?.state)" :data-state="row.delivery.state">{{delivery(row.delivery.state)}}</b>
+            <b v-if="row.ding_local_only">仅本地</b>
+            <b v-else-if="delivery(row.delivery?.state)" :data-state="row.delivery.state">{{delivery(row.delivery.state)}}</b>
           </span>
           <span class="evt-index-meta"><span>{{[row.metadata?.building,row.metadata?.specialty,row.metadata?.level].filter(Boolean).join(' · ') || '资料待补充'}}</span>
             <small>{{dateOf(row)}}<span v-if="row.missing?.length"> · 待补 {{row.missing.length}} 项</span><span v-if="row.state==='ended'"> · 已结束</span></small>
           </span>
           <small v-if="row.auto_alarm">{{alarmDeliveryLabel(row)}}</small>
+          <small v-if="row.ding_origin">钉钉群接入{{row.ding_edited?' · 原文已修改':''}}</small>
         </button>
       </div>
       <p v-if="!list.rows.length" class="evt-empty" role="status">{{loading?'正在读取事件…':failed?'事件列表读取失败':list.id==='history'?'暂无符合条件的历史事件':'暂无进行中事件'}}</p>

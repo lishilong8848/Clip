@@ -8,6 +8,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import urlencode
 
+from .account_policy import categorize_position
+from .module_access import profession_codes, record_profession
+
 NAMESPACE = 'repair_progress_notifications'
 IN_PROGRESS = '维修中'
 NOTICE_TITLE = '维修跟进通知'
@@ -154,7 +157,74 @@ def _legacy_reminder_days(store):
     return days
 
 
-def _send_building_digest(store, code, records, *, due, chat_id, base_url, send, clock, legacy_days, result):
+def _engineer_routes(people, code):
+    from .portal_service import PERMISSION_DIRECTORY_SPECIALTY_LABELS
+
+    routes = {}
+    for person in people:
+        oid = str(person.get('open_id') or '').strip()
+        position = str(person.get('position') or '').strip()
+        if (not person.get('selectable') or person.get('departed') or person.get('inactive')
+                or not re.fullmatch(r'ou_[a-zA-Z0-9]+', oid)
+                or code not in (person.get('scopes') or ())
+                or categorize_position(position) != 'engineer'):
+            continue
+        # Most building assignments contain just the building, e.g. C楼 + 暖通专业工程师.
+        explicit = profession_codes(person.get('specialties')) & PERMISSION_DIRECTORY_SPECIALTY_LABELS
+        role = profession_codes(position.removesuffix('工程师')) & PERMISSION_DIRECTORY_SPECIALTY_LABELS
+        qualified = explicit & role if explicit and role else explicit or role
+        if qualified:
+            routes.setdefault(oid, set()).update(qualified)
+    return routes
+
+
+def _send_engineer_copies(store, key, code, records, directory, send_person, clock, result):
+    job = _load(store, key)
+    if job.get('original_key'):
+        key = job['original_key']
+        job = _load(store, key)
+    rows = job.get('engineer_rows')
+    now = clock()
+    if (not rows or job.get('sent_at') is None or now < job.get('engineer_retry_at', 0)
+            or now - job['sent_at'] >= REMINDER_INTERVAL_SECONDS):
+        return
+    job['engineer_retry_at'] = now + RETRY_BACKOFF_SECONDS
+    _save(store, key, job)
+    try:
+        routes = _engineer_routes(directory(), code)
+    except Exception:
+        result['errors'].append(f'{building_label(code)} 工程师目录暂不可用，稍后重试')
+        return
+    current = {r['record_id']: profession_codes(record_profession(r)) for r in records}
+    eligible = {
+        oid: [i for i, row in enumerate(rows)
+              if current.get(row['record_id'], set()) & set(row['professions']) & specialties]
+        for oid, specialties in routes.items()
+    }
+    # Freeze the audience and exact card on first delivery. Never retry after reassignment.
+    if 'pending_engineers' not in job:
+        job['pending_engineers'] = {oid: indices for oid, indices in eligible.items() if indices}
+    pending = job['pending_engineers']
+    _save(store, key, job)
+    for oid, indices in list(pending.items()):
+        if indices == eligible.get(oid):
+            card = reminder_card([rows[i] for i in indices], code, job['engineer_base_url'])
+            message_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{job['message_uuid']}:engineer:{oid}"))
+            ok, message = _send_card(send_person, card, oid, message_uuid)
+            if not ok:
+                result['errors'].append(f'{building_label(code)} 工程师私信：{message}')
+                continue
+            result['engineer_reminded'] += 1
+        del pending[oid]
+        _save(store, key, job)
+    if not pending:
+        for field in ('pending_engineers', 'engineer_rows', 'engineer_base_url', 'engineer_retry_at'):
+            job.pop(field, None)
+        _save(store, key, job)
+
+
+def _send_building_digest(store, code, records, *, due, chat_id, base_url, send, clock, legacy_days, result,
+                          copy_engineers=False):
     now = clock()
     current = datetime.fromtimestamp(now, BEIJING)
     day = current.date()
@@ -190,6 +260,13 @@ def _send_building_digest(store, code, records, *, due, chat_id, base_url, send,
             'chat_id': chat_id,
             'message_uuid': str(uuid.uuid5(uuid.NAMESPACE_URL, f'repair-progress-digest:{day}:{code}')),
         }
+        if copy_engineers:
+            rows = [dict(record_id=row['record_id'], notification_title=row.get('notification_title',
+                         row.get('repair_title') or row.get('title')), repair_start_time=row.get('repair_start_time'),
+                         professions=sorted(professions))
+                    for row in records if (professions := profession_codes(record_profession(row)))]
+            if rows:
+                job.update(engineer_rows=rows, engineer_base_url=base_url)
     if job.get('chat_id') != chat_id:
         result['errors'].append(f'{building_label(code)} {REMINDER_TITLE}：原投递目标已变化，保留原任务待核对')
         return
@@ -211,7 +288,7 @@ def _send_building_digest(store, code, records, *, due, chat_id, base_url, send,
         result['errors'].append(f'{building_label(code)} {REMINDER_TITLE}：{message}')
 
 
-def _send_digests(store, by_building, due, chat_ids, base_url, send, clock, result):
+def _send_digests(store, by_building, due, chat_ids, base_url, send, clock, result, directory, send_person):
     legacy_days = _legacy_reminder_days(store)
     for code, records in by_building.items():
         lock_key = f'repair-progress-digest:{code}'
@@ -222,7 +299,13 @@ def _send_digests(store, by_building, due, chat_ids, base_url, send, clock, resu
             continue
         try:
             _send_building_digest(store, code, records, due=code in due, chat_id=chat_ids[code],
-                                  base_url=base_url, send=send, clock=clock, legacy_days=legacy_days, result=result)
+                                  base_url=base_url, send=send, clock=clock, legacy_days=legacy_days, result=result,
+                                  copy_engineers=bool(directory and send_person))
+            if directory and send_person:
+                today = datetime.fromtimestamp(clock(), BEIJING).date()
+                for day in (today, today - timedelta(days=1)):
+                    _send_engineer_copies(store, f'{DIGEST_PREFIX}{day}:{code}', code, records,
+                                          directory, send_person, clock, result)
         finally:
             store.release_notice_operation_lock(lock_key, owner)
     day = datetime.fromtimestamp(clock(), BEIJING).date()
@@ -257,11 +340,13 @@ def _reconcile_absent(store, seen: set[str], now: float, complete: bool) -> None
 
 def process(store, *, records: Iterable[Mapping[str, Any]], base_url: str,
             send: Callable[..., Any], chat_ids: Mapping[str, str], now: float | None = None,
-            complete: bool = True) -> dict[str, Any]:
+            complete: bool = True, directory=None, send_person=None) -> dict[str, Any]:
     fixed_now = now
     clock = time.time if fixed_now is None else lambda: fixed_now
     now = clock()
     result: dict[str, Any] = {'scanned': 0, 'noticed': 0, 'reminded': 0, 'errors': []}
+    if directory and send_person:
+        result['engineer_reminded'] = 0
     seen: set[str] = set()
     by_building: dict[str, list[Mapping[str, Any]]] = {}
     due: set[str] = set()
@@ -356,14 +441,15 @@ def process(store, *, records: Iterable[Mapping[str, Any]], base_url: str,
         # otherwise be treated as post-deploy transitions and notified in bulk.
         _save(store, BOOTSTRAP_KEY, {'at': now})
     if complete:
-        _send_digests(store, by_building, due, chat_ids, base_url, send, clock, result)
+        _send_digests(store, by_building, due, chat_ids, base_url, send, clock, result, directory, send_person)
     _reconcile_absent(store, seen, now, complete)
     return result
 
 
 def run(store, service, *, now: float | None = None) -> dict[str, Any]:
     """Adapter used by the scheduler: page the in-progress list, resolve the public base url."""
-    from upload_event_module.services.robot_webhook import send_interactive_to_chat_id
+    from functools import cache
+    from upload_event_module.services.robot_webhook import send_interactive_to_chat_id, send_interactive_to_open_ids
 
     from lan_bitable_template_portal.portal_service import BUILDING_CHAT_ID_MAP
 
@@ -392,7 +478,13 @@ def run(store, service, *, now: float | None = None) -> dict[str, Any]:
         base_url = service._critical_guard_public_base_url() or ''
     except Exception:
         base_url = ''
-    result = process(store, records=records, base_url=base_url,
+    @cache
+    def directory():
+        return service.get_permission_directory_people(force_refresh=True)['items']
+
+    result = process(store, records=records, base_url=base_url, directory=directory,
+                   send_person=lambda card, oid, message_uuid: send_interactive_to_open_ids(
+                       card, [oid], message_uuid=message_uuid)[:2],
                    send=lambda card, chat_id, message_uuid: send_interactive_to_chat_id(
                        card, chat_id, message_uuid=message_uuid),
                    chat_ids=BUILDING_CHAT_ID_MAP, now=now, complete=complete)

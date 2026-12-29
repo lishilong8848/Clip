@@ -149,6 +149,8 @@ class ActiveNoticeModel(QAbstractListModel):
         if cls.has_upload_error(record) and not cls.is_uploaded_record(record):
             return "失败可重试"
         if cls.is_uploaded_record(record):
+            if record.get("ding_origin") and cls.is_placeholder_record(record):
+                return "仅本地" if record.get("ding_local_only") else "待同步"
             if record.get("_event_delivery_sent"):
                 return "群消息已发送"
             return "已上传"

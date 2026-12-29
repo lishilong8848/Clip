@@ -1,4 +1,4 @@
-"""Bind one published notice to one occurrence; never send a robot on import."""
+"""Import verified DingTalk originals without echoing them to a DingTalk robot."""
 import re
 import time
 from upload_event_module.config import get_field_config, config
@@ -9,7 +9,7 @@ from upload_event_module.services.service_registry import (
 from upload_event_module.services.ali_confirmation import requires_ali_confirmation
 from .identity_utils import canonical_target_record_id, maintenance_plan_period
 from .dingtalk_connector import timestamp, formatted
-from .dingtalk_inbox import digest, NS, RECALLS, is_publisher, source_allowed
+from .dingtalk_inbox import digest, NS, RECALLS, allowed, is_publisher, source_allowed
 from .dingtalk_reconcile import notice, normalized, body_text, field_name, NAME, HEADER, end_conflict
 from .workbench_lite import NOTICE_TYPE_BY_WORK_TYPE
 from .notice_history import ledger_timestamp
@@ -38,7 +38,7 @@ def earlier(runtime, text, action, target=''):
     key = notice(text)
     if not key or key[1] != action:
         return None
-    from .dingtalk_inbox import allowed, Archive
+    from .dingtalk_inbox import Archive
     store = getattr(runtime,'state_store',None)
     if store is None:
         return None
@@ -319,6 +319,89 @@ def historical_target(worker, msg, parsed, cache):
                 title=NAME.search(msg['text'])[1].strip().rstrip('；;'))
 
 
+def _in_flight(worker, item):
+    """Wait only for a competing submission of this notice, not every new group message."""
+    wanted = notice(item['text'])
+    service = worker.runtime.service
+    if hasattr(service, '_jobs_lock'):
+        with service._jobs_lock:
+            for job in service._jobs.values():
+                if job.get('phase') in ('success','failed','cancelled'):
+                    continue
+                prepared = job.get('prepared') or {}
+                request = job.get('request') or {}
+                if notice(prepared.get('text') or request.get('text')) == wanted:
+                    return True
+    for op in worker.store.list_notice_remote_operations(limit=100, newest_first=True):
+        if op.get('status') not in ('intent','executing','verified','remote_written'):
+            continue
+        req = op.get('request') or {}
+        result = op.get('result') or {}
+        if notice((result.get('robot_payload') or {}).get('text') or req.get('text')
+                  or (req.get('patch') or {}).get('text')) == wanted:
+            return True
+    return False
+
+
+def personal_source_allowed(runtime, job):
+    """A queued notification must still belong to the same account, room and trusted sender."""
+    source = job.get('ding_source') or {}
+    if not source:
+        return False
+    cfg = runtime.state_store.get_document(NS, 'settings') or {}
+    profile, cid = cfg.get('profile'), source['cid']
+    rule = cfg.get('accounts', {}).get(profile, {}).get(cid, {})
+    request = job['request']
+    return (cfg.get('owner') == request.get('_auth_open_id') and digest(profile,cid) == source['room']
+            and allowed(runtime, request['_auth_open_id'])
+            and source['sent'] >= cfg.get('enabled_at', {}).get(source['room'],0)
+            and rule.get('notices') and is_publisher(rule,source['sender'])
+            and source_allowed(cfg,cid,request['work_type'],source['sent'])
+            and not runtime.state_store.get_document(RECALLS,source['key']))
+
+
+def _queue_personal(worker, item, hit, msg):
+    """A verified archive needs only the same durable personal outbox as a web notice."""
+    from upload_event_module.services.notice_cycle_warnings import maintenance_reminder_text
+
+    runtime, store = worker.runtime, worker.store
+    service = runtime.service
+    job_id, target = hit['op'], hit['record']
+    worker.guard(item['work'])
+    if not worker.accepts(msg, item['work']) or not is_publisher(worker.rule, msg.get('senderId')):
+        raise ValueError('通告来源已变化')
+    if not service.get_job(job_id):
+        _, recipients, error = service._recipients_for_building_codes(item['codes'])
+        if error or not recipients:
+            raise ValueError('未核实楼栋接收人')
+        identity = store.resolve_notice_identity(work_type=item['work'], target_record_id=target) or {}
+        request = {'work_type':item['work'], 'notice_type':item['kind'], 'action':item['action'],
+                   'target_record_id':target, 'record_id':target, 'operation_id':job_id,
+                   'source_record_id':identity.get('source_record_id',''), '_auth_open_id':worker.owner,
+                   'scope':item['codes'][0] if len(item['codes'])==1 else 'ALL'}
+        snapshot = {'job_id':job_id, 'text':item['text'], 'recipients':recipients, 'request':request,
+                    'delivery_text':maintenance_reminder_text(item['kind'],identity.get('maintenance_cycle'),item['text']),
+                    'next_check_at':0}
+        snapshot['signature'] = service._action_message_signature(snapshot)
+        now = time.time()
+        job = {'job_id':job_id, 'phase':'success', 'archive_state':'synced', 'execution_origin':'dingtalk',
+               'created_at':formatted(now), 'updated_at':formatted(now), 'accepted_at':now,
+               'request':request, 'message_signature':snapshot['signature'], 'message_delivery_state':'pending',
+               '_notice_personal_staging_pending':snapshot,
+               'ding_source':{'key':digest(worker.room,msg['messageId']), 'cid':worker.cid,
+                              'room':worker.room,'sender':msg['senderId'],'sent':item['stamp']}}
+        with service._jobs_lock:
+            if not service.get_job(job_id):
+                service._persist_action_job_locked(job)
+                service._jobs[job_id] = job
+    job = service.get_job(job_id) or {}
+    if (job.get('execution_origin')!='dingtalk' or (job.get('request') or {}).get('target_record_id')!=target
+            or (job.get('ding_source') or {}).get('key')!=digest(worker.room,msg['messageId'])):
+        raise ValueError('个人通知任务与原通告不一致')
+    hit['personal_job'] = job_id
+    runtime.dispatch_notice_personal_messages()
+
+
 def projection(worker, item, target, values):
     runtime=worker.runtime
     service=runtime.service
@@ -327,7 +410,7 @@ def projection(worker, item, target, values):
     row=service._normalize_record({'record_id':target,'fields':values},work_type=work,notice_type=kind)
     payload=service._target_snapshot_active_payload(work_type=work,notice_type=kind,target_record=row,identity=identity)
     payload.update(target_record_id=target,record_id=target,work_type=work,notice_type=kind,ui_only=True,
-                   text=item['text'],origin='portal',_has_unuploaded_changes=False)
+                   text=item['text'],origin='portal',ding_origin=True,_has_unuploaded_changes=False)
     active=payload.get('active_item_id') or target
     payload['active_item_id']=active
     if item['action']=='end':
@@ -347,6 +430,7 @@ def projection(worker, item, target, values):
 
 
 def ingest(worker, msg):
+    worker.sync_stage = 'parse'
     item=parse(worker.runtime.service,msg)
     if not item:
         return 'review'
@@ -355,34 +439,46 @@ def ingest(worker, msg):
         return 'review'
     mid=digest(worker.room,msg['messageId'])
     signature=digest(kind,item['codes'],normalized(item['title']),item['window'])
-    worker.guard()
+    worker.sync_stage = 'access'
+    worker.guard(work)
     seen=worker.store.get_document(BIND,mid)
     if seen and seen.get('done'):
         return 'bound'
-    target=resolve(worker,item)
+    worker.sync_stage = 'lookup'
+    target=resolve(worker,item,cache=getattr(worker,'target_cache',None))
     if target is None or seen and target and target!=seen['record']:
         return 'review'
     previous=worker.store.get_document(BIND,'occurrence:'+signature) or {}
     if previous and previous['record']!=target:
-        return 'review'
+        if not target and previous.get('mid')==mid and previous.get('created'):
+            # A new row can be visible by ID before it reaches Bitable search.
+            target=previous['record']
+        else:
+            return 'review'
     created=bool(previous.get('created') and previous.get('mid') == mid)
     if not target:
         if action!='start' or seen:
             return 'review'
-        if item['stamp'] > time.time()-75:
+        if _in_flight(worker,item):
+            worker.sync_stage = 'busy'
             return 'pending'
-        worker.guard()
+        worker.sync_stage = 'create'
+        worker.guard(work)
         ok,target=create_bitable_record_fields(kind,item['fields'],client_token='dws-'+signature,
                                               audit_action='钉钉原通告登记')
         if not ok or not isinstance(target,str) or not target.startswith('rec'):
             raise ValueError('等待新增核验')
         created=True
         worker.store.put_document(BIND,'occurrence:'+signature,{'record':target,'created':True,'mid':mid})
+        if hasattr(worker,'target_cache'):
+            worker.target_cache.clear()
+    worker.sync_stage = 'busy'
     lock,owner,error=worker.runtime._acquire_event_operation_lock(
         {'work_type':work,'notice_type':kind,'target_record_id':target},action_type='ding_bind',target_record_id=target)
     if error:
         raise ValueError('通告正在办理')
     try:
+        worker.sync_stage = 'verify'
         fields=read(worker,item,target)
         end=f.get('actual_end') or f.get('end_time')
         start=f.get('actual_start') or f.get('start_time')
@@ -402,6 +498,8 @@ def ingest(worker, msg):
             return 'review'
         hit={'work':work,'record':target,'title':item['title'],'action':action,'op':'import:'+digest(signature,action,mid if action=='update' else ''),
              'field':field_name(work,action),'created':item['stamp'],'baseline':None}
+        if seen and seen.get('import_applied'):
+            hit['import_applied']=True
         # A completed Lighthouse notice has already run its close workflow. Only
         # a previously interrupted import of this same message needs projection.
         if (action=='start' and not created or done and not seen):
@@ -419,6 +517,8 @@ def ingest(worker, msg):
                 return corrected
             worker.store.put_document(BIND,mid,{**hit,'done':True})
             return 'bound'
+        if not same_period(item,[ledger_timestamp(worker.runtime.service,fields.get(k)) for k in item['times']]):
+            return 'review'
         def checkpoint(written):
             undo=(seen or {}).get('undo_id')
             if not undo and hasattr(worker.runtime,'_create_backend_undo_checkpoint'):
@@ -436,6 +536,7 @@ def ingest(worker, msg):
         if seen and seen.get('undo_id'):
             hit['undo_id']=seen['undo_id']
         if action=='start' and created:
+            hit['import_applied']=True
             checkpoint(item['fields'])
         worker.store.put_documents(BIND,{mid:hit,'occurrence:'+signature:{'record':target,'created':created,'mid':mid}})
         if action!='start' and not done:
@@ -458,21 +559,37 @@ def ingest(worker, msg):
                 else:
                     patch.pop(name,None)
             if patch:
-                worker.guard()
+                worker.sync_stage = 'update'
+                worker.guard(work)
+                hit['expected_patch']=patch
                 checkpoint(patch)
+                worker.store.put_document(BIND,mid,hit)
                 ok,_=update_bitable_record_fields(target,kind,patch)
                 if not ok:
                     raise ValueError('未确认更新')
                 fields=read(worker,item,target)
                 if any(fields.get(k)!=v for k,v in patch.items()):
                     raise ValueError('未确认回读')
+                hit.pop('expected_patch', None)
+                hit['import_applied']=True
+                worker.store.put_document(BIND,mid,hit)
+                if hasattr(worker,'target_cache'):
+                    worker.target_cache.clear()
+        if seen and seen.get('expected_patch') and all(
+                fields.get(k)==v for k,v in seen['expected_patch'].items()):
+            hit['import_applied']=True
         if created and actual!=item['stamp']*1000:
             raise ValueError('未确认原发送时间')
+        worker.sync_stage = 'plan'
         if (work == 'maintenance' and action in ('start','end')
                 and not link_maintenance_plan(worker, target, msg, action, values=fields)):
             return 'review'
         if created or action!='start' or seen and not seen.get('done'):
+            worker.sync_stage = 'projection'
             projection(worker,item,target,fields)
+        if hit.get('import_applied') and worker.rule.get('notices'):
+            worker.sync_stage = 'personal'
+            _queue_personal(worker,item,hit,msg)
         worker.store.put_document(BIND,mid,{**hit,'done':True})
         return 'bound'
     finally:

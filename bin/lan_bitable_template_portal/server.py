@@ -9993,6 +9993,11 @@ class PortalRuntime:
             try:
                 if not job or (job.get('phase') not in {'success', 'message_sent'} and not job.get('message_first')):
                     raise PortalError('原目标写入尚未确认完成，个人消息暂缓；不会重新执行通告。')
+                if job.get('execution_origin') == 'dingtalk':
+                    from .dingtalk_import import personal_source_allowed
+                    if not personal_source_allowed(cls, job):
+                        cls.service.mark_job(job_id, _notice_personal_staging_pending=None)
+                        raise NoticeJobPermissionDenied('钉钉原消息已撤回或监听授权已变化，已停止个人通知。')
                 if job.get('message_first') and cls._hold_for_active_event(job_id):
                     raise PortalError('等待进行中事件结束后发送。')
                 request = document.get('request') or {}
@@ -14550,7 +14555,7 @@ class PortalRuntime:
             from .dingtalk_import import earlier
             proof = earlier(cls,data.get('text'),'start' if action_type=='upload' else action_type,target_record_id)
             if proof:
-                if action_type=='upload' and (proof.get('record') or proof.get('event')):
+                if proof.get('personal_job') or action_type=='upload' and (proof.get('record') or proof.get('event')):
                     raise PortalError('这条钉钉通告已关联原记录，请刷新进行中列表，勿重复上传。')
                 payload['response_time'] = proof['at']
         # Read cumulative fields only while owning the same lock used for writing.
@@ -17432,7 +17437,7 @@ class PortalRuntime:
                     from .dingtalk_import import earlier
                     proof = earlier(cls,prepared.get('text'),prepared.get('action'),canonical_target_record_id(prepared))
                     if proof:
-                        if prepared.get('action')=='start' and proof.get('record'):
+                        if proof.get('personal_job') or prepared.get('action')=='start' and proof.get('record'):
                             raise PortalError('钉钉原通告已登记并绑定，请刷新列表后从原记录继续办理。')
                         prepared['response_time'] = prepared['actual_action_time'] = proof['at']
                 message_signature = cls.service._action_message_signature(prepared)

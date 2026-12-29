@@ -195,6 +195,34 @@ def undo_event(worker,job):
     professions=session_engineer_professions(worker.runtime.auth_manager,worker.session)
     if job['action']=='start':
         manager.delete(event,worker.owner,authorized=authorized,professions=professions)
+    elif row.get('ding_local_only') and not job.get('target'):
+        # Local I2 has no Bitable end receipt to roll back. Restore its exact preceding version.
+        from .event_notice_delivery import NS as EVENTS
+        from .event_priority import STATE_LOCK
+        with manager.lock('lane:'+event), manager.lock('sync:'+event), manager.lock('event:'+event):
+            row=manager.get(event)
+            op=worker.store.get_document(OPS,opid)
+            if (not row or not authorized(row) or not row.get('ding_local_only')
+                    or row['operations'][-1:]!=[opid] or len(row['operations'])<2):
+                raise Review('本地事件已有变化')
+            prior=worker.store.get_document(OPS,row['operations'][-2]) or {}
+            if (prior.get('state')!='sent' or prior.get('intent',{}).get('event_id')!=event
+                    or prior['intent']['action'] not in ('start','update')):
+                raise Review('缺少上一条本地通告')
+            row['operations'].pop()
+            row.get('update_times',{}).pop(opid,None)
+            row.pop('ended_at',None)
+            row.update(state='active',text=prior['intent']['text'],qt_projection=None,
+                       sequence=prior['sequence'],lifecycle_sequence=prior['sequence'],
+                       ding_reopened=True,updated_at=time.time(),metadata_revision=row['metadata_revision']+1)
+            if not row.get('manual_repair_decision'):
+                row['metadata'].pop('transfer_to_overhaul',None)
+                row.pop('repair_review',None)
+            op['state']='superseded'
+            with STATE_LOCK:
+                worker.store.put_documents_atomic({(EVENTS,event):row,(OPS,opid):op,**manager._priority_documents(row)})
+        manager._repair_qt_projection(row)
+        worker.runtime.clear_payload_cache()
     elif job['action']=='end':
         token=manager.public(row).get('rollback_token')
         if not token:
@@ -240,7 +268,7 @@ def undo_event_update(worker,manager,event,opid,authorized,job):
                     if read()!=after:
                         raise RuntimeError('进展修改待回读')
                 row.setdefault('synced_fields',{})[field]=after or None
-        row.update(text=prior['intent']['text'],qt_projection=None,lifecycle_sequence=prior['sequence'],
+        row.update(text=prior['intent']['text'],qt_projection=None,sequence=prior['sequence'],lifecycle_sequence=prior['sequence'],
                    updated_at=time.time(),metadata_revision=row['metadata_revision']+1)
         row['operations']=row['operations'][:row['operations'].index(opid)]
         row['auto_dirty']=[name for name in row.get('auto_dirty',[]) if name!=field]

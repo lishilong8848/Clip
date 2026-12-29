@@ -6670,6 +6670,8 @@ class MaintenancePortalService(RepairOperationsMixin):
     def _load_repair_management_target_records_by_ids(
         self,
         record_ids: list[str] | tuple[str, ...],
+        *,
+        fresh: bool = False,
     ) -> tuple[list[FieldMeta], dict[str, FieldMeta], list[dict[str, Any]]]:
         normalized_ids = list(
             dict.fromkeys(
@@ -6684,7 +6686,7 @@ class MaintenancePortalService(RepairOperationsMixin):
         cached_by_id = {
             str(record.get("record_id") or "").strip(): record
             for record in cached_records
-            if str(record.get("record_id") or "").strip()
+            if not fresh and str(record.get("record_id") or "").strip()
         }
         missing_ids = [
             record_id
@@ -8277,12 +8279,22 @@ class MaintenancePortalService(RepairOperationsMixin):
             or display_fields.get(REPAIR_FOLLOWUP_EVENT_EMERGENCY_FIELD_NAME)
         ).strip()
         warnings: list[str] = []
+        summary_id = str(summary_record.get("record_id") or "")
+        if summary_id and self._repair_secondary_sync_deferred:
+            task_id = self._repair_sync_operation_id("relation_field_sync", summary_id, target_record_id="event_emergency")
+            task = self._state_store.get_repair_management_operation(task_id) or {}
+            payload = (task.get("result") or {}).get("task_payload") or {}
+            expected = payload.get("expected_event_id")
+            if not expected or self._repair_management_event_ids_from_record(summary_record) == [expected]:
+                if task.get("status") in ("sync_pending", "processing", "failed"):
+                    pending = (payload.get("project_overrides") or {}).get(REPAIR_FOLLOWUP_EVENT_EMERGENCY_FIELD_NAME)
+                    if pending:
+                        value = pending
+                        warnings.append("事件应急措施同步失败，请核对关联后重试。" if task["status"] == "failed"
+                                        else "事件应急措施已保存，正在同步关联记录。")
         if not value:
-            event_ids = self._repair_management_record_ids(
-                raw_fields.get("关联事件单")
-                or display_fields.get("关联事件单")
-            )
-            if event_ids:
+            event_ids = self._repair_management_event_ids_from_record(summary_record)
+            if len(event_ids) == 1:
                 try:
                     event = self._event_snapshot_record_for_repair(
                         scope=scope,
@@ -9290,7 +9302,9 @@ class MaintenancePortalService(RepairOperationsMixin):
             self._load_repair_management_project_records()
         )
         raw_fields = summary.get("raw_fields") or {}
-        event_ids = self._repair_management_record_ids(raw_fields.get("关联事件单"))
+        event_ids = self._repair_management_event_ids_from_record(summary)
+        if len(event_ids) > 1:
+            raise PortalError("维修项目关联多条事件，请先核对关联。")
         repair_target_record_id = self._repair_target_record_id(summary)
         repair_ids = [repair_target_record_id] if repair_target_record_id else []
         _followup_metas, _followup_meta_by_name, followup_records = (
@@ -9343,6 +9357,10 @@ class MaintenancePortalService(RepairOperationsMixin):
             allow_multiple_followups=True,
         )
         auto_fields = dict(auto.get("fields") or {})
+        # A follow-up owns this shared field. An older event snapshot must not undo its edit.
+        auto_fields.pop(REPAIR_FOLLOWUP_EVENT_EMERGENCY_FIELD_NAME, None)
+        if not repair_target_record_id or raw_fields.get("故障维修原因"):
+            auto_fields.pop("故障维修原因", None)
         # Saving progress is not an explicit request to clear the completion time.
         if auto_fields.get("维修结束时间（2026）") in (None, "", [], {}):
             auto_fields.pop("维修结束时间（2026）", None)
@@ -9489,6 +9507,18 @@ class MaintenancePortalService(RepairOperationsMixin):
             )
         )
 
+    def _repair_emergency_task_payload(self, summary, emergency_text):
+        event_ids = self._repair_management_event_ids_from_record(summary)
+        overrides = {REPAIR_FOLLOWUP_EVENT_EMERGENCY_FIELD_NAME: emergency_text}
+        payload = {
+            "project_overrides": overrides,
+            "event_overrides": overrides,
+            "include_target_fields": bool(self._repair_target_record_id(summary)),
+        }
+        if len(event_ids) == 1:
+            payload["expected_event_id"] = event_ids[0]
+        return payload
+
     def _sync_repair_followup_event_emergency(
         self,
         *,
@@ -9613,15 +9643,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             emergency_text = self._repair_management_plain_text(
                 emergency_value
             ).strip()
-            emergency_retry_payload = {
-                "project_overrides": {
-                    REPAIR_FOLLOWUP_EVENT_EMERGENCY_FIELD_NAME: emergency_text
-                },
-                "event_overrides": {
-                    REPAIR_FOLLOWUP_EVENT_EMERGENCY_FIELD_NAME: emergency_text
-                },
-                "include_target_fields": False,
-            }
+            emergency_retry_payload = self._repair_emergency_task_payload(summary, emergency_text)
             deferred_task = (
                 self._schedule_repair_sync_task(
                     "relation_field_sync",
@@ -9807,15 +9829,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             emergency_text = self._repair_management_plain_text(
                 emergency_value
             ).strip()
-            emergency_retry_payload = {
-                "project_overrides": {
-                    REPAIR_FOLLOWUP_EVENT_EMERGENCY_FIELD_NAME: emergency_text
-                },
-                "event_overrides": {
-                    REPAIR_FOLLOWUP_EVENT_EMERGENCY_FIELD_NAME: emergency_text
-                },
-                "include_target_fields": False,
-            }
+            emergency_retry_payload = self._repair_emergency_task_payload(summary, emergency_text)
             deferred_task = (
                 self._schedule_repair_sync_task(
                     "relation_field_sync", summary_record_id=summary_id, scope=scope,
@@ -10483,6 +10497,10 @@ class MaintenancePortalService(RepairOperationsMixin):
                 else None
             )
             with self._repair_management_record_lock(summary_id):
+                if expected := task_payload.get("expected_event_id"):
+                    current = self._ensure_repair_management_record_in_scope(summary_id, scope)
+                    if self._repair_management_event_ids_from_record(current) != [expected]:
+                        return ["维修项目已改绑，已跳过旧跟进的事件字段同步。"]
                 sync = self._sync_repair_relation_business_fields(
                     summary_record_id=summary_id,
                     scope=scope,
@@ -13905,6 +13923,7 @@ class MaintenancePortalService(RepairOperationsMixin):
 
     def _repair_event_status_for_link(
         self, summary_id: str, event_id: str, event_meta_by_name: dict[str, FieldMeta],
+        *, expected_target_id: str = "",
     ) -> dict[str, Any]:
         # Read the physical fields so a cleared -L cell cannot fall back to an old formula.
         if not any(name in event_meta_by_name for name in REPAIR_EVENT_STATUS_FIELDS):
@@ -13919,6 +13938,10 @@ class MaintenancePortalService(RepairOperationsMixin):
         source = record["fields"]
         if self._repair_management_record_ids(source.get(REPAIR_EVENT_LINK_COLUMN)) != [event_id]:
             return {}
+        if expected_target_id and self._repair_management_record_ids(
+            source.get(REPAIR_MANAGEMENT_REPAIR_LINK_STORAGE_FIELD_NAME)
+        ) != [expected_target_id]:
+            raise PortalError("检修通告关联已变化，暂未同步，请重新核对。")
         status = {}
         for event_field, (source_field, field_type) in REPAIR_EVENT_STATUS_FIELDS.items():
             value = source.get(source_field)
@@ -14058,8 +14081,10 @@ class MaintenancePortalService(RepairOperationsMixin):
         )
 
         event_id = str(event_record_id or "").strip()
+        event_ids = self._repair_management_event_ids_from_record(summary)
+        if len(event_ids) > 1 or (event_ids and event_id and event_id not in event_ids):
+            raise PortalError("维修项目关联事件不唯一或已变化，请核对关联。")
         if not event_id.startswith("rec"):
-            event_ids = self._repair_management_event_ids_from_record(summary)
             event_id = event_ids[0] if event_ids else ""
 
         target_id = str(target_record_id or "").strip()
@@ -14071,9 +14096,9 @@ class MaintenancePortalService(RepairOperationsMixin):
         if include_target_fields and target_id.startswith("rec"):
             try:
                 _target_metas, _target_meta_by_name, target_records = (
-                    self._load_repair_management_target_records_by_ids([target_id])
+                    self._load_repair_management_target_records_by_ids([target_id], fresh=True)
                 )
-                if len(target_records) != 1:
+                if len(target_records) != 1 or target_records[0].get("record_id") != target_id:
                     raise PortalError(f"未找到检修目标记录：{target_id}")
             except PortalError as exc:
                 if not self._repair_management_record_not_found_error(exc):
@@ -14091,6 +14116,9 @@ class MaintenancePortalService(RepairOperationsMixin):
                 target_id = ""
             else:
                 target_record = target_records[0]
+                owner = self._repair_target_owner(target_record)
+                if owner and owner != summary_id:
+                    raise PortalError("检修目标记录已关联其他维修单，未回写事件。")
                 target_raw = (
                     target_record.get("raw_fields")
                     if isinstance(target_record.get("raw_fields"), dict)
@@ -14102,6 +14130,8 @@ class MaintenancePortalService(RepairOperationsMixin):
                     else {}
                 )
                 target_fields = {**target_raw, **target_display}
+                if target_fields.get("楼栋") and not self._repair_management_target_record_in_scope(target_record, scope):
+                    raise PortalError("检修目标记录楼栋不匹配，未回写事件。")
 
         event_fields: dict[str, Any] = {}
         historical_event_warning = ""
@@ -14128,6 +14158,16 @@ class MaintenancePortalService(RepairOperationsMixin):
                     or "关联事件已归档，已跳过事件字段回写。"
                 ).strip()
 
+        # Check the live -L links before changing either table, including queued follow-up edits.
+        if event_id.startswith("rec") and not historical_event_warning:
+            _event_metas, event_meta_by_name, _event_records = self._load_repair_management_event_records()
+            status = self._repair_event_status_for_link(
+                summary_id, event_id, event_meta_by_name,
+                expected_target_id=target_id if include_target_fields else "",
+            )
+            if not status and REPAIR_EVENT_STATUS_FIELDS.keys() & event_meta_by_name.keys():
+                raise PortalError("维修项目的关联事件已变化，暂未同步，请核对关联。")
+
         project_fields: dict[str, Any] = {}
         target_reason = self._repair_management_plain_text(
             target_fields.get("故障原因")
@@ -14137,11 +14177,16 @@ class MaintenancePortalService(RepairOperationsMixin):
         event_emergency = self._repair_management_plain_text(
             event_fields.get(REPAIR_FOLLOWUP_EVENT_EMERGENCY_FIELD_NAME)
         ).strip()
-        if event_emergency:
+        summary_emergency = self._repair_management_plain_text(
+            summary_raw.get(REPAIR_FOLLOWUP_EVENT_EMERGENCY_FIELD_NAME)
+            or summary_display.get(REPAIR_FOLLOWUP_EVENT_EMERGENCY_FIELD_NAME)
+        ).strip()
+        if event_emergency and not summary_emergency:
             project_fields[REPAIR_FOLLOWUP_EVENT_EMERGENCY_FIELD_NAME] = (
                 event_emergency
             )
-        project_fields.update(dict(project_overrides or {}))
+        project_fields.update({k: v for k, v in (project_overrides or {}).items()
+                               if self._repair_management_plain_text(v).strip()})
 
         _project_metas, project_meta_by_name, _projects = (
             self._load_repair_management_project_records()
@@ -14185,19 +14230,17 @@ class MaintenancePortalService(RepairOperationsMixin):
             else summary_raw.get("故障维修原因")
             or summary_display.get("故障维修原因")
         ).strip()
-        current_emergency = self._repair_management_plain_text(
-            prepared_project_fields.get(REPAIR_FOLLOWUP_EVENT_EMERGENCY_FIELD_NAME)
-            if REPAIR_FOLLOWUP_EVENT_EMERGENCY_FIELD_NAME
-            in prepared_project_fields
-            else summary_raw.get(REPAIR_FOLLOWUP_EVENT_EMERGENCY_FIELD_NAME)
-            or summary_display.get(REPAIR_FOLLOWUP_EVENT_EMERGENCY_FIELD_NAME)
-        ).strip()
+        current_emergency = prepared_project_fields.get(
+            REPAIR_FOLLOWUP_EVENT_EMERGENCY_FIELD_NAME, summary_emergency
+        )
         target_solution = self._repair_management_plain_text(
             target_fields.get("解决方案")
         ).strip()
 
         desired_event_fields: dict[str, Any] = {}
-        if current_reason:
+        # Before diagnosis the project may contain the original alarm description.
+        if current_reason and (target_reason or "故障维修原因" in (project_overrides or {})
+                               or current_reason != self._repair_management_plain_text(event_fields.get("告警描述")).strip()):
             desired_event_fields["事件发生原因"] = current_reason
         if target_solution:
             desired_event_fields["事件解决措施"] = target_solution
@@ -14206,18 +14249,16 @@ class MaintenancePortalService(RepairOperationsMixin):
                 current_emergency
             )
         desired_event_fields.update(dict(event_overrides or {}))
+        desired_event_fields = {
+            k: v for k, v in desired_event_fields.items()
+            if self._repair_management_plain_text(v).strip() not in {"", "/", "-", "—", "待填写", "待补充"}
+        }
 
         prepared_event_fields: dict[str, Any] = {}
         if historical_event_warning:
             warnings.append(historical_event_warning)
         elif event_id.startswith("rec"):
-            _event_metas, event_meta_by_name, _event_records = (
-                self._load_repair_management_event_records()
-            )
             with self._repair_management_record_lock(f"repair-event-fields:{event_id}"):
-                status = self._repair_event_status_for_link(
-                    summary_id, event_id, event_meta_by_name,
-                )
                 # A blank source on an ordinary save may predate the writable mirror.
                 if status.get(EVENT_REPAIR_COMPLETION_FIELD_NAME) is None and event_id != clear_completion_for_event_id:
                     status.pop(EVENT_REPAIR_COMPLETION_FIELD_NAME, None)
@@ -46244,7 +46285,7 @@ class MaintenancePortalService(RepairOperationsMixin):
             "message_first": bool(job.get('message_first')),
             "archive_state": 'synced',
             **{key: copy.deepcopy(job[key]) for key in ('recipient_results', 'message_delivery_state', 'message_delivery_warning', 'source_sync_state', 'source_sync_warning', 'dingtalk_state', 'dingtalk_warning', 'feishu_group_state', 'feishu_group_warning', '_notice_personal_staging_pending', '_notice_personal_retry_after') if key in job},
-            **{key: copy.deepcopy(job[key]) for key in ("execution_origin", "qt_request", "qt_result", "event_wait", "was_event_waiting", "event_wait_attempt", "impersonation_binding_pending", "impersonation_audit_pending") if key in job},
+            **{key: copy.deepcopy(job[key]) for key in ("execution_origin", "ding_source", "qt_request", "qt_result", "event_wait", "was_event_waiting", "event_wait_attempt", "impersonation_binding_pending", "impersonation_audit_pending") if key in job},
             "created_at": str(job.get("created_at") or ""),
             "updated_at": str(job.get("updated_at") or ""),
             "accepted_at": float(job.get("accepted_at") or 0),

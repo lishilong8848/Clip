@@ -4,6 +4,7 @@
   <article class="raw-event-card" :style="{height:creation&&!composerOpen?'auto':cardHeight+'px'}">
     <header><button type="button" aria-label="缩小事件卡片" :disabled="cardHeight<=360" @click="cardHeight=Math.max(360,cardHeight-120)">−</button><button type="button" aria-label="放大事件卡片" :disabled="cardHeight>=960" @click="cardHeight=Math.min(960,cardHeight+120)">＋</button><div><h3>{{ creation?'新建事件通告':title }}</h3><small>{{ stateLabel }}<span v-if="!creation&&unfilled.length"> · 待补充 {{ unfilled.length }} 项资料</span></small></div><button v-if="!creation&&options.can_delete" class="danger" :disabled="busy" @click="deleteOpen=true">删除</button></header>
     <div v-if="current.ding_origin" class="feedback">钉钉群接入{{current.ding_edited?' · 原消息已修改':''}}
+      <span v-if="current.ding_local_only">I2 仅保存在本地，不自动上传或群发</span>
       <span v-if="current.repair_review">转检修结论有变或不明确，请人工核对。</span>
       <button v-if="current.state==='ended'" type="button" @click="metadataOpen=true">补充事件资料</button>
     </div>
@@ -21,7 +22,7 @@
         </template>
         <template v-else><pre>{{ current.text }}</pre><footer v-if="current.state==='active'"><button :disabled="busy" @click="edit('update')">更新</button><button class="primary" :disabled="busy" @click="edit('end')">结束</button></footer></template>
         <p v-if="error" class="feedback danger" role="alert">{{ error }}</p>
-        <section v-if="current.delivery" class="delivery-status" aria-label="群消息发送结果">
+        <section v-if="current.delivery && !current.ding_local_only" class="delivery-status" aria-label="群消息发送结果">
           <strong>群消息：{{ deliveryLabels[current.delivery.state]||'处理中' }}</strong>
           <p v-for="(target,index) in current.delivery.targets" :key="target.channel+index"><span>{{ target.channel==='feishu'?'飞书':'钉钉' }} · {{ target.name }}</span><b>{{ deliveryLabels[target.state]||'等待发送' }}</b><small v-if="target.reason">{{ target.reason }}</small></p>
           <button v-if="current.delivery.state==='failed'" :disabled="busy" @click="retry(false)">重试未送达的群</button>
@@ -76,7 +77,7 @@ const deliveryLabels:Record<string,string>={pending:'等待发送',posting:'发�
 const title=computed(()=>current.value.metadata?.summary||String(current.value.text||'事件通告').split('\n').slice(0,2).join(' ').slice(0,140));
 const stateLabel=computed(()=>props.creation?(composerOpen.value?'粘贴通告原文，事件资料可后补':'独立通告'):current.value.state==='ended'?'已结束':current.value.state==='active'?'进行中':'等待发送');
 const unfilled=computed(()=>Object.entries(fields).filter(([key])=>!metadata.value[key]).map(([,label])=>label));
-const syncLabel=computed(()=>current.value.sync_error||({synced:'多维资料已同步',pending:'资料已保存，后台同步中',retry:'资料已保存，后台将重试同步',waiting:'资料可稍后补充'} as Record<string,string>)[current.value.sync_state]||'填写后自动保存');
+const syncLabel=computed(()=>current.value.sync_error||({local_only:'资料仅在本地保存',synced:'多维资料已同步',pending:'资料已保存，后台同步中',retry:'资料已保存，后台将重试同步',waiting:'资料可稍后补充'} as Record<string,string>)[current.value.sync_state]||'填写后自动保存');
 const datetime=(value:unknown)=>String(value||'').replace(' ','T').slice(0,16);
 let saveTimer=0,parseTimer=0,parseVersion=0,disposed=false,removed=false;
 const manualFields=ref<string[]>([]),autoFields=ref<Dict>({});

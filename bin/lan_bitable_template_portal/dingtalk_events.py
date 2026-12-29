@@ -15,7 +15,14 @@ from .feishu_delivery import PublicFeishuSender
 LINKS = 'ding_event_sources'
 
 
+def local_level(level):
+    from upload_event_module.config import LEVEL_I2, EVENT_LEVEL_UPGRADE_I3_TO_I2
+    return str(level or '').strip().upper() in (LEVEL_I2, EVENT_LEVEL_UPGRADE_I3_TO_I2)
+
+
 def can_forward(runtime, source, target):
+    if local_level(source.get('level')):
+        return False
     cfg = runtime.state_store.get_document(SETTINGS, 'settings') or {}
     owner, profile = cfg.get('owner'), cfg.get('profile')
     rule = cfg.get('accounts', {}).get(profile, {}).get(source['cid'], {})
@@ -48,6 +55,8 @@ def register_receipt(manager, row, op, source, documents):
     changed = [k for k,v in manager.system_fields(row).items() if before.get(k) != v]
     row.update(metadata_revision=row['metadata_revision']+1, sync_state='pending', sync_next_at=0,
                auto_dirty=sorted(set(row.get('auto_dirty', [])) | set(changed)))
+    if local_level(source['level']):
+        row.update(ding_local_only=True, sync_state='local_only', sync_error='')
     documents[(LINKS, source['key'])] = {'event_id': row['event_id'], 'op': op['operation_id'],
         'sender': source['publisher'], 'sent': stamp, 'version': digest(op['intent']['text'])}
     documents.update(manager._priority_documents(row, stamp))
@@ -150,15 +159,19 @@ class DingEvents:
             row = matches[0]
             if row.get('delete_requested') or (row.get('end_rollback') or {}).get('state') == 'pending':
                 return 'review'
+            escalation = row['metadata'].get('level') == 'I3' and local_level(meta['level'])
             if (row['metadata'].get('occurrence_time') != meta['occurrence_time']
-                    or row['metadata'].get('level') != meta['level'] or stamp < row.get('first_sent_at', 0)
+                    or (not escalation and row['metadata'].get('level') != meta['level']) or stamp < row.get('first_sent_at', 0)
                     or row['metadata'].get('summary') != meta['summary']):
                 return 'review'
             if row['operations']:
                 last = self.store.get_document(OPS, row['operations'][-1])
                 if last and last.get('state') == 'superseded':
                     return 'review'
-                if not last or last.get('state') != 'sent':
+                # A failed Feishu relay does not invalidate a verified DingTalk original.
+                if not last or (last.get('state') != 'sent' and not (
+                        last.get('state') in ('failed','uncertain') and last.get('ding_source')
+                        and last.get('receipts',{}).get('dingtalk:source',{}).get('state')=='sent')):
                     return 'pending'
                 if last['intent'].get('action') == 'end':
                     return 'review'
@@ -168,14 +181,16 @@ class DingEvents:
                     return 'review'
             event = row['event_id']
         route = None
-        if w.rule.get('forward'):
-            if meta['level'] not in ('I2','I3'):
+        if w.rule.get('forward') and not local_level(meta['level']):
+            if meta['level'] != 'I3':
                 return 'review'
             route = alarm_feishu_destination(meta['level'])
         src = {'key': key, 'room': w.room, 'cid': w.cid, 'sent': stamp, 'publisher': msg['senderId'],
                'owner': w.owner, 'level': meta['level'], 'feishu': route}
         def prepare(row, _):
             patch = {k:v for k,v in meta.items() if not row['metadata'].get(k)}
+            if local_level(meta['level']):
+                patch['level'] = meta['level']
             if row.get('manual_repair_decision'):
                 patch.pop('transfer_to_overhaul', None)
             if action=='end':
@@ -187,6 +202,8 @@ class DingEvents:
         w.guard('event')
         self.manager.accept(event, digest(w.cid, msg['messageId'])[:32], w.owner, [meta['building']],
                             action, msg['text'], prepare_metadata=prepare, from_ding=src)
+        self.manager._repair_qt_projection(self.manager.get(event))
+        w.runtime.clear_payload_cache()
         return 'event'
 
     def edit(self, msg, link):
@@ -208,11 +225,15 @@ class DingEvents:
                     or digest(old) != link['version'] or len(new.encode()) > 15000):
                 return 'review'
             before, after = self.parse({'text': old}), self.parse(msg)
-            if any(not after.get(k) or before.get(k) != after.get(k) for k in ('building','occurrence_time','level')):
+            if any(not after.get(k) or before.get(k) != after.get(k) for k in ('building','occurrence_time')):
                 return 'review'
-            if op['state'] == 'pending':
+            if not after.get('level') or (before.get('level') != after['level'] and not local_level(after['level'])):
+                return 'review'
+            if op['state'] == 'pending' and any(
+                    k.startswith('feishu:') and receipt.get('state') in ('posting','uncertain')
+                    for k, receipt in op.get('receipts', {}).items()):
                 return 'pending'
-            current = row['operations'][-1] == op['operation_id']
+            current = row.get('lifecycle_sequence') == op['sequence']
             if current:
                 if normalized(row['text']) != normalized(old):
                     return 'review'
@@ -225,11 +246,16 @@ class DingEvents:
                 self.manager._apply_metadata(row, row['access_scopes'], patch, before)
                 if row.get('metadata_issues'):
                     return 'review'
-                row.update(text=new, qt_projection=None, ding_origin=True, ding_edited=True)
+                row.update(text=new, qt_projection=None, ding_origin=True, ding_edited=True,
+                           ding_text_revision=row.get('ding_text_revision', 0)+1)
+                if local_level(after['level']):
+                    row.update(ding_local_only=True, sync_state='local_only', sync_error='')
+                    if op.get('ding_source'):
+                        op['ding_source']['level'] = after['level']
             w.guard('event')
             retry = {}
             for key, receipt in op.get('receipts', {}).items():
-                if not key.startswith('feishu:') or receipt.get('state') != 'sent':
+                if local_level(after['level']) or not key.startswith('feishu:') or receipt.get('state') != 'sent':
                     continue
                 if not receipt.get('message_id') and receipt.get('message_uuid') and receipt.get('chat_id'):
                     saved = self.store.get_document('feishu_public_delivery', PublicFeishuSender.route_key(
@@ -245,7 +271,11 @@ class DingEvents:
             op['intent']['text'] = new
             op['ding_edited_at'] = time.time()
             documents = {(NS, identity):row, (OPS,link['op']):op, (LINKS,self.key(msg)):{**link,'version':digest(new),'retry_edit':retry}}
+            if current:
+                documents.update(self.manager._priority_documents(row, current_text=new))
             with STATE_LOCK:
                 self.store.put_documents_atomic(documents)
-            w.runtime.clear_payload_cache()
-            return 'edit_wait' if retry else 'edited'
+        if current:
+            self.manager._repair_qt_projection(row)
+        w.runtime.clear_payload_cache()
+        return 'edit_wait' if retry else 'edited'

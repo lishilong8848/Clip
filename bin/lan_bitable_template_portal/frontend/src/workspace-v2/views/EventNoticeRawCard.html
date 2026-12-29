@@ -9,6 +9,7 @@
   <header v-else class="evt-record-head">
     <div><small>{{[stateLabel,metadata.level,metadata.specialty].filter(Boolean).join(' · ')}}</small><h3>{{title}}</h3>
       <small v-if="current.auto_alarm">{{alarmDeliveryLabel(current)}}</small>
+      <small v-if="current.ding_origin">钉钉群接入{{current.ding_edited?' · 原文已修改':''}}{{current.ding_local_only?' · I2 仅保存在本地，不自动上传或群发':''}}</small>
     </div>
     <button v-if="current.auto_alarm && !focused && isAlarmEventId(current.event_id)" type="button" :disabled="busy" @click="openOriginal">打开原单</button>
     <button v-if="current.state==='ended' && current.rollback_token" type="button" :disabled="busy||saving" @click="rollbackError='';rollbackOpen=true">{{current.rollback_pending?'继续核验回退':'回退结束'}}</button>
@@ -43,7 +44,7 @@
       </template>
       <p v-if="frozen && !error" class="evt-warning" role="status">原发送结果待核验，重试将沿用原文和原操作编号。</p>
       <p v-if="error && !deleteOpen && !retryOpen" class="evt-error" role="alert">{{error}}</p>
-      <section v-if="current.delivery" class="evt-delivery" aria-label="群消息发送结果">
+      <section v-if="current.delivery && !current.ding_local_only" class="evt-delivery" aria-label="群消息发送结果">
         <header class="evt-section-heading"><h4>{{({start:'新增',update:'更新',end:'结束'})[current.delivery.action] || '群消息'}} · 投递回执</h4><span :data-state="current.delivery.state">{{deliveryLabels[current.delivery.state] || '处理中'}}</span>
           <button v-if="current.delivery.state==='failed'" type="button" :disabled="busy" @click="retry(false)">重试未送达的群</button>
         </header>

@@ -53,11 +53,11 @@ class DeadlineTests(unittest.TestCase):
     def state(self):
         return self.store.get_document(dd.NS,self.room)
 
-    def test_all_publishers_deadline_for_new_member_but_not_confirmer(self):
+    def test_all_publishers_deadline_includes_dual_role_members(self):
         self.rule.update(allPublishers=True,publishers=[],approvers=['reviewer'])
         self.store.put_document(chat.NS,'settings',self.cfg)
-        self.check([dict(self.msg('a',130),senderId='reviewer'),dict(self.msg('b',150),senderId='new')])
-        self.assertNotIn('a',self.state()['entries'])
+        self.check([dict(self.msg('a',130),senderId='reviewer'),dict(self.msg('b',150,b='A'),senderId='new')])
+        self.assertTrue(self.state()['entries']['a']['late'])
         self.assertTrue(self.state()['entries']['b']['late'])
 
     def test_recalled_tail_and_end_do_not_advance_next_update(self):

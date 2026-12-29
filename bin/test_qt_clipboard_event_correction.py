@@ -221,6 +221,39 @@ class MultiEventClipboardCorrection(unittest.TestCase):
             f.store.mark_outbox_event(task["id"],"done")
         return receipt["real_record_id"]
 
+    def test_ding_i2_initial_update_edit_end_project_to_qt_without_clipboard_or_send(self):
+        from test_dingtalk_inbox import InboxTests
+        inbox = InboxTests()
+        self.addCleanup(inbox.doCleanups)
+        inbox.setUp()
+        window = self.window
+        active = None
+        for index, stage in enumerate(("新增", "更新", "更新", "结束")):
+            body = inbox.text.replace("I3", "I2").replace("新增", stage).replace("已通知", f"已核查{index}")
+            msg = inbox.msg(stage, (1 if index == 2 else index)*30, body)
+            if index == 2:
+                msg["_edits"] = [1]
+            result = inbox.worker.process([msg])
+            self.assertEqual(result["edited" if index == 2 else "event"], 1, result)
+            for task in inbox.store.list_outbox_events("qt_action"):
+                if task.get("status") == "done":
+                    continue
+                event = task["payload"]
+                with patch.object(window,"cache_store",SimpleNamespace(_state_store=inbox.store)):
+                    prepared = getattr(window,"_prepare_backend_"+event["kind"])(event["payload"])
+                getattr(window,"_apply_backend_"+event["kind"])(prepared)
+                inbox.store.mark_outbox_event(task["id"],"done")
+            if index == 0:
+                active = inbox.store.list_qt_active_items(events_only=True)[0]["active_item_id"]
+            item = self.model.record_by_active_item_id(active)
+            if stage == "结束":
+                self.assertIsNone(item)
+            else:
+                self.assertEqual(item["text"], body)
+                self.assertEqual(item["status"], stage)
+        self.assertEqual(self.calls, [])
+        self.forbidden.assert_not_called()
+
     def test_b221_copied_end_uses_end_action_and_bound_record(self):
         event = ("B", "56", "巡检发现B-221-HUM-01恒湿机温湿度显示异常")
         active = self.clipboard_step(*event, "新增", "已通知工程师")

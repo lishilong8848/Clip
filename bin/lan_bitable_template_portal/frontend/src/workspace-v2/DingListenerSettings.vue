@@ -6,7 +6,7 @@ type Member = { id:string; name:string; bot?:boolean };
 export type ListenerRule = {
   time:boolean; approval:boolean; photos:boolean; events:boolean; deadlines?:boolean;
   recalls?:boolean; forward:boolean; notices:boolean; publishers:string[]; approvers:string[];
-  allPublishers?:boolean; assignedOnly?:boolean;
+  allPublishers?:boolean; allApprovers?:boolean; assignedOnly?:boolean;
 };
 const props=defineProps<{
   room:string; name:string; rule?:ListenerRule; routes:Record<string,string>;
@@ -59,8 +59,7 @@ const auto=computed(()=>Object.values(actions.value).some(Boolean));
 const invalid=computed(()=>{
   if(!monitoring.value||!auto.value)return '';
   if(!draft.value.allPublishers&&!draft.value.publishers.length)return '请选择发布人，或选择全部群成员。';
-  if(actions.value.approval&&!draft.value.approvers.length)return '请单独指定至少一位阿里确认人。';
-  if(actions.value.approval&&!draft.value.allPublishers&&draft.value.approvers.some(id=>draft.value.publishers.includes(id)))return '发布人和确认人不能重复，请调整名单。';
+  if(actions.value.approval&&!draft.value.allApprovers&&!draft.value.approvers.length)return '请选择阿里确认人，或选择全部群成员。';
   return '';
 });
 function save(){
@@ -68,23 +67,22 @@ function save(){
   if(!monitoring.value){emit('save',null,{...props.routes});return}
   emit('save',{...actions.value,assignedOnly:!fallback.value,allPublishers:auto.value&&!!draft.value.allPublishers,
     publishers:draft.value.allPublishers?[]:draft.value.publishers,
-    approvers:actions.value.approval?draft.value.approvers:[]},outgoing.value);
+    allApprovers:actions.value.approval&&!!draft.value.allApprovers,
+    approvers:actions.value.approval&&!draft.value.allApprovers?draft.value.approvers:[]},outgoing.value);
 }
 
 type Role='publishers'|'approvers';
 const role=ref<Role>(),query=ref(''),members=ref<Member[]>(),loading=ref(false),memberError=ref('');
 const limit=ref(50);
-const roles=computed<Role[]>(()=>[...(!draft.value.allPublishers?['publishers' as const]:[]),
-  ...(actions.value.approval?['approvers' as const]:[])]);
+const roles=computed<Role[]>(()=>actions.value.approval?['publishers','approvers']:['publishers']);
+const allKey={publishers:'allPublishers',approvers:'allApprovers'} as const;
+const specified=computed(()=>roles.value.filter(r=>!draft.value[allKey[r]]));
 const roleLabel={publishers:'发布人',approvers:'确认人'};
 const choices=computed(()=>{
   const needle=query.value.trim().toLowerCase();
   return (members.value||[]).filter(m=>(role.value!=='approvers'||!m.bot)&&(m.name+' '+m.id).toLowerCase().includes(needle));
 });
 const names=computed(()=>new Map((members.value||[]).map(m=>[m.id,m.name])));
-const conflicts=(r:Role,id:string)=> r==='publishers'
-  ?actions.value.approval&&draft.value.approvers.includes(id)
-  :!draft.value.allPublishers&&draft.value.publishers.includes(id);
 function pick(r:Role){
   role.value=role.value===r?undefined:r;
   query.value='';limit.value=50;
@@ -97,10 +95,10 @@ async function load(refresh=false){
   catch(e){if(!abort.signal.aborted)memberError.value=e instanceof Error?e.message:'读取群成员失败'}
   finally{loading.value=false}
 }
-watch(roles,value=>{if(role.value&&!value.includes(role.value))role.value=undefined});
 watch(query,()=>limit.value=50);
-watch([monitoring,auto],()=>{
-  if(monitoring.value&&auto.value&&roles.value.some(r=>draft.value[r].length)&&!members.value)void load();
+watch(specified,value=>{if(role.value&&!value.includes(role.value))role.value=undefined});
+watch([monitoring,auto,specified],()=>{
+  if(monitoring.value&&auto.value&&specified.value.some(r=>draft.value[r].length)&&!members.value)void load();
 },{immediate:true});
 </script>
 
@@ -133,28 +131,30 @@ watch([monitoring,auto],()=>{
             <h4>自动处理</h4>
             <label class="option"><input type="checkbox" v-model="draft.time"><span>回填实际发送时间<small>校正已匹配的通告及关联台账，不新建、不重发。</small></span></label>
             <template v-if="event">
-              <label class="option"><input type="checkbox" v-model="draft.events"><span>自动接入事件通告<small>登记首报，跟进更新、结束和原文修改。明确转检修时自动办理。</small></span></label>
-              <label v-if="draft.events" class="option nested"><input type="checkbox" v-model="draft.forward">转发至对应的飞书 I2 / I3 事件群</label>
+              <label class="option"><input type="checkbox" v-model="draft.events"><span>自动接入事件通告<small>同步首报、更新、结束和原文修改。I2 仅在本地显示，不自动上传或群发。</small></span></label>
+              <label v-if="draft.events" class="option nested"><input type="checkbox" v-model="draft.forward">转发 I3 通告到飞书 I3 事件群</label>
               <label class="option"><input type="checkbox" v-model="draft.deadlines"><span>事件超时与更正提醒<small>实时私信本楼主管、值班账号及李世龙。昨日仍超时的通告进入每日汇总。</small></span></label>
             </template>
             <template v-if="normal.length">
-              <label class="option"><input type="checkbox" v-model="draft.notices"><span>自动关联{{normal.length===1?label(normal[0]!):'所选非事件通告'}}<small>匹配已有通告，缺少记录时仅登记明确的开始通告。</small></span></label>
-              <label class="option" v-if="permit"><input type="checkbox" v-model="draft.approval"><span>核验阿里许可回复<small>仅认可指定确认人引用原通告的明确同意回复，保存原文凭证。</small></span></label>
+              <label class="option"><input type="checkbox" v-model="draft.notices"><span>自动接入{{normal.length===1?label(normal[0]!):'所选非事件通告'}}<small>新通告按楼栋发送飞书个人通知。已有通告只核对关联和时间，不重复发送。</small></span></label>
+              <label class="option" v-if="permit"><input type="checkbox" v-model="draft.approval"><span>核验阿里许可回复<small>确认人须引用原通告并明确同意。发布人和确认人可以重叠，但不能确认自己发布的通告。</small></span></label>
               <label class="option"><input type="checkbox" v-model="draft.photos"><span>追加现场照片<small>按原通告引用或图片中的通告全名匹配。</small></span></label>
             </template>
             <label v-if="actions.events||actions.notices" class="option"><input type="checkbox" v-model="draft.recalls"><span>同步钉钉撤回<small>首条删除，更新或结束回退，同步撤回对应飞书消息。存在后续操作时转人工核对。</small>
               <small v-if="draft.recalls&&recallReady===false" class="warn">撤回监听尚未就绪，正在重连。</small></span></label>
             <details v-if="actions.deadlines"><summary>查看事件超时规则</summary><p>首报、前两次更新分别限 2、5、10 分钟。第三次起 I2 限 15 分钟、I3 限 30 分钟。第四次起从上次更新发送时间算起。</p></details>
           </section>
-          <section v-if="auto">
-            <h4>发布人范围</h4>
-            <div class="modes">
-              <button :aria-pressed="!!draft.allPublishers" @click="draft.allPublishers=true"><Check v-if="draft.allPublishers" :size="14"/>全部群成员</button>
-              <button :aria-pressed="!draft.allPublishers" @click="draft.allPublishers=false"><Check v-if="!draft.allPublishers" :size="14"/>指定发布人</button>
+          <template v-if="auto">
+          <section v-for="r in roles" :key="r" :aria-label="r==='publishers'?'发布人范围':'阿里确认人范围'">
+            <h4>{{r==='publishers'?'发布人范围':'阿里确认人范围'}}</h4>
+            <div class="modes" role="group" :aria-label="roleLabel[r]+'范围'">
+              <button :aria-pressed="!!draft[allKey[r]]" @click="draft[allKey[r]]=true"><Check v-if="draft[allKey[r]]" :size="14"/>全部群成员</button>
+              <button :aria-pressed="!draft[allKey[r]]" @click="draft[allKey[r]]=false"><Check v-if="!draft[allKey[r]]" :size="14"/>指定{{roleLabel[r]}}</button>
             </div>
-            <p v-if="draft.allPublishers">新成员和群内机器人也可触发自动处理。{{actions.approval?'指定的确认人只负责确认。':''}}</p>
-            <p v-else>仅处理指定发布人的通告。{{actions.approval?'发布人和确认人不能重复。':''}}</p>
-            <div v-for="r in roles" :key="r" class="people">
+            <p v-if="r==='publishers'">{{draft.allPublishers?'新成员和群内机器人也可触发自动处理。':'仅处理指定发布人的通告。'}}</p>
+            <p v-else-if="draft.allApprovers" class="warn">群内所有真人成员均可确认他人发布的通告，包括新成员和非阿里人员。机器人不能确认。</p>
+            <p v-else>仅指定人员可以确认他人发布的通告，机器人不可选。</p>
+            <div v-if="!draft[allKey[r]]" class="people">
               <button class="picker" :aria-expanded="role===r" @click="pick(r)">
                 <b>{{r==='approvers'?'阿里确认人':'发布人'}} · {{draft[r].length}} 人</b>
                 <span>{{role===r?'收起':'选择'+roleLabel[r]}} <ChevronDown :size="14"/></span>
@@ -168,17 +168,18 @@ watch([monitoring,auto],()=>{
                   <button class="plain" :disabled="loading" @click="load(true)">刷新名单</button></div>
                 <div class="roster" :aria-busy="loading">
                   <label v-for="m in choices.slice(0,limit)" :key="m.id" class="option">
-                    <input type="checkbox" v-model="draft[r]" :value="m.id" :disabled="conflicts(r,m.id)" :aria-label="m.name+' '+roleLabel[r]">
-                    <span>{{m.name}} <small>{{m.bot?'机器人 · ':''}}账号尾号 {{m.id.slice(-6)}}{{conflicts(r,m.id)?' · 已选为另一角色':''}}</small></span>
+                    <input type="checkbox" v-model="draft[r]" :value="m.id" :aria-label="m.name+' '+roleLabel[r]">
+                    <span>{{m.name}} <small>{{m.bot?'机器人 · ':''}}账号尾号 {{m.id.slice(-6)}}</small></span>
                   </label>
                   <button class="plain" v-if="limit<choices.length" @click="limit+=50">显示更多（共 {{choices.length}} 人）</button>
                   <p v-if="!choices.length&&!loading&&!memberError">没有匹配的成员</p>
                 </div>
               </div>
             </div>
-            <p v-if="loading" role="status">正在读取群成员，可继续配置其他选项…</p>
-            <p v-if="memberError&&roles.length" class="warn">{{memberError}} <button class="plain" @click="load(true)">重试</button></p>
           </section>
+          <p v-if="loading&&specified.length" role="status">正在读取群成员，可继续配置其他选项…</p>
+          <p v-if="memberError&&specified.length" class="warn">{{memberError}} <button class="plain" @click="load(true)">重试</button></p>
+          </template>
         </template>
       </div>
       <footer>

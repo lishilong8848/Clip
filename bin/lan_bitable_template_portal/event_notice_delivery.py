@@ -175,6 +175,8 @@ class EventNoticeDelivery:
             if current!=value:metadata[key]=value;changed=True;dirty.add(key)
         if changed:
             row.update(metadata=metadata,dirty_keys=sorted(dirty),metadata_revision=row['metadata_revision']+1,sync_state='pending',sync_next_at=0)
+            if row.get('ding_local_only'):
+                row['sync_state']='local_only'
             if metadata.get('building') in scopes:row['access_scopes']=[metadata['building']]
         row.update(updated_at=time.time(),metadata_issues={**invalid,**conflicts})
 
@@ -212,7 +214,9 @@ class EventNoticeDelivery:
                 data['list_visible']=listing_check({**row,'state':data['state']})
             return data
         from .alarm_automation import needs_match
-        check_auto=action=='start' and not automatic and needs_match(self.store,text)
+        from .dingtalk_events import local_level
+        local_only=bool(from_ding and local_level(from_ding.get('level')))
+        check_auto=action=='start' and not automatic and not local_only and needs_match(self.store,text)
         admission=self.lock('auto-settings') if check_auto else nullcontext()
         with admission, self.lock('event:'+event_id):
             previous=self.store.get_document(OPS,operation_id)
@@ -265,7 +269,7 @@ class EventNoticeDelivery:
                 targets.append({'channel':'dingtalk',**target})
             feishu=automatic.get('feishu') if automatic else feishu_destination(text,info)
             if from_ding:
-                feishu=from_ding.get('feishu')
+                feishu=None if local_only else from_ding.get('feishu')
             if feishu is not None:targets.append({'channel':'feishu',**feishu})
             if not targets and not from_ding:raise PortalError('非I3事件不发飞书群，请先在右上角设置默认钉钉机器人。')
             row['sequence']+=1
@@ -311,6 +315,7 @@ class EventNoticeDelivery:
         value['missing']=missing(row.get('metadata') or {})
         if row.get('ding_origin'):
             value['ding_origin']=True
+            value['ding_local_only']=bool(row.get('ding_local_only'))
             value['ding_edited']=bool(row.get('ding_edited'))
             value['repair_review']=bool(row.get('repair_review'))
         if row.get('auto_alarm'):
@@ -486,7 +491,7 @@ class EventNoticeDelivery:
         from .event_priority import STATE_LOCK
         with STATE_LOCK:self.store.put_documents_atomic(self._priority_documents(row))
 
-    def _priority_documents(self,row,operation_created_at=None):
+    def _priority_documents(self,row,operation_created_at=None,*,current_text=None):
         from . import event_priority
         metadata=row.get('metadata') or {};webkey='web-message:'+row['event_id'];key=row.get('target_record_id') or webkey
         text = row.get('scan_original_text') or row.get('text') or ''
@@ -500,6 +505,8 @@ class EventNoticeDelivery:
             intent = operation.get('intent') or {}
             if operation.get('sequence') == sequence and intent.get('event_id') == row['event_id']:
                 text = intent.get('text') or text
+        if current_text is not None:
+            text=current_text
         title=event_priority.summary({'text':text})['title']
         summary={'building_codes':row['access_scopes'],'building':metadata.get('building') or '相关楼栋',
             'title':title if title!='事件通告' else metadata.get('summary') or '事件通告',
@@ -575,6 +582,14 @@ class EventNoticeDelivery:
             with self.lock('lane:'+task['payload']['event_id'],300):
                 op=self.store.get_document(OPS,task['payload']['operation_id'])
                 row=self.get(op['intent']['event_id']) or {}
+                if op.get('ding_source'):
+                    from .dingtalk_events import local_level
+                    if row.get('ding_local_only') or local_level(op['ding_source'].get('level')):
+                        if op['state']=='pending':
+                            op.update(state='sent',targets=[])
+                            self.store.put_document(OPS,op['operation_id'],op)
+                        self.store.mark_outbox_event(task['id'],'done',count_attempt=False)
+                        return
                 if row.get('state')=='deleted':
                     self.store.mark_outbox_event(task['id'],'done',count_attempt=False);return
                 if op['sequence']<row.get('lifecycle_sequence',0) or self._closed_for_delivery(row,op):
@@ -723,6 +738,8 @@ class EventNoticeDelivery:
                     raise PortalError('后台尚未确认目标事件删除成功，请核对后重试原删除操作。')
             elif not row.get('target_record_id') and row.get('create_intent'):raise PortalError('多维新增结果仍待核验，暂不删除，避免遗留无法关联的记录。')
             row['state']='deleted';row['updated_at']=time.time()
+            if row.get('ding_qt_id') and not row.get('target_record_id'):
+                self._remove_ding_qt_item(row['ding_qt_id'])
             from .event_priority import STATE_LOCK
             with STATE_LOCK:self.store.put_documents_atomic({(NS,event_id):row,**self._priority_documents(row)})
         return {'deleted':True,'event_id':event_id}
@@ -746,9 +763,15 @@ class EventNoticeDelivery:
     @staticmethod
     def _projection_version(row):
         version=[row.get('target_record_id'),row.get('lifecycle_sequence'),row.get('metadata_revision'),row.get('state')]
+        if row.get('ding_origin'):
+            version.append(row.get('ding_text_revision',0))
         if row.get('auto_alarm'):
             version.append(row['auto_count'])
         return version
+
+    def _remove_ding_qt_item(self, active):
+        self.store.delete_qt_active_item_and_enqueue(active_item_id=active, payload={
+            'kind':'active_delete','payload':{'active_item_id':active,'notice_type':'事件通告','ui_only':True}})
 
     def project_qt(self,candidate):
         target=candidate.get('target_record_id')
@@ -759,10 +782,10 @@ class EventNoticeDelivery:
         auto_ready=candidate.get('auto_alarm') and candidate.get('sync_revision',0)>0
         rollback=candidate.get('end_rollback') or {}
         rollback_ready=rollback.get('state')=='completed' and candidate.get('state')=='active' and rollback.get('sequence')==candidate.get('lifecycle_sequence')
-        if (not target or not (candidate.get('lifecycle_sequence') or scan_ready or auto_ready or rollback_ready) or candidate['state'] not in ('active','ended')
+        if ((not target and not candidate.get('ding_origin')) or not (candidate.get('lifecycle_sequence') or scan_ready or auto_ready or rollback_ready) or candidate['state'] not in ('active','ended')
                 or candidate.get('qt_projection')==self._projection_version(candidate)):
             return
-        with self.lock('event:'+candidate['event_id']),self.lock(target,target_lock=True):
+        with self.lock('event:'+candidate['event_id']), (self.lock(target,target_lock=True) if target else nullcontext()):
             row=self.get(candidate['event_id'])
             version=self._projection_version(row)
             if row.get('target_record_id')!=target or row.get('qt_projection')==version or row['state'] not in ('active','ended') or row.get('delete_requested'):
@@ -789,25 +812,39 @@ class EventNoticeDelivery:
                 row['qt_projection']=version
                 self.store.put_document(NS,row['event_id'],row)
                 return
-            binding=self.store.resolve_notice_identity(work_type='event',target_record_id=target) or {}
-            active=binding.get('active_item_id') or target
+            binding=(self.store.resolve_notice_identity(work_type='event',target_record_id=target) or {}) if target else {}
+            active=binding.get('active_item_id') or row.get('ding_qt_id') or target
+            if not active:
+                active='local_'+row['event_id']
+            if row.get('ding_origin'):
+                if row.get('ding_qt_id') and row['ding_qt_id']!=active:
+                    self._remove_ding_qt_item(row['ding_qt_id'])
+                row['ding_qt_id']=active
             data=self._qt_payload(row,active,text)
             if row.get('auto_alarm'):
                 data.update(auto_alarm=True,auto_delivery=row['auto_delivery'],auto_count=row['auto_count'],
                             alarm_trigger=row['auto_alarm'].get('trigger','auto'))
             status={'start':'新增','update':'更新','end':'结束'}[action]
             data.update(status=status,action=action,ui_only=True,
-                        _is_placeholder_record=False,_upload_in_progress=False,_has_unuploaded_changes=False)
+                        _is_placeholder_record=not target,_upload_in_progress=False,_has_unuploaded_changes=False)
+            if row.get('ding_origin'):
+                data.update(ding_origin=True, ding_local_only=bool(row.get('ding_local_only')),
+                            ding_edited=bool(row.get('ding_edited')))
+                if not target:
+                    data.update(record_id=active, _has_unuploaded_changes=bool(row.get('ding_local_only')))
             if row['state']=='ended':
                 self.store.upsert_notice_identity(data,origin='portal')
                 self.store.delete_qt_active_item(active_item_id=active,record_id=target)
                 kind,payload='active_delete',data
             else:
-                self.store.upsert_qt_active_item(data,section='event',origin='portal')
+                self.store.upsert_qt_active_item(data,section='event',origin='portal',
+                    **({'allow_revive':True} if row.pop('ding_reopened', False) and not target else {}))
                 kind,payload='active_upsert',{'item':{'section':'event','origin':'portal','payload':data,
                     'notice_type':'事件通告','active_item_id':active,'record_id':target}}
             row['qt_projection']=version
             suffix = ':'+str(row['auto_count']) if row.get('auto_alarm') else ''
+            if row.get('ding_origin'):
+                suffix+=':ding:'+str(row.get('ding_text_revision',0))
             self.store.enqueue_outbox_event('qt_action',{'kind':kind,'payload':payload,
                 'idempotency_key':f"web-event:{row['event_id']}:{target}:{seq}:{row['metadata_revision']}:{kind}{suffix}"},
                 documents={(NS,row['event_id']):row})
@@ -873,6 +910,17 @@ class EventNoticeDelivery:
             # retry the message or modify the event. The regular scan recovers it.
             logging.getLogger(__name__).warning('网页转检修等待后台补查 %s', type(exc).__name__)
 
+    def _ding_upload_blocked(self,row):
+        if row.get('ding_local_only'):
+            return True
+        # Also cover a DingTalk job left pending by the previous version.
+        if (row.get('ding_origin') and row.get('sync_state') in ('pending','retry')
+                and row.get('operations')):
+            from .dingtalk_events import local_level
+            op=self.store.get_document(OPS,row['operations'][-1]) or {}
+            return local_level((op.get('ding_source') or {}).get('level'))
+        return False
+
     def process_metadata(self):
         writable=external_real_write_guard().get('real_write_allowed')
         from upload_event_module.services.service_registry import create_bitable_record_fields,update_bitable_record_fields,query_record_by_id
@@ -880,6 +928,7 @@ class EventNoticeDelivery:
         for item in sorted(self.store.list_documents(NS),key=lambda item:item['payload'].get('last_sync_attempt',0)):
             row=item['payload']
             self._repair_qt_projection(row)
+            if self._ding_upload_blocked(row):continue
             if not writable or row.get('delete_requested') or (row.get('end_rollback') or {}).get('state')=='pending':continue
             if row.get('state')=='deleted' or row.get('sync_state') not in ('pending','retry') or row.get('sync_next_at',0)>time.time():continue
             if not (row.get('operations') or row.get('target_record_id') or row.get('scan_registered_at')):continue
@@ -890,7 +939,7 @@ class EventNoticeDelivery:
                 with self.lock('sync:'+row['event_id'],300):
                     with self.lock('event:'+row['event_id']):
                         row=self.get(row['event_id'])
-                        if (row.get('state')=='deleted' or row.get('delete_requested') or self._delete_status(row)
+                        if (self._ding_upload_blocked(row) or row.get('state')=='deleted' or row.get('delete_requested') or self._delete_status(row)
                                 or (row.get('end_rollback') or {}).get('state')=='pending'
                                 or row.get('sync_state') not in ('pending','retry')):continue
                         snapshot=row

@@ -46,25 +46,31 @@ def notice(text):
     return WORK[header[1]], ACTIONS[header[2]], normalized(body)
 
 
+PERMISSION_REPLY = re.compile(r'(?:@(\S+)\s+)?(?:可以操作|同意操作|允许操作|可以执行|同意执行)[。.!！]?')
+
+
 def approval(reply, original, rule):
+    """Check the quoted message and account IDs before resolving live group membership."""
     quote = reply.get('quotedMessage') or {}
-    if (reply.get('messageType') != 'reply' or not original or reply.get('_edits') or original.get('_edits')
+    sender = reply.get('senderId')
+    if (not rule.get('approval') or not isinstance(sender, str) or not sender or sender != sender.strip()
+            or not original or not is_publisher(rule, original.get('senderId'))
+            or sender == original['senderId']
+            or (rule.get('allApprovers') is not True and sender not in rule.get('approvers', ()))
+            or reply.get('messageType') != 'reply' or reply.get('_edits') or original.get('_edits')
+            or original.get('messageType') not in ('text','richText')
+            or not original.get('messageId') or not original.get('conversationId')
+            or not timestamp(original.get('createTime'))
             or not (quote.get('conversationId') == original.get('conversationId') == reply.get('conversationId'))
             or quote.get('messageId') != original.get('messageId')
             or quote.get('createTime') != original.get('createTime')
             or quote.get('sender') != original.get('sender')
+            or (quote.get('senderId') and quote['senderId'] != original['senderId'])
             or normalized(body_text(quote.get('text'))) != normalized(body_text(original.get('text')))
-            or not is_publisher(rule, original.get('senderId'))
-            or reply.get('senderId') not in rule['approvers'] or reply['senderId'] == original['senderId']
             or not 0 <= timestamp(reply['createTime']) - timestamp(original['createTime']) < 86400):
         return False
-    text = str(reply.get('text') or '').strip()
-    if text.startswith('@'):
-        split = text.split(maxsplit=1)
-        if len(split) != 2 or split[0][1:] != original.get('sender'):
-            return False
-        text = split[1]
-    return bool(re.fullmatch(r'(可以操作|同意操作|允许操作|可以执行|同意执行)[。.!！]?', text.strip()))
+    text = PERMISSION_REPLY.fullmatch(str(reply.get('text') or '').strip())
+    return bool(text and (not text[1] or text[1] == original.get('sender')))
 
 
 def evidence(original, reply):
@@ -201,6 +207,7 @@ class Reconcile:
         self.rule = cfg['accounts'][self.profile][cid]
         self.room = digest(self.profile, cid)
         self.timeline = inbox.controller._ding_timeline_manager()
+        self._human_members = None
 
     def guard(self, work=None):
         guard = external_real_write_guard()
@@ -327,10 +334,20 @@ class Reconcile:
 
     def approve(self, hit, parent, reply):
         work, target = hit['work'], hit['record']
+        if (not approval(reply, parent, self.rule) or not self.accepts(parent, work)
+                or not self.accepts(reply, work)):
+            return 'review'
         kind = NOTICE_TYPE_BY_WORK_TYPE[work]
         if hit['action'] not in ('start', 'update') or not requires_ali_confirmation(kind, {'text': parent['text']}):
             return 'review'
         self.guard(work)
+        # Resolve actual human members only for a matching permit, once per group and poll.
+        if self._human_members is None:
+            members = self.inbox.connector.members(self.profile, self.cid)
+            bots = {m['id'] for m in members if m.get('bot')}
+            self._human_members = {m['id'] for m in members if not m.get('bot')} - bots
+        if reply['senderId'] not in self._human_members:
+            return 'review'
         _, fields = self.runtime._query_active_change_confirmation_record(target, work_type=work)
         if not requires_ali_confirmation(kind, fields):
             return 'review'
@@ -523,7 +540,9 @@ class Reconcile:
 
     def process(self, rows):
         from .dingtalk_import import BIND, ingest, observe
-        index = candidates(self.store, time.time() - 2*86400)
+        self._human_members = None
+        self.target_cache = {}
+        index = None
         from .dingtalk_events import DingEvents, LINKS
         events = DingEvents(self)
         hits, totals = [], {'synced': 0, 'confirmed': 0, 'photo': 0, 'review': 0, 'pending': 0, 'event':0, 'edited':0, 'bound':0}
@@ -531,10 +550,15 @@ class Reconcile:
         outcomes = {}
         conflicts = set()
         history_cache = {}
+        def recent():
+            nonlocal index
+            if index is None:
+                index = candidates(self.store, time.time() - 2*86400)
+            return index
         def match(m):
             key = m['messageId']
             bound = self.store.get_document(BIND,digest(self.room,key))
-            fresh = unique(index,m)
+            fresh = unique(recent(),m)
             if bound and fresh and bound['record'] != fresh['record']:
                 conflicts.add(key)
                 return None
@@ -547,21 +571,26 @@ class Reconcile:
                     return None
             return hit
 
-        context = rows
+        context = []
         if self.rule['photos'] and any(self.inbox.connector.images(m) and is_publisher(self.rule, m.get('senderId')) for m in rows):
             now = int(time.time())
             earlier = self.inbox.archive.rows(self.room, now-86400, now-3600)
             context = earlier + rows
         for m in context:
-            if is_publisher(self.rule, m.get('senderId')) and not m.get('_edits') and m.get('messageType') in ('text','richText'):
+            if (is_publisher(self.rule, m.get('senderId')) and not m.get('_edits')
+                    and m.get('messageType') in ('text','richText') and notice(m.get('text'))):
                 hit = match(m)
                 if hit:
                     hits.append((m, hit))
         by_id = {m['messageId']: h for m,h in hits}
         for msg in rows:
             mid = msg['messageId']
+            self.sync_stage = ''
             parsed = notice(msg.get('text'))
             if msg.get('conversationId') != self.cid or parsed and not self.accepts(msg,parsed[0]):
+                continue
+            if not parsed and not (self.rule['approval'] and msg.get('messageType')=='reply'
+                                  or self.rule['photos'] and self.inbox.connector.images(msg)):
                 continue
             revision = digest(version(msg))
             receipt = 'action:' + digest(self.room, mid, self.rule)
@@ -581,24 +610,32 @@ class Reconcile:
                 totals['review'] += 1
                 outcomes[mid] = revision, 'review'
                 continue
-            if trusted and parsed and not msg['_edits'] and (normal or inbound or self.rule['time']):
-                observe(self,msg,parsed)
             if msg['_edits'] and not inbound:
                 totals['review'] += 1
                 outcomes[mid] = revision, 'review'
                 continue
-            if previous and previous.get('version') == revision:
+            if previous and previous.get('version') == revision and previous.get('result') != 'pending':
                 totals[previous['result']] += 1
                 outcomes[mid] = revision, previous['result']
                 continue
             state = ''
             try:
+                if trusted and parsed and not msg['_edits'] and (normal or inbound or self.rule['time']):
+                    if not context:
+                        hit = match(msg)
+                        if mid in conflicts:
+                            totals['review'] += 1
+                            outcomes[mid] = revision, 'review'
+                            continue
+                        if hit:
+                            by_id[mid] = hit
+                    observe(self,msg,parsed)
                 if inbound and (msg['_edits'] or mid not in by_id and self.store.get_document(LINKS,events.key(msg))):
                     state = events.ingest(msg, parsed[1])
                 elif inbound and mid not in by_id:
-                    state = 'review' if index.get(parsed) else events.ingest(msg, parsed[1])
+                    state = 'review' if recent().get(parsed) else events.ingest(msg, parsed[1])
                 elif normal and (mid not in by_id or by_id[mid].get('op','').startswith('import:')):
-                    state = 'review' if index.get(parsed) else ingest(self,msg)
+                    state = 'review' if recent().get(parsed) else ingest(self,msg)
                     if state == 'bound':
                         hits.append((msg,self.store.get_document(BIND,digest(self.room,mid))))
                 elif trusted and (self.rule['time'] or inbound or normal) and mid in by_id:
@@ -608,14 +645,15 @@ class Reconcile:
                     state = self.correct(hit, msg)
                     if state=='synced':
                         self.store.put_document(BIND,digest(self.room,mid),{**hit,'done':True})
-                elif self.rule['approval'] and msg.get('messageType') == 'reply' and msg.get('senderId') in self.rule['approvers']:
+                elif (self.rule['approval'] and msg.get('messageType') == 'reply'
+                      and PERMISSION_REPLY.fullmatch(str(msg.get('text') or '').strip())):
                     parent = self.inbox.archive.get(self.room, (msg.get('quotedMessage') or {}).get('messageId'))
                     hit = match(parent) if parent else None
-                    state = self.approve(hit, parent, msg) if hit and approval(msg, parent, self.rule) else 'review'
+                    state = self.approve(hit, parent, msg) if hit else 'review'
                 elif self.rule['photos'] and self.inbox.connector.images(msg) and is_publisher(self.rule, msg.get('senderId')):
                     state = self.photo(msg, hits)
                 elif self.rule['time'] and trusted and parsed and parsed[0]=='maintenance' and parsed[1] in ('start','end'):
-                    state = self._correct_history(msg,index,history_cache)
+                    state = self._correct_history(msg,recent(),history_cache)
                 elif self.rule['time'] and trusted and parsed:
                     state = 'review'
                 if state:
@@ -625,8 +663,12 @@ class Reconcile:
                         totals['pending'] += 1
                     if state not in ('review','pending','edit_wait'):
                         self.store.put_document(NS, receipt, {'result': state, 'version':revision})
-            except Exception:
+            except Exception as exc:
+                LOG.warning('钉钉通告同步待重试 stage=%s type=%s ref=%s', self.sync_stage or 'sync',
+                            type(exc).__name__, digest(self.room,mid)[:10])
                 totals['pending'] += 1
                 outcomes[mid] = revision, 'pending'
+            if normal and outcomes.get(mid) == (revision, 'pending'):
+                self.store.put_document(NS,receipt,{'version':revision,'result':'pending','stage':self.sync_stage})
         self.inbox.archive.results(self.room, outcomes)
         return totals
