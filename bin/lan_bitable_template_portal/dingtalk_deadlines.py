@@ -10,7 +10,7 @@ from collections import defaultdict
 from upload_event_module.services.robot_webhook import send_interactive_to_open_ids
 from .account_policy import categorize_position
 from .dingtalk_connector import ZONE, formatted, timestamp
-from .dingtalk_inbox import allowed, digest, source_allowed, source_since, RECALLS
+from .dingtalk_inbox import allowed, digest, has_publishers, is_publisher, source_allowed, source_since, RECALLS
 from .dingtalk_match import canonical
 from .event_notice_delivery import SCOPES
 from .event_notice_web import parse_event_metadata
@@ -249,7 +249,7 @@ def daily_report(inbox, now, chat_id):
     start,end = _yesterday(now)
     profile = cfg['profile']
     rooms = {cid:rule for cid,rule in cfg['accounts'].get(profile,{}).items()
-             if rule.get('deadlines',rule.get('events')) and rule.get('publishers')
+             if rule.get('deadlines',rule.get('events')) and has_publishers(rule)
              and source_allowed(cfg,cid,'event') and source_since(cfg,'event') < end
              and cfg.get('enabled_at',{}).get(digest(profile,cid),0)<end}
     if not rooms or not _ready(inbox,cfg):
@@ -274,7 +274,7 @@ def daily_report(inbox, now, chat_id):
         state = {'entries':{},'active':{},'jobs':[]}
         for msg in sorted(history,key=lambda m:m['createTime']):
             sent = timestamp(msg['createTime'])
-            if (sent>=end or msg.get('senderId') not in rule['publishers']
+            if (sent>=end or not is_publisher(rule, msg.get('senderId'))
                     or msg.get('messageType') not in ('text','richText')):
                 continue
             meta = parse(inbox.runtime.service,msg.get('text'))
@@ -292,7 +292,7 @@ def deliver(inbox,cfg,room,state,rule):
     leaders=recipients(service)
     for job in list(state['jobs']):
         e=job['event']
-        if (e['sender'] not in rule['publishers'] or e['sent'] < source_since(cfg,'event')
+        if (not is_publisher(rule, e['sender']) or e['sent'] < source_since(cfg,'event')
                 or inbox.store.get_document(RECALLS,digest(room,job['mid']))):
             state['jobs'].remove(job)
             continue
@@ -370,7 +370,7 @@ def _apply_recalls(state, withdrawn, now):
 def check(inbox,cfg,cid,rows,now):
     profile=cfg['profile']
     rule=cfg['accounts'][profile][cid]
-    if not source_allowed(cfg,cid,'event') or not rule.get('deadlines',rule.get('events')) or not rule.get('publishers'):
+    if not source_allowed(cfg,cid,'event') or not rule.get('deadlines',rule.get('events')) or not has_publishers(rule):
         return {}
     if ('event' not in inbox.runtime.auth_manager.account_profile(cfg['owner']).get('modules',[])
             or inbox.config()!=cfg or not allowed(inbox.runtime,cfg['owner'])):
@@ -387,7 +387,7 @@ def check(inbox,cfg,cid,rows,now):
     history={m['messageId']:m for m in rows if m['messageId'] not in withdrawn}
     # Keep monitoring previously notified messages across restart and outside the rolling hour.
     pending=[(mid,e) for mid,e in state['entries'].items() if e['late'] and e['stage']<4
-             and e['sender'] in rule['publishers'] and mid not in history]
+             and is_publisher(rule, e['sender']) and mid not in history]
     history.update(inbox.archive.by_ids(room,[mid for mid,_ in pending],edited_only=True))
     due=[(mid,e) for mid,e in pending if now-e.get('checked',0)>=300 and e['sent']<now-3600]
     if due:
@@ -407,7 +407,7 @@ def check(inbox,cfg,cid,rows,now):
             LOG.warning('历史超时消息复核延后 %s',type(exc).__name__)
     for msg in sorted(history.values(),key=lambda m:m['createTime']):
         mid=msg['messageId']
-        if msg.get('messageType') not in ('text','richText') or msg.get('senderId') not in rule['publishers']:
+        if msg.get('messageType') not in ('text','richText') or not is_publisher(rule, msg.get('senderId')):
             continue
         if mid not in state['entries'] and mid in state['seen']:
             continue

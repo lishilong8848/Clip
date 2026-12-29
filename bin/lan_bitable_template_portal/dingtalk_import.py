@@ -9,7 +9,7 @@ from upload_event_module.services.service_registry import (
 from upload_event_module.services.ali_confirmation import requires_ali_confirmation
 from .identity_utils import canonical_target_record_id, maintenance_plan_period
 from .dingtalk_connector import timestamp, formatted
-from .dingtalk_inbox import digest, NS, RECALLS, source_allowed
+from .dingtalk_inbox import digest, NS, RECALLS, is_publisher, source_allowed
 from .dingtalk_reconcile import notice, normalized, body_text, field_name, NAME, HEADER, end_conflict
 from .workbench_lite import NOTICE_TYPE_BY_WORK_TYPE
 from .notice_history import ledger_timestamp
@@ -56,7 +56,7 @@ def earlier(runtime, text, action, target=''):
                 or not source_allowed(cfg,cid,key[0],proof['sent'])
                 or store.get_document(RECALLS,digest(room,proof['message']))
                 or proof.get('sent',0) < cfg.get('enabled_at',{}).get(room,0)
-                or proof['sender'] not in rule['publishers'] or not 0 <= time.time()-proof['sent'] <= 86400):
+                or not is_publisher(rule, proof['sender']) or not 0 <= time.time()-proof['sent'] <= 86400):
             continue
         row = Archive(store.db_path).get(room,proof['message'])
         if not row or row['_edits'] or notice(row.get('text'))!=key:
@@ -206,7 +206,7 @@ def link_maintenance_plan(worker, target, msg, action, *, values=None):
     identity = worker.store.resolve_notice_identity(work_type='maintenance', target_record_id=target) or {}
     if identity.get('source_record_id'):
         return True  # existing bindings get independently checked by the timeline
-    if (msg.get('_edits') or msg.get('senderId') not in worker.rule['publishers']
+    if (msg.get('_edits') or not is_publisher(worker.rule, msg.get('senderId'))
             or msg.get('messageType') not in ('text','richText') or not worker.accepts(msg,'maintenance')):
         return False
     item = parse(service, msg)

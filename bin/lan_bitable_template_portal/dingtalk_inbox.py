@@ -29,8 +29,25 @@ def source_since(cfg, work):
 
 
 def source_allowed(cfg, cid, work, sent=None):
-    selected = cfg.get('sources', {}).get(cfg['profile'], {}).get(work)
-    return (not selected or selected == cid) and (sent is None or sent >= source_since(cfg,work))
+    routes = cfg.get('sources', {}).get(cfg['profile'], {})
+    rule = cfg.get('accounts', {}).get(cfg['profile'], {}).get(cid, {})
+    if work in routes:
+        if routes[work] != cid:
+            return False
+    elif cid in routes.values() or rule.get('assignedOnly'):
+        return False
+    return sent is None or sent >= source_since(cfg, work)
+
+
+def has_publishers(rule):
+    return rule.get('allPublishers') is True or bool(rule.get('publishers'))
+
+
+def is_publisher(rule, sender):
+    # Only use senderId from the verified group message, never a nickname or quoted text.
+    if not isinstance(sender, str) or not sender.strip() or sender in rule.get('approvers', ()):
+        return False
+    return rule.get('allPublishers') is True or sender in rule.get('publishers', ())
 
 
 def allowed(runtime, owner):
@@ -350,7 +367,7 @@ class Inbox:
             raise DingTalkError('仅可查看已配置监听的群。', 403)
         return cfg, False
 
-    def settings(self, owner):
+    def settings(self, owner, *, refresh=False):
         cfg, manage = self.view_access(owner)
         p = cfg['profile']
         if not manage:
@@ -358,7 +375,7 @@ class Inbox:
             return {'canManage': False, 'profiles': [], 'profile': p, 'revision': cfg['revision'],
                     'rules': {cid: {} for cid in watched}, 'status': {}}
         try:
-            accounts = self.connector.profiles()
+            accounts = self.connector.profiles(refresh=refresh)
         except DingTalkError as exc:
             if exc.status not in (502,503,504):
                 raise
@@ -379,8 +396,11 @@ class Inbox:
         cfg = self.check(owner)
         if not isinstance(profile, str) or not profile:
             raise DingTalkError('请选择登录账号。')
-        directory = self.connector.directory(profile, refresh=True)
+        if cfg['revision'] != body.get('revision'):
+            raise DingTalkError('配置已变化，请刷新后再保存。', 409)
+        directory = self.connector.directory(profile, refresh=profile != cfg['profile'])
         joined = {g['id'] for g in directory['groups']}
+        old_sources = cfg.get('sources', {}).get(profile, {})
         if 'sources' in body:
             from .dingtalk_reconcile import WORK
             sources = body['sources']
@@ -403,6 +423,10 @@ class Inbox:
                 if not isinstance(rule, dict) or cid not in joined:
                     raise DingTalkError('有群不属于当前账号，请重新选择。')
                 row = {k: rule.get(k) is True for k in ('time', 'approval', 'photos', 'events', 'forward','notices')}
+                if rule.get('allPublishers') is True:
+                    row['allPublishers'] = True
+                if rule.get('assignedOnly') is True:
+                    row['assignedOnly'] = True
                 if 'deadlines' in rule and (rule['deadlines'] is True)!=row['events']:
                     row['deadlines']=rule['deadlines'] is True
                 if 'recalls' in rule and rule['recalls'] is False:
@@ -413,12 +437,14 @@ class Inbox:
                     raise DingTalkError('当前账号缺少事件通告权限。', 403)
                 for name in ('publishers', 'approvers'):
                     ids = rule.get(name, [])
-                    if not isinstance(ids, list) or any(not isinstance(x, str) or not x for x in ids):
+                    if not isinstance(ids, list) or any(not isinstance(x, str) or not x.strip() for x in ids):
                         raise DingTalkError('群成员选择无效。')
                     row[name] = sorted(set(ids))
                 if not row['approval']:
                     row['approvers'] = []
-                if any(row.get(k) for k in ('time','approval','photos','events','notices','deadlines')) and not row['publishers']:
+                if row.get('allPublishers'):
+                    row['publishers'] = []
+                if any(row.get(k) for k in ('time','approval','photos','events','notices','deadlines')) and not has_publishers(row):
                     raise DingTalkError('请指定可信通告发布人。')
                 if row['approval'] and (not row['approvers'] or set(row['approvers']) & set(row['publishers'])):
                     raise DingTalkError('请选择与发布人不同的阿里确认人员。')
@@ -436,6 +462,12 @@ class Inbox:
                 if previous.get(group) != settings:
                     starts[digest(profile,group)] = int(time.time()) + 1
             cfg['accounts'][profile] = clean
+        # Moving the last category away must not unexpectedly enable all other notice types.
+        if 'sources' in body:
+            for cid in set(old_sources.values()) - set(sources.values()):
+                old = cfg['accounts'].get(profile, {}).get(cid)
+                if old is not None and (rules or {}).get(cid, {}).get('assignedOnly') is not False:
+                    old['assignedOnly'] = True
         if cfg.get('profile') != profile:
             # Messages sent while this account was inactive belong to history.
             for group in cfg['accounts'].get(profile, {}):
@@ -742,7 +774,7 @@ class Inbox:
                             self.archive.checked(digest(p, cid), changes)
                         # The last hour may also contain missed messages from a short outage.
                         worker = None
-                        if rule.get('time') and rule.get('publishers'):
+                        if rule.get('time') and has_publishers(rule):
                             from .dingtalk_reconcile import Reconcile
                             worker = Reconcile(self, cfg, cid)
                         until = max(now-3600, resumed, min(self.started_at, now))

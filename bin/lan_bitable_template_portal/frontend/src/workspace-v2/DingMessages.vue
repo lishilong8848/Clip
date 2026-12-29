@@ -4,10 +4,10 @@ import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, CircleCheck, GripVer
 import { usePinnedGroupSort } from './usePinnedGroupSort';
 import { requestJson } from './client';
 import { NQrCode } from 'naive-ui';
+import DingListenerSettings, { type ListenerRule as Rule } from './DingListenerSettings.vue';
 
 type Person = { id:string; name:string; bot?:boolean };
 type Group = Person & { count:number };
-type Rule = { time:boolean; approval:boolean; photos:boolean; events:boolean; deadlines?:boolean; recalls?:boolean; forward:boolean; notices:boolean; publishers:string[]; approvers:string[] };
 type Message = { messageId:string; sender:string; createTime:string; text:string; messageType:string; mine:boolean; images:number; outcome?:string;
   work?:string;action?:string;quotedMessage?:Message; archivedField?:string; otherSource?:boolean;recall?:string;rolledBack?:boolean; edits:{text:string;detected:string}[] };
 const base='/api/dingtalk-messages/';
@@ -17,10 +17,12 @@ const day=ref(today()), profile=ref(''), profiles=ref<(Person & {org:string;curr
 const groups=ref<Group[]>([]), cid=ref(''), filter=ref(''), word=ref(''), messages=ref<Message[]>([]), reviewOnly=ref(false);
 const pinned=ref<string[]>([]);
 const pinOrder=computed(()=>new Map(pinned.value.map((id,i)=>[id,i])));
-const rules=ref<Record<string,Rule>>({}), status=ref<Record<string,any>>({}), members=ref<Person[]>([]);
-const error=ref(''), note=ref(''), loading=ref(false), busy=ref(false), setting=ref(false), watching=ref(false);
-const draft=ref<Rule>(), lightbox=ref(''), viewport=ref<HTMLElement>(), failedImages=ref(new Set<string>());
-const memberQuery=ref('');
+const rules=ref<Record<string,Rule>>({}), status=ref<Record<string,any>>({});
+const error=ref(''), note=ref(''), loading=ref(false), busy=ref(false);
+const setting=ref(''), fromSources=ref(false);
+const lightbox=ref(''), viewport=ref<HTMLElement>(), failedImages=ref(new Set<string>());
+const memberCache=new Map<string,{at:number;rows:Person[]}>();
+const readAt=new Map<string,number>();
 const localOnly=ref(false), archivedOnly=ref(false);
 const canManage=ref(false);
 const searchOpen=ref(false),titleQuery=ref(''),sender=ref(''),category=ref(''),action=ref(''),media=ref('');
@@ -42,7 +44,7 @@ const matchingSources=computed(()=>{
 });
 function sourceLabel(work:string){
   const id=sourceDraft.value[work];
-  if(!id)return '沿用原监听群';
+  if(!id)return '未指定 · 按群设置处理';
   return sourceGroups.value.find(g=>g.id===id)?.label || '原群不可用';
 }
 function toggleSource(work:string){
@@ -54,8 +56,8 @@ function pickSource(work:string,id:string){
   activeSource.value='';
   document.getElementById('source-'+work)?.focus();
 }
-async function loadGroups(){
-  const data=await api('groups?'+new URLSearchParams({profile:profile.value}));
+async function loadGroups(refresh=false){
+  const data=await api('groups?'+new URLSearchParams({profile:profile.value,refresh:refresh?'1':'0'}));
   if(!Array.isArray(data.groups))throw Error('群列表读取失败，请重新刷新。');
   groups.value=data.groups;
   pinned.value=data.pinned??[];
@@ -63,35 +65,39 @@ async function loadGroups(){
   if(data.localOnly)note.value='群目录暂时不可用，仅显示最近核验过的监听群。';
 }
 function refreshSourceGroups(){
-  void run(loadGroups);
+  void run(()=>loadGroups(true));
 }
 function showSources(){
   activeSource.value='';
   sourceDraft.value={...sources.value};note.value=error.value='';sourceDialog.value?.showModal();
-  refreshSourceGroups();
+  if(!groups.value.length)refreshSourceGroups();
 }
 function sourceHint(work:string){
   const id=sourceDraft.value[work], r=rules.value[id];
   if(!id)return '';
   if(!groups.value.some(g=>g.id===id))return '群已不可用，请重新选择';
   if(!r)return '未监听';
-  if(!r.time)return '未开启时间回填';
-  return '';
+  const enabled=[];
+  if(r.time)enabled.push('校时');
+  if(work==='event'){
+    if(r.events)enabled.push('事件接入');
+    if(r.events&&r.forward)enabled.push('飞书转发');
+    if(r.deadlines??r.events)enabled.push('超时提醒');
+  }else{
+    if(r.notices)enabled.push('通告关联');
+    if(r.photos)enabled.push('现场照片');
+    if(work!=='power'&&r.approval)enabled.push('许可确认');
+  }
+  return enabled.join(' · ')||'仅保存消息';
 }
-async function saveSources(setup=''){
-  let saved=false;
-  await run(async()=>{
+function saveSources(){
+  void run(async()=>{
     const next=Object.fromEntries(Object.entries(sourceDraft.value).filter(([,id])=>!!id));
     accept(await api('configure',{profile:profile.value,sources:next,revision:rev.value}));
-    sourceDialog.value?.close();saved=true;
-    note.value=sourceTypes.some(k=>sourceHint(k))?'来源已保存，待设置的群暂不自动回填。':'通告来源已保存。';
-    if(cid.value&&!setup)void read(true);
+    sourceDialog.value?.close();
+    note.value='来源已保存。未开启监听的群暂不处理通告。';
+    if(cid.value)void read(true);
   });
-  if(saved&&setup){
-    select(setup);config();
-    watching.value=true;
-    if(draft.value)draft.value.time=true;
-  }
 }
 const normalize=(s:string)=>s.normalize('NFKC').toLowerCase().replace(/\s+/g,'');
 const match=(text:string,q:string)=>!q||normalize(text).includes(normalize(q));
@@ -106,7 +112,6 @@ function classify(m:Message){
 }
 const filtersActive=computed(()=>!!(range.value||titleQuery.value||sender.value||category.value||action.value||media.value));
 const dateLabel=computed(()=>range.value?[range.value.from,range.value.to].map(s=>s.replace('T',' ')).join(' 至 '):day.value);
-const candidates=computed(()=>members.value.filter(m=>(m.name+' '+m.id).toLowerCase().includes(memberQuery.value.toLowerCase().trim())));
 const group=computed(()=>groups.value.find(g=>g.id===cid.value));
 const ordered=computed(()=>{
   const rank=(g:Group)=>pinOrder.value.get(g.id)??(pinned.value.length+Number(!rules.value[g.id]));
@@ -193,8 +198,8 @@ function reset(keepAccounts=false){
   historyRead?.abort();
   ++seq; messages.value=[];groups.value=[];rules.value={};status.value={};cid.value='';filter.value='';word.value='';
   if(!keepAccounts){profiles.value=[];canManage.value=false}
-  profile.value='';pinned.value=[];draft.value=undefined;failedImages.value=new Set();
-  lightbox.value='';setting.value=false;loading.value=false;members.value=[];sources.value={};sourceDialog.value?.close();
+  profile.value='';pinned.value=[];memberCache.clear();readAt.clear();failedImages.value=new Set();
+  lightbox.value='';setting.value='';loading.value=false;sources.value={};sourceDialog.value?.close();
 }
 function accept(data:any) {
   rev.value=data.revision;profile.value=data.profile;rules.value=data.rules;status.value=data.status;
@@ -202,15 +207,15 @@ function accept(data:any) {
   if(data.groups)groups.value=data.groups;
   if(data.pinned)pinned.value=data.pinned;
 }
-async function accounts(){
+async function accounts(refresh=false){
   await run(async()=>{
     const old=cid.value;reset();
-    const data=await api('settings');
+    const data=await api(refresh?'settings?refresh=1':'settings');
     canManage.value=data.canManage===true;
     profiles.value=data.profiles;accept(data);
     if(data.accountError){error.value=data.accountError;return}
     if(profile.value && (!canManage.value || profiles.value.some(p=>p.id===profile.value))){
-      await loadGroups();
+      await loadGroups(refresh);
       openDefault(old);
     }else profile.value='';
   });
@@ -227,11 +232,11 @@ function select(id:string){
   historyRead?.abort();
   searchOpen.value=false;range.value=undefined;day.value=today();resetFilters();
   localOnly.value=false;archivedOnly.value=false;
-  ++seq;cid.value=id;word.value='';reviewOnly.value=false;day.value=today();messages.value=[];setting.value=false;lightbox.value='';
+  ++seq;cid.value=id;word.value='';reviewOnly.value=false;day.value=today();messages.value=[];setting.value='';lightbox.value='';
   failedImages.value=new Set();error.value='';note.value='';loading.value=false;
-  if(id)void read();
+  if(id)void read(false,true);
 }
-async function read(cached=false){
+async function read(cached=false,reuseRecent=false){
   if(!cid.value)return;
   const background=cached;
   if(!canManage.value)cached=true;
@@ -240,6 +245,7 @@ async function read(cached=false){
   const {signal}=historyRead;
   const fetchHistory=(args:Record<string,string>)=>api('history?'+new URLSearchParams(args),undefined,signal);
   const request=++seq;
+  const roomDay=JSON.stringify([profile.value,cid.value,day.value]);
   const list=viewport.value;
   const stick=!list || list.scrollHeight-list.scrollTop-list.clientHeight<90 || !messages.value.length;
   if(!background){loading.value=true;error.value=''}
@@ -261,6 +267,12 @@ async function read(cached=false){
     if(!cached && !messages.value.length){
       const saved=await load(true);
       if(request!==seq)return;
+      if(reuseRecent&&!range.value&&!saved.localOnly&&Date.now()-(readAt.get(roomDay)||0)<60000){
+        messages.value=saved.messages;status.value=saved.status;localOnly.value=false;
+        await nextTick();
+        if(request===seq&&viewport.value)viewport.value.scrollTop=viewport.value.scrollHeight;
+        return;
+      }
       if(saved.messages.length){
         messages.value=saved.messages;localOnly.value=true;
         await nextTick();
@@ -269,6 +281,7 @@ async function read(cached=false){
     }
     const data=await load(cached);
     if(request!==seq)return;
+    if(!cached&&!range.value&&!data.localOnly)readAt.set(roomDay,Date.now());
     if(!background||data.localOnly)localOnly.value=!!data.localOnly;
     messages.value=data.messages;status.value=data.status;error.value='';
     await nextTick();
@@ -288,30 +301,42 @@ function go(date:string){
   day.value=date;messages.value=[];word.value='';reviewOnly.value=false;void read();
 }
 function step(n:number){go(new Date(Date.parse(day.value)+n*86400000).toISOString().slice(0,10))}
-function config(){
-  const saved=rules.value[cid.value];
-  draft.value=saved?JSON.parse(JSON.stringify(saved)):{time:false,approval:false,photos:false,events:false,forward:false,notices:false,publishers:[],approvers:[]};
-  if(draft.value)draft.value.deadlines??=draft.value.events;
-  if(draft.value)draft.value.recalls??=true;
-  watching.value=!!saved;setting.value=true;members.value=[];memberQuery.value='';
-  const id=cid.value;
-  void run(async()=>{
-    const result=await api('members?'+new URLSearchParams({profile:profile.value,cid:id}));
-    if(id===cid.value)members.value=result.members;
-  });
+function config(id=cid.value,fromList=false){
+  if(!id||busy.value)return;
+  if(fromList)sourceDialog.value?.close();
+  else sourceDraft.value={...sources.value};
+  note.value=error.value='';fromSources.value=fromList;setting.value=id;
 }
-function save(){
+function cancelConfig(){
+  setting.value='';error.value='';
+  if(fromSources.value)sourceDialog.value?.showModal();
+}
+async function getMembers(id:string,signal:AbortSignal,refresh:boolean){
+  const account=profile.value,cached=memberCache.get(id);
+  if(!refresh&&cached&&Date.now()-cached.at<60000)return cached.rows;
+  const result=await api('members?'+new URLSearchParams({profile:account,cid:id}),undefined,signal);
+  if(signal.aborted||account!==profile.value||id!==setting.value)throw Error('已切换群或账号');
+  if(!Array.isArray(result.members))throw Error('群成员未完整返回');
+  memberCache.set(id,{at:Date.now(),rows:result.members});
+  return result.members as Person[];
+}
+function save(rule:Rule|null,routes:Record<string,string>){
+  const id=setting.value;
   void run(async()=>{
     const next={...rules.value};
-    if(watching.value && draft.value)next[cid.value]=draft.value;else delete next[cid.value];
-    accept(await api('configure',{profile:profile.value,rules:next,revision:rev.value}));
-    setting.value=false;note.value=watching.value?'已开启本群监听，后台每分钟回查最近 60 分钟。':'已停止本群监听。';
+    if(rule)next[id]=rule;else delete next[id];
+    const assigned=Object.fromEntries(Object.entries(routes).filter(([,room])=>!!room));
+    accept(await api('configure',{profile:profile.value,rules:next,sources:assigned,revision:rev.value}));
+    setting.value='';
+    if(fromSources.value)select(id);
+    else if(cid.value)void read(true);
+    note.value=rule?'已保存本群监听设置。':'已停止本群监听。';
   });
 }
 onMounted(()=>{
   void accounts();
   timer=window.setInterval(()=>{
-    if(document.hidden||loading.value||busy.value||!rules.value[cid.value])return;
+    if(document.hidden||loading.value||busy.value||setting.value||!rules.value[cid.value])return;
     if(!range.value&&day.value===today())void read(true);
   },20000);
 });
@@ -358,7 +383,7 @@ onBeforeUnmount(()=>{++seq;historyRead?.abort();cancelLogin();abort.abort();clea
   <div class="ding-chat" :class="{conversation:cid}">
     <aside>
       <header><h2>钉钉群消息</h2>
-        <button class="icon" title="刷新群列表" :disabled="busy" @click="accounts"><RefreshCw :size="16"/></button>
+        <button class="icon" title="刷新群列表" :disabled="busy" @click="accounts(true)"><RefreshCw :size="16"/></button>
         <button v-if="canManage" class="scan" :disabled="busy" @click="scan()"><UserPlus :size="15"/>扫码登录</button>
       </header>
       <select v-if="canManage" aria-label="切换钉钉账号" :value="profile" :disabled="busy" @change="choose(($event.target as HTMLSelectElement).value)">
@@ -401,7 +426,7 @@ onBeforeUnmount(()=>{++seq;historyRead?.abort();cancelLogin();abort.abort();clea
           <div class="groupname"><h3>{{group.name}}</h3>
             <small>{{group.count??'—'}} 人 · {{rules[cid]?'每分钟回查近 60 分钟':'仅浏览'}}{{info.at?' · 上次同步 '+time(info.at):''}}</small>
           </div>
-          <button v-if="canManage" @click="config" :disabled="busy"><SlidersHorizontal :size="15"/>监听设置</button>
+          <button v-if="canManage" @click="config()" :disabled="busy"><SlidersHorizontal :size="15"/>监听设置</button>
         </header>
         <div class="tools">
           <button class="filter-toggle" :class="{on:filtersActive||searchOpen}" :aria-expanded="searchOpen" @click="searchOpen=!searchOpen"><SlidersHorizontal :size="15"/>筛选</button>
@@ -493,66 +518,26 @@ onBeforeUnmount(()=>{++seq;historyRead?.abort();cancelLogin();abort.abort();clea
           <div class="source-picker" v-if="activeSource===work" @keydown.esc.stop.prevent="toggleSource(work)">
             <label class="search"><Search :size="15"/><input v-model="sourceSearch" placeholder="搜索群名或群 ID" aria-label="搜索来源群"></label>
             <div class="source-options">
-              <button :aria-pressed="!sourceDraft[work]" @click="pickSource(work,'')">沿用原监听群</button>
+              <button :aria-pressed="!sourceDraft[work]" @click="pickSource(work,'')">不指定来源群</button>
               <button v-for="g in matchingSources" :key="g.id" :aria-pressed="sourceDraft[work]===g.id" @click="pickSource(work,g.id)">
                 <span>{{g.label}}</span><small v-if="rules[g.id]">监听中</small>
               </button>
               <p v-if="!matchingSources.length && !busy">{{sourceSearch?'没有匹配的群':'暂无可选群'}}</p>
             </div>
           </div>
-          <div v-if="sourceHint(work)" class="source-hint">
+          <div v-if="sourceHint(work)" class="source-hint" :class="{ready:rules[sourceDraft[work]]}">
             {{sourceHint(work)}}
-            <button v-if="groups.some(g=>g.id===sourceDraft[work])" :disabled="busy" @click="saveSources(sourceDraft[work])">保存并设置监听</button>
+            <button v-if="groups.some(g=>g.id===sourceDraft[work])" :disabled="busy" @click="config(sourceDraft[work],true)">设置本群监听</button>
           </div>
         </div>
-        <p>仅对保存后的新消息生效。可信发布人、自动建单和转发仍按各群的监听设置执行。</p>
+        <p>指定来源后，本群只处理分配给它的分类。可将多个分类分给同一群。点击「设置本群监听」可一次保存来源和处理规则。</p>
         <footer><span v-if="error" class="source-error" role="alert">{{error}}</span><button @click="sourceDialog?.close()">取消</button><button class="save" :disabled="busy" @click="saveSources()">保存来源</button></footer>
       </section>
     </dialog>
-    <div v-if="setting && draft" class="shade" @click.self="setting=false">
-      <section class="settings" role="dialog" aria-label="监听设置">
-        <header><h3>监听设置</h3><button class="icon" title="关闭" @click="setting=false"><X :size="19"/></button></header>
-        <b>{{group?.name}}</b><small class="cid">{{cid}}</small>
-        <button class="source-entry" :disabled="busy" @click="setting=false;showSources()"><SlidersHorizontal :size="15"/>通告来源群<span>按分类指定</span></button>
-        <label><input type="checkbox" v-model="watching">监听本群</label>
-        <p>每分钟回查近 60 分钟。切换账号后原账号暂停监听。超出窗口可按日期重新读取。</p>
-        <template v-if="watching">
-          <h4>自动处理</h4>
-          <label><input type="checkbox" v-model="draft.time">按原消息时间回填通告与关联台账</label>
-          <p v-if="draft.time">中断后补拉的通告也会校时。仅更新唯一匹配的已有记录，不新建、不重发。存疑的请在「通告办理」核对绑定。</p>
-          <label><input type="checkbox" v-model="draft.notices">关联其他类型通告，缺少记录时自动登记明确的开始通告</label>
-          <label><input type="checkbox" v-model="draft.approval">核验引用回复，保存原文凭证并确认</label>
-          <label><input type="checkbox" v-model="draft.photos">按引用或图片中的通告全名追加现场照片</label>
-          <label><input type="checkbox" v-model="draft.events" @change="draft.events ? draft.deadlines=true : draft.forward=false">接入事件通告，关联新增、更新、结束和原文修改</label>
-          <template v-if="draft.events || draft.notices">
-            <label><input type="checkbox" v-model="draft.recalls">同步钉钉撤回</label>
-            <p v-if="draft.recalls">仅处理明确的撤回事件。首条删除，更新或结束回退，按原回执撤回飞书消息。存在后续操作时转人工核对。</p>
-            <p v-if="info.recallReady===false">撤回监听尚未就绪，正在重连。</p>
-          </template>
-          <template v-if="draft.events">
-            <label><input type="checkbox" v-model="draft.forward">转发至对应的飞书 I2 / I3 事件群</label>
-            <p>已发通告只校时。编辑时更新已关联的飞书原消息，不向来源群回发。结束原文明示转检修时自动办理，存疑需核对。</p>
-          </template>
-          <label><input type="checkbox" v-model="draft.deadlines">事件超时与时间更正提醒</label>
-          <p v-if="draft.deadlines">超时和更正实时私信本楼主管、值班账号及李世龙。昨日仍超时的通告随「灯塔运维与学练汇总」同卡发送，无超时则隐藏该栏目。</p>
-          <p v-if="draft.deadlines">首报、前两次更新限时 2、5、10 分钟，第三次起 I2 限 15 分钟、I3 限 30 分钟，第四次起从上次更新发送时算起。</p>
-          <template v-if="draft.time || draft.approval || draft.photos || draft.events || draft.notices || draft.deadlines">
-            <p>只有指定人员的消息参与自动处理。匹配不唯一时保留原记录。</p>
-            <label class="search"><Search :size="15"/><input v-model="memberQuery" placeholder="按群昵称或账号查找成员" aria-label="查找成员"></label>
-            <div class="roles">
-              <div class="role-row heading"><span>群成员</span><span>发布人 {{draft.publishers.length}}</span><span v-if="draft.approval">确认人 {{draft.approvers.length}}</span></div>
-              <div v-for="m in candidates" :key="m.id" class="role-row">
-                <span>{{m.name}}<small>{{m.bot?'机器人 · ':''}}{{m.id.slice(-6)}}</small></span>
-                <input v-model="draft.publishers" type="checkbox" :aria-label="m.name+' 发布人'" :value="m.id" :disabled="draft.approval && draft.approvers.includes(m.id)">
-                <input v-if="draft.approval" v-model="draft.approvers" type="checkbox" :aria-label="m.name+' 确认人'" :value="m.id" :disabled="m.bot||draft.publishers.includes(m.id)">
-              </div>
-              <p v-if="!candidates.length">{{busy?'正在核验群成员…':'没有匹配的成员'}}</p>
-            </div>
-          </template>
-        </template>
-        <footer><button @click="setting=false">取消</button><button class="save primary" :disabled="busy" @click="save">{{busy?'请稍候…':'保存设置'}}</button></footer>
-      </section>
-    </div>
+    <DingListenerSettings v-if="setting" :key="profile+':'+setting" :room="setting"
+      :name="sourceGroups.find(g=>g.id===setting)?.label||setting" :rule="rules[setting]" :routes="sourceDraft"
+      :types="sourceTypes" :labels="categories" :groups="sourceGroups" :busy="busy" :error="error"
+      :from-sources="fromSources" :get-members="getMembers" :recall-ready="status[setting]?.recallReady" @cancel="cancelConfig" @save="save"/>
     <div v-if="lightbox" class="shade zoom" @click="lightbox=''"><img :src="lightbox" alt="群聊原图"><button class="icon" title="关闭原图" @click="lightbox=''"><X/></button></div>
     <div v-if="error||note" class="feedback" role="status" :class="{error:!!error}"><CircleCheck v-if="!error" :size="16"/>{{error||note}}<button class="icon" @click="error=note=''" title="关闭提示"><X :size="15"/></button></div>
     <dialog ref="dialog" class="auth" aria-labelledby="ding-login" @cancel.prevent="cancelLogin">
@@ -628,13 +613,7 @@ onBeforeUnmount(()=>{++seq;historyRead?.abort();cancelLogin();abort.abort();clea
 .feedback{position:absolute;bottom:12px;left:50%;transform:translateX(-50%);z-index:8;padding:6px 10px 6px 14px;border:1px solid #a5d6cf;border-radius:9px;background:#effefa;color:#176d58;max-width:96%;width:max-content;box-shadow:0 4px 14px #04224813}.feedback.error{color:#a02d32;border-color:#fbcdcd;background:#fff5f5}
 .ding-chat .stream .avatar{color:#245da1!important;background:#e0eaf7!important}
 .ding-chat .settings footer button.save{background:#175bc2!important;border-color:#175bc2!important;color:#fff!important}
-.settings .roles{max-height:280px;overflow:auto;margin-top:10px;overscroll-behavior:contain}
-.settings .role-row{display:grid;grid-template-columns:minmax(0,1fr) 70px 70px;align-items:center;border-bottom:1px solid var(--line);padding:7px 4px;gap:4px;overflow-wrap:anywhere}
-.settings .role-row small{display:block;color:var(--muted);font-size:11px}
-.settings .role-row input{margin:auto;cursor:pointer;width:19px;height:19px}
-.settings .role-row span:not(:first-child){text-align:center}
-.settings .heading{position:sticky;top:0;background:#edf4fb;color:#355273;font-size:13px;z-index:2}
-.settings .search input{min-height:28px;height:28px;font-size:14px}
+.source-hint.ready{color:#266653}
 .settings footer{z-index:3}
 .ding-chat button.source-entry{width:100%;color:var(--blue);background:#f0f6ff;border-color:#d2e2fb;padding:7px 10px;font-size:13px;font-weight:600}
 .source-entry span{margin-left:auto;font-size:12px;font-weight:400}

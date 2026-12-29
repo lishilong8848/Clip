@@ -4,7 +4,7 @@ import re
 import time
 from upload_event_module.services import robot_webhook as bot
 from .dingtalk_connector import timestamp
-from .dingtalk_inbox import NS as SETTINGS, RECALLS, allowed, digest, source_allowed
+from .dingtalk_inbox import NS as SETTINGS, RECALLS, allowed, digest, is_publisher, source_allowed
 from .event_notice_delivery import (
     NS, OPS, SCOPES, EventNoticeDelivery, alarm_feishu_destination,
 )
@@ -24,7 +24,7 @@ def can_forward(runtime, source, target):
             or digest(profile, source['cid']) != source['room'] or not rule.get('events')
             or not source_allowed(cfg,source['cid'],'event',source.get('sent',0))
             or runtime.state_store.get_document(RECALLS,source['key'])
-            or source['publisher'] not in rule.get('publishers', []) or not rule.get('forward')):
+            or not is_publisher(rule, source['publisher']) or not rule.get('forward')):
         return False
     return target.get('channel') == 'feishu' and target.get('name') == alarm_feishu_destination(source['level'])['name']
 

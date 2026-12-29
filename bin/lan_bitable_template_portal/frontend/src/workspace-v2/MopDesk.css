@@ -67,6 +67,7 @@ html.workspace-v2 .v2-mop-workspace.engineer-mop:not(.preview-open){padding:0;ga
   .v2-mop-workspace .mop-desk-bar .mop-head{grid-column:1/-1;grid-row:2}
   .v2-mop-workspace .mop-desk-bar .head-actions{align-items:end;gap:6px}
   .v2-mop-workspace .mop-desk-bar .mop-head :is(.month-select,.scope-select){display:grid;align-content:start;gap:2px;flex:1;min-width:72px}
+  .v2-mop-workspace .mop-desk-bar .mop-head .month-select{flex:1.5;min-width:154px}
 }
 
 .v2-mop-workspace .mop-desk-ledger {border-block:1px solid var(--soft-edge);max-inline-size:68rem}

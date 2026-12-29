@@ -19,7 +19,7 @@
       请先登录飞书后再使用工程师 MOP 页面。
       <a class="btn blue" :href="loginUrl">飞书登录</a>
     </div>
-    <div v-else-if="!mopScopes.length" class="notice-box" role="status">维保单办理支持 D、E、H 楼，请使用具有对应楼栋权限的账号。</div>
+    <div v-else-if="!mopScopes.length" class="notice-box" role="status">已开通维保单办理，当前账号尚未分配可查看的楼栋，请联系管理员设置楼栋范围。</div>
 
     <template v-else>
       <MessageBanner

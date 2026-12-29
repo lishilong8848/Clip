@@ -85,6 +85,7 @@ class Connector:
     def __init__(self, on_login=None):
         self._on_login = on_login
         self._cache = {}
+        self._profiles = None
         self._lock = threading.Lock()
         self._directory_read = threading.Lock()
         self._directory_timeout = {}
@@ -110,6 +111,7 @@ class Connector:
             with self._lock:
                 self._identity_revision += 1
                 self._cache.clear()
+                self._profiles = None
                 self._directory_timeout.clear()
             changed = any(key not in before or after[key] != before[key] for key in after)
             if changed and self._on_login:
@@ -138,18 +140,30 @@ class Connector:
             with self._lock:
                 self._identity_revision += 1
                 self._cache.pop(profile, None)
+                self._profiles = None
                 self._directory_timeout.pop(profile, None)
             return False
         if identity == profile and data.get('authenticated') is True and data.get('token_valid') is True:
             return True
         return None
 
-    def profiles(self):
+    def profiles(self, *, refresh=False):
+        with self._lock:
+            if not refresh and self._profiles and time.monotonic() - self._profiles[0] < 60:
+                return self._profiles[1]
+            revision = self._identity_revision
+            self._profiles = None
         data = call('profile', 'list')
-        return [{'id': x['profile'], 'name': x.get('userName') or '钉钉账号',
+        rows = [{'id': x['profile'], 'name': x.get('userName') or '钉钉账号',
                  'org': x.get('corpName') or '', 'status': x.get('status'),
                  'current': x.get('isCurrent') is True and x.get('isOrgCurrent') is True}
                 for x in data.get('profiles', []) if x.get('profile')]
+        with self._lock:
+            if revision != self._identity_revision:
+                raise DingTalkError('账号授权已发生变化，请刷新。', 409)
+            if rows:
+                self._profiles = time.monotonic(), rows
+        return rows
 
     def directory(self, profile, refresh=False):
         started = time.monotonic()

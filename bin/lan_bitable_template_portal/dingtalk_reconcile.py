@@ -14,7 +14,7 @@ from upload_event_module.services.service_registry import (
     query_record_by_id, update_bitable_record_fields, upload_media_to_feishu,
 )
 from .dingtalk_connector import timestamp, formatted
-from .dingtalk_inbox import NS, RECALLS, digest, allowed, version, source_allowed
+from .dingtalk_inbox import NS, RECALLS, digest, allowed, is_publisher, version, source_allowed
 from .notice_history import NAMESPACE, ledger_timestamp
 from .portal_service import external_real_write_guard
 from .workbench_lite import NOTICE_TYPE_BY_WORK_TYPE
@@ -54,7 +54,7 @@ def approval(reply, original, rule):
             or quote.get('createTime') != original.get('createTime')
             or quote.get('sender') != original.get('sender')
             or normalized(body_text(quote.get('text'))) != normalized(body_text(original.get('text')))
-            or original.get('senderId') not in rule['publishers']
+            or not is_publisher(rule, original.get('senderId'))
             or reply.get('senderId') not in rule['approvers'] or reply['senderId'] == original['senderId']
             or not 0 <= timestamp(reply['createTime']) - timestamp(original['createTime']) < 86400):
         return False
@@ -443,7 +443,7 @@ class Reconcile:
         enabled = self.cfg.get('enabled_at', {}).get(self.room, 0)
         jobs = [(m['messageId'], self._time_proof(m)) for m in rows
                 if self.rule.get('time') and m.get('conversationId') == self.cid
-                and m.get('senderId') in self.rule['publishers'] and m.get('messageType') in ('text','richText')
+                and is_publisher(self.rule, m.get('senderId')) and m.get('messageType') in ('text','richText')
                 and timestamp(m['createTime']) >= enabled and (parsed := notice(m.get('text')))
                 and self.accepts(m,parsed[0])]
         if jobs:
@@ -455,7 +455,8 @@ class Reconcile:
         mid = msg['messageId']
         key = digest(self.room, mid)
         parsed = notice(msg.get('text'))
-        if not parsed or msg.get('_edits') or not field_name(*parsed[:2]):
+        if (not parsed or msg.get('_edits') or not field_name(*parsed[:2])
+                or not is_publisher(self.rule, msg.get('senderId'))):
             return 'review'
         work, action = parsed[:2]
         if not self.accepts(msg,work):
@@ -547,12 +548,12 @@ class Reconcile:
             return hit
 
         context = rows
-        if self.rule['photos'] and any(self.inbox.connector.images(m) and m.get('senderId') in self.rule['publishers'] for m in rows):
+        if self.rule['photos'] and any(self.inbox.connector.images(m) and is_publisher(self.rule, m.get('senderId')) for m in rows):
             now = int(time.time())
             earlier = self.inbox.archive.rows(self.room, now-86400, now-3600)
             context = earlier + rows
         for m in context:
-            if m.get('senderId') in self.rule['publishers'] and not m.get('_edits') and m.get('messageType') in ('text','richText'):
+            if is_publisher(self.rule, m.get('senderId')) and not m.get('_edits') and m.get('messageType') in ('text','richText'):
                 hit = match(m)
                 if hit:
                     hits.append((m, hit))
@@ -565,7 +566,7 @@ class Reconcile:
             revision = digest(version(msg))
             receipt = 'action:' + digest(self.room, mid, self.rule)
             previous = self.store.get_document(NS, receipt)
-            trusted = msg.get('senderId') in self.rule['publishers'] and msg.get('messageType') in ('text','richText')
+            trusted = is_publisher(self.rule, msg.get('senderId')) and msg.get('messageType') in ('text','richText')
             inbound = self.rule.get('events') and trusted and parsed and parsed[0]=='event'
             normal = self.rule.get('notices') and trusted and parsed and parsed[0]!='event'
             if parsed and trusted:
@@ -600,7 +601,7 @@ class Reconcile:
                     state = 'review' if index.get(parsed) else ingest(self,msg)
                     if state == 'bound':
                         hits.append((msg,self.store.get_document(BIND,digest(self.room,mid))))
-                elif (self.rule['time'] or inbound or normal) and mid in by_id:
+                elif trusted and (self.rule['time'] or inbound or normal) and mid in by_id:
                     hit = by_id[mid]
                     if inbound:
                         events.capture_existing(msg, hit)
@@ -611,11 +612,11 @@ class Reconcile:
                     parent = self.inbox.archive.get(self.room, (msg.get('quotedMessage') or {}).get('messageId'))
                     hit = match(parent) if parent else None
                     state = self.approve(hit, parent, msg) if hit and approval(msg, parent, self.rule) else 'review'
-                elif (self.rule['photos'] and self.inbox.connector.images(msg) and msg.get('senderId') in self.rule['publishers']):
+                elif self.rule['photos'] and self.inbox.connector.images(msg) and is_publisher(self.rule, msg.get('senderId')):
                     state = self.photo(msg, hits)
                 elif self.rule['time'] and trusted and parsed and parsed[0]=='maintenance' and parsed[1] in ('start','end'):
                     state = self._correct_history(msg,index,history_cache)
-                elif self.rule['time'] and notice(msg.get('text')) and msg.get('senderId') in self.rule['publishers']:
+                elif self.rule['time'] and trusted and parsed:
                     state = 'review'
                 if state:
                     totals[state] += 1

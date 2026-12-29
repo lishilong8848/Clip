@@ -347,10 +347,72 @@ class InboxTests(unittest.TestCase):
         self.assertEqual(self.inbox.save('admin',dict(profile='b:v',revision=3))['sources'],{})
         self.assertEqual(self.inbox.save('admin',dict(profile='a:u',revision=4))['sources'],sources)
         cfg=self.inbox.config()
-        self.assertTrue(chat.source_allowed(cfg,'cid1','maintenance'))
+        self.assertFalse(chat.source_allowed(cfg,'cid1','maintenance'))
         self.assertFalse(chat.source_allowed(cfg,'cid1','repair'))
         self.assertFalse(chat.source_allowed(cfg,'cid2','event'))
         self.assertFalse(chat.source_allowed(cfg,'cid1','event',self.now))
+
+    def test_event_room_all_publishers_excludes_other_types_and_duplicate_forwards(self):
+        rule=dict(self.rule,allPublishers=True,publishers=[],approval=False,notices=True)
+        self.inbox.connector.members.reset_mock()
+        with patch.object(chat.time,'time',return_value=self.now-20):
+            self.inbox.save('admin',dict(profile='a:u',revision=2,rules={'cid1':rule},sources={'event':'cid1'}))
+        self.inbox.connector.members.assert_not_called()
+        cfg=self.inbox.config()
+        worker=sync.Reconcile(self.inbox,cfg,'cid1')
+        self.assertTrue(worker.rule['allPublishers'])
+        self.assertFalse(worker.rule['publishers'])
+        normal=self.msg('other',text='【维保通告】状态：开始\n【名称】EA118_C01机房B楼维护\n【时间】2026-12-01 09:30')
+        self.assertEqual(sync.notice(normal['text'])[0],'maintenance')
+        incoming=dict(self.msg(),senderId='new-duty')
+        self.inbox.archive.merge(worker.room,[incoming],time.time_ns())
+        with patch.object(importer,'ingest') as other:
+            self.assertFalse(any(worker.process([normal,dict(incoming,senderId='')]).values()))
+            self.assertEqual(worker.process([incoming])['event'],1)
+            worker.process([incoming])
+            other.assert_not_called()
+        self.manager.process_messages()
+        self.manager.process_messages()
+        self.delivery.assert_called_once()
+        self.assertTrue(importer.earlier(self.runtime,self.text,'start'))
+        self.inbox.connector.directory.return_value['groups'].append({'id':'cid2','name':'新群'})
+        self.inbox.save('admin',dict(profile='a:u',revision=3,sources={'event':'cid2'}))
+        for work in ('event','maintenance','change','repair'):
+            self.assertFalse(chat.source_allowed(self.inbox.config(),'cid1',work))
+
+    def test_all_publishers_require_explicit_human_approver_and_no_self_approval(self):
+        rule=dict(self.rule,allPublishers=True,publishers=[])
+        self.inbox.connector.members.return_value.append({'id':'bot','bot':True})
+        for bad in [dict(rule,approvers=[]),dict(rule,approvers=['bot']),dict(rule,approvers=['not-in-group']),
+                    dict(rule,allPublishers='true'),dict(rule,allPublishers=False)]:
+            with self.assertRaises(cli.DingTalkError):
+                self.inbox.save('admin',dict(profile='a:u',revision=2,rules={'cid1':bad}))
+        result=self.inbox.save('admin',dict(profile='a:u',revision=2,rules={'cid1':rule}))
+        saved=result['rules']['cid1']
+        first=dict(self.msg(),senderId='new-duty')
+        reply=dict(self.msg('reply',40,'可以操作。'),messageType='reply',quotedMessage=first,senderId='approver')
+        self.assertTrue(sync.approval(reply,first,saved))
+        self.assertFalse(sync.approval(dict(reply,senderId='bystander'),first,saved))
+        self.assertFalse(chat.is_publisher(saved,'approver'))
+        self.assertFalse(chat.is_publisher(saved,None))
+        self.assertFalse(sync.approval(reply,dict(first,senderId='approver'),saved))
+        manual=self.inbox.save('admin',dict(profile='a:u',revision=3,rules={'cid1':self.rule}))['rules']['cid1']
+        self.assertFalse(chat.is_publisher(manual,'new-duty'))
+        self.assertTrue(chat.is_publisher(manual,'owner'))
+
+    def test_accounts_and_groups_share_fresh_profile_lookup(self):
+        connector=cli.Connector()
+        self.addCleanup(connector.close)
+        with patch.object(cli,'call',side_effect=[
+            {'profiles':[{'profile':'a:u'}]},
+            {'result':{'orgEmployeeModel':dict(corpId='a',userId='u',openDingTalkId='me')}},
+            {'complete':True,'hasMore':False,'groups':[{'conversationId':'cid1'}]},
+            {'profiles':[{'profile':'a:v'}]}]) as calls:
+            self.assertEqual(connector.profiles()[0]['id'],'a:u')
+            for _ in range(3):
+                self.assertEqual(connector.group('a:u','cid1'),'me')
+            self.assertEqual(calls.call_count,3)
+            self.assertEqual(connector.profiles(refresh=True)[0]['id'],'a:v')
 
     def test_all_categories_ignore_copies_in_the_wrong_room(self):
         with patch.object(chat.time,'time',return_value=self.now-120):

@@ -22,7 +22,7 @@ def install_inbox(app, controller, runtime):
 
     def handle(owner, action, p, args, body, session_key, session):
         if action == 'settings':
-            return inbox.settings(owner)
+            return inbox.settings(owner, refresh=args.get('refresh') == '1')
         if action == 'pin':
             return inbox.set_pin(owner,p,body.get('cid'),body.get('pinned'))
         if action == 'pin-order':
@@ -57,7 +57,7 @@ def install_inbox(app, controller, runtime):
         cid = args.get('cid', '')
         if action == 'groups':
             cfg, manage = inbox.view_access(owner, p)
-            data = inbox.read_directory(cfg,p,refresh=manage)
+            data = inbox.read_directory(cfg,p,refresh=manage and args.get('refresh') == '1')
             if inbox.view_access(owner,p) != (cfg,manage):
                 raise DingTalkError('监听设置已变更，请刷新。', 409)
             if not manage:
@@ -65,8 +65,10 @@ def install_inbox(app, controller, runtime):
                         'localOnly': bool(data.get('localOnly'))}
             return {**data,'pinned':inbox.pinned_groups(owner,p,data['groups'])}
         elif action == 'members':
-            inbox.check(owner, p)
+            before = inbox.check(owner, p)
             data = {'members': [dict(x) for x in inbox.connector.members(p, cid)]}
+            if inbox.check(owner, p) != before:
+                raise DingTalkError('监听设置已变更，请刷新。', 409)
         elif action == 'history':
             return inbox.history(owner, p, cid, args.get('day'), args.get('cached') != '1',
                                  args.get('since'), args.get('until'))

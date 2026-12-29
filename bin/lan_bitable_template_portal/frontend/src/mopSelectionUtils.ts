@@ -1,13 +1,13 @@
 import type { Dict } from "./api/client";
 
-const MOP_BUILDINGS = ['D', 'E', 'H'];
+const MOP_BUILDINGS = ['A', 'B', 'C', 'D', 'E', 'H', '110'];
 
 export const isMopBuilding = (scope: string) => MOP_BUILDINGS.includes(scope);
 export function mopBuildingOptions(options:{value:string;label:string}[]){
   const all=options.some(option=>option.value==='ALL');
   return MOP_BUILDINGS.flatMap(value=>{
     const option=options.find(item=>item.value===value);
-    return option?[option]:all?[{value,label:value+'楼'}]:[];
+    return option?[option]:all?[{value,label:value==='110'?'110站':value+'楼'}]:[];
   });
 }
 

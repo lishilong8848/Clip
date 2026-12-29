@@ -7,7 +7,7 @@ import threading
 import time
 
 from .dingtalk_connector import command, timestamp
-from .dingtalk_inbox import allowed, digest, source_allowed, RECALLS as NS
+from .dingtalk_inbox import allowed, digest, has_publishers, is_publisher, source_allowed, RECALLS as NS
 from .dingtalk_reconcile import Reconcile, notice
 from .dingtalk_events import LINKS
 from .dingtalk_import import BIND
@@ -23,7 +23,7 @@ class Review(Exception):
 
 
 def enabled(rule):
-    return rule.get('recalls', rule.get('events') or rule.get('notices')) and rule.get('publishers')
+    return rule.get('recalls', rule.get('events') or rule.get('notices')) and has_publishers(rule)
 
 
 def receive(inbox, cfg, cid, event):
@@ -326,7 +326,7 @@ def handle(worker,key,job):
     work=parsed[0]
     if (worker.owner!=job['owner'] or worker.cfg['revision']!=job['revision']
             or msg.get('conversationId')!=worker.cid or not source_allowed(worker.cfg,worker.cid,work,timestamp(msg['createTime']))
-            or msg.get('senderId') not in worker.rule['publishers']
+            or not is_publisher(worker.rule, msg.get('senderId'))
             or not worker.rule.get('events' if work=='event' else 'notices')):
         return 'review'
     if key!=digest(worker.room,job['mid']) or msg.get('messageId')!=job['mid']:

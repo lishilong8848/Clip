@@ -288,7 +288,7 @@ const denied = computed(() => {
   if(activeModule.value==='engineer_mop'){
     const requested=route.value.searchParams.get('scope');
     const buildings=mopBuildingOptions(scopes.value);
-    return !granted.value.includes('engineer_mop')||!buildings.length
+    return !granted.value.includes('engineer_mop')
       ||!!requested&&!['ALL','CAMPUS'].includes(requested)&&!buildings.some(option=>option.value===requested);
   }
   const hasGrant = activeModule.value === 'all' ? NOTICE_IDS.some(id=>granted.value.includes(id)) : granted.value.includes(modulePermission(activeModule.value));
@@ -379,7 +379,6 @@ provide('workspace-visible-settings', visibleSettings);
 const permittedModules = computed(() => {
   const entries = userNavigationModules(user.value).filter(module =>
     module.id !== 'accounts' &&
-    (module.id !== 'engineer_mop' || mopBuildingOptions(scopes.value).length>0) &&
     (module.id !== 'daily_inspection' || inspectionAvailable.value));
   if (granted.value.includes('event') && !entries.some(module => module.id === 'notices')) {
     entries.push({ id: 'notices', label: '通告办理', group: '运行管理', path: '/workbench-lite?work_type=event', icon: 'notice' });

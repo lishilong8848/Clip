@@ -73,12 +73,12 @@ try{
   grants=['engineer_mop'];await go('/?entry=maintenance_mop');
   await page.getByRole('heading',{name:'业务模块',exact:true}).waitFor();
   assert.equal(await card.count(),0);assert.equal(mopReads().length,0);
-  for(const scope of ['D','E','H']){
+  for(const scope of floors){
     const response=page.waitForResponse(r=>r.url().includes('/api/engineer/mop/bootstrap')&&new URL(r.url()).searchParams.get('scope')===scope);
     await go('/engineer/mop?scope='+scope);await response;
     await page.getByRole('navigation',{name:'维保单办理分区'}).waitFor();
   }
-  checks.push('单独维保单授权不产生首页卡，独立模块 D/E/H 入口可用');
+  checks.push('单独维保单授权不产生首页卡，已授权楼栋的独立模块入口可用');
   grants=['maintenance'];const before=mopReads().length;
   await go('/engineer/mop?scope=D');await page.getByRole('heading',{name:'没有该功能权限'}).waitFor();
   assert.equal(mopReads().length,before);assert.deepEqual(errors,[]);
