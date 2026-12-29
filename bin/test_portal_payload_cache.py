@@ -1,5 +1,7 @@
 import sys
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -68,6 +70,57 @@ class PortalPayloadCacheTests(unittest.TestCase):
         )
 
         self.assertEqual(second["rows"][0]["title"], "原始")
+
+    def test_large_and_failed_reads_are_shared_only_while_inflight(self):
+        adapter = _CacheAdapter()
+        for failed in (True, False):
+            started, release, joined = threading.Event(), threading.Event(), threading.Event()
+            calls = []
+            def build():
+                calls.append(1)
+                started.set()
+                self.assertTrue(release.wait(5))
+                if failed:
+                    raise ValueError('source unavailable')
+                return {'rows': ['large']}
+            with mock.patch.object(PortalRuntime, 'payload_cache_max_payload_bytes', 1), ThreadPoolExecutor(2) as pool:
+                first = pool.submit(PortalRuntime._cached_service_payload, adapter, ('fixture',), build)
+                self.assertTrue(started.wait(5))
+                pending = next(iter(PortalRuntime.payload_cache_inflight.values()))
+                result = pending.result
+                def wait(**kwargs):
+                    joined.set()
+                    return result(**kwargs)
+                with mock.patch.object(pending, 'result', side_effect=wait):
+                    second = pool.submit(PortalRuntime._cached_service_payload, adapter, ('fixture',), build)
+                    self.assertTrue(joined.wait(5))
+                    release.set()
+                    if failed:
+                        for task in (first, second):
+                            with self.assertRaisesRegex(ValueError, 'source unavailable'):
+                                task.result(timeout=5)
+                    else:
+                        first.result(timeout=5)['rows'].clear()
+                        self.assertEqual(second.result(timeout=5)['rows'], ['large'])
+            self.assertEqual(calls, [1])
+            self.assertFalse(PortalRuntime.payload_cache_inflight)
+            self.assertFalse(PortalRuntime.payload_cache)
+
+    def test_late_read_cannot_overwrite_newer_snapshot_or_refill_cleared_cache(self):
+        read = PortalRuntime._cached_service_payload
+        adapter = _CacheAdapter()
+        key = ('workbench', 'ou_user_1', 'A')
+        def old():
+            with PortalRuntime.payload_cache_lock:
+                for request in PortalRuntime.payload_cache_inflight_started:
+                    PortalRuntime.payload_cache_inflight_started[request] -= 31
+            read(adapter, key, lambda: {'version': 2})
+            return {'version': 1}
+        self.assertEqual(read(adapter, key, old)['version'], 1)
+        self.assertEqual(read(adapter, key, lambda: self.fail('lost new snapshot'))['version'], 2)
+        read(adapter, key, lambda: PortalRuntime.clear_payload_cache() or {'version': 3}, fresh=True)
+        self.assertFalse(PortalRuntime.payload_cache)
+        self.assertFalse(PortalRuntime.payload_cache_inflight)
 
     def test_slow_builder_cache_ttl_starts_after_builder_finishes(self):
         adapter = _CacheAdapter()

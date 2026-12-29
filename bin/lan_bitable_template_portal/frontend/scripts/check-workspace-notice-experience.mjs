@@ -333,10 +333,11 @@ try{
   console.log('PASS: verify started plan, bind exact target, preserve local draft, refresh delayed closure, no extra notice send.');
  }else{
  await goto();
- await page.getByLabel('计划月份',{exact:true}).click();await page.locator('.n-base-select-option').getByText('11月',{exact:true}).click();
- assert.equal(await page.locator('.v2-notice-heading h1').isVisible(),false,'navigation already names this module');assert.match(await page.locator('[data-list=planned]').innerText(),/10月计划/);
- await page.getByRole('button',{name:'筛选计划通告',exact:true}).click();
- await page.locator('[data-list=planned] h3').filter({hasText:/11月计划$/}).waitFor();
+ const period=new Date(Date.now()+8*3600000).toISOString().slice(0,7);
+ assert.equal(await page.locator('.v2-notice-heading h1').isVisible(),false,'navigation already names this module');
+ assert.equal(await page.getByLabel('计划月份',{exact:true}).count(),0);
+ assert((await page.locator('[data-list=planned]').innerText()).includes(period+'计划'),'a stale link must open the current Beijing year and month');
+ assert((await page.locator('[data-list=planned]').innerText()).includes(period.slice(0,4)+'年'+Number(period.slice(-2))+'月'));
  await goto();await open();await page.getByRole('button',{name:'采用这组空白项',exact:true}).waitFor();
  await page.screenshot({path:path.join(output,'cross-building-recommendations.png'),fullPage:true});
  assert.equal(await page.locator('.v2-notice-field-grid [data-notice-field]').first().getAttribute('data-notice-field'),'content','missing fields appear before prefilled title');

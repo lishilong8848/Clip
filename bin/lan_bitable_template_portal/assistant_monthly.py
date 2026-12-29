@@ -7,6 +7,7 @@ import sqlite3
 from openclaw_service.assistant.lighthouse_ai import AssistantError
 from openclaw_service.assistant.lighthouse_sources import record_codes
 from .module_access import engineer_professions, professional_record_visible
+from .identity_utils import maintenance_plan_period
 from .workbench_calendar import FINISHED_SCHEDULE_STATUSES
 from .zhihang_data_sources import _date, _drill_months
 from .zhihang_data_sync import NS, TZ, WORKBENCH_DRILL_KEY
@@ -49,12 +50,8 @@ def _maintenance(store, month, scopes, allowed, professions):
         if not places.intersection(scopes) or places - allowed:
             continue
         fields = row.get('display_fields') or {}
-        planned = re.fullmatch(r'(?:(\d{4})[年/-])?(\d{1,2})月?', str(fields.get('计划维护月份') or '').strip())
-        if (not planned or int(planned[2]) != int(month[5:])
-                or planned[1] and planned[1] != month[:4]):
-            continue
-        start = _date(fields.get('计划开始维护时间') or fields.get('计划开始时间'))
-        if not planned[1] and start and start.month == int(month[5:]) and start.year != int(month[:4]):
+        label, period = maintenance_plan_period(row)
+        if label != f'{int(month[5:])}月' or period and period != month:
             continue
         rid = row.get('record_id')
         if not rid or rid in seen:

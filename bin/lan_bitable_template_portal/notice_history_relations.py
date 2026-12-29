@@ -305,6 +305,7 @@ class _Relations:
         original_start = overrides.get("start_time", self.timestamp(payload.get("start_time")))
         main_start = "变更开始时间" if self.kind == "change" else "计划开始时间"
         metas = _schema(schema)
+        execution_only = False
         change_period = {key: value for key, value in expected.items() if key.startswith("change_")}
         if kind == "change" and any(change_period.get(key) is not None for key in ("change_plan_start", "change_delay_start")):
             if any(actual.get(key) != value for key, value in change_period.items()):
@@ -317,6 +318,20 @@ class _Relations:
                     constraints.append(dict(field=name, value=raw.get(name)))
         else:
             start_matches = self.source_start_matches(raw.get(start_field), original_start, metas.get(start_field, {}))
+            ding_window = payload.get("ding_plan_window")
+            if ding_window and self.kind == kind == "maintenance":
+                if ding_window != [self.timestamp(raw.get(k)) for k in ("计划开始维护时间", "计划结束维护时间")]:
+                    raise ValueError("自动关联的维保计划时段已变化，需重新核对")
+                start_matches = False
+            if (self.kind == kind == "maintenance" and not start_matches and start_field
+                    and original_start == self.timestamp(self.target["fields"].get(main_start))
+                    and self.service.maintenance_execution_matches(raw,self.target["fields"])):
+                # A distinct execution date never authorizes editing the original plan window.
+                start_matches = execution_only = True
+                for name in ("计划结束维护时间","维护总项","楼栋","专业类别","是否出发变更",
+                             "计划延期开始时间","计划延期结束时间"):
+                    if name in metas:
+                        constraints.append(dict(field=name,value=raw.get(name)))
             if not start_matches and self.kind == "change" and start_field and original_start is not None:
                 # Older identities stored the declared execution time instead of the
                 # plan interval. The exact linked actual time and original full day
@@ -371,6 +386,10 @@ class _Relations:
                                                allow_desired=False))
             else:
                 blocked["变更结束时间"] = "源计划未确认对应本周期实际结束时间"
+        if execution_only:
+            mappings = {k:v for k,v in mappings.items() if k in {"实际开始时间","实际结束时间"}}
+            target_constraints.extend(dict(field=name,value=deepcopy(self.target["fields"].get(name)),allow_desired=False)
+                                      for name in ("名称","楼栋","专业","维保周期","计划结束时间") if name in self.fields)
         self.add("source_plan", "源计划", base, table, row, schema, mappings, constraints,
                  blocked_mappings=blocked, snapshot_key=kind, snapshot_kind="source",
                  target_constraints=target_constraints)

@@ -3,13 +3,16 @@ import { defaultProfessionView } from './professionScope';
 
 export const NOTICE_IDS = ['maintenance', 'change', 'repair', 'polling', 'adjust', 'power'];
 export const noticePageNumber = (value: string | null) => Math.max(1, Math.trunc(Number(value) || 1));
-export const noticeCurrentMonth = () => (new Date(Date.now()+8*3600_000).getUTCMonth()+1)+'月';
+export const noticePlanPeriod = () => new Date(Date.now()+8*3600_000).toISOString().slice(0,7);
+export const noticeCurrentMonth = () => Number(noticePlanPeriod().slice(-2))+'月';
+export const currentPlansOnly = (work: string) => work === 'maintenance' || work === 'all';
 const pageSize = '20';
 
 export function noticeListFilters(params: URLSearchParams, user: Dict) {
+  const workType = params.get('work_type') || 'all';
   return {
-    workType: params.get('work_type') || 'all',
-    month: params.get('month') || noticeCurrentMonth(),
+    workType,
+    month: currentPlansOnly(workType) ? noticeCurrentMonth() : params.get('month') || noticeCurrentMonth(),
     search: params.get('search') || '',
     specialty: params.get('profession_view') ?? params.get('specialty') ?? (defaultProfessionView(user) || 'all'),
   };
@@ -24,7 +27,7 @@ export function noticeListPages(params: URLSearchParams) {
 
 export function noticeListQuery(scope: string, filters: ReturnType<typeof noticeListFilters>, pages: Record<string, number>) {
   return new URLSearchParams({
-    scope, work_type: filters.workType, month: filters.month, search: filters.search,
+    scope, work_type: filters.workType, month: currentPlansOnly(filters.workType) ? noticePlanPeriod() : filters.month, search: filters.search,
     profession_view: filters.specialty || 'all', sections: 'records,ongoing',
     records_page: String(pages.planned), records_page_size: pageSize,
     ongoing_page: String(pages.ongoing), ongoing_page_size: pageSize,

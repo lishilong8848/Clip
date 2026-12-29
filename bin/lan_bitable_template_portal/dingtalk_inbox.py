@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from .dingtalk_connector import Connector, DingTalkError, ZONE, timestamp, formatted
 
 NS = 'notice_ding_inbox'
+PINS = 'ding_personal_pins'
 RECALLS = 'ding_recall_v1'
 AUTH_REMINDER_SECONDS = 30 * 60
 LOG = logging.getLogger(__name__)
@@ -54,11 +55,19 @@ def version(msg):
 class Archive:
     def __init__(self, path):
         self.path = Path(path).with_name('dingtalk_inbox.sqlite3')
+        self._schema_lock = threading.Lock()
+        self._ready = False
 
     @contextmanager
     def db(self):
         with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
             db.row_factory = sqlite3.Row
+            if not self._ready or db.execute('PRAGMA schema_version').fetchone()[0] == 0:
+                self._ensure_schema(db)
+            yield db
+
+    def _ensure_schema(self, db):
+        with self._schema_lock:
             db.execute("""CREATE TABLE IF NOT EXISTS messages(
                 room TEXT, mid TEXT, stamp INTEGER, observed INTEGER, raw TEXT, revisions TEXT,
                 PRIMARY KEY(room,mid))""")
@@ -75,9 +84,13 @@ class Archive:
             db.execute("""CREATE INDEX IF NOT EXISTS missing_media ON media(room,retry)
                           WHERE content IS NULL""")
 
-            yield db
+            db.execute('CREATE INDEX IF NOT EXISTS changed_by_time ON changed(room,observed)')
+            db.execute('CREATE INDEX IF NOT EXISTS time_jobs_due ON time_jobs(room,due)')
+            self._ready = True
 
     def merge(self, room, messages, observed):
+        if not messages:
+            return []
         changed = []
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -86,8 +99,10 @@ class Archive:
                 old = db.execute('SELECT * FROM messages WHERE room=? AND mid=?', (room, mid)).fetchone()
                 if old and old['observed'] > observed:
                     continue
-                db.executemany('INSERT OR IGNORE INTO media(room,mid,ref) VALUES(?,?,?)',
-                               [(room,mid,digest(ref)) for ref in Connector.images(msg)])
+                refs = Connector.images(msg)
+                if refs:
+                    db.executemany('INSERT OR IGNORE INTO media(room,mid,ref) VALUES(?,?,?)',
+                                   [(room,mid,digest(ref)) for ref in refs])
                 revisions = []
                 if old:
                     before = json.loads(old['raw'])
@@ -131,11 +146,15 @@ class Archive:
             return dict(db.execute('SELECT mid, observed FROM changed WHERE room=? ORDER BY observed LIMIT 100',(room,)))
 
     def checked(self, room, changes):
+        if not changes:
+            return
         with self.db() as db:
             db.executemany('DELETE FROM changed WHERE room=? AND mid=? AND observed=?',
                            [(room,mid,stamp) for mid,stamp in changes.items()])
 
     def results(self, room, updates):
+        if not updates:
+            return
         with self.db() as db:
             db.executemany('INSERT OR REPLACE INTO outcomes VALUES (?,?,?,?)',
                            [(room,mid,ver,state) for mid,(ver,state) in updates.items()])
@@ -148,6 +167,8 @@ class Archive:
                 (room, now-86400, now-3601))]
 
     def queue_times(self, room, tasks):
+        if not tasks:
+            return
         with self.db() as db:
             db.executemany('INSERT OR IGNORE INTO time_jobs VALUES (?,?,?,0)',
                            [(room, mid, fingerprint) for mid, fingerprint in tasks])
@@ -175,10 +196,21 @@ class Archive:
                      '_outcome': row['result'], '_version': row['version']} for row in entries]
 
     def get(self, room, mid):
+        return self.by_ids(room, [mid]).get(mid)
+
+    def by_ids(self, room, ids, *, edited_only=False):
+        if not ids:
+            return {}
+        result = {}
+        condition = "AND revisions!='[]'" if edited_only else ''
         with self.db() as db:
-            row = db.execute('SELECT * FROM messages WHERE room=? AND mid=?', (room, mid)).fetchone()
-            if row:
-                return {**json.loads(row['raw']), '_edits': json.loads(row['revisions'])}
+            for offset in range(0, len(ids), 500):
+                batch = ids[offset:offset + 500]
+                slots = ','.join('?' for _ in batch)
+                for row in db.execute(f"SELECT mid,raw,revisions FROM messages WHERE room=? {condition} "
+                                      f"AND mid IN ({slots})", (room, *batch)):
+                    result[row['mid']] = {**json.loads(row['raw']), '_edits':json.loads(row['revisions'])}
+        return result
 
 
 class Inbox:
@@ -325,7 +357,16 @@ class Inbox:
             watched = cfg['accounts'].get(p, {})
             return {'canManage': False, 'profiles': [], 'profile': p, 'revision': cfg['revision'],
                     'rules': {cid: {} for cid in watched}, 'status': {}}
-        accounts = self.connector.profiles()
+        try:
+            accounts = self.connector.profiles()
+        except DingTalkError as exc:
+            if exc.status not in (502,503,504):
+                raise
+            self.check(owner)
+            return {'canManage': True, 'profiles': [], 'profile': '', 'revision': cfg['revision'],
+                    'rules': {}, 'status': {}, 'accountError': str(exc)}
+        if self.check(owner) != cfg:
+            raise DingTalkError('监听设置已变更，请刷新。',409)
         return {'canManage': True, 'profiles': accounts, 'profile': p, 'revision': cfg['revision'],
                 'sources': cfg.get('sources', {}).get(p, {}),
                 'rules': cfg['accounts'].get(p, {}), 'status': self.status(p)}
@@ -408,10 +449,87 @@ class Inbox:
                 'sources': cfg.get('sources', {}).get(profile, {}),
                 'status': self.status(profile), **directory}
 
+    def _visible_pins(self, owner, profile, groups):
+        # Store one preference per group so independent devices cannot replace each other's list.
+        prefix = digest(owner, profile) + ':'
+        visible = {g['id'] for g in groups}
+        pins = [row['payload'] for row in self.store.list_documents(PINS, key_prefix=prefix)
+                if row['payload'].get('cid') in visible]
+        return sorted(pins, key=lambda pin:pin['at'], reverse=True)
+
+    def pinned_groups(self, owner, profile, groups):
+        return [pin['cid'] for pin in self._visible_pins(owner,profile,groups)]
+
+    def reorder_pins(self, owner, profile, previous, order):
+        if (not isinstance(previous,list) or not isinstance(order,list) or len(order)<2
+                or not all(isinstance(cid,str) and cid for cid in order)
+                or len(set(order))!=len(order)):
+            raise DingTalkError('请拖动已置顶的群调整顺序。')
+        cfg, manage = self.view_access(owner,profile)
+        groups = self.read_directory(cfg,profile)['groups']
+        if not manage:
+            groups = [g for g in groups if g['id'] in cfg['accounts'].get(profile,{})]
+        with self.lock:
+            if self.view_access(owner,profile)!=(cfg,manage):
+                raise DingTalkError('账号或监听权限已变化，请刷新。',409)
+            pins = self._visible_pins(owner,profile,groups)
+            current = [pin['cid'] for pin in pins]
+            if order == current:
+                return {'pinned': current}
+            if current != previous:
+                raise DingTalkError('置顶列表已变更，请刷新后再排序。',409)
+            if set(order) != set(current):
+                raise DingTalkError('只能调整当前可见的置顶群顺序。',403)
+            # Transfer the existing sort positions in one transaction. Hidden groups keep theirs.
+            prefix = digest(owner,profile) + ':'
+            self.store.put_documents(PINS,{
+                prefix + digest(cid): {'cid':cid,'at':slot['at']}
+                for cid,slot in zip(order,pins) if slot['cid']!=cid
+            })
+            return {'pinned':order}
+
+    def set_pin(self, owner, profile, cid, pinned):
+        if not isinstance(cid,str) or not cid or not isinstance(pinned,bool):
+            raise DingTalkError('请选择要置顶或取消置顶的群。')
+        cfg, manage = self.view_access(owner,profile,cid)
+        groups = self.read_directory(cfg,profile)['groups']
+        if not manage:
+            groups = [g for g in groups if g['id'] in cfg['accounts'][profile]]
+        if not any(g['id']==cid for g in groups):
+            raise DingTalkError('该群当前不可见，请刷新群列表。',403)
+        key = digest(owner, profile) + ':' + digest(cid)
+        with self.lock:
+            if self.view_access(owner,profile,cid) != (cfg,manage):
+                raise DingTalkError('账号或监听权限已变化，请刷新。',409)
+            if pinned:
+                self.store.put_documents(PINS,{key:{'cid':cid,'at':time.time_ns()}},only_missing=True)
+            else:
+                self.store.delete_document(PINS,key)
+            return {'pinned': self.pinned_groups(owner,profile,groups)}
+
+    def read_directory(self, cfg, profile, cid=None, *, refresh=False):
+        watched = cfg['accounts'].get(profile, {})
+        # An outage must never expand the set of groups, permit writes or switch identity.
+        def local():
+            data = self.connector.local_directory(profile)
+            if not isinstance(data,dict) or not data.get('me'):
+                return
+            groups = [g for g in data['groups'] if g['id'] in watched]
+            if groups and (cid is None or any(g['id']==cid for g in groups)):
+                return {'groups':groups,'me':data['me'],'localOnly':True}
+        if not refresh and (cached := local()):
+            return cached
+        try:
+            if cid is None:
+                return self.connector.directory(profile,refresh=refresh)
+            return {'me':self.connector.group(profile,cid)}
+        except DingTalkError as exc:
+            if exc.status in (503,504) and (cached := local()):
+                return cached
+            raise
+
     def history(self, owner, profile, cid, day, refresh, since=None, until=None):
         cfg, manage = self.view_access(owner, profile, cid)
-        refresh = manage and refresh
-        me = self.connector.group(profile, cid)
         try:
             if since is not None or until is not None:
                 start = timestamp(since)
@@ -428,8 +546,9 @@ class Inbox:
         if end < start:
             raise DingTalkError('不能查询未来日期。')
         room = digest(profile, cid)
-        warning = ''
-        if refresh:
+        directory = self.read_directory(cfg,profile,cid)
+        warning = '钉钉暂时不可用，仅显示本地记录。' if directory.get('localOnly') else ''
+        if refresh and manage and not warning:
             observed = time.time_ns()
             try:
                 messages = self.connector.messages(profile, cid, start, end)
@@ -463,13 +582,12 @@ class Inbox:
                 msg['otherSource'] = True
             if parsed and (not watching or timestamp(m['createTime']) < historical_before):
                 msg['archivedField'] = field_name(*parsed[:2]) or '发送时间'
-            msg.update(mine=m.get('senderId') == me, images=len(self.connector.images(m)),
+            msg.update(mine=manage and m.get('senderId') == directory['me'], images=len(self.connector.images(m)),
                        outcome=m['_outcome'] if m['_version']==digest(version(m)) else '',
                        edits=m['_edits'], quotedMessage=visible(m['quotedMessage']) if m.get('quotedMessage') else None)
             result.append(msg)
-        if not manage:
-            if self.view_access(owner, profile, cid)[0] != cfg:
-                raise DingTalkError('监听设置已变更，请刷新。', 409)
+        if self.view_access(owner, profile, cid) != (cfg,manage):
+            raise DingTalkError('监听设置已变更，请刷新。', 409)
         return {'messages': result, 'status': self.status(profile) if manage else {}, 'day': day, 'localOnly': bool(warning)}
 
     def cache_images(self, owner, profile, cid):
@@ -502,8 +620,8 @@ class Inbox:
         threading.Thread(target=download, daemon=True, name='ding-local-images').start()
 
     def image(self, owner, profile, cid, mid, index):
-        _, manage = self.view_access(owner, profile, cid)
-        self.connector.group(profile, cid)
+        cfg, manage = self.view_access(owner, profile, cid)
+        directory = self.read_directory(cfg,profile,cid)
         m = self.archive.get(digest(profile, cid), mid)
         if not m:
             raise DingTalkError('未找到原消息。', 404)
@@ -515,11 +633,12 @@ class Inbox:
         with self.photo_locks[hash((room,mid,ref)) % len(self.photo_locks)]:
             image = self.archive.cached_photo(room,mid,ref)
             if not image:
-                if not manage:
+                if not manage or directory.get('localOnly'):
                     raise DingTalkError('图片尚未同步到本地。', 404)
                 image = self.connector.photo(profile,m,index)
                 self.archive.store_photo(room,mid,ref,*image)
-        self.view_access(owner, profile, cid)
+        if self.view_access(owner, profile, cid) != (cfg,manage):
+            raise DingTalkError('监听设置已变更，请刷新。',409)
         return image
 
     def start(self):
@@ -541,7 +660,9 @@ class Inbox:
             self.wake.clear()
             start = time.monotonic()
             try:
-                self.tick()
+                # Keep only an idle connection across the many short permission and receipt reads.
+                with self.store.keep_wal_open():
+                    self.tick()
             except Exception:
                 LOG.warning('钉钉群消息同步未完成，稍后核验。')
             if not self.stop.is_set():
@@ -577,6 +698,11 @@ class Inbox:
                 rows = self.connector.messages(p, cid, now-3600, now)
                 withdrawn = {r['payload']['mid'] for r in self.store.list_documents(RECALLS)
                              if r['payload'].get('room')==room}
+                # Retain a late original for exact recall verification, never for new delivery.
+                late = [m for m in rows if m['messageId'] in withdrawn]
+                if late:
+                    saved = self.archive.by_ids(room,[m['messageId'] for m in late])
+                    self.archive.merge(room,[m for m in late if m['messageId'] not in saved],observed)
                 rows = [m for m in rows if m['messageId'] not in withdrawn]
                 self.archive.merge(room, rows, observed)
                 cutoff = self.cutoff(cfg,p,cid)
@@ -584,8 +710,8 @@ class Inbox:
                 present = {m['messageId'] for m in rows}
                 pending = self.archive.changed(room)
                 current = [m for m in self.archive.rows(room, now-3600, now+1) if m['messageId'] in present]
-                for mid in (pending.keys() | set(self.archive.pending(room,now))) - present:
-                    m = self.archive.get(room, mid)
+                retries = (pending.keys() | set(self.archive.pending(room,now))) - present - withdrawn
+                for mid, m in self.archive.by_ids(room,sorted(retries)).items():
                     # Only resume an old edit tied to an existing event, never publish stale new events.
                     if (m and timestamp(m['createTime']) < now-3600
                             and self.store.get_document('ding_event_sources',digest(room,mid))):

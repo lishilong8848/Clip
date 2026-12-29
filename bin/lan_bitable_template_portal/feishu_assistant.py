@@ -1797,7 +1797,7 @@ class FeishuAssistant:
             text = turn.get("answer") or turn.get("error") or "本轮没有生成有效回答，请重新提问。"
         # Also protect restored/replayed replies from an older release. User
         # business fields, filenames and native form data are appended unchanged.
-        text = public_answer(text)
+        text = public_answer(text, question if turn.get('answer') == text else '')
         pending_reads = await asyncio.to_thread(consent.pending, actor, question)
         if pending_reads:
             destination = '原群内公开回复' if message['chat_type'] == 'group' else '本私聊回复'

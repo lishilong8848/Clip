@@ -46,6 +46,26 @@ class PanelDataTests(unittest.TestCase):
         self.assertEqual(result[0]['draft']['progress'], '')
         self.assertNotIn('old', result[0]['draft'].get('target_record_id', ''))
 
+    def test_next_year_plan_with_same_label_not_offered_as_pending(self):
+        current = self.fixture.records[0]
+        future = dict(current, record_id='next-year', display_fields=dict(current['display_fields']))
+        future['display_fields'].update({'计划维护月份': f'{self.current.month}月',
+            '计划开始维护时间': f'{self.current.year+1}-{self.current.month:02d}-01',
+            '计划结束维护时间': f'{self.current.year+1}-{self.current.month:02d}-07'})
+        self.snapshot['records'] = [current, future]
+        self.assertEqual(len(self.items()), 1)
+
+    def test_previous_period_spanning_today_is_only_kept_for_ongoing_notice(self):
+        previous = self.current.date().replace(day=1)-dt.timedelta(days=1)
+        fields = self.fixture.records[0]['display_fields']
+        fields.update({'计划维护月份': f'{previous.month}月','计划开始维护时间':previous.isoformat()})
+        self.assertEqual(self.items(), [])
+        active = {'work_type':'maintenance','source_record_id':'source-1','target_record_id':'recTarget1',
+                  'active_item_id':'active1','building_codes':['A'],'building':'A楼','title':'A楼维保','status':'开始'}
+        result = data.build_items(self.service, 'A', 'maintenance', [active], self.current)
+        self.assertEqual(len(result), 1)
+        self.assertNotEqual(result[0]['action'],'start')
+
     def test_no_history_is_not_a_ready_to_send_notice(self):
         item = self.items()[0]
         with self.assertRaisesRegex(PortalError, '请填写'):
@@ -57,6 +77,8 @@ class PanelDataTests(unittest.TestCase):
         fields.update({'计划开始维护时间': '2000-01-01', '计划结束维护时间': '2000-01-02'})
         self.assertEqual(self.items(), [])
         fields['计划结束维护时间'] = ''
+        self.assertEqual(self.items(), [])
+        fields['计划开始维护时间'] = self.current.date().isoformat()
         self.assertTrue(self.items()[0]['blocked'])
 
     def test_incomplete_source_fails_instead_of_empty(self):

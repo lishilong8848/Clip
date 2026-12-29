@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue';
-import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, CircleCheck, MessagesSquare, RefreshCw, Search, SlidersHorizontal, X, UserPlus, BellRing } from 'lucide-vue-next';
+import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, CircleCheck, GripVertical, MessagesSquare, Pin, RefreshCw, Search, SlidersHorizontal, X, UserPlus } from 'lucide-vue-next';
+import { usePinnedGroupSort } from './usePinnedGroupSort';
 import { requestJson } from './client';
 import { NQrCode } from 'naive-ui';
 
@@ -14,6 +15,8 @@ const stateLabels:Record<string,string>={synced:'发送时间已核对',confirme
 const today=()=>new Date(Date.now()+28800000).toISOString().slice(0,10);
 const day=ref(today()), profile=ref(''), profiles=ref<(Person & {org:string;current:boolean})[]>([]), rev=ref(0);
 const groups=ref<Group[]>([]), cid=ref(''), filter=ref(''), word=ref(''), messages=ref<Message[]>([]), reviewOnly=ref(false);
+const pinned=ref<string[]>([]);
+const pinOrder=computed(()=>new Map(pinned.value.map((id,i)=>[id,i])));
 const rules=ref<Record<string,Rule>>({}), status=ref<Record<string,any>>({}), members=ref<Person[]>([]);
 const error=ref(''), note=ref(''), loading=ref(false), busy=ref(false), setting=ref(false), watching=ref(false);
 const draft=ref<Rule>(), lightbox=ref(''), viewport=ref<HTMLElement>(), failedImages=ref(new Set<string>());
@@ -55,6 +58,9 @@ async function loadGroups(){
   const data=await api('groups?'+new URLSearchParams({profile:profile.value}));
   if(!Array.isArray(data.groups))throw Error('群列表读取失败，请重新刷新。');
   groups.value=data.groups;
+  pinned.value=data.pinned??[];
+  if(cid.value&&!groups.value.some(g=>g.id===cid.value))select('');
+  if(data.localOnly)note.value='群目录暂时不可用，仅显示最近核验过的监听群。';
 }
 function refreshSourceGroups(){
   void run(loadGroups);
@@ -102,8 +108,36 @@ const filtersActive=computed(()=>!!(range.value||titleQuery.value||sender.value|
 const dateLabel=computed(()=>range.value?[range.value.from,range.value.to].map(s=>s.replace('T',' ')).join(' 至 '):day.value);
 const candidates=computed(()=>members.value.filter(m=>(m.name+' '+m.id).toLowerCase().includes(memberQuery.value.toLowerCase().trim())));
 const group=computed(()=>groups.value.find(g=>g.id===cid.value));
-const visible=computed(()=>groups.value.filter(g=>(g.name+' '+g.id).toLowerCase().includes(filter.value.trim().toLowerCase()))
-  .sort((a,b)=>Number(!!rules.value[b.id])-Number(!!rules.value[a.id])));
+const ordered=computed(()=>{
+  const rank=(g:Group)=>pinOrder.value.get(g.id)??(pinned.value.length+Number(!rules.value[g.id]));
+  return [...groups.value].sort((a,b)=>rank(a)-rank(b));
+});
+const visible=computed(()=>ordered.value.filter(g=>match(g.name+' '+g.id,filter.value)));
+const sortable=computed(()=>visible.value.length>1&&pinOrder.value.has(visible.value[1].id));
+const pinSort=usePinnedGroupSort(pinned,filter,busy,order=>{
+  const account=profile.value,previous=pinned.value;
+  void run(async()=>{
+    pinned.value=order;
+    try{
+      const data=await api('pin-order?'+new URLSearchParams({profile:account}),{previous,order});
+      if(account===profile.value)pinned.value=data.pinned;
+    }catch(e){
+      if(account===profile.value)pinned.value=previous;
+      throw e;
+    }
+  });
+});
+function openDefault(previous=''){
+  const target=groups.value.find(g=>g.id===previous)??ordered.value.find(g=>pinOrder.value.has(g.id)||rules.value[g.id]);
+  if(target)select(target.id);
+}
+function togglePin(id:string){
+  const account=profile.value;
+  void run(async()=>{
+    const data=await api('pin?'+new URLSearchParams({profile:account}),{cid:id,pinned:!pinOrder.value.has(id)});
+    if(account===profile.value)pinned.value=data.pinned;
+  });
+}
 const needsReview=(m:Message)=>['review','pending','edit_wait'].includes(m.outcome||'');
 const reviewCount=computed(()=>messages.value.filter(needsReview).length);
 const displayed=computed(()=>messages.value.filter(m=>{
@@ -144,9 +178,10 @@ const time=(s:number)=>new Date(s*1000).toLocaleTimeString('zh-CN',{hour12:false
 const bodyText=(m:Message)=>m.messageType==='image' && m.images?'':m.text||(!m.images?'['+m.messageType+']':'');
 const problem=(e:unknown)=>e instanceof Error?e.message:'读取失败，请重试';
 const abort=new AbortController();
+let historyRead:AbortController|undefined;
 let seq=0, timer=0;
-function api(action:string, body?:object) {
-  return requestJson(base+action,{cache:'no-store',timeoutMs:95000,signal:abort.signal,
+function api(action:string, body?:object,signal=abort.signal) {
+  return requestJson(base+action,{cache:'no-store',timeoutMs:95000,signal,
     ...(body?{method:'POST',body:JSON.stringify(body)}:{})}) as Promise<any>;
 }
 async function run(task:()=>Promise<void>){
@@ -154,14 +189,18 @@ async function run(task:()=>Promise<void>){
   busy.value=true;error.value='';note.value='';
   try{await task()}catch(e){error.value=problem(e)}finally{busy.value=false}
 }
-function reset(){
+function reset(keepAccounts=false){
+  historyRead?.abort();
   ++seq; messages.value=[];groups.value=[];rules.value={};status.value={};cid.value='';filter.value='';word.value='';
+  if(!keepAccounts){profiles.value=[];canManage.value=false}
+  profile.value='';pinned.value=[];draft.value=undefined;failedImages.value=new Set();
   lightbox.value='';setting.value=false;loading.value=false;members.value=[];sources.value={};sourceDialog.value?.close();
 }
 function accept(data:any) {
   rev.value=data.revision;profile.value=data.profile;rules.value=data.rules;status.value=data.status;
   sources.value=data.sources||{};
   if(data.groups)groups.value=data.groups;
+  if(data.pinned)pinned.value=data.pinned;
 }
 async function accounts(){
   await run(async()=>{
@@ -169,23 +208,23 @@ async function accounts(){
     const data=await api('settings');
     canManage.value=data.canManage===true;
     profiles.value=data.profiles;accept(data);
+    if(data.accountError){error.value=data.accountError;return}
     if(profile.value && (!canManage.value || profiles.value.some(p=>p.id===profile.value))){
       await loadGroups();
-      const open=groups.value.find(g=>g.id===old)||groups.value.find(g=>!!rules.value[g.id]);
-      if(open)select(open.id);
+      openDefault(old);
     }else profile.value='';
   });
 }
 function choose(value:string){
   if(!value || value===profile.value)return;
   void run(async()=>{
-    reset();profile.value='';
+    reset(true);
     accept(await api('configure',{profile:value,revision:rev.value}));
-    const open=groups.value.find(g=>!!rules.value[g.id]);
-    if(open)select(open.id);
+    openDefault();
   });
 }
 function select(id:string){
+  historyRead?.abort();
   searchOpen.value=false;range.value=undefined;day.value=today();resetFilters();
   localOnly.value=false;archivedOnly.value=false;
   ++seq;cid.value=id;word.value='';reviewOnly.value=false;day.value=today();messages.value=[];setting.value=false;lightbox.value='';
@@ -194,21 +233,26 @@ function select(id:string){
 }
 async function read(cached=false){
   if(!cid.value)return;
+  const background=cached;
   if(!canManage.value)cached=true;
+  historyRead?.abort();
+  historyRead=new AbortController();
+  const {signal}=historyRead;
+  const fetchHistory=(args:Record<string,string>)=>api('history?'+new URLSearchParams(args),undefined,signal);
   const request=++seq;
   const list=viewport.value;
   const stick=!list || list.scrollHeight-list.scrollTop-list.clientHeight<90 || !messages.value.length;
-  if(!cached){loading.value=true;error.value=''}
+  if(!background){loading.value=true;error.value=''}
   try{
     const load=async(local:boolean)=>{
       const args={profile:profile.value,cid:cid.value,day:day.value,cached:local?'1':'0'};
-      if(!range.value)return api('history?'+new URLSearchParams(args));
+      if(!range.value)return fetchHistory(args);
       const stamp=(v:number)=>new Date(v).toISOString().slice(0,19).replace('T',' ');
       const start=Date.parse(range.value.from+'Z'),end=Date.parse(range.value.to+'Z')+59000;
       const merged=new Map<string,Message>();
       let partial=false,states={};
       for(let i=start;i<=end&&seq===request;i+=3*86400000){
-        const data=await api('history?'+new URLSearchParams({...args,since:stamp(i),until:stamp(Math.min(i+3*86400000-1000,end))}));
+        const data=await fetchHistory({...args,since:stamp(i),until:stamp(Math.min(i+3*86400000-1000,end))});
         for(const msg of data.messages)merged.set(msg.messageId,msg);
         partial ||= !!data.localOnly;states=data.status;
       }
@@ -225,13 +269,15 @@ async function read(cached=false){
     }
     const data=await load(cached);
     if(request!==seq)return;
-    if(!cached)localOnly.value=!!data.localOnly;
+    if(!background||data.localOnly)localOnly.value=!!data.localOnly;
     messages.value=data.messages;status.value=data.status;error.value='';
     await nextTick();
     if(stick && viewport.value)viewport.value.scrollTop=viewport.value.scrollHeight;
   }catch(e){if(request===seq){
     error.value=problem(e);
-    if(!canManage.value){messages.value=[];lightbox.value='';}
+    if([401,403,409].includes(Number((e as {status?:number})?.status))){
+      reset();
+    }else if(messages.value.length)localOnly.value=true;
   }}
   finally{if(request===seq)loading.value=false}
 }
@@ -305,7 +351,7 @@ async function scan(id=''){
     if(n===attempt)login.value={id,state:'failed',message:problem(e)};
   }
 }
-onBeforeUnmount(()=>{++seq;cancelLogin();abort.abort();clearInterval(timer)});
+onBeforeUnmount(()=>{++seq;historyRead?.abort();cancelLogin();abort.abort();clearInterval(timer)});
 </script>
 
 <template>
@@ -323,13 +369,28 @@ onBeforeUnmount(()=>{++seq;cancelLogin();abort.abort();clearInterval(timer)});
       <p v-if="!canManage && !busy" class="muted">仅查看已同步的监听群消息</p>
       <label class="search"><Search :size="16"/><input v-model="filter" placeholder="搜索群名或粘贴群 ID" aria-label="搜索群名或粘贴群 ID" @keydown.enter="visible.length===1&&select(visible[0].id)"></label>
       <button v-if="canManage && profile" class="source-entry" :disabled="busy" @click="showSources"><SlidersHorizontal :size="15"/>通告来源群<span>{{Object.keys(sources).length}} / 7 已指定</span></button>
-      <div class="counts"><span v-if="canManage">已加入 {{groups.length}}</span><span>监听中 {{Object.keys(rules).length}}</span></div>
-      <nav>
-        <button v-for="g in visible" :key="g.id" :class="{active:cid===g.id}" :disabled="busy" @click="select(g.id)">
-          <span class="symbol"><MessagesSquare :size="19"/></span>
-          <span class="entry"><b>{{g.name}}</b><small>{{g.count??'—'}} 人{{rules[g.id]?'　·　监听中':''}}</small></span>
-          <BellRing v-if="rules[g.id]" :size="14" class="watch"/>
-        </button>
+      <div class="counts"><span v-if="canManage">已加入 {{groups.length}}</span><span>监听中 {{Object.keys(rules).length}}</span><span aria-live="polite">已置顶 {{pinned.length}}</span></div>
+      <p v-if="sortable" class="sort-tip">拖动调整置顶顺序，手机长按后拖动</p>
+      <nav aria-label="钉钉群列表">
+        <div v-for="g in visible" :key="g.id" class="group-row" :class="{active:cid===g.id}"
+          :data-pin-id="sortable&&pinOrder.has(g.id)?g.id:undefined"
+          @pointerdown="pinSort.start" @touchstart.passive="pinSort.start"
+          @contextmenu="sortable&&pinOrder.has(g.id)&&$event.preventDefault()">
+          <button v-if="sortable&&pinOrder.has(g.id)" class="pin-grip" :disabled="busy"
+            :aria-label="'调整置顶顺序 '+g.name" title="拖动或按上下方向键排序"
+            @keydown.up.prevent="pinSort.step($event,-1)" @keydown.down.prevent="pinSort.step($event,1)">
+            <GripVertical :size="18"/>
+          </button>
+          <button class="open-group" :title="g.name" :aria-current="cid===g.id?'true':undefined" :disabled="busy" @click="select(g.id)">
+            <span v-if="!sortable||!pinOrder.has(g.id)" class="symbol"><MessagesSquare :size="19"/></span>
+            <span class="entry"><b>{{g.name}}</b><small>{{g.count??'—'}} 人{{rules[g.id]?' · 监听中':''}}</small></span>
+          </button>
+          <button class="pin-group" :disabled="busy" :aria-pressed="pinOrder.has(g.id)"
+            :title="pinOrder.has(g.id)?'取消置顶':'置顶群聊'" :aria-label="(pinOrder.has(g.id)?'取消置顶':'置顶')+' '+g.name"
+            @click="togglePin(g.id)">
+            <Pin :size="15" :fill="pinOrder.has(g.id)?'currentColor':'none'"/>{{pinOrder.has(g.id)?'已置顶':'置顶'}}
+          </button>
+        </div>
         <p v-if="!visible.length && filter" class="muted">没有匹配的群，请检查群名或群 ID。</p>
       </nav>
     </aside>
@@ -533,9 +594,25 @@ onBeforeUnmount(()=>{++seq;cancelLogin();abort.abort();clearInterval(timer)});
 .ding-chat aside{padding:14px 12px 0;border-right:1px solid var(--line);gap:12px}.ding-chat select{width:100%;display:block;text-overflow:ellipsis}.ding-chat .search{background:#f4f7fb;color:var(--muted);min-width:0}
 .search input{background:transparent;border:none;padding:0;flex:1;outline:0;width:100%}.search:focus-within{border-color:var(--blue)}.counts{justify-content:space-between;padding:0 4px}
 .ding-chat nav,.stream{overflow-y:auto;overscroll-behavior:contain;min-height:0;scrollbar-width:thin}
-.ding-chat nav button{width:100%;border:0;padding:11px 9px;gap:10px;justify-content:flex-start;text-align:left;margin-bottom:3px}.ding-chat nav .active{background:#e8f2ff;color:#124eac}
+.group-row{display:flex;align-items:center;gap:2px;padding-right:4px;margin-bottom:3px;border-radius:8px}
+.ding-chat nav .active{background:#e8f2ff;color:#124eac}
+.ding-chat nav button{background:transparent;border:0}
+.ding-chat nav .open-group{flex:1;padding:10px 5px 10px 8px;gap:8px;justify-content:flex-start;text-align:left}
+.ding-chat .sort-tip{padding:0 4px;font-size:12px;color:var(--muted);line-height:1.4}
+.group-row[data-pin-id]{user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+.ding-chat nav .pin-grip{width:34px;min-height:44px;padding:0;cursor:grab;color:var(--muted)}
+.ding-chat nav.sorting{overflow-anchor:none}
+.ding-chat nav.sorting .group-row[data-pin-id]:not(.dragging){transition:transform .14s ease}
+.ding-chat nav .group-row.dragging{position:relative;z-index:2;background:#e6f1ff;box-shadow:inset 0 0 0 2px var(--blue),0 5px 12px #15376726}
+.ding-chat nav .dragging button{cursor:grabbing}
+@media(prefers-reduced-motion:reduce){.ding-chat nav.sorting .group-row[data-pin-id]:not(.dragging){transition:none}}
+.entry small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ding-chat nav .pin-group{width:66px;min-height:40px;padding:5px 2px;gap:3px;font-size:12px;color:var(--muted)}
+.ding-chat nav .pin-group[aria-pressed=true]{color:var(--blue);font-weight:600}
+.ding-chat nav button:hover{background:#daeaff;color:var(--blue)}
+.ding-chat nav button:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}
 .symbol,.avatar{display:grid;place-items:center;border-radius:10px;background:#e7f2fc;color:#1f67b4;width:36px;height:36px;flex:none}
-.active .symbol,.save{background:var(--blue);color:white}.entry{flex:1;display:grid;gap:3px;min-width:0}.entry b,.groupname h3{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.watch{color:#2071ce;flex:none}
+.active .symbol,.save{background:var(--blue);color:white}.entry{flex:1;display:grid;gap:3px;min-width:0}.entry b,.groupname h3{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .room{padding:13px 20px 9px}.groupname{min-width:0;flex:1}.tools{padding:3px 16px 12px;border-bottom:1px solid var(--line);gap:4px}
 .tools .search{margin-left:auto;width:min(235px,38%)}.ding-chat .back{display:none}.summary{padding:6px 19px;font-size:13px;background:#fff7e8;color:#92530a}
 .stream{position:relative;flex:1;background:#f3f6fa;padding:14px clamp(14px,3%,42px) 24px}

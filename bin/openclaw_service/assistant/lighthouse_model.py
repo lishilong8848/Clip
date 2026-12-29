@@ -24,7 +24,7 @@ from .lighthouse_basics import calculate as calculate_value, CalculationError, c
 from .lighthouse_message_delivery import MESSAGE_INTENT, feishu_delivery_requested
 from .lighthouse_task_runtime import clear_goal_assessments, finish_progress, prioritize_tools, read_timeout, task_progress
 from .lighthouse_response_style import RESPONSE_STYLE, RESPONSE_WORKFLOW
-from .lighthouse_output import presentation_issue, public_result, pending_english_start
+from .lighthouse_output import presentation_issue, public_result, pending_english_start, requested_literal
 
 _NEW_READ_TIME = object()
 
@@ -511,10 +511,9 @@ def incomplete_reply(value, question='', *, partial=False):
     text = value.strip()
     symbolic = bool(text) and not any(char.isalnum() for char in text)
     for clause in [question, *re.split(r'[，,。！？!?；;\n]+', question)]:
-        clause = clause.strip().removeprefix('请')
-        literal = re.fullmatch(r'(?:只(?:需|要)?|仅(?:需|要)?|原样)(?:回复|回答|输出|回)\s*[:：]?\s*(.+)', clause)
-        if text and literal and literal[1].strip(' \t“”\"\'「」『』`') == text:
+        if requested_literal(clause, text):
             return False
+        clause = clause.strip().removeprefix('请')
         if symbolic and (re.fullmatch(r'(?:只|仅)?用(?:一个|1个|个)?(?:表情(?:符号)?|emoji)(?:回复|回答|回应)(?:我)?', clause, re.I)
                 or re.fullmatch(r'(?:只|仅)?(?:回复|回答|回|发|给|需要|要)(?:我)?(?:一个|1个|个)?(?:表情(?:符号)?|emoji)(?:就好|就行|即可)?', clause, re.I)):
             return False
@@ -564,7 +563,7 @@ class PublicText:
         # per token would make long live replies increasingly expensive.
         prefix = '```\n' if self.live and (self.fence_count - self.line_fence_count) % 2 else ''
         visible = prefix + self.line + self.pending[:end]
-        if presentation_issue(visible):
+        if presentation_issue(visible, self.question):
             return ''
         if self.live and not final:
             pending = pending_english_start(visible)
@@ -838,7 +837,7 @@ class LighthouseModel:
                 if (current['id'] != actor['id'] or set(actor['scopes']) - set(current['scopes'])
                         or set(actor.get('modules', [])) - set(current.get('modules', []))):
                     raise AssistantError('查询权限已变化，未返回合并资料。', 403)
-            result = finish_progress(turn, public_result(await self._check_company_delivery(actor, turn, result, authorize)))
+            result = finish_progress(turn, public_result(await self._check_company_delivery(actor, turn, result, authorize), turn.get('question')))
             if mixed:
                 await emit('text', {'delta': result['answer']})
             return result
@@ -851,7 +850,7 @@ class LighthouseModel:
                 await emit(kind, data)
         result = await candidate(hold_text)
         if live:
-            return finish_progress(turn, public_result({**result, 'answer_review': {'status': 'live_general', 'repairs': 0}}))
+            return finish_progress(turn, public_result({**result, 'answer_review': {'status': 'live_general', 'repairs': 0}}, turn.get('question')))
         review_sources = result.pop('_review_sources', None)
         # Keep the original question hash bound to its task contract. The
         # reviewer reads the validated effective query through task_question.
@@ -872,7 +871,7 @@ class LighthouseModel:
         if private_identifier(result.get('answer', '')) or CONTACT.search(result.get('answer', '')):
             result['answer'] = PRIVATE_REPLY
         result = await self._check_company_delivery(actor, turn, result, authorize)
-        result = public_result(result)
+        result = public_result(result, turn.get('question'))
         result = finish_progress(turn, result)
         from .lighthouse_artifacts import render_file_markers
         result['answer'] = render_file_markers(result.get('answer', ''), result.get('output_files', []))
@@ -2878,7 +2877,7 @@ class LighthouseModel:
                     raise ModelRetry('当前没有保存定时操作的真实回执。用户确实要求定时操作时请调用scheduled_tasks；否则说明尚未设置，不得声称已创建、修改或取消。')
                 from .lighthouse_artifacts import render_file_markers
                 result = render_file_markers(result, turn.get('output_files', []))
-                issue = presentation_issue(result)
+                issue = presentation_issue(result, question)
                 if issue:
                     raise ModelRetry(issue + '基于本轮已有回执修正最终表达，已有完整资料不重查，不重新生成文件或准备、提交任何业务。')
                 from .lighthouse_queries import learning_status_issue

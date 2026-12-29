@@ -38,7 +38,7 @@ class ReleaseJournalTests(unittest.TestCase):
         self.commit("initial fixture")
 
     def git(self, *args):
-        result = subprocess.run(["git", "-c", "core.hooksPath=", "-c", "commit.gpgsign=false", "-C", str(self.root), *args], check=True,
+        result = subprocess.run(["git", "-c", "core.hooksPath=", "-c", "commit.gpgsign=false", "-C", str(self.root), *args], check=True, env=os.environ.copy(),
                                 capture_output=True, text=True, encoding="utf-8")
         return result.stdout.strip()
 

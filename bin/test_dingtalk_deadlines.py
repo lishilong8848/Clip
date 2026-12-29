@@ -53,6 +53,21 @@ class DeadlineTests(unittest.TestCase):
     def state(self):
         return self.store.get_document(dd.NS,self.room)
 
+    def test_recalled_tail_and_end_do_not_advance_next_update(self):
+        start,update,end=self.msg(1,30),self.msg(2,301,1),self.msg(3,315,-1)
+        self.check([start,update,end])
+        self.assertEqual(self.state()['active'],{})
+        self.assertTrue(self.state()['entries']['2']['late'])
+        for mid in ('2','3'):
+            self.store.put_document(chat.RECALLS,dd.digest(self.room,mid),{'room':self.room,'mid':mid})
+        self.check([start,update,end,self.msg(4,400,1)])
+        state=self.state()
+        self.assertEqual(state['active']['1']['stage'],1)
+        self.assertEqual(state['entries']['4']['limit'],5)
+        self.assertEqual(set(state['entries']),{'1','4'})
+        self.assertFalse(state['closed'])
+        self.assertFalse(any(j['mid']=='2' for j in state['jobs']))
+
     def test_limits_exact_and_one_second_beyond_for_both_levels(self):
         for level,interval in [('I2',900),('I3',1800)]:
             for late in (False,True):

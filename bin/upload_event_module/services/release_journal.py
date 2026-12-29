@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import os
 import subprocess
 import time
 import uuid
@@ -198,7 +199,8 @@ class BuildReleaseJournal:
 
     def _git(self, *args):
         try:
-            result = subprocess.run(["git", "-c", "core.quotepath=false", "-C", str(self.root), *args],
+            # Windows CRT drops empty GIT_CONFIG_VALUE_* entries on environment restoration.
+            result = subprocess.run(["git", "-c", "core.quotepath=false", "-C", str(self.root), *args], env=os.environ.copy(),
                                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
         except (OSError, subprocess.TimeoutExpired):
             return None

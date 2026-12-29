@@ -86,6 +86,9 @@ class Connector:
         self._on_login = on_login
         self._cache = {}
         self._lock = threading.Lock()
+        self._directory_read = threading.Lock()
+        self._directory_timeout = {}
+        self._identity_revision = 0
         self._slots = threading.BoundedSemaphore(3)
         self._login = DeviceLogin()
 
@@ -105,7 +108,9 @@ class Connector:
         def verify():
             after = snapshot()
             with self._lock:
+                self._identity_revision += 1
                 self._cache.clear()
+                self._directory_timeout.clear()
             changed = any(key not in before or after[key] != before[key] for key in after)
             if changed and self._on_login:
                 self._on_login()
@@ -131,7 +136,9 @@ class Connector:
         if data.get('authenticated') is False or (
                 data.get('token_valid') is False and data.get('refresh_token_valid') is False):
             with self._lock:
+                self._identity_revision += 1
                 self._cache.pop(profile, None)
+                self._directory_timeout.pop(profile, None)
             return False
         if identity == profile and data.get('authenticated') is True and data.get('token_valid') is True:
             return True
@@ -145,10 +152,46 @@ class Connector:
                 for x in data.get('profiles', []) if x.get('profile')]
 
     def directory(self, profile, refresh=False):
+        started = time.monotonic()
         with self._lock:
             cached = self._cache.get(profile)
-            if cached and not refresh and time.monotonic() - cached[0] < 180:
+            if cached and not refresh and started - cached[0] < 180:
                 return cached[1]
+        # A poll may start three rooms together. Share one fresh identity and group listing.
+        with self._directory_read:
+            with self._lock:
+                cached = self._cache.get(profile)
+                if cached and cached[0] >= started:
+                    return cached[1]
+                revision = self._identity_revision
+            try:
+                value = self._load_directory(profile)
+            except DingTalkError as exc:
+                with self._lock:
+                    if self._identity_revision == revision:
+                        if exc.status in (503,504):
+                            self._directory_timeout[profile] = time.monotonic()
+                        else:
+                            self._cache.pop(profile,None)
+                            self._directory_timeout.pop(profile,None)
+                raise
+            with self._lock:
+                if self._identity_revision != revision:
+                    raise DingTalkError('账号授权已发生变化，请刷新。', 409)
+                self._cache[profile] = time.monotonic(), value
+                self._directory_timeout.pop(profile,None)
+            return value
+
+    def local_directory(self, profile):
+        """A short outage may reuse a recent membership proof for archived reads only."""
+        with self._lock:
+            cached = self._cache.get(profile)
+            failed = self._directory_timeout.get(profile)
+            now = time.monotonic()
+            if cached and failed is not None and now-failed < 30 and now-cached[0] < 900:
+                return cached[1]
+
+    def _load_directory(self, profile):
         if not profile or not any(x['id'] == profile for x in self.profiles()):
             raise DingTalkError('所选账号不可用，请刷新账号。', 403)
         raw = call('contact', 'user', 'get-self', profile=profile).get('result')
@@ -158,13 +201,12 @@ class Connector:
                         and f"{m.get('corpId')}:{m.get('userId')}" == profile), None)
         if not account or not account.get('openDingTalkId'):
             raise DingTalkError('当前钉钉身份无法核验，请重新登录。', 403)
-        groups = complete(call('chat', '+my-groups', '--page-all', profile=profile))['groups']
-        value = {'me': account['openDingTalkId'], 'groups': [
+        groups = complete(call('chat', '+my-groups', '--page-all', profile=profile)).get('groups')
+        if not isinstance(groups, list) or any(not isinstance(g, dict) or not g.get('conversationId') for g in groups):
+            raise DingTalkError('群列表不完整，请刷新重试。', 502)
+        return {'me': account['openDingTalkId'], 'groups': [
             {'id': x['conversationId'], 'name': x.get('name') or x['conversationId'],
-             'count': x.get('memberCount')} for x in groups if x.get('conversationId')]}
-        with self._lock:
-            self._cache[profile] = time.monotonic(), value
-        return value
+             'count': x.get('memberCount')} for x in groups]}
 
     def group(self, profile, cid, *, refresh=False):
         directory = self.directory(profile, refresh)

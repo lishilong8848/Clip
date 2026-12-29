@@ -47,18 +47,18 @@
               <header class="lane-head">
                 <div class="lane-caption">
                   <span class="lane-icon" aria-hidden="true"><CalendarDays v-if="lane.id==='planned'" :size="21" /><Radio v-else :size="21" /></span>
-                  <div><h2>{{ lane.label }}</h2><small>{{ lane.id==='planned' ? applied.month + ' · '+(specialties.find(option=>option.value===applied.specialty)?.label||'全部专业') : scopeLabel }}</small></div>
+                  <div><h2>{{ lane.label }}</h2><small>{{ lane.id==='planned' ? planLabel + ' · '+(specialties.find(option=>option.value===applied.specialty)?.label||'全部专业') : scopeLabel }}</small></div>
                 </div>
                 <span class="lane-count"><NSpin v-if="loading" :size="14" /><b>{{ total(lane.id) }}</b> 条</span>
               </header>
               <button v-if="lane.id==='planned'" class="desk-filter-toggle" type="button" :aria-expanded="filtersOpen" :aria-controls="filterId" @click="filtersOpen=!filtersOpen">
                 <SlidersHorizontal :size="16" aria-hidden="true"/><strong>筛选</strong>
-                <span>{{ [applied.month,specialties.find(s=>s.value===applied.specialty)?.label||'全部专业',applied.search].filter(Boolean).join(' · ') }}</span>
+                <span>{{ [planLabel,specialties.find(s=>s.value===applied.specialty)?.label||'全部专业',applied.search].filter(Boolean).join(' · ') }}</span>
                 <ChevronDown :size="15" aria-hidden="true"/>
               </button>
-              <form v-if="lane.id==='planned'" :id="filterId" class="desk-filters" :class="{'filters-open':filtersOpen}" aria-label="仅筛选计划通告" @submit.prevent="filter();filtersOpen=false">
+              <form v-if="lane.id==='planned'" :id="filterId" class="desk-filters" :class="{'filters-open':filtersOpen,'current-plans':currentPlansOnly(kind)}" aria-label="仅筛选计划通告" @submit.prevent="filter();filtersOpen=false">
                 <NInput v-model:value="search" clearable placeholder="搜索计划名称" :input-props="{'aria-label':'搜索计划通告'}" @clear="search='';filter()"><template #prefix><Search :size="16" /></template></NInput>
-                <NSelect v-model:value="month" :options="months" aria-label="计划月份" />
+                <NSelect v-if="!currentPlansOnly(kind)" v-model:value="month" :options="months" aria-label="计划月份" />
                 <NSelect v-model:value="specialty" :options="specialties" placeholder="全部专业" aria-label="计划专业" />
                 <NButton attr-type="submit" :loading="loading" aria-label="筛选计划通告">筛选</NButton>
                 <small v-if="filtersDirty" role="status">点击“筛选”应用修改</small>
@@ -255,7 +255,7 @@ import ConfirmDialog from '../components/ConfirmDialog.vue';
 import {useNoticeSealConfirmation} from './noticeSeal';
 const {confirmation:sealConfirmation,primeNoticeSeal,confirmNoticeSeal,requestConfirmation,resolveConfirmation:resolveSealConfirmation}=useNoticeSealConfirmation();
 import { noticeLinkedActiveTarget, noticeListStatus } from './noticeListMeta';
-import { NOTICE_LIST_TIMEOUT_MS, noticeCurrentMonth, noticeListFilters, noticeListPages, noticeListPath, noticeListQuery, noticePageNumber } from './noticeListQuery';
+import { NOTICE_LIST_TIMEOUT_MS, currentPlansOnly, noticeCurrentMonth, noticePlanPeriod, noticeListFilters, noticeListPages, noticeListPath, noticeListQuery, noticePageNumber } from './noticeListQuery';
 import type NoticePhotoUpload from './NoticePhotoUpload.vue';
 import { noticeBuildings,noticeIssueTarget,type NoticeIssue } from './noticeExperience';
 import type NoticeRelations from './NoticeRelations.vue';
@@ -300,6 +300,8 @@ function revealActiveType(){
 }
 watch([kind,typeNavigation,()=>props.active],()=>{void nextTick(revealActiveType);},{flush:'post'});
 const applied=ref({month:month.value,search:search.value,specialty:specialty.value});
+const period=ref(noticePlanPeriod());
+const planLabel=computed(()=>currentPlansOnly(kind.value)?period.value.slice(0,4)+'年'+applied.value.month:applied.value.month);
 const filtersOpen=ref(false),filterId=useId();
 const filtersDirty=computed(()=>month.value!==applied.value.month||search.value!==applied.value.search||specialty.value!==applied.value.specialty);
 const months=Array.from({length:12},(_,i)=>({label:(i+1)+'月',value:(i+1)+'月'}));
@@ -697,6 +699,13 @@ async function load(fresh=false){
   }
   fresh=fresh||deferredListRead==='fresh';
   deferredListRead=null;
+  if(currentPlansOnly(kind.value) && period.value!==noticePlanPeriod()){
+    period.value=noticePlanPeriod();
+    month.value=applied.value.month=noticeCurrentMonth();
+    pages.value.planned=1;
+    data.value={...data.value,records:[],records_pagination:{total:0}};
+    fresh=true;
+  }
   listAbort?.abort();const c=new AbortController();listAbort=c;loading.value=true;error.value='';
   try{
     const read=(q:URLSearchParams)=>requestJson(noticeListPath(q),{signal:c.signal,timeoutMs:NOTICE_LIST_TIMEOUT_MS,...(fresh?{fresh:true}:{})});
@@ -719,7 +728,7 @@ async function load(fresh=false){
     }
   }
 }
-function setKind(value:string){const q=query();q.set('work_type',value);q.set('records_page','1');q.set('ongoing_page','1');q.delete('sections');navigate('/workbench-lite?'+q);}
+function setKind(value:string){const q=query();q.set('work_type',value);q.set('month',applied.value.month);q.set('records_page','1');q.set('ongoing_page','1');q.delete('sections');navigate('/workbench-lite?'+q);}
 function changeBuildings(values:string[]){
   const selected=values.includes('ALL')?buildingOptions.value.map(option=>option.value):values.filter(value=>buildingOptions.value.some(option=>option.value===value));if(!selected.length)return;
   const q=query();q.delete('buildings');q.set('scope',selected.length>1&&props.scopes.some(option=>option.value==='ALL')?'ALL':selected[0]!);
@@ -1295,7 +1304,7 @@ let listContext=contextKey();
 watch(()=>JSON.stringify([props.url,props.active,props.scope,props.selectedScopes]),()=>{
   resetStartIntent();persist();pasteAbort?.abort();detailAbort?.abort();editing.value=false;confirming.value=false;undoOpen.value=false;changeOpen.value=false;recordsOpen.value=false;pasteOpen.value=false;window.clearTimeout(timer);syncAbort?.abort();
   if(!props.active){listAbort?.abort();return;}
-  kind.value=params.value.get('work_type')||'all';month.value=params.value.get('month')||month.value;
+  kind.value=params.value.get('work_type')||'all';month.value=noticeListFilters(params.value,props.user).month;
   search.value=params.value.get('search')||'';
   specialty.value=params.value.get('profession_view')??params.value.get('specialty')??(defaultProfessionView(props.user)||'all');
   applied.value={month:month.value,search:search.value,specialty:specialty.value};
@@ -1359,6 +1368,7 @@ useUsagePage('notices', () => !props.active ? '' : historyOpen.value ? 'notices/
 .lane-count b {font-size:21px;line-height:1.2;color:var(--v2-ink);font-variant-numeric:tabular-nums}
 .desk-filters {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr) auto;gap:6px;align-items:center;margin-bottom:10px}
 .desk-filters>.n-input,.desk-filters>small {grid-column:1/-1}
+.desk-filters.current-plans {grid-template-columns:minmax(0,1fr) auto}
 .desk-filters>.n-select {min-width:0}
 .desk-kind-picker,.desk-filter-toggle {display:none}
 @media(max-width:760px){
@@ -1384,6 +1394,7 @@ useUsagePage('notices', () => !props.active ? '' : historyOpen.value ? 'notices/
 .desk-empty p {margin:0}
 .lane-pagination {justify-content:space-between;flex-wrap:wrap;margin-top:12px;padding:4px 0}
 @container desk-lane (min-width:550px){.desk-filters{grid-template-columns:minmax(140px,1fr) 90px 110px auto}.desk-filters>.n-input{grid-column:auto}}
+@container desk-lane (min-width:550px){.desk-filters.current-plans{grid-template-columns:minmax(140px,1fr) 110px auto}}
 @container desk-lane (min-width:700px){.desk-records{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @container desk-lane (min-width:1060px){.desk-records{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @container notice-desk (max-width:760px){

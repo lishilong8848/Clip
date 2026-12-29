@@ -23,6 +23,10 @@ def install_inbox(app, controller, runtime):
     def handle(owner, action, p, args, body, session_key, session):
         if action == 'settings':
             return inbox.settings(owner)
+        if action == 'pin':
+            return inbox.set_pin(owner,p,body.get('cid'),body.get('pinned'))
+        if action == 'pin-order':
+            return inbox.reorder_pins(owner,p,body.get('previous'),body.get('order'))
         if action not in ('groups', 'history', 'image'):
             inbox.check(owner)
         if action == 'login':
@@ -30,7 +34,8 @@ def install_inbox(app, controller, runtime):
         if action in ('login-status', 'login-cancel'):
             return inbox.connector.login_status(session_key, body.get('id'), action == 'login-cancel')
         if action == 'configure':
-            return inbox.save(owner, body)
+            data = inbox.save(owner, body)
+            return {**data,'pinned':inbox.pinned_groups(owner,data['profile'],data['groups'])}
         if action in ('binding-targets','binding-preview','binding-apply'):
             from .dingtalk_binding import bind
             if action != 'binding-apply':
@@ -52,12 +57,13 @@ def install_inbox(app, controller, runtime):
         cid = args.get('cid', '')
         if action == 'groups':
             cfg, manage = inbox.view_access(owner, p)
-            data = inbox.connector.directory(p, refresh=True)
+            data = inbox.read_directory(cfg,p,refresh=manage)
+            if inbox.view_access(owner,p) != (cfg,manage):
+                raise DingTalkError('监听设置已变更，请刷新。', 409)
             if not manage:
-                current, _ = inbox.view_access(owner, p)
-                if current != cfg:
-                    raise DingTalkError('监听设置已变更，请刷新。', 409)
-                return {'groups': [g for g in data['groups'] if g['id'] in cfg['accounts'].get(p, {})]}
+                data = {'groups': [g for g in data['groups'] if g['id'] in cfg['accounts'].get(p, {})],
+                        'localOnly': bool(data.get('localOnly'))}
+            return {**data,'pinned':inbox.pinned_groups(owner,p,data['groups'])}
         elif action == 'members':
             inbox.check(owner, p)
             data = {'members': [dict(x) for x in inbox.connector.members(p, cid)]}
@@ -93,7 +99,7 @@ def install_inbox(app, controller, runtime):
                 return RedirectResponse('/assets/workspace-v2/index.html?' + urlencode({'__page': PAGE}), 302)
             action = request.path_params['action']
             body = {}
-            if (request.method == 'POST') != (action in ('configure', 'login', 'login-status', 'login-cancel',
+            if (request.method == 'POST') != (action in ('pin', 'pin-order', 'configure', 'login', 'login-status', 'login-cancel',
                                                          'binding-targets','binding-preview','binding-apply')):
                 raise DingTalkError('请求方式错误。', 405)
             if request.method == 'POST':

@@ -1094,7 +1094,7 @@ class LighthouseAssistant:
                 state["phase"] = "answering"
                 self._save_state(actor, state)
                 answer = model.complete(messages, profile=profile)
-            answer = public_answer(answer)
+            answer = public_answer(answer, clean_question)
             turn.update(answer=answer, sources=sources, warnings=warnings, status="completed", error="")
         except AssistantError as exc:
             turn.update(status="failed", error=str(exc))

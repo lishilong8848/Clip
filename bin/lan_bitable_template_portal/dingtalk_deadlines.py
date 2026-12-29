@@ -157,7 +157,7 @@ def _classify(state, mid, msg, meta, eligible):
             if sent<chain['last']:
                 return
             if meta['phase']=='end':
-                del active[parent]
+                state.setdefault('closed',{})[mid]=dict(parent=parent,chain=active.pop(parent),sent=sent)
                 return
             stage=chain['stage']+1
             base=chain['last'] if stage>=4 else meta['body']
@@ -332,6 +332,41 @@ def deliver(inbox,cfg,room,state,rule):
     inbox.store.put_document(NS,room,state)
 
 
+def _apply_recalls(state, withdrawn, now):
+    """Reopen a recalled end and rewind only the verified tail of an incident."""
+    entries=state['entries']
+    active=state['active']
+    closed=state.setdefault('closed',{})
+    for mid, end in list(closed.items()):
+        if now-end['sent']>=86400:
+            del closed[mid]
+        elif mid in withdrawn:
+            active.setdefault(end['parent'],end['chain'])
+            del closed[mid]
+    if not withdrawn:
+        return
+    state['jobs']=[j for j in state['jobs'] if j['mid'] not in withdrawn]
+    removed=[entries.pop(mid) for mid in withdrawn.intersection(entries)]
+    if not removed:
+        return
+    # An end and its preceding update can both be recalled between polls.
+    chains={end['parent']:end['chain'] for end in closed.values()}
+    chains.update(active)
+    for entry in sorted(removed,key=lambda e:e['stage'],reverse=True):
+        parent=entry['incident']
+        chain=chains.get(parent)
+        if not chain or chain['stage']!=entry['stage'] or chain['last']!=entry['sent']:
+            continue
+        previous=[e for e in entries.values() if e['incident']==parent and e['stage']<entry['stage']]
+        if previous:
+            last=max(previous,key=lambda e:e['stage'])
+            chain.update(stage=last['stage'],last=last['sent'])
+        else:
+            active.pop(parent,None)
+            for mid in [k for k,v in closed.items() if v['parent']==parent]:
+                del closed[mid]
+
+
 def check(inbox,cfg,cid,rows,now):
     profile=cfg['profile']
     rule=cfg['accounts'][profile][cid]
@@ -346,14 +381,14 @@ def check(inbox,cfg,cid,rows,now):
     room=digest(profile,cid)
     state=inbox.store.get_document(NS,room) or {'active':{},'entries':{},'jobs':[],'seen':{}}
     cutoff=max(inbox.cutoff(cfg,profile,cid),source_since(cfg,'event'))
-    history={m['messageId']:m for m in rows}
+    withdrawn={r['payload']['mid'] for r in inbox.store.list_documents(RECALLS)
+               if r['payload'].get('room')==room}
+    _apply_recalls(state,withdrawn,now)
+    history={m['messageId']:m for m in rows if m['messageId'] not in withdrawn}
     # Keep monitoring previously notified messages across restart and outside the rolling hour.
     pending=[(mid,e) for mid,e in state['entries'].items() if e['late'] and e['stage']<4
              and e['sender'] in rule['publishers'] and mid not in history]
-    for mid,e in pending:
-        cached=inbox.archive.get(room,mid)
-        if cached and cached.get('_edits'):
-            history[mid]=cached
+    history.update(inbox.archive.by_ids(room,[mid for mid,_ in pending],edited_only=True))
     due=[(mid,e) for mid,e in pending if now-e.get('checked',0)>=300 and e['sent']<now-3600]
     if due:
         _,e=min(due,key=lambda p:p[1].get('checked',0))
@@ -366,7 +401,7 @@ def check(inbox,cfg,cid,rows,now):
             old=inbox.connector.messages(profile,cid,at-1,min(now,at+3600))
             inbox.archive.merge(room,old,observed)
             for m in old:
-                if m['messageId'] in state['entries']:
+                if m['messageId'] in state['entries'] and m['messageId'] not in withdrawn:
                     history[m['messageId']]=m
         except Exception as exc:
             LOG.warning('历史超时消息复核延后 %s',type(exc).__name__)

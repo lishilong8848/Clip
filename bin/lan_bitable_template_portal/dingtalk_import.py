@@ -7,7 +7,7 @@ from upload_event_module.services.service_registry import (
     create_bitable_record_fields, update_bitable_record_fields, query_record_by_id,
 )
 from upload_event_module.services.ali_confirmation import requires_ali_confirmation
-from .identity_utils import canonical_target_record_id
+from .identity_utils import canonical_target_record_id, maintenance_plan_period
 from .dingtalk_connector import timestamp, formatted
 from .dingtalk_inbox import digest, NS, RECALLS, source_allowed
 from .dingtalk_reconcile import notice, normalized, body_text, field_name, NAME, HEADER, end_conflict
@@ -143,6 +143,8 @@ def resolve(worker, item, *, cache=None):
     service=worker.runtime.service
     kind,work,f=item['kind'],item['work'],item['mapping']
     names=[f['title'],f['building'],f['status'],*item['times']]
+    if work == 'maintenance':
+        names.append(f['actual_start'])
     rows = _target_rows(worker,kind,work,names,cache)
     def same(title):
         return bool(title and title_key(title)==title_key(item['title']))
@@ -161,6 +163,11 @@ def resolve(worker, item, *, cache=None):
         done=service._target_status_is_finished(values.get(f['status']))
         if exact:
             options.add(row['record_id'])
+        elif work == 'maintenance' and any(
+                stamp and formatted(stamp/1000)[:10] == formatted(item['window'][0]/1000)[:10]
+                for stamp in (actual[0], ledger_timestamp(service, values.get(f['actual_start'])))):
+            # A changed window on the same day is not proof of another occurrence.
+            return None
         elif not done or not all(actual):
             return None
     active=worker.inbox.controller._get_ongoing('ALL',require_available=True,include_images=False)
@@ -188,6 +195,76 @@ def read(worker, item, target):
             or title_key(service._repair_management_plain_text(fields.get(f['title'])))!=title_key(item['title'])):
         raise ValueError('目标记录标识已变化')
     return fields
+
+
+def link_maintenance_plan(worker, target, msg, action, *, values=None):
+    """Attach only an unambiguous plan. The timeline still owns all time corrections."""
+    service = worker.runtime.service
+    if not (worker.rule.get('time') and getattr(service, 'app_token', '') and
+            getattr(service, 'table_id', '') and msg.get('text')):
+        return True
+    identity = worker.store.resolve_notice_identity(work_type='maintenance', target_record_id=target) or {}
+    if identity.get('source_record_id'):
+        return True  # existing bindings get independently checked by the timeline
+    if (msg.get('_edits') or msg.get('senderId') not in worker.rule['publishers']
+            or msg.get('messageType') not in ('text','richText') or not worker.accepts(msg,'maintenance')):
+        return False
+    item = parse(service, msg)
+    if not item or item['work'] != 'maintenance' or item['action'] != action:
+        return False
+    if values is None:
+        values = read(worker, item, target)
+    window = [ledger_timestamp(service, values.get(k)) for k in item['times']]
+    if not same_period(item, window):
+        return False
+    key = service._maintenance_binding_key(values)
+    text = service._repair_management_plain_text
+    specialty = text(values.get('专业')).strip()
+    if not key or not specialty or key[2] not in {'monthly','quarterly','semiannual','annual'}:
+        return True  # no reliable plan identity, retain the ordinary notice-only path
+    worker.guard('maintenance')
+    worker.timeline._authorize_group(worker.session, 'maintenance', {}, values)
+    date = formatted(window[0]/1000)
+    month = f'{int(date[5:7])}月'
+    matches = []
+    for row in service._read_maintenance_plan_month(month):
+        plan = row.get('raw_fields') or {}
+        if (service._building_codes_from_value(plan.get('楼栋')) == list(key[1])
+                and service._maintenance_binding_key(plan, source=True) == key
+                and maintenance_plan_period(row)[1] in ('', date[:7])
+                and text(plan.get('专业类别')).strip() == specialty):
+            matches.append((row['record_id'], plan))
+    if not matches:
+        return True
+    if len(matches) != 1:
+        return False
+    source, plan = matches[0]
+    if not service.maintenance_execution_matches(plan, values):
+        return False
+    sent = item['stamp'] * 1000
+    started = ledger_timestamp(service, values.get('实际开始时间'))
+    ended = ledger_timestamp(service, values.get('实际结束时间'))
+    if action == 'end':
+        if (not service._target_status_is_finished(values.get('维保状态')) or sent <= started
+                or not ledger_timestamp(service, plan.get('实际开始时间'))):
+            return False
+    elif formatted(item['stamp'])[:10] != date[:10] or (ended and sent >= ended):
+        return False
+    previous = ended if action == 'end' else started
+    if previous and abs(previous - sent) > 12*3600000:
+        return False
+    worker.timeline._authorize_group(worker.session, 'maintenance', {}, plan)
+    payload = dict(work_type='maintenance', notice_type=item['kind'], source_work_type='maintenance',
+                   source_app_token=service.app_token, source_table_id=service.table_id, source_record_id=source,
+                   target_app_token=config.app_token, target_table_id=config.get_table_id(item['kind']),
+                   target_record_id=target, record_id=target, title=item['title'], building_codes=item['codes'],
+                   maintenance_cycle=text(plan.get('维护周期')), plan_month=month,
+                   start_time=date, end_time=formatted(window[1]/1000), status=text(values.get('维保状态')),
+                   ding_plan_window=[ledger_timestamp(service, plan.get(k))
+                                     for k in ('计划开始维护时间','计划结束维护时间')])
+    payload['_source_period'] = service.notice_source_period_snapshot(payload, source_fields=plan)
+    worker.guard()
+    return worker.store.link_ding_maintenance_plan(payload)
 
 
 def historical_target(worker, msg, parsed, cache):
@@ -321,7 +398,7 @@ def ingest(worker, msg):
                     op.get('operation_type') in ('end','qt_end') and op.get('status')=='completed'
                     for op in worker.store.list_notice_remote_operations_for_target(target)):
                 return 'review'
-        if done and action!='end':
+        if done and action!='end' and not (work=='maintenance' and action=='start' and not created):
             return 'review'
         hit={'work':work,'record':target,'title':item['title'],'action':action,'op':'import:'+digest(signature,action,mid if action=='update' else ''),
              'field':field_name(work,action),'created':item['stamp'],'baseline':None}
@@ -391,6 +468,9 @@ def ingest(worker, msg):
                     raise ValueError('未确认回读')
         if created and actual!=item['stamp']*1000:
             raise ValueError('未确认原发送时间')
+        if (work == 'maintenance' and action in ('start','end')
+                and not link_maintenance_plan(worker, target, msg, action, values=fields)):
+            return 'review'
         if created or action!='start' or seen and not seen.get('done'):
             projection(worker,item,target,fields)
         worker.store.put_document(BIND,mid,{**hit,'done':True})

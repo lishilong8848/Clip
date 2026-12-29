@@ -173,6 +173,8 @@ PREFIXES = (
 def required_modules(path, work_type="", *, view="", tab="", method="GET"):
     path = path.rstrip("/") or "/"
     if path == "/dingtalk-messages" or path.startswith("/api/dingtalk-messages/"):
+        if method == "POST" and path in {"/api/dingtalk-messages/pin", "/api/dingtalk-messages/pin-order"}:
+            return frozenset({"dingtalk_messages", "dingtalk_settings"})
         if method in {"GET", "HEAD"} and path in {
             "/dingtalk-messages", "/api/dingtalk-messages/settings", "/api/dingtalk-messages/groups",
             "/api/dingtalk-messages/history", "/api/dingtalk-messages/image",

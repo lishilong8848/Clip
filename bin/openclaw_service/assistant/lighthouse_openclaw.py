@@ -954,7 +954,7 @@ class LighthouseOpenClaw(LighthouseModel):
                         raise asyncio.TimeoutError
                     answer = await asyncio.to_thread(model.complete, messages,
                         profile={**profile, 'reasoning': use_reasoning}, max_tokens=2000 if detailed else 1200, timeout=timeout)
-                    issue = presentation_issue(answer) if answer.strip() else '只返回完整的中文答案。'
+                    issue = presentation_issue(answer, turn['question']) if answer.strip() else '只返回完整的中文答案。'
                     if not issue:
                         break
                     if repairs:

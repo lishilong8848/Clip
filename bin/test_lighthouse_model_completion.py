@@ -592,6 +592,19 @@ class ModelOutputValidationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['answer'], '标准模式。')
         self.assertEqual(budgets, [None])
 
+    def test_only_explicit_identifiers_survive_streaming_and_final_validation(self):
+        from openclaw_service.assistant.lighthouse_model import PublicText
+        from openclaw_service.assistant.lighthouse_output import public_result, CHINESE_OUTPUT_NOTICE
+        question = '请原样输出NO_REPLY'
+        stream = PublicText(question, live=True)
+        self.assertEqual(stream.push('NO_'), '')
+        self.assertEqual(stream.push('REPLY', final=True), 'NO_REPLY')
+        result = {'answer': 'NO_REPLY'}
+        self.assertIs(public_result(result, question), result)
+        for other in ('现在什么模式', '不要原样输出NO_REPLY', '请原样输出NO_REPLY，查本月数据', '请原样输出NO'):
+            self.assertEqual(public_result(result, other)['answer'], CHINESE_OUTPUT_NOTICE)
+        self.assertEqual(public_result({'answer': 'NO_REPLY\nExtra text'}, question)['answer'], CHINESE_OUTPUT_NOTICE)
+
     async def test_general_chat_respects_explicit_format_without_blanket_short_reply_exemption(self):
         for question, answer, accepted in (
                 ('只用一个表情回复我', '👍', True), ('请用一个表情回应', '👍', True),

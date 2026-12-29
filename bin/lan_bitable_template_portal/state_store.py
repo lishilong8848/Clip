@@ -10467,6 +10467,42 @@ class LanPortalStateStore:
                 conn.commit()
                 return identity
 
+    def link_ding_maintenance_plan(self, payload: dict) -> bool:
+        """Claim a verified pair without displacing a manual, withdrawn or competing binding."""
+        source, target = canonical_source_record_id(payload), canonical_target_record_id(payload)
+        if (payload.get('work_type') != 'maintenance' or not source or not target or source == target or
+                is_local_record_id(source) or is_local_record_id(target)):
+            return False
+        with self._lock, closing(self._connect()) as conn:
+            self._ensure_schema_locked(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("""
+                    SELECT 1 FROM json_documents WHERE namespace='notice_manual_binding_wait'
+                    AND json_extract(payload_json,'$.state') IN ('pending','bound','attention_required')
+                    AND (json_extract(payload_json,'$.payload.source_record_id')=?
+                         OR json_extract(payload_json,'$.payload.target_record_id')=?) LIMIT 1
+                    """, (source, target)).fetchone():
+                return False
+            rows = conn.execute("""SELECT * FROM notice_identity_map WHERE
+                (source_record_id=? OR target_record_id=?)""", (source,target)).fetchall()
+            if len(rows) > 1:
+                return False
+            for row in rows:
+                old = self._notice_identity_from_row(row)
+                if (row['deleted_at'] is not None or old['work_type'] != 'maintenance'
+                        or (old['source_record_id'] and old['source_record_id'] != source)
+                        or (old['target_record_id'] and old['target_record_id'] != target)
+                        or (old['active_item_id'] and not old['target_record_id'])
+                        or any(old[k] and old[k] != payload[k] for k in (
+                            'source_app_token','source_table_id','target_app_token','target_table_id'))):
+                    return False
+            if any(r['source_record_id']==source and r['target_record_id']==target for r in rows):
+                return True
+            if not self._upsert_notice_identity_locked(conn, payload, origin='ding_maintenance'):
+                return False
+            conn.commit()
+            return True
+
     def queue_manual_notice_binding(self, key: str, document: dict[str, Any]) -> dict[str, Any]:
         """Persist one pending binding per source; repeat clicks reuse it."""
         namespace = "notice_manual_binding_wait"

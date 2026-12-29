@@ -69,6 +69,7 @@ from .identity_utils import (
     canonical_source_record_id,
     canonical_target_record_id,
     is_local_record_id,
+    maintenance_plan_period,
     normalize_notice_identity_payload,
 )
 from .signature_crypto import (
@@ -22226,11 +22227,11 @@ class MaintenancePortalService(RepairOperationsMixin):
 
     @staticmethod
     def _current_month_label() -> str:
-        return f"{dt.datetime.now().month}月"
+        return f"{dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).month}月"
 
     @staticmethod
     def _month_start(value: dt.datetime | None = None) -> dt.datetime:
-        value = value or dt.datetime.now()
+        value = value or dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
         return dt.datetime(value.year, value.month, 1)
 
     @classmethod
@@ -23035,13 +23036,56 @@ class MaintenancePortalService(RepairOperationsMixin):
         ) == (DEFAULT_APP_TOKEN, DEFAULT_TABLE_ID)
 
     def _maintenance_binding_key(self, fields: dict, *, source: bool = False) -> tuple | None:
+        # 维护总项 is the plan name. 维护项目 may be a short description such as "动环".
+        name = (fields.get('维护总项') or fields.get('维护项目')) if source else fields.get('名称')
         title = self._canonical_history_notice_title(
-            self._repair_management_plain_text(fields.get('维护项目' if source else '名称')),
+            self._repair_management_plain_text(name),
             WORK_TYPE_MAINTENANCE, exact=True,
         )
         buildings = tuple(self._building_codes_from_value(fields.get('楼栋')))
-        cycle = self._normalize_memory_cycle(fields.get('维护周期' if source else '维保周期'))
+        cycle = self._normalize_memory_cycle(self._repair_management_plain_text(
+            fields.get('维护周期' if source else '维保周期')))
         return (title, buildings, cycle) if title and buildings and cycle else None
+
+    def maintenance_execution_matches(self, plan: dict, target: dict) -> bool:
+        """An earlier execution day must still identify exactly the same monthly occurrence."""
+        key = self._maintenance_binding_key(target)
+        text = self._repair_management_plain_text
+        if (not key or len(key[1]) != 1 or key[2] not in {'monthly','quarterly','semiannual','annual'}
+                or not text(plan.get('维护总项')).strip() or key != self._maintenance_binding_key(plan,source=True)
+                or not text(target.get('专业')).strip()
+                or text(plan.get('专业类别')).strip() != text(target.get('专业')).strip()
+                or self._truthy_flag(plan.get('是否出发变更')) or self._truthy_flag(target.get('涉及变更'))
+                or '非计划' in key[0] or '非计划' in text(plan.get('维护模式'))
+                or plan.get('计划延期开始时间') or plan.get('计划延期结束时间')):
+            return False
+        status = text(plan.get('维护实施状态')).strip()
+        if status not in {'未开始','延期未开始','进行中','正常结束','延迟结束','已结束','已完成'}:
+            return False
+        millis = self._repair_management_datetime_ms
+        start, end = millis(plan.get('计划开始维护时间')), millis(plan.get('计划结束维护时间'))
+        declared, finish = millis(target.get('计划开始时间')), millis(target.get('计划结束时间'))
+        actual = millis(target.get('实际开始时间'))
+        if not all((start,end,declared,finish,actual)) or end < start or finish <= declared:
+            return False
+        def day(stamp):
+            return dt.datetime.fromtimestamp(stamp/1000, dt.timezone(dt.timedelta(hours=8))).date()
+        when = day(declared)
+        if (when != day(actual) or when.strftime('%Y-%m') != day(start).strftime('%Y-%m')
+                or when > day(end) or self._normalize_month_label(text(plan.get('计划维护月份'))) != f'{when.month}月'):
+            return False
+        finished = millis(target.get('实际结束时间'))
+        if (finished and finished <= actual) or (plan.get('实际结束时间') and not plan.get('实际开始时间')):
+            return False
+        for field in ('实际开始时间','实际结束时间'):
+            saved = plan.get(field)
+            if not text(saved).strip():
+                continue
+            existing, observed = millis(saved), millis(target.get(field))
+            if (not existing or not observed or day(existing) != day(observed)
+                    or abs(existing-observed)>12*3600000):
+                return False
+        return True
 
     def _verified_early_maintenance_end(
         self, payload: dict, fields: dict, plan_start: dt.datetime, started_ms: int | None, ended_ms: int,
@@ -31748,16 +31792,19 @@ class MaintenancePortalService(RepairOperationsMixin):
     def _maintenance_record_matches_month_window(
         self, record: dict[str, Any], month: str = ""
     ) -> bool:
-        label = self._specific_recent_month_label(month)
-        if label is None:
-            return False
-        fields = record.get("display_fields") or {}
-        record_month = self._normalize_month_label(fields.get("计划维护月份"))
-        if not record_month:
-            return False
-        if label:
-            return record_month == label
-        return record_month in set(self._recent_month_labels())
+        requested = str(month or "").strip()
+        record_month, period = maintenance_plan_period(record)
+        if re.fullmatch(r"20\d{2}-\d{2}", requested):
+            return period == requested and requested in self._recent_month_keys()
+        for label, key in self._recent_month_pairs():
+            if record_month != label or (period and period != key):
+                continue
+            if not requested or requested == RECENT_MONTH_FILTER_LABEL:
+                return True
+            if re.match(r"^20\d{2}", requested):
+                return requested in (key, f"{key[:4]}年{label}", f"{key[:4]}年{key[-2:]}月")
+            return self._normalize_month_label(requested) == label
+        return False
 
     def _maintenance_record_matches_mop_month_window(
         self, record: dict[str, Any], month: str = ""
@@ -31767,6 +31814,9 @@ class MaintenancePortalService(RepairOperationsMixin):
         month_key = self._specific_recent_month_key(label)
         if month_key is None:
             return False
+        plan_month, period = maintenance_plan_period(record)
+        if period and ((month_key and plan_month == label) or not month_key):
+            return period == month_key if month_key else period in self._recent_month_keys()
         fields = record.get("display_fields") or {}
         record_keys = self._year_month_keys_from_values(
             fields.get("计划开始时间"),
@@ -37687,6 +37737,9 @@ class MaintenancePortalService(RepairOperationsMixin):
             requested_sections = {"records", "ongoing", "stats", "zhihang"}
         desk_list = desk_list and requested_sections in ({"records"}, {"ongoing"})
         notice_list = notice_list and bool(requested_sections) and requested_sections <= {"records", "ongoing"}
+        # Old bookmarks can carry a previous month. Limit the plan lane before counting and paging.
+        if notice_list and work_type in ("", "maintenance", "all"):
+            selected_month = self._recent_month_pairs()[0][1]
         ongoing_only = requested_sections == {"ongoing"}
         if not ongoing_only and not notice_list:
             self.ensure_snapshot_loaded()

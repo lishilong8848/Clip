@@ -710,12 +710,7 @@ def _load_patch_sequence_state() -> dict:
 
 
 def _save_patch_sequence_state(state: dict) -> None:
-
-    PATCH_SEQUENCE_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-
-    PATCH_SEQUENCE_STATE_FILE.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    release_journal.write_json(PATCH_SEQUENCE_STATE_FILE, state)
 
 
 def _patch_sequence_key(base_build_id: str, major_version: int) -> str:
@@ -2019,10 +2014,15 @@ def _run_packaging_preflight_tests_once() -> None:
          "bin.test_lighthouse_knowledge_followup", "bin.test_risk_inspection_reminders", "bin.test_learning_daily_report",
          "bin.test_polling_work_order_undo", "bin.test_change_notice_rich_text"],
         [ "bin.test_transport_safety", "bin.test_patch_mirror", "bin.test_release_readiness", "bin.test_dependency_bootstrap", "bin.test_feishu_credentials", "bin.test_cabinet_guest", "bin.test_logger_reentry", "bin.test_update_check_recovery", "bin.test_release_journal", "bin.test_release_journal_routes"],
-        ["bin.test_packaging_preflight_selection", "bin.test_signature_usage_cards", "bin.test_feishu_card_lifetime"],
+        ["bin.test_packaging_preflight_selection", "bin.test_signature_usage_cards", "bin.test_feishu_card_lifetime",
+         "bin.test_feishu_manual_packaging"],
+        ["bin.test_dingtalk_inbox", "bin.test_dingtalk_deadlines", "bin.test_dingtalk_portable",
+         "bin.test_dingtalk_notices", "bin.test_notice_timeline", "bin.test_usage_metrics",
+         "bin.test_inventory_stocktake_portal", "bin.test_inventory_stocktake_packaging"],
         ["bin.test_notice_message_first", "bin.test_workbench_draft_scope",
          "bin.test_inspection_collection", "bin.test_daily_inspection_live_config",
          "bin.test_lighthouse_gateway_recovery"],
+        ["bin.test_portal_payload_cache", "bin.test_lighthouse_scope_overview"],
     ]
 
     log("开始执行打包前自动测试。")
@@ -2637,31 +2637,56 @@ def _hash_file(path: Path) -> str:
 
 
 
-def _cleanup_old_patch_zips() -> int:
+def _patch_zip_names(directory: str) -> tuple[str, str]:
+    return directory + ".zip", "patch_" + hashlib.sha256(directory.encode("utf-8")).hexdigest()[:12] + ".zip"
 
-    if not BUILD_DIR.exists():
 
-        return 0
+def _prune_published_patch(receipt: dict) -> None:
+    # Only consider standard builds recorded after a successful publication.
+    version = receipt["version"]
+    if not re.fullmatch(r"ClipFlow_V\d+_\d{8}_\d{6}", version):
+        return
+    folder = BUILD_DIR / (version + "_patch_only")
+    if receipt["name"] not in _patch_zip_names(folder.name):
+        return
+    archive = BUILD_DIR / receipt["name"]
+    if archive.is_symlink() or not archive.is_file() or _hash_file(archive) != receipt["sha256"]:
+        return
+    if folder.exists():
+        if not folder.is_dir() or folder.is_symlink() or os.path.isjunction(folder):
+            return
+        # Preserve user additions and local changes, including linked files.
+        with zipfile.ZipFile(archive) as bundle:
+            members = {info.filename: info for info in bundle.infolist()}
+            for path in folder.rglob("*"):
+                if path.is_symlink() or os.path.isjunction(path):
+                    return
+                if path.is_dir():
+                    continue
+                entry = members.pop(path.relative_to(BUILD_DIR).as_posix(), None)
+                if entry is None or entry.file_size != path.stat().st_size:
+                    return
+                with bundle.open(entry) as source:
+                    if hashlib.file_digest(source, "sha256").hexdigest() != _hash_file(path):
+                        return
+            if members:
+                return
+        shutil.rmtree(folder)
+    archive.unlink()
 
-    removed = 0
 
-    for zip_path in BUILD_DIR.glob("*_patch_only.zip"):
-
-        if not zip_path.is_file():
-
-            continue
-
-        try:
-
-            zip_path.unlink()
-
-            removed += 1
-
-        except Exception as exc:
-
-            log(f"跳过删除旧补丁压缩包 {zip_path.name}: {exc}")
-
-    return removed
+def _remember_published_patch(manifest: dict) -> None:
+    path = BUILD_DIR / ".verified-patches.json"
+    try:
+        current = {"version": manifest["target_version"], "name": manifest["zip_name"], "sha256": manifest["zip_sha256"]}
+        history = [row for row in release_journal.read_json(path, []) if row["name"] != current["name"]]
+        history.append(current)
+        release_journal.write_json(path, history[-2:])
+        for row in history[:-2]:
+            if row["version"] not in {item["version"] for item in history[-2:]}:
+                _prune_published_patch(row)
+    except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
+        log(f"补丁已发布，旧构建暂未清理（{type(exc).__name__}）。")
 
 
 
@@ -2702,58 +2727,36 @@ def _compact_patch_zip(zip_path: Path) -> bool:
 
 def _zip_patch_dir(patch_dir: Path, *, recompress: bool = True) -> Path:
 
-    zip_path = BUILD_DIR / f"{patch_dir.name}.zip"
+    long_name, short_name = _patch_zip_names(patch_dir.name)
+    zip_path = BUILD_DIR / long_name
 
     # Older clients extract below this layout. Reserve 64 characters for the install root.
     legacy_prefix = "x" * 64 + f"/bin/data/remote_patch/.extract_{zip_path.stem}/"
     members = [f"{patch_dir.name}/{src.relative_to(patch_dir).as_posix()}" for src in patch_dir.rglob("*") if src.is_file()]
     if any(len((legacy_prefix + member).encode("utf-16-le")) // 2 >= 260 for member in members):
         # Keep the archive's root/layout; shortening only its name also shortens old extract directories.
-        zip_path = BUILD_DIR / ("patch_" + hashlib.sha256(patch_dir.name.encode("utf-8")).hexdigest()[:12] + ".zip")
+        zip_path = BUILD_DIR / short_name
         legacy_prefix = "x" * 64 + f"/bin/data/remote_patch/.extract_{zip_path.stem}/"
         log("补丁采用短文件名，避免旧版 Windows 更新器临时路径过长。")
-    for src in patch_dir.rglob("*"):
-        if not src.is_file():
-            continue
-        member = f"{patch_dir.name}/{src.relative_to(patch_dir).as_posix()}"
+    for member in members:
         if len((legacy_prefix + member).encode("utf-16-le")) // 2 >= 260:
             raise RuntimeError(f"补丁路径过长，旧版 Windows 更新器无法解压；请缩短产物文件名: {member}")
 
-    removed = _cleanup_old_patch_zips()
-
-    if removed:
-
-        log(f"已删除旧补丁压缩包: {removed}")
-
-    with zipfile.ZipFile(
-        zip_path,
-        "w",
-        compression=zipfile.ZIP_DEFLATED,
-        compresslevel=1,
-    ) as zf:
-
-        for src in patch_dir.rglob("*"):
-
-            if src.is_dir():
-
-                continue
-
-            arcname = f"{patch_dir.name}/{src.relative_to(patch_dir).as_posix()}"
-
-            zf.write(src, arcname=arcname)
-
-    with zipfile.ZipFile(zip_path, "r") as zf:
-
-        broken = zf.testzip()
-
-    if broken:
-
-        zip_path.unlink(missing_ok=True)
-
-        raise RuntimeError(f"补丁压缩包校验失败: {broken}")
-
-    if recompress:
-        _compact_patch_zip(zip_path)
+    with tempfile.NamedTemporaryFile(dir=BUILD_DIR, prefix=".packing-", suffix=".tmp", delete=False) as temporary:
+        staged = Path(temporary.name)
+    try:
+        with zipfile.ZipFile(staged, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+            for member in members:
+                zf.write(patch_dir.parent / member, arcname=member)
+        with zipfile.ZipFile(staged) as zf:
+            broken = zf.testzip()
+        if broken:
+            raise RuntimeError(f"补丁压缩包校验失败: {broken}")
+        if recompress:
+            _compact_patch_zip(staged)
+        staged.replace(zip_path)
+    finally:
+        staged.unlink(missing_ok=True)
     return zip_path
 
 
@@ -2833,11 +2836,7 @@ def _write_latest_patch_manifest(
 
     manifest_path = BUILD_DIR / "latest_patch.json"
 
-    manifest_path.write_text(
-
-        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-
-    )
+    release_journal.write_json(manifest_path, manifest)
 
     return manifest_path, manifest
 
@@ -2854,8 +2853,7 @@ def _load_existing_patch() -> tuple[Path, Path, dict]:
         raise RuntimeError("现有补丁仍使用旧更新通道，请重新运行 package_portable.py 打包；不能仅重试上传旧 ZIP。")
     name = manifest.get("zip_name")
     patch_dir_name = f"{manifest.get('target_version', '')}_patch_only"
-    valid_names = {f"{patch_dir_name}.zip",
-                   "patch_" + hashlib.sha256(patch_dir_name.encode("utf-8")).hexdigest()[:12] + ".zip"}
+    valid_names = _patch_zip_names(patch_dir_name)
     if (not isinstance(name, str) or not name or name != Path(name).name
             or "\\" in name or name not in valid_names):
         raise RuntimeError("本地补丁清单的 ZIP 文件名无效。")
@@ -2894,16 +2892,12 @@ def _publish_patch(patch_zip: Path, manifest_path: Path, manifest: dict) -> None
             "本地 ZIP 和上传进度已保留；可运行 package_portable.py --retry-upload 继续核验，"
             "无需重新打包，不会因重试重复创建已记录的飞书分片。")
         raise
-    temporary = manifest_path.with_suffix('.json.tmp')
-    try:
-        temporary.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding='utf-8')
-        temporary.replace(manifest_path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    release_journal.write_json(manifest_path, updated)
     manifest.clear()
     manifest.update(updated)
     if journal is not None:
         journal.mark_published(journal_content, updated)
+    _remember_published_patch(updated)
     log("飞书补丁上传、下载及发布清单回读核验通过；后续仅从飞书多维表检查和下载更新。")
 
 

@@ -11,7 +11,9 @@ const output=await mkdtemp(path.join(tmpdir(),'workspace-stability-'));
 const server=await preview({root,configFile:false,base:'/assets/workspace-v2/',build:{outDir:process.env.CLIPFLOW_WORKSPACE_BUILD_DIR||'dist/assets/workspace-v2'},logLevel:'error',preview:{host:'127.0.0.1',port:0}});
 const origin=`http://127.0.0.1:${server.httpServer.address().port}`;
 const browser=await chromium.launch({headless:true});
-const context=await browser.newContext({serviceWorkers:'block',viewport:{width:1440,height:960}});
+// Playwright's SW blocker reads navigator.serviceWorker in every frame, including
+// the sandboxed review where the browser forbids it. Use a fresh context instead.
+const context=await browser.newContext({viewport:{width:1440,height:960}});
 const user={open_id:'ou_stability',name:'隔离验收账号',role:'admin',level:'L1',modules:['daily','plan_convergence','handover']};
 const status=()=>({logged_in:loggedIn,user:loggedIn?user:{},scope_options:loggedIn?[{value:'A',label:'A楼'}]:[],login_url:'/api/auth/login'});
 let loggedIn=true,holdAuth=false,pendingAuth,holdHandover=false,pendingHandover,planReads=0,planRevision=1;
@@ -25,6 +27,9 @@ await context.route('**/*',async route=>{
   if(url.origin!==origin)return route.abort();
   if(url.pathname==='/api/usage/events'&&req.method()==='POST')return route.fulfill({json:{ok:true,data:{accepted:true}}});
   if(url.pathname!=='/api/auth/logout')assert.equal(req.method(),'GET','only the fixture logout may write');
+  if(url.pathname==='/handover/review/a')return route.fulfill({
+    contentType:'text/html; charset=utf-8',body:'<!doctype html><p>A楼隔离交接记录</p>',
+  });
   if(!url.pathname.startsWith('/api/'))return route.continue();
   const ok=data=>route.fulfill({json:{ok:true,data}});
   if(url.pathname==='/api/health')return route.fulfill({json:{ok:true,service:'clipflow_backend',instance_id:'isolated-stability'}});
@@ -37,9 +42,6 @@ await context.route('**/*',async route=>{
     if(holdHandover){pendingHandover=route;return;}
     return ok({scope_options:[{value:'A',label:'A楼'}],links:{A:'https://example.invalid/account-a-review'}});
   }
-  if(url.pathname==='/api/handover/review/A')return ok({scope:'A',status:'ready',tables:[
-    {title:'交接事项',columns:['事项'],rows:[['A楼隔离交接记录']]},
-  ]});
   if(url.pathname==='/api/workspace-layouts/desktop/daily')return ok({revision:1,value:{
     layout:{version:1,items:[{id:'plan-tasks',kind:'tasks',module:'plan_convergence',scope:'current',title:'计划核对待办',x:0,y:0,w:12,h:6}]},
     presentations:{},
@@ -104,14 +106,16 @@ try{
   loggedIn=true;
   await page.goto(home+'?view=handover');
   await page.evaluate(()=>{window.fixtureHidden=false;document.dispatchEvent(new Event('visibilitychange'));});
-  await page.getByText('A楼隔离交接记录',{exact:true}).waitFor();
+  const review='.handover-review iframe[title="A楼交接班审核页"]';
+  await page.frameLocator(review).getByText('A楼隔离交接记录',{exact:true}).waitFor();
+  assert.equal(await page.locator(review).getAttribute('sandbox'),'allow-scripts');
   user.open_id='ou_stability_b';user.name='另一位隔离账号';holdHandover=true;
   const newLinks=page.waitForRequest(r=>new URL(r.url()).pathname==='/api/handover-links');
   await page.evaluate(()=>window.dispatchEvent(new Event('auth-account-changed')));
   await page.getByRole('button',{name:'账户菜单：'+user.name,exact:true}).waitFor();
   await newLinks;
   await page.locator('.handover-review .n-spin').waitFor();
-  assert.equal(await page.getByText('A楼隔离交接记录',{exact:true}).count(),0,'old account review was retained');
+  assert.equal(await page.locator('.handover-review iframe').count(),0,'old account review was retained');
   assert(pendingHandover,'opening review as the new account must read its own links');
   await pendingHandover.fulfill({json:{ok:true,data:{scope_options:[{value:'A',label:'A楼'}],links:{}}}});
   await page.getByText('A楼暂未配置审核链接',{exact:true}).waitFor();

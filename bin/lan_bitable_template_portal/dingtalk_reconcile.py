@@ -263,6 +263,10 @@ class Reconcile:
         sent = timestamp(msg['createTime'])
         if not sent or not name:
             return 'review'
+        if work == 'maintenance' and hit['action'] == 'start':
+            prior_start = (self.store.get_document(RECEIPTS,'record:'+work+':'+target) or {}).get('start')
+            if prior_start and prior_start != sent:
+                return 'review'
         if hit['action']=='end':
             conflict=end_conflict(self.store,work,target,sent)
             if conflict:
@@ -284,6 +288,10 @@ class Reconcile:
             if not self.correct_update(hit,sent,historical=historical):
                 return 'review'
         elif name:
+            if work == 'maintenance' and hit['action'] in ('start','end'):
+                from .dingtalk_import import link_maintenance_plan
+                if not link_maintenance_plan(self, target, msg, hit['action']):
+                    return 'review'
             info = self.timeline.detail(self.session, work_type=work, record_id=target)
             field = next((f for f in info['groups'][0]['fields'] if f['name'] == name), None)
             if not field or field.get('relation_blocked') or info.get('warnings'):
@@ -521,6 +529,7 @@ class Reconcile:
         totals['edit_wait'] = 0
         outcomes = {}
         conflicts = set()
+        history_cache = {}
         def match(m):
             key = m['messageId']
             bound = self.store.get_document(BIND,digest(self.room,key))
@@ -604,6 +613,8 @@ class Reconcile:
                     state = self.approve(hit, parent, msg) if hit and approval(msg, parent, self.rule) else 'review'
                 elif (self.rule['photos'] and self.inbox.connector.images(msg) and msg.get('senderId') in self.rule['publishers']):
                     state = self.photo(msg, hits)
+                elif self.rule['time'] and trusted and parsed and parsed[0]=='maintenance' and parsed[1] in ('start','end'):
+                    state = self._correct_history(msg,index,history_cache)
                 elif self.rule['time'] and notice(msg.get('text')) and msg.get('senderId') in self.rule['publishers']:
                     state = 'review'
                 if state:

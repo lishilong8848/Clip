@@ -1,5 +1,6 @@
 """Local-only regressions for source provenance, lifecycle and cycle isolation."""
 import copy
+import datetime as dt
 import tempfile
 import time
 import unittest
@@ -39,6 +40,76 @@ class NoticeSourceCycleRegressionTests(unittest.TestCase):
     def tearDown(self):
         self.service._state_store.shutdown_write_worker(timeout=2)
         self.tmp.cleanup()
+
+    def test_maintenance_same_month_next_year_never_reopens_closed_plan(self):
+        service = object.__new__(MaintenancePortalService)
+        def plan(key, year, status):
+            return {'record_id':key, 'work_type':'maintenance', 'display_fields':{
+                '维护总项':'C楼消火栓系统维护','楼栋':'C楼','维护周期':'每月','计划维护月份':'12月',
+                '计划开始维护时间':f'{year}-12-15', '计划结束维护时间':f'{year}-12-21',
+                '维护实施状态':status}}
+        old = plan('ended',2026,'正常结束')
+        upcoming = plan('next',2027,'未开始')
+        separate = plan('daily',2026,'未开始')
+        separate['display_fields']['维护周期']='冬季保温每日'
+        snapshot={'exists':True,'records':[upcoming,old,separate]}
+        with patch.object(MaintenancePortalService,'_recent_month_starts',
+                          return_value=[dt.datetime(2026,12,1),dt.datetime(2026,11,1)]):
+            for month in ('12月','2026-12',''):
+                records=service._workbench_records(scope='C',month=month,source_snapshot=snapshot,
+                                                   repair_reader=lambda:(None,set()))
+                self.assertEqual({r['record_id']:service._source_record_progress(r) for r in records},
+                                 {'ended':'正常结束','daily':'未开始'})
+            self.assertFalse(service._maintenance_record_matches_mop_month_window(upcoming,'2026-12'))
+            self.assertTrue(service._maintenance_record_matches_mop_month_window(old,'2026-12'))
+            self.assertFalse(service._maintenance_record_matches_month_window(old,'2027年12月'))
+        with patch.object(MaintenancePortalService,'_recent_month_starts',
+                          return_value=[dt.datetime(2027,1,1),dt.datetime(2026,12,1)]):
+            self.assertTrue(service._maintenance_record_matches_month_window(old,'12月'))
+            self.assertFalse(service._maintenance_record_matches_month_window(upcoming,'12月'))
+        with patch.object(MaintenancePortalService,'_recent_month_starts',
+                          return_value=[dt.datetime(2027,12,1),dt.datetime(2027,11,1)]):
+            self.assertTrue(service._maintenance_record_matches_month_window(upcoming,'12月'))
+            self.assertFalse(service._maintenance_record_matches_month_window(old,'12月'))
+
+    def test_notice_plan_lane_ignores_stale_month_before_paging_and_rolls_over(self):
+        service = self.service
+        def plan(period):
+            fields = {'楼栋':'C楼','维护总项':'C楼消火栓系统维护','维护周期':'每月',
+                      '计划维护月份':f'{int(period[-2:])}月', '维护实施状态':'未开始',
+                      '计划开始维护时间':period+'-02','计划结束维护时间':period+'-20'}
+            return {'record_id':'rec'+period.replace('-',''), 'work_type':'maintenance','display_fields':fields}
+        rows = [plan(k) for k in ('2025-12','2026-11','2027-12','2027-01','2026-12')]
+        service._source_snapshot_records = MaintenancePortalService._source_snapshot_records.__get__(service)
+        service._state_store.get_source_scope_snapshot = Mock(return_value={'exists':True,'records':rows})
+        service._work_status_by_records = Mock(return_value={})
+        service._project_ongoing_items = Mock(return_value=[])
+        for current, previous in ((dt.datetime(2026,12,1),dt.datetime(2026,11,1)),
+                                  (dt.datetime(2027,1,1),dt.datetime(2026,12,1))):
+            with patch.object(MaintenancePortalService,'_recent_month_starts',return_value=[current,previous]):
+                for kind, requested in [('maintenance','11月'),('maintenance','2027-12'),('all','本月+上月'),('','')]:
+                    result = service.query_records(scope='C', month=requested, work_type=kind,
+                        notice_list=True, sections={'records','ongoing'}, records_page_size=1,
+                        repair_reader=lambda:(None,set()), ongoing_items_authoritative=True)
+                    self.assertEqual(result['records_pagination']['total'],1)
+                    self.assertEqual(result['records'][0]['record_id'],current.strftime('rec%Y%m'))
+
+    def test_maintenance_period_uses_plan_dates_and_preserves_legacy_and_delayed_work(self):
+        service=self.service
+        with patch.object(MaintenancePortalService,'_recent_month_starts',
+                          return_value=[dt.datetime(2027,1,1),dt.datetime(2026,12,1)]):
+            record={'display_fields':{'计划维护月份':'12月','实际结束时间':'2027-01-02'}}
+            self.assertTrue(service._maintenance_record_matches_month_window(record,'12月'))
+            record['display_fields']['计划开始维护时间']='2026-12-30'
+            self.assertTrue(service._maintenance_record_matches_mop_month_window(record,'2027-01'))
+            record['display_fields']['计划结束维护时间']='2027-01-03'
+            self.assertTrue(service._maintenance_record_matches_month_window(record,'12月'))
+            record['display_fields']={'计划维护月份':'2027年12月'}
+            self.assertFalse(service._maintenance_record_matches_month_window(record,'12月'))
+            record['display_fields']={'计划维护月份':'12月'}
+            zone=dt.timezone(dt.timedelta(hours=8))
+            record['raw_fields']={'计划结束维护时间':int(dt.datetime(2027,12,1,tzinfo=zone).timestamp()*1000)}
+            self.assertFalse(service._maintenance_record_matches_month_window(record,'12月'))
 
     def repair_undo(self, **overrides):
         undo = {

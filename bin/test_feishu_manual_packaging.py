@@ -75,6 +75,42 @@ class ManualFeishuPackagingTests(unittest.TestCase):
                 upload.assert_not_called()
                 publish.assert_not_called()
 
+    def test_retention_only_after_verification_preserves_changed_and_unverified_builds(self):
+        pairs = []
+        for i in range(5):
+            name = f"ClipFlow_V2_20261228_12340{i}"
+            directory = self.build / (name + "_patch_only")
+            (directory / "bin").mkdir(parents=True)
+            (directory / "bin/patch_meta.json").write_text(json.dumps({"target_version": name}))
+            (directory / "patch_manifest.txt").write_text("test")
+            archive = packaging._zip_patch_dir(directory)
+            if i == 0:
+                archive = archive.rename(self.build / packaging._patch_zip_names(directory.name)[1])
+            _, manifest = packaging._write_latest_patch_manifest(directory, archive)
+            pairs.append((directory, archive))
+            if i == 1:
+                (directory / "notes.txt").write_text("keep")
+            if i < 4:
+                packaging._remember_published_patch(manifest)
+                packaging._remember_published_patch(manifest)
+        self.assertFalse(any(p.exists() for p in pairs[0]))
+        self.assertTrue(all(p.exists() for pair in pairs[1:] for p in pair))
+        self.assertEqual((pairs[1][0] / "notes.txt").read_text(), "keep")
+
+    def test_full_disk_keeps_the_verified_zip_and_manifest(self):
+        name = 'ClipFlow_V2_20261228_234501'
+        folder = self.build / (name + '_patch_only')
+        folder.mkdir(parents=True)
+        (folder / 'data.txt').write_bytes(b'fixture')
+        archive = packaging._zip_patch_dir(folder)
+        manifest, _ = packaging._write_latest_patch_manifest(folder, archive)
+        saved = archive.read_bytes(), manifest.read_bytes()
+        with patch.object(zipfile.ZipFile, 'write', side_effect=OSError(28, 'fixture')):
+            with self.assertRaises(OSError):
+                packaging._zip_patch_dir(folder)
+        self.assertEqual(saved, (archive.read_bytes(), manifest.read_bytes()))
+        self.assertFalse(list(self.build.glob('.packing-*')))
+
     def test_identity_preflight_does_not_export_or_wrap_credentials(self):
         with patch.object(packaging.subprocess, "run") as run:
             packaging._ensure_feishu_identity_manifest("fixture-python")

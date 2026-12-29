@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 import re
 from typing import Any
 
@@ -166,6 +166,47 @@ def _month_keys_from_value(value: Any) -> list[str]:
         f"{int(match.group('year')):04d}-{int(match.group('month')):02d}"
         for match in _MONTH_TOKEN_PATTERN.finditer(raw)
     ]
+
+
+def maintenance_plan_period(record: dict) -> tuple[str, str]:
+    """Return the source plan's month label and its year-month when known.
+
+    The Feishu select option (e.g. 12月) is shared across years. Only planned
+    dates qualify that option; actual dispatches and later edits may cross months.
+    """
+    display = record.get("display_fields") or {}
+    raw = record.get("raw_fields") or {}
+    value = text(display.get("计划维护月份") or raw.get("计划维护月份"))
+    label = re.fullmatch(r"(?:(20\d{2})\s*[年./-]\s*)?(0?[1-9]|1[0-2])\s*月?", value)
+    if value and not label:
+        return "", ""
+    month = int(label[2]) if label else None
+    name = f"{month}月" if month else ""
+    if label and label[1]:
+        return name, f"{label[1]}-{month:02d}"
+    dates = []
+    for field in ("计划开始维护时间", "计划结束维护时间", "计划开始时间", "计划结束时间"):
+        stamp = raw.get(field) or display.get(field)
+        if not stamp:
+            continue
+        if isinstance(stamp,(int,float)) or isinstance(stamp,str) and stamp.isdecimal():
+            try:
+                seconds = float(stamp)
+                if seconds >= 1_000_000_000_000:
+                    seconds /= 1000
+                if seconds >= 1_000_000_000:
+                    stamp = datetime.fromtimestamp(seconds, timezone(timedelta(hours=8)))
+            except (ValueError, OverflowError, OSError):
+                continue
+        for key in _month_keys_from_value(stamp):
+            if not month:
+                return f"{int(key[-2:])}月", key
+            if int(key[-2:]) == month:
+                return name, key
+            dates.append(key)
+    if dates:
+        return name, f"{dates[0][:4]}-{month:02d}"
+    return name, ""
 
 
 def _append_month_range(

@@ -21,7 +21,7 @@ import time
 import uuid
 import weakref
 from contextlib import ExitStack, nullcontext, suppress
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -744,7 +744,7 @@ class PortalRuntime:
     local_upload_created_targets: dict[str, str] = {}
     payload_cache_lock = threading.RLock()
     payload_cache: dict[tuple, tuple[float, dict]] = {}
-    payload_cache_inflight: dict[tuple, threading.Event] = {}
+    payload_cache_inflight: dict[tuple, Future] = {}
     payload_cache_inflight_started: dict[tuple, float] = {}
     payload_cache_generation = 0
     payload_cache_ttl_s = 30
@@ -3610,11 +3610,8 @@ class PortalRuntime:
         with cls.payload_cache_lock:
             cls.payload_cache_generation += 1
             cls.payload_cache.clear()
-            for event in cls.payload_cache_inflight.values():
-                try:
-                    event.set()
-                except Exception:
-                    pass
+            for request in cls.payload_cache_inflight.values():
+                request.cancel()
             cls.payload_cache_inflight.clear()
             cls.payload_cache_inflight_started.clear()
 
@@ -4147,13 +4144,10 @@ class PortalRuntime:
             if now - float(started_at or 0.0) > 30.0
         ]
         for key in stale_inflight_keys:
-            event = cls.payload_cache_inflight.pop(key, None)
+            request = cls.payload_cache_inflight.pop(key, None)
             cls.payload_cache_inflight_started.pop(key, None)
-            if event is not None:
-                try:
-                    event.set()
-                except Exception:
-                    pass
+            if request is not None:
+                request.cancel()
         extra = len(cls.payload_cache) - int(cls.payload_cache_max_entries)
         if extra <= 0:
             return
@@ -4198,93 +4192,69 @@ class PortalRuntime:
         return tuple(sorted(marker))
 
     def _cached_service_payload(self, key_parts: tuple, builder, *, fresh: bool = False) -> dict:
-        service_version = 0
-        try:
-            service_version = self.service.state_cache_version()
-        except Exception:
-            pass
-        key = (
-            PortalRuntime.payload_cache_generation,
-            service_version,
-            str(getattr(self.service, "_last_loaded_at", "") or ""),
-            *key_parts,
-        )
-        now = time.monotonic()
-        with PortalRuntime.payload_cache_lock:
-            PortalRuntime._prune_payload_cache_locked(now)
-            if fresh:
-                PortalRuntime.payload_cache.pop(key, None)
-            cached = PortalRuntime.payload_cache.get(key)
-            if not cached or cached[0] <= now:
-                inflight = PortalRuntime.payload_cache_inflight.get(key)
-                owner = inflight is None
-                if owner:
-                    inflight = threading.Event()
-                    PortalRuntime.payload_cache_inflight[key] = inflight
-                    PortalRuntime.payload_cache_inflight_started[key] = now
-        # Stored snapshots are replaced, never mutated. Copying a large list
-        # for one caller need not hold the lock for all buildings and pages.
-        if cached and cached[0] > now:
-            return copy.deepcopy(cached[1])
-        if not owner:
-            inflight.wait(timeout=30)
+        # Share one read even when its result exceeds the persistent cache limit.
+        deadline = time.monotonic() + 30.0
+        while True:
+            try:
+                service_version = self.service.state_cache_version()
+            except Exception:
+                service_version = 0
             with PortalRuntime.payload_cache_lock:
+                now = time.monotonic()
+                PortalRuntime._prune_payload_cache_locked(now)
+                key = (PortalRuntime.payload_cache_generation, service_version,
+                       str(getattr(self.service, "_last_loaded_at", "") or ""), *key_parts)
+                if fresh:
+                    PortalRuntime.payload_cache.pop(key, None)
                 cached = PortalRuntime.payload_cache.get(key)
-            if cached and cached[0] > time.monotonic():
+                request = PortalRuntime.payload_cache_inflight.get(key)
+                if cached is None and request is None:
+                    request = Future()
+                    PortalRuntime.payload_cache_inflight[key] = request
+                    PortalRuntime.payload_cache_inflight_started[key] = now
+                    break
+            if cached is not None:
                 return copy.deepcopy(cached[1])
+            try:
+                snapshot = request.result(timeout=max(0.0, deadline - time.monotonic()))
+            except CancelledError:
+                # Invalidation wakes all waiters. Recheck the version before joining the new read.
+                if not request.cancelled() or time.monotonic() >= deadline:
+                    raise
+                fresh = False
+                continue
+            return copy.deepcopy(snapshot)
+
         try:
             payload = builder()
-        except Exception:
-            if owner:
-                with PortalRuntime.payload_cache_lock:
-                    event = PortalRuntime.payload_cache_inflight.pop(key, None)
+            cacheable = False
+            if isinstance(payload, dict):
+                try:
+                    size = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":"),
+                                          default=str).encode("utf-8"))
+                    cacheable = size <= int(PortalRuntime.payload_cache_max_payload_bytes)
+                except (ValueError, TypeError, OverflowError):
+                    pass
+            snapshot = copy.deepcopy(payload) if isinstance(payload, dict) else payload
+        except BaseException as exc:
+            with PortalRuntime.payload_cache_lock:
+                if PortalRuntime.payload_cache_inflight.get(key) is request:
+                    PortalRuntime.payload_cache_inflight.pop(key)
                     PortalRuntime.payload_cache_inflight_started.pop(key, None)
-                    if event is not None:
-                        event.set()
+                    request.set_exception(exc)
             raise
-        if not isinstance(payload, dict):
-            if owner:
-                with PortalRuntime.payload_cache_lock:
-                    event = PortalRuntime.payload_cache_inflight.pop(key, None)
-                    PortalRuntime.payload_cache_inflight_started.pop(key, None)
-                    if event is not None:
-                        event.set()
-            return payload
-        try:
-            payload_size = len(
-                json.dumps(
-                    payload,
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                    default=str,
-                ).encode("utf-8")
-            )
-        except Exception:
-            payload_size = 0
-        if (
-            payload_size
-            and payload_size > int(PortalRuntime.payload_cache_max_payload_bytes)
-        ):
-            if owner:
-                with PortalRuntime.payload_cache_lock:
-                    event = PortalRuntime.payload_cache_inflight.pop(key, None)
-                    PortalRuntime.payload_cache_inflight_started.pop(key, None)
-                    if event is not None:
-                        event.set()
-            return payload
-        snapshot = copy.deepcopy(payload)
         with PortalRuntime.payload_cache_lock:
-            completed_at = time.monotonic()
-            PortalRuntime.payload_cache[key] = (
-                completed_at + float(PortalRuntime.payload_cache_ttl_s),
-                snapshot,
-            )
-            PortalRuntime._prune_payload_cache_locked(completed_at)
-            if owner:
-                event = PortalRuntime.payload_cache_inflight.pop(key, None)
+            # A timed-out or invalidated read cannot evict its successor or publish stale data.
+            if PortalRuntime.payload_cache_inflight.get(key) is request:
+                PortalRuntime.payload_cache_inflight.pop(key)
                 PortalRuntime.payload_cache_inflight_started.pop(key, None)
-                if event is not None:
-                    event.set()
+                if cacheable:
+                    completed_at = time.monotonic()
+                    PortalRuntime.payload_cache[key] = (
+                        completed_at + float(PortalRuntime.payload_cache_ttl_s), snapshot,
+                    )
+                    PortalRuntime._prune_payload_cache_locked(completed_at)
+                request.set_result(snapshot)
         return payload
 
     @classmethod

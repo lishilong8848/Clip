@@ -592,7 +592,7 @@ class LighthouseStream:
                 else:
                     runtime_milestone(run, 'model')
                     result = await self.engine.answer(public_actor, run["_turn"], model_history, request, emit, authorize, context)
-                result = public_result(result)
+                result = public_result(result, run['_turn'].get('question'))
                 run['runtime'].update(runtime_counts(result))
                 runtime_milestone(run, 'finalizing')
                 if not str(result.get('answer') or run.get('_candidate_answer') or '').strip() and not (

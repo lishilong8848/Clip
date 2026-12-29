@@ -313,6 +313,12 @@ def handle(worker,key,job):
     store=worker.store
     msg=worker.inbox.archive.get(worker.room,job['mid'])
     if not msg:
+        # A stream notification can precede the commit of an in-flight history read.
+        # Never infer an undo target from the sender or a nearby timestamp.
+        if job.get('attempts',0)<4:
+            return 'pending'
+        if store.get_document(LINKS,key) or store.get_document(BIND,key):
+            raise Review('原消息尚未归档，暂不回退关联记录')
         return 'ignored'
     parsed=notice(msg.get('text'))
     if not parsed:

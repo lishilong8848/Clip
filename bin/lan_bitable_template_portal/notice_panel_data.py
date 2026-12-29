@@ -20,7 +20,7 @@ from upload_event_module.config import ALI_CONFIRMATION_TYPES
 from upload_event_module.core.notice_titles import record_notice_buildings, validated_notice_title
 from upload_event_module.services.handlers.base import notice_field_text
 
-from .identity_utils import canonical_source_record_id, canonical_target_record_id, is_local_record_id
+from .identity_utils import canonical_source_record_id, canonical_target_record_id, is_local_record_id, maintenance_plan_period
 from .planned_notices import TYPES, _ready, matches_month, prefill_record
 from .portal_service import PortalError
 from .workbench_lite import (
@@ -508,6 +508,12 @@ def _build_kind_items(service, scope, work, ongoing, current, snapshot, month_re
     month = f"{current.month}月"
     records = (snapshot.get("records") or []) if work == "maintenance" else month_records
     rows = [r for r in records if service._record_work_type(r) == work]
+    if work == "maintenance":
+        # Keep ongoing notices actionable across month boundaries, never offer an old plan as new.
+        current_key = current.strftime("%Y-%m")
+        active_ids = {canonical_source_record_id(item) for item in ongoing} - {""}
+        rows = [row for row in rows if row.get("record_id") in active_ids
+                or maintenance_plan_period(row)[1] == current_key]
     summary = service._work_status_by_records(rows, scope=scope)
     linked = service._state_store.notice_sources_with_targets(work, [str(r.get("record_id") or "") for r in rows])
     by_source = {}

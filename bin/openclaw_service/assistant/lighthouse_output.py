@@ -51,10 +51,20 @@ def _notation_line(line):
     )
 
 
-def presentation_issue(value):
+def requested_literal(question, text):
+    clause = str(question or '').strip().removeprefix('请')
+    literal = re.fullmatch(r'(?:只(?:需|要)?|仅(?:需|要)?|原样)(?:回复|回答|输出|回)\s*[:：]?\s*(.+)', clause)
+    return bool(text and literal and literal[1].strip(' \t“”\"\'「」『』`') == text)
+
+
+def presentation_issue(value, question=''):
     prose = public_prose(value)
     if _INTERNAL.search(prose):
         return '答复包含内部自述或遵循指令的过程。只返回面向用户的中文结论、必要依据和限制，不输出思考、评审或写作计划。'
+    # Only an exact identifier requested by the entire prompt is a literal, not narration.
+    token = str(value or '').strip()
+    if re.fullmatch(r'[A-Za-z][A-Za-z0-9_.-]*', token) and requested_literal(question, token):
+        return ''
     for paragraph in re.split(r'\n\s*\n|[\r\n]', prose):
         if not _WORD.search(paragraph):
             continue
@@ -69,12 +79,12 @@ def presentation_issue(value):
     return ''
 
 
-def public_answer(value):
-    return CHINESE_OUTPUT_NOTICE if presentation_issue(value) else value
+def public_answer(value, question=''):
+    return CHINESE_OUTPUT_NOTICE if presentation_issue(value, question) else value
 
 
-def public_result(result):
-    if not presentation_issue(result.get('answer', '')):
+def public_result(result, question=''):
+    if not presentation_issue(result.get('answer', ''), question):
         return result
     return {**result, 'answer': CHINESE_OUTPUT_NOTICE,
             'answer_review': {**result.get('answer_review', {}), 'status': 'needs_review',

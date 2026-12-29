@@ -4,6 +4,7 @@ import asyncio
 import copy
 import sys
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -71,7 +72,7 @@ class ScopeOverviewTests(unittest.IsolatedAsyncioTestCase):
         node = copy.deepcopy(next(node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.name == 'scope_overview'))
         node.decorator_list = []
         namespace = {'self': controller, 'Request': Request, 'asyncio': asyncio, 'SCOPE_OPTIONS': OPTIONS, 'PortalError': PortalError,
-            'profession_query': profession_query,
+            'profession_query': profession_query, '_workbench_connections': nullcontext,
             'PortalRuntime': SimpleNamespace(auth_manager=auth, service=service, _ongoing_items_marker=lambda _: 'fixture')}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), '<native-scope-overview>', 'exec'), namespace)
         request = Request({'type': 'http', 'method': 'GET', 'path': '/api/scope-overview', 'query_string': query.encode(), 'headers': []})
@@ -79,6 +80,8 @@ class ScopeOverviewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_admin_selected_e_returns_only_e_data_and_options(self):
         data, service = await self.run_endpoint('scope=E')
+        self.assertNotIn('error', data)
+        self.assertFalse(service.get_scope_overview.call_args.kwargs['include_prepared'])
         self.assertEqual(set(data['scopes']), {'E'})
         self.assertEqual([o['value'] for o in data['scope_options']], ['E'])
         self.assertEqual(service.get_scope_overview.call_args.kwargs['scopes'], ['E'])
