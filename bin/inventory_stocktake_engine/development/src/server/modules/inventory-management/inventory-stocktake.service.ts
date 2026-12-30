@@ -265,22 +265,21 @@ export class InventoryStocktakeService {
     if (!sheet || (scope === 'review' && !sheet.review)) return null;
     const { review, ...sample } = sheet;
     const result = { ...sample, ...(scope === 'review' ? review : {}), scope };
-    const job =
-      scope === 'review'
-        ? state.bulkJobs
+    const job = state.bulkJobs
             ?.slice()
             .reverse()
             .find(
               (j) =>
+                (j.scope || 'review') === scope &&
                 j.month === month &&
                 j.building === building &&
                 j.status !== 'success' && (!isProfessionalBusinessPrincipal(principal) || (j.principal.accountId === principal.accountId && JSON.stringify(j.principal.specialties) === JSON.stringify(principal.specialties))),
-            )
-        : undefined;
+            );
     if (job && job.request?.expectedVersion === result.version) {
       const { id, status, count, attempts, createdAt, updatedAt, error } = job;
       result.bulkTask = {
         id,
+        scope,
         month,
         building,
         status,
@@ -459,7 +458,7 @@ export class InventoryStocktakeService {
     actor: string,
   ): Promise<StocktakeSheet> {
     this.validateWrite(request, principal);
-    if (request.scope !== 'review')
+    if (request.scope !== 'review' && !(request.scope === 'sample' && request.balance === true))
       throw new BadRequestException('仅库存核盘支持一键确认');
     if (!request.confirmer?.recordId || !request.confirmer.openId)
       throw new BadRequestException('请从在职员工中选择批量确认人');
@@ -626,7 +625,7 @@ export class InventoryStocktakeService {
         (s) => s.month === request.month && s.building === request.building,
       )!;
       const { review, ...sample } = base;
-      return this.scopedView({ ...sample, ...review!, scope: 'review' as const }, principal, batch)!;
+      return this.scopedView({ ...sample, ...(request.scope === 'review' ? review : {}), scope:request.scope }, principal, batch)!;
     });
   }
   reviewFingerprint(request: StocktakeBulkRequest, actor: string) {
@@ -647,7 +646,7 @@ export class InventoryStocktakeService {
     state = this.store.read(),
   ) {
     this.validateWrite(request, principal);
-    if (request.scope !== 'review')
+    if (request.scope !== 'review' && !(request.scope === 'sample' && request.balance === true))
       throw new BadRequestException('仅库存核盘支持一键确认');
     if (!request.confirmer?.recordId || !request.confirmer.openId)
       throw new BadRequestException('请从在职员工中选择批量确认人');
@@ -673,6 +672,11 @@ export class InventoryStocktakeService {
       const line = owned.get(value.recordId);
       if (!line || line.status !== 'draft' || value.expectedVersion !== line.version)
         throw new ConflictException('核盘清单已变化，请刷新后重试');
+      if (request.balance && (line.actualQuantity !== null || line.confirmer || line.note || line.quantityReviewRequired ||
+          value.actualQuantity !== null || value.confirmer || value.note !== '' ||
+          !Number.isFinite(value.expectedBookQuantity))) {
+        throw new ConflictException('已填写、待核对或缺少账面数量的条目不能一键盘平，请刷新清单');
+      }
       assertProfessionalRecordScope(principal, line.inventory.specialty, line.inventory.building);
       pending.push(line);
       try {
@@ -702,7 +706,7 @@ export class InventoryStocktakeService {
   ): StocktakeSheet | Promise<StocktakeSheet> {
     this.validateWrite(request, principal);
     this.assertNoPendingBulk(request);
-    if (request.scope !== 'review' || typeof request.batchId !== 'string')
+    if (!['sample','review'].includes(request.scope) || typeof request.batchId !== 'string')
       throw new BadRequestException('撤销批次无效');
     const fp = this.fingerprint('bulk-undo', request, actor);
     const apply = () => this.mutateResults(request.clientMutationId, fp, (state) => {
@@ -756,7 +760,7 @@ export class InventoryStocktakeService {
         (s) => s.month === request.month && s.building === request.building,
       )!;
       const { review, ...sample } = base;
-      return this.scopedView({ ...sample, ...review!, scope: 'review' as const }, principal)!;
+      return this.scopedView({ ...sample, ...(request.scope === 'review' ? review : {}), scope:request.scope }, principal)!;
     });
     if (!isProfessionalBusinessPrincipal(principal)) return apply();
     const state = this.store.read(), sheet = this.findSheet(state, request);
@@ -1056,10 +1060,10 @@ export class InventoryStocktakeService {
   }
   private assertNoPendingBulk(request: StocktakeWriteRequest, state?: StocktakeLedger) {
     if (
-      request.scope === 'review' &&
       (state ?? this.store.read())
         .bulkJobs?.some(
           (job) =>
+            (job.scope || 'review') === (request.scope || 'sample') &&
             job.month === request.month &&
             job.building === request.building &&
             ['queued', 'running'].includes(job.status),

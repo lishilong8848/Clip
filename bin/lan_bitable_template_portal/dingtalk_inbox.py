@@ -69,6 +69,10 @@ def version(msg):
             'images': digest(Connector.images(msg))}
 
 
+def ignored(msg):
+    return msg.get('_outcome')=='ignored' and msg.get('_version')==digest(version(msg))
+
+
 class Archive:
     def __init__(self, path):
         self.path = Path(path).with_name('dingtalk_inbox.sqlite3')
@@ -93,6 +97,8 @@ class Archive:
                 room TEXT, mid TEXT, observed INTEGER, PRIMARY KEY(room,mid))""")
             db.execute("""CREATE TABLE IF NOT EXISTS outcomes(
                 room TEXT, mid TEXT, version TEXT, result TEXT, PRIMARY KEY(room,mid))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS review_log(
+                room TEXT, mid TEXT, version TEXT, actor TEXT, action TEXT, changed_at INTEGER)""")
             db.execute("""CREATE TABLE IF NOT EXISTS time_jobs(
                 room TEXT, mid TEXT, fingerprint TEXT, due INTEGER, PRIMARY KEY(room,mid))""")
             db.execute("""CREATE TABLE IF NOT EXISTS closed_checks(
@@ -127,6 +133,7 @@ class Archive:
                     before = json.loads(old['raw'])
                     revisions = json.loads(old['revisions'])
                     if version(before) != version(msg):
+                        db.execute("DELETE FROM outcomes WHERE room=? AND mid=? AND result='ignored'",(room,mid))
                         db.execute('INSERT OR REPLACE INTO changed VALUES(?,?,?)',(room,mid,observed))
                         revisions.append({'detected': formatted(observed // 1000000000),
                                           'author':digest(room,mid,before.get('senderId'),before.get('createTime')),
@@ -178,6 +185,26 @@ class Archive:
         with self.db() as db:
             db.executemany('INSERT OR REPLACE INTO outcomes VALUES (?,?,?,?)',
                            [(room,mid,ver,state) for mid,(ver,state) in updates.items()])
+
+    def set_review(self, room, actor, items, restore):
+        before,after=('ignored','review') if restore else ('review','ignored')
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            for mid,proof in items:
+                row=db.execute("""SELECT m.raw,o.version FROM messages m JOIN outcomes o USING(room,mid)
+                    WHERE m.room=? AND m.mid=? AND o.result=? AND NOT EXISTS(
+                        SELECT 1 FROM time_jobs j WHERE j.room=m.room AND j.mid=m.mid)""",(room,mid,before)).fetchone()
+                if not row:
+                    raise DingTalkError('所选消息的处理状态已变化，请刷新。',409)
+                m=json.loads(row['raw'])
+                if (digest(version(m))!=row['version'] or
+                        digest(room,mid,row['version'],m.get('senderId'),m.get('createTime'))!=proof):
+                    raise DingTalkError('原消息已变更，请刷新后核对。',409)
+                db.execute('UPDATE outcomes SET result=? WHERE room=? AND mid=?',(after,room,mid))
+                db.execute('INSERT INTO review_log VALUES (?,?,?,?,?,?)',
+                           (room,mid,row['version'],actor,after,int(time.time())))
+                db.execute('DELETE FROM closed_checks WHERE room=? AND mid=?',(room,mid))
+        return {'outcome':after,'count':len(items)}
 
     def pending(self, room, now):
         with self.db() as db:
@@ -234,8 +261,13 @@ class Archive:
         if not tasks:
             return
         with self.db() as db:
-            db.executemany('INSERT OR IGNORE INTO time_jobs VALUES (?,?,?,0)',
-                           [(room, mid, fingerprint) for mid, fingerprint in tasks])
+            db.executemany("""INSERT OR IGNORE INTO time_jobs SELECT ?,?,?,0 WHERE NOT EXISTS(
+                SELECT 1 FROM outcomes WHERE room=? AND mid=? AND result='ignored')""",
+                [(room,mid,fingerprint,room,mid) for mid,fingerprint in tasks])
+
+    def backlog(self, room):
+        with self.db() as db:
+            return db.execute('SELECT count(*) FROM time_jobs WHERE room=?',(room,)).fetchone()[0]
 
     def due_times(self, room, now):
         with self.db() as db:
@@ -271,9 +303,10 @@ class Archive:
             for offset in range(0, len(ids), 500):
                 batch = ids[offset:offset + 500]
                 slots = ','.join('?' for _ in batch)
-                for row in db.execute(f"SELECT mid,raw,revisions FROM messages WHERE room=? {condition} "
+                for row in db.execute(f"SELECT mid,raw,revisions,o.result,o.version FROM messages LEFT JOIN outcomes o USING(room,mid) WHERE room=? {condition} "
                                       f"AND mid IN ({slots})", (room, *batch)):
-                    result[row['mid']] = {**json.loads(row['raw']), '_edits':json.loads(row['revisions'])}
+                    result[row['mid']] = {**json.loads(row['raw']), '_edits':json.loads(row['revisions']),
+                                          '_outcome':row['result'],'_version':row['version']}
         return result
 
 
@@ -431,7 +464,9 @@ class Inbox:
                     'rules': {}, 'status': {}, 'accountError': str(exc)}
         if self.check(owner) != cfg:
             raise DingTalkError('监听设置已变更，请刷新。',409)
-        return {'canManage': True, 'profiles': accounts, 'profile': p, 'revision': cfg['revision'],
+        grants=self.runtime.auth_manager.account_profile(owner).get('modules') or []
+        return {'canManage': True, 'canBind': all(k in grants for k in ('notice_timeline','notice_time_edit')),
+                'profiles': accounts, 'profile': p, 'revision': cfg['revision'],
                 'sources': cfg.get('sources', {}).get(p, {}),
                 'rules': cfg['accounts'].get(p, {}), 'status': self.status(p)}
 
@@ -651,7 +686,7 @@ class Inbox:
         watching = cid in cfg['accounts'].get(profile,{})
         recalls = {r['payload']['mid']:r['payload'] for r in self.store.list_documents(RECALLS)
                    if r['payload'].get('room')==room}
-        from .dingtalk_reconcile import notice, field_name
+        from .dingtalk_reconcile import notice, field_name, HEADER, WORK, ACTIONS, body_text
         from .dingtalk_import import BIND
         rule = cfg['accounts'].get(profile,{}).get(cid,{})
         result = []
@@ -672,6 +707,15 @@ class Inbox:
                        outcome=m['_outcome'] if m['_version']==digest(version(m)) else '',
                        edits=[{k:v for k,v in edit.items() if k!='author'} for edit in m['_edits']],
                        quotedMessage=visible(m['quotedMessage']) if m.get('quotedMessage') else None)
+            # Short / malformed notices are visible for review but cannot create a record.
+            if not parsed and m.get('messageType') in ('text','richText'):
+                header=HEADER.match(body_text(m.get('text')))
+                if header and header[1] in WORK:
+                    msg.update(work=WORK[header[1]],action=ACTIONS[header[2]],outcome='review',syncStage='parse')
+                    if not source_allowed(cfg,cid,msg['work']):
+                        msg['otherSource']=True
+            if parsed and m['_edits'] and not msg['outcome']:
+                msg.update(outcome='review',syncStage='edited')
             if parsed and parsed[0]!='event' and not msg.get('otherSource') and not msg.get('recall'):
                 if msg['outcome']=='pending' and msg.get('archivedField'):
                     msg['syncStage']='history'
@@ -693,6 +737,16 @@ class Inbox:
                 receipt = self.store.get_document(NS,'action:'+digest(room,m['messageId'],rule)) or {}
                 if receipt.get('version')==m['_version']:
                     msg['syncStage'] = receipt.get('stage','')
+            if msg['outcome']=='review' and not msg.get('syncStage'):
+                msg['syncStage']='edited' if m['_edits'] else ('quote' if m.get('quotedMessage') else
+                    'photo' if msg['images'] else 'identity')
+            if msg['outcome']=='pending' and timestamp(m['createTime'])<int(time.time())-86400:
+                msg['syncStage']='expired'
+            if (manage and parsed and msg['outcome'] in ('review','ignored') and not msg.get('otherSource')
+                    and not msg.get('recall') and m['_version']==digest(version(m))):
+                key=digest(room,m['messageId'])
+                if not any(self.store.get_document(ns,key) for ns in (BIND,'ding_event_sources','ding_manual_binding','ding_notice_starts')):
+                    msg['reviewProof']=digest(room,m['messageId'],m['_version'],m.get('senderId'),m.get('createTime'))
             result.append(msg)
         if self.view_access(owner, profile, cid) != (cfg,manage):
             raise DingTalkError('监听设置已变更，请刷新。', 409)
@@ -891,10 +945,15 @@ class Inbox:
                             verifier = worker or Reconcile(self,cfg,cid)
                             verifier.recheck_closed(now, max(now-3600,self.cutoff(cfg,p,cid)), received)
                         status[cid] = {'at': now, 'count': len(received), **counts, **gap, **alerts}
+                        if gap.get('gap_from'):
+                            status[cid]['gapHours']=max(1,(until-gap['gap_from']+3599)//3600)
+                        if worker:
+                            status[cid]['timeJobs']=self.archive.backlog(worker.room)
                         if cid in self.recall_streams:
                             status[cid]['recallReady']=bool(self.recall_streams[cid].get('ready'))
                     except Exception as exc:
-                        status[cid] = {**status.get(cid, {}), 'failed': now, 'error':
+                        status[cid] = {**status.get(cid, {}), 'failed': now,
+                            'failures':status.get(cid,{}).get('failures',0)+1,'error':
                             str(exc) if isinstance(exc, DingTalkError) else '同步未完成，请检查账号、群权限或关联记录。'}
                     self.store.put_document(NS, 'status:' + digest(p), status)
         finally:

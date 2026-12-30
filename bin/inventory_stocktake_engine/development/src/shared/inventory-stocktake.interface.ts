@@ -172,11 +172,13 @@ export interface StocktakeWriteRequest {
   clientMutationId: string;
 }
 export interface StocktakeBulkRequest extends StocktakeCompleteRequest {
-  scope: 'review';
+  scope: StocktakeScope;
+  balance?: true;
   confirmer: PurchaseApplicationApplicant | null;
   lines: Array<StocktakeDraft & { recordId: string; expectedVersion: number; expectedBookQuantity?: number }>;
 }
 export interface StocktakeBulkTask {
+  scope?: StocktakeScope;
   confirmer?: PurchaseApplicationApplicant | null;
   id: string;
   month: string;
@@ -202,7 +204,7 @@ export interface StocktakeCompleteRequest extends StocktakeWriteRequest {
   expectedVersion: number;
 }
 export interface StocktakeUndoRequest extends StocktakeCompleteRequest {
-  scope: 'review';
+  scope: StocktakeScope;
   batchId: string;
 }
 export interface StocktakeHistory {

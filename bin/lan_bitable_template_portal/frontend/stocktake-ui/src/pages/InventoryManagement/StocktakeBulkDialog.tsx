@@ -41,6 +41,7 @@ export function StocktakeBulkDialog({
   sheet,
   pending,
   currentMatches,
+  balance = false,
   profession,
   search,
   drafts,
@@ -54,6 +55,7 @@ export function StocktakeBulkDialog({
   sheet: StocktakeSheet;
   pending: StocktakeLine[];
   currentMatches: StocktakeLine[];
+  balance?: boolean;
   profession: string;
   search: string;
   drafts: Map<string, StocktakeLocalDraft>;
@@ -63,11 +65,12 @@ export function StocktakeBulkDialog({
   onAccepted?: (task: StocktakeBulkTask) => void;
 }) {
   const journal = drafts instanceof StocktakeDraftJournal ? drafts : null;
-  const journalKey = `bulk:review:${sheet.month}:${sheet.building}`;
+  const scope = sheet.scope || 'review';
+  const journalKey = `bulk:${scope}:${sheet.month}:${sheet.building}`;
   type Recovery = { retry: {signature: string; request: StocktakeBulkRequest} | null; accepted: StocktakeBulkTask | null };
   const restored = journal?.readTask<Recovery>(journalKey);
   const savedRequest = restored?.retry?.request;
-  const validRestored = !restored || Boolean((savedRequest && savedRequest.month === sheet.month && savedRequest.building === sheet.building && savedRequest.scope === 'review' && typeof savedRequest.clientMutationId === 'string' && Array.isArray(savedRequest.lines)) || (!savedRequest && restored.accepted?.month === sheet.month && restored.accepted?.building === sheet.building && typeof restored.accepted?.id === 'string'));
+  const validRestored = !restored || Boolean((savedRequest && savedRequest.month === sheet.month && savedRequest.building === sheet.building && savedRequest.scope === scope && typeof savedRequest.clientMutationId === 'string' && Array.isArray(savedRequest.lines)) || (!savedRequest && restored.accepted?.month === sheet.month && restored.accepted?.building === sheet.building && typeof restored.accepted?.id === 'string'));
   const [person, setPerson] = useState<PurchaseApplicationApplicant | null>(
     validRestored ? savedRequest?.confirmer || null : null,
   );
@@ -90,8 +93,9 @@ export function StocktakeBulkDialog({
   const principal = useAccess();
   const professions = principal.specialties || [];
   const canConfirm = canUseStocktakeLines(principal, 'confirm', pending);
+  const shared = principal.effectiveAuthorization?.baseline.rules.some(r => r.id === 'lighthouse-stocktake-manage');
   const scopeText = profession === 'unassigned' ? '未填专业'
-    : profession === 'all' || profession === 'own' ? professions.join('、') || '全部专业' : profession;
+    : profession === 'all' || profession === 'own' ? professions.length ? professions.join('、') + (shared ? '及未填专业' : '') : '全部专业' : profession;
   useEffect(() => {
     if (open) {
       setPhase('ready');
@@ -107,7 +111,7 @@ export function StocktakeBulkDialog({
     }
   }, [open]);
   const keyFor = (recordId: string) =>
-    `review:${sheet.month}:${sheet.building}:${recordId}`;
+    `${scope}:${sheet.month}:${sheet.building}:${recordId}`;
   const finish = (result: StocktakeSheet) => {
     const failures = accepted.current?.status === 'success'
       ? accepted.current.failures ?? []
@@ -167,7 +171,8 @@ export function StocktakeBulkDialog({
       if (!person) throw new Error('请从在职员工中选择确认人');
       const lines = retry.current?.request.lines || buildStocktakeBulkLines({ ...sheet, lines: pending }, drafts);
       const payload = {
-        scope: 'review' as const,
+        scope,
+        ...(balance ? { balance: true as const } : {}),
         month: sheet.month,
         building: sheet.building,
         expectedVersion: sheet.version,
@@ -220,8 +225,8 @@ export function StocktakeBulkDialog({
       >
         <DialogTitle>
           {phase === 'success'
-            ? bulkFailures.length ? '核盘部分确认' : '核盘已确认'
-            : '一键确认库存核盘'}
+            ? bulkFailures.length ? '部分条目已确认' : '批量确认成功'
+            : balance ? '一键盘平 · ' + (scope === 'sample' ? '重点抽盘' : '库存核盘') : recovering ? '核对批量确认结果' : '一键确认库存核盘'}
         </DialogTitle>
         <DialogDescription className="sr-only">
           {recovering ? '核对上次批量确认的结果' : '确认当前筛选范围内所有分页的待盘条目'}
@@ -242,7 +247,7 @@ export function StocktakeBulkDialog({
             </div>
           ) : (
             <p role="status" className="text-sm text-green-700">
-              {sheet.building}库存核盘已确认 {confirmedCount} 项，飞书同步中
+              {sheet.building}{scope === 'sample' ? '重点抽盘' : '库存核盘'}已确认 {confirmedCount} 项，飞书同步中
             </p>
           )
         ) : (
@@ -258,8 +263,14 @@ export function StocktakeBulkDialog({
             ) : (
               <div className="space-y-1 text-sm text-slate-600">
                 <p className="break-all">{scopeText}{search && ` · 搜索“${search}”`}</p>
-                <p>仅确认当前筛选命中的可办理待盘项，包含其他分页。已盘和筛选外的记录保持不变。</p>
-                <p>保留手填数量，空白数量按台账补齐。</p>
+                {balance ? <>
+                  <p>仅将本清单当前筛选下各页的空白待盘项按台账数量确认。请先核实实物与台账一致。</p>
+                  <p>跳过已填写、已有草稿和需核查的条目，不修改库存，也不自动结单。</p>
+                  {!count && <p role="status">当前范围内没有可盘平的空白条目。</p>}
+                </> : <>
+                  <p>仅确认当前筛选命中的可办理待盘项，包含其他分页。已盘和筛选外的记录保持不变。</p>
+                  <p>保留手填数量，空白数量按台账补齐。</p>
+                </>}
               </div>
             )}
             <label className="space-y-2 text-sm">

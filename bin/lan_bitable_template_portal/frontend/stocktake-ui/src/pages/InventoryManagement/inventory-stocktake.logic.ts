@@ -230,7 +230,7 @@ export function buildStocktakeBulkLines(
     .filter((line) => line.status === 'draft')
     .map((line) => {
       const draft = drafts.get(
-        `review:${sheet.month}:${sheet.building}:${line.inventory.recordId}`,
+        `${sheet.scope || 'review'}:${sheet.month}:${sheet.building}:${line.inventory.recordId}`,
       );
       if (draft && !stocktakeDraftUnitChanged(line, draft) && draft.baseVersion !== undefined && draft.baseVersion !== line.version)
         throw new Error(`${line.inventory.name}：草稿版本已变化，请先核对该条记录`);

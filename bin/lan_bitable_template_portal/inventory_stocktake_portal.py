@@ -80,6 +80,8 @@ def session_access(controller, runtime, request, mode, *, history_import=False):
     # the browser, in the engine and in the saved owner of a queued operation.
     rule = {"id": "lighthouse-stocktake", "effect": "allow", "module": "stocktake",
             "actions": actions, "buildings": buildings, "specialties": specialties}
+    if specialties and "inventory_stocktake_manage" in grants and delegated is None and not impersonating:
+        rule["id"] = "lighthouse-stocktake-manage"
     principal = {"role": "building_admin", "accountId": identity, "displayName": user.get("name") or "",
                  "purchaseBuilding": buildings[0], "buildings": buildings,
                  "effectiveAuthorization": {"mode": "independent",
@@ -87,6 +89,8 @@ def session_access(controller, runtime, request, mode, *, history_import=False):
                      "overrides": {"rules": [], "allowPages": [], "denyPages": []}}}
     if specialties is not None:
         principal["specialties"] = specialties
+    if "confirm" in write_actions and "update" in write_actions and auth.is_admin(session):
+        principal["lighthouseStocktakeBalance"] = True
     if (delegated is None and request.method == "GET" and request.query_params.get("browse") == "1"
             and request.url.path in {PREFIX + "/" + name for name in ("sheet", "overview", "photo", "pending-quantities")}):
         principal["lighthouseStocktakeBrowse"] = True

@@ -211,7 +211,8 @@ export class InventoryStocktakeStore {
                   j.request.clientMutationId !== j.id ||
                   j.request.month !== j.month ||
                   j.request.building !== j.building ||
-                  j.request.scope !== 'review' ||
+                  j.request.scope !== (j.scope || 'review') ||
+                  (j.request.scope !== 'review' && !(j.request.scope === 'sample' && j.request.balance === true)) ||
                   !Array.isArray(j.request.lines) ||
                   j.request.lines.length !== j.count),
           ))

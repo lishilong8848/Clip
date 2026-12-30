@@ -23,7 +23,7 @@
           <button v-for="entry in types" :key="entry.id" type="button" data-v2-navigation
             :aria-pressed="kind===entry.id" @click="setKind(entry.id)">{{ entry.label }}</button>
         </nav>
-        <DingBind v-if="canBindDing" :key="kind" :work="kind" @changed="load(true)" />
+        <DingBind v-if="canBindDing" :key="kind" :work="kind" :focus-review="params.get('ding_review')" @changed="load(true)" />
         <div v-if="kind!=='event'" class="desk-scope">
           <WidgetScopePicker v-if="!selectedScopes&&buildingOptions.length>1"
             :value="selectedBuildings||(['ALL','CAMPUS'].includes(scope)?['ALL']:[scope])" :options="buildingOptions" label="通告楼栋" @change="changeBuildings" />

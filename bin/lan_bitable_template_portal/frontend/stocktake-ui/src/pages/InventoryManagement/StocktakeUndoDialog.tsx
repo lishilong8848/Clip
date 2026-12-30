@@ -55,7 +55,7 @@ export function StocktakeUndoDialog({
         retry.current = {
           month: sheet.month,
           building: sheet.building,
-          scope: 'review',
+          scope: sheet.scope || 'review',
           expectedVersion: sheet.version,
           batchId: batch.id,
           clientMutationId: stocktakeMutationId(),

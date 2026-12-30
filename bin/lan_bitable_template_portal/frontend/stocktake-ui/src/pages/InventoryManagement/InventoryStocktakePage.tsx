@@ -189,6 +189,8 @@ export default function InventoryStocktakePage({
   );
   const requestIds = useRef(new Map<string, string>());
   const [bulkSelection, setBulkSelection] = useState<StocktakeLine[] | null>(null);
+  const [balance, setBalance] = useState(false);
+  const canBalance = principal.lighthouseStocktakeBalance === true && canConfirm && canUpdate;
   const [undoOpen, setUndoOpen] = useState(false);
   const [scopedSync, setScopedSync] = useState<{ key: string; version: number; status: StocktakeSyncSummary } | null>(
     null,
@@ -616,11 +618,17 @@ export default function InventoryStocktakePage({
   // Intersect the full filtered result with writable rows before grouping or paging.
   // browseLines are read-only, even when the user chooses "全部专业".
   const bulkLines = useMemo(() => {
-    if (scope !== 'review' || !displayedSheet) return [];
+    if (!displayedSheet) return [];
     const hits = new Set(visible);
     return displayedSheet.lines.filter(line => line.status === 'draft' && hits.has(line));
   }, [scope, displayedSheet, visible]);
-  const recoveringBulk = scope === 'review' && (
+  const balanceLines = () => bulkLines.filter(line => {
+    const key = `${cacheKey}:${line.inventory.recordId}`;
+    return line.actualQuantity === null && !line.confirmer && !line.note && !line.quantityReviewRequired &&
+      !drafts.has(key) && !(drafts instanceof StocktakeDraftJournal && drafts.issue(key)) &&
+      !liveInventory?.value?.issues?.[line.inventory.recordId];
+  });
+  const recoveringBulk = (
     sheet?.bulkTask?.status === 'queued' || sheet?.bulkTask?.status === 'running' ||
     (drafts instanceof StocktakeDraftJournal && !!drafts.readTask(`bulk:${cacheKey}`))
   );
@@ -1175,20 +1183,26 @@ export default function InventoryStocktakePage({
                         </Button>
                       ))}
                     </div>
-                    {scope === 'review' &&
+                    {canBalance && editable && !recoveringBulk && sheet.status === 'open' && (
+                      <Button size="sm" disabled={navigationDisabled || phase === 'loading' || filtering || !bulkLines.length}
+                        onClick={() => { setBalance(true); setBulkSelection(balanceLines()); }}>
+                        一键盘平
+                      </Button>
+                    )}
+                    {(scope === 'review' || (canBalance && recoveringBulk)) &&
                       canConfirm && editable &&
                       (recoveringBulk || (sheet.status === 'open' && (includesActionScope || bulkLines.length > 0))) && (
                         <Button
                           size="sm"
                           disabled={navigationDisabled || phase === 'loading' || filtering ||
                             (!recoveringBulk && !bulkLines.length)}
-                          onClick={() => setBulkSelection(bulkLines)}
+                          onClick={() => { setBalance(false); setBulkSelection(bulkLines); }}
                         >
                           {recoveringBulk ? '查看处理结果'
                             : ownProfessions.length ? '一键确认本专业' : '一键确认'}
                         </Button>
                       )}
-                    {scope === 'review' &&
+                    {(scope === 'review' || canBalance) &&
                       canDelete && includesLastBatch &&
                       editable &&
                       sheet.latestBulk?.status === 'confirmed' && (
@@ -1342,7 +1356,7 @@ export default function InventoryStocktakePage({
             )}
         </Card>
       </main>
-      {scope === 'review' &&
+      {(scope === 'review' || canBalance) &&
         sheet?.scope === scope &&
         sheet.month === month && sheet.building === building && (
           <StocktakeBulkDialog
@@ -1351,7 +1365,8 @@ export default function InventoryStocktakePage({
             onOpenChange={value => { if (!value) setBulkSelection(null); }}
             sheet={displayedSheet || sheet}
             pending={bulkSelection ?? []}
-            currentMatches={bulkLines}
+            balance={balance}
+            currentMatches={balance ? balanceLines() : bulkLines}
             profession={profession}
             search={appliedFilter.search.trim()}
             drafts={drafts}
@@ -1455,7 +1470,7 @@ export default function InventoryStocktakePage({
           </DialogContent>
         </Dialog>
       )}
-      {scope === 'review' &&
+      {(scope === 'review' || canBalance) &&
         sheet?.scope === scope &&
         sheet.month === month && sheet.building === building && (
           <StocktakeUndoDialog
@@ -1471,7 +1486,7 @@ export default function InventoryStocktakePage({
                 .filter((l) => l.status === 'draft' && confirmed.has(l.inventory.recordId))
                 .forEach((l) =>
                   drafts.delete(
-                    `review:${month}:${building}:${l.inventory.recordId}`,
+                    `${scope}:${month}:${building}:${l.inventory.recordId}`,
                   ),
                 );
               sheets.current.set(cacheKey, next);

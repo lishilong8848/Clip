@@ -15,8 +15,13 @@ class Auth(FixtureAuth):
 
     def account_profile(self, owner):
         profile = super().account_profile(owner)
+        if owner == "full_engineer":
+            profile.update(level="L2", category="engineer", specialties=["电气专业"],
+                modules=["inventory_stocktake", "inventory_stocktake_manage"])
         if self.specialty and owner == "writer":
-            profile.update(level="L2", category="engineer", specialties=[self.specialty])
+            # Granular grants remain scoped to the assigned specialty only.
+            profile.update(level="L2", category="engineer", specialties=[self.specialty],
+                modules=["inventory_stocktake", "inventory_stocktake_update", "inventory_stocktake_confirm"])
         return profile
 
 
@@ -281,6 +286,22 @@ def exercise(page, origin, auth, output):
                              savedZero=True, photos=2, lostReceiptRecovered=True)
         print(scope, len(expected), "confirmed of", len(original), flush=True)
     assert writes.count("draft")==2 and writes.count("confirm")==1 and writes.count("bulk-confirm")==2, writes
+    # The full stocktake grant includes blank specialties on this building only.
+    inspector.context.add_cookies([{"url":origin,"name":"fixture_actor","value":"full_engineer"}])
+    inspector.goto(origin+"/stocktake?"+urlencode(dict(params,scope="review")))
+    picker=inspector.get_by_label("盘点专业",exact=True)
+    picker.select_option("unassigned")
+    row=inspector.locator("article.stocktake-row").first
+    amount=row.get_by_role("textbox",name=re.compile("实际数量$"))
+    amount.fill("0")
+    row.get_by_role("textbox",name=re.compile("差异说明$")).fill("共享条目实盘为零")
+    with inspector.expect_response(lambda r:r.url.endswith(API+"draft")) as saved:
+        button("暂存",row).tap()
+    assert saved.value.status==201 and saved.value.json()["line"]["actualQuantity"]==0
+    picker.select_option(label="暖通")
+    expect(amount).to_be_disabled()
+    expect(button("一键盘平",inspector)).to_have_count(0)
+    result['fullEngineerSharedDraft']=True
     assert not errors, errors
     inspector.close()
     result["writes"]=writes

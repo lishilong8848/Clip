@@ -790,12 +790,65 @@ class InboxTests(unittest.TestCase):
             with self.assertRaises(cli.DingTalkError):
                 cli.complete({'complete':True,'hasMore':False,**bad})
 
+    def test_review_batch_is_atomic_and_ignored_version_expires_on_edit(self):
+        from lan_bitable_template_portal.dingtalk_binding import review
+        rows=[self.msg('rev1'),self.msg('rev2',60)]
+        store=self.inbox.archive
+        room=self.worker.room
+        store.merge(room,rows,time.time_ns())
+        store.results(room,{m['messageId']:(chat.digest(chat.version(m)),'review') for m in rows})
+        def history():
+            return self.inbox.history('admin','a:u','cid1',rows[0]['createTime'][:10],False)['messages']
+        selected=[dict(mid=m['messageId'],proof=m['reviewProof']) for m in history()]
+        body=dict(profile='a:u',cid='cid1',items=selected,decision='ignore')
+        with self.assertRaises(cli.DingTalkError):
+            review(self.inbox,self.worker.session,{**body,'items':[selected[0],dict(selected[1],proof='stale')]})
+        self.assertEqual([m['outcome'] for m in history()],['review','review'])
+        with self.assertRaises(cli.DingTalkError):
+            review(self.inbox,{'user':{'open_id':'viewer'}},body)
+        self.assertEqual(review(self.inbox,self.worker.session,body)['count'],2)
+        from lan_bitable_template_portal.dingtalk_binding import source
+        with self.assertRaises(cli.DingTalkError):
+            source(self.inbox,'admin','a:u','cid1','rev1')
+        original=store.get(room,'rev1')
+        reply=dict(self.msg('quote',50,'可以操作'),messageType='text',quotedMessage=original,senderId='approver')
+        self.assertFalse(sync.approval(reply,original,self.rule))
+        importer.observe(self.worker,rows[0],sync.notice(self.text))
+        self.assertIsNone(importer.earlier(self.runtime,self.text,'start'))
+        self.assertEqual(self.worker.process(store.rows(room,self.now-1,self.now+120))['ignored'],2)
+        self.worker.queue_times(rows)
+        self.assertEqual(store.backlog(room),0)
+        self.assertEqual(review(self.inbox,self.worker.session,dict(body,items=selected[:1],decision='restore'))['count'],1)
+        self.assertEqual([m['outcome'] for m in history()],['review','ignored'])
+        store.merge(room,[dict(rows[1],text=self.text+'修订')],time.time_ns())
+        edited=history()[1]
+        self.assertEqual((edited['outcome'],edited['syncStage']),('review','edited'))
+        self.assertNotIn('reviewProof',edited)
+        self.create.assert_not_called()
+        self.delivery.assert_not_called()
+
+    def test_short_notice_is_flagged_only_and_delay_needs_verified_receipt(self):
+        short=self.msg('short',0,'【维保通告】状态：开始\n【名称】空调')
+        self.inbox.archive.merge(self.worker.room,[short],time.time_ns())
+        self.worker.process([short])
+        msg=self.inbox.history('admin','a:u','cid1',short['createTime'][:10],False)['messages'][0]
+        self.assertEqual((msg['outcome'],msg['syncStage']),('review','parse'))
+        self.assertNotIn('timeField',msg)
+        self.create.assert_not_called()
+        normal=self.msg()
+        key=sync.notice(normal['text'])
+        row=dict(created=self.now-2*86400,record='recExisting',sent=self.now)
+        self.assertEqual(sync.unique({key:{'old':row}},normal),row)
+        self.assertIsNone(sync.unique({key:{'old':dict(row,sent=None)}},normal))
+        self.assertIsNone(sync.unique({key:{'old':row,'second':dict(row,record='recOther')}},normal))
+
     def test_only_exact_trusted_quote_is_approval(self):
         first=self.msg()
         yes={**self.msg('reply',40,'@B楼值班 可以操作。'),'messageType':'reply','quotedMessage':first,'senderId':'approver'}
         self.assertTrue(sync.approval(yes,first,self.rule))
+        self.assertTrue(sync.approval({**yes,'messageType':'text'},first,self.rule))
         for diff in ({'text':'稍后可以操作'},{'text':'可以操作？'},{'text':'收到'},{'senderId':'owner'},
-                     {'text':'@A楼值班 可以操作'},{'messageType':'text'},{'_edits':[{}]},
+                     {'text':'@A楼值班 可以操作'},{'messageType':'text','quotedMessage':{}},{'_edits':[{}]},
                      {'quotedMessage':{**first,'messageId':'wrong'}},{'conversationId':'other'}):
             self.assertFalse(sync.approval({**yes,**diff},first,self.rule))
 

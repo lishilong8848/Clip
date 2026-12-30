@@ -1,9 +1,9 @@
 {
-  "releaseId": "lighthouse-stocktake-124beaac9c02484f",
+  "releaseId": "lighthouse-stocktake-92a64d18a2cdd41d",
   "compiledFiles": 142,
   "packages": 118,
   "bundledNode": true,
   "archive": "engine-runtime-win64.zip",
-  "sha256": "2329f44dd6bd9cc8404643e899ce7dc06ab0d2e7141d2825e8b58b983b0f53d5",
-  "bytes": 41177831
+  "sha256": "cff20026225e5c11682b0d727c9fa44c2a732cdc388a77c2e58b84cd8571e8e8",
+  "bytes": 41178166
 }

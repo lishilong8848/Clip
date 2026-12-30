@@ -145,7 +145,7 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
   let retryMode: 'draft' | 'confirm' | 'refresh-line' | undefined;
   try { retryMode = retry.current ? JSON.parse(retry.current.signature)[0] : undefined; } catch { /* Keep malformed pending requests locked. */ }
   const journalIssue = drafts instanceof StocktakeDraftJournal ? drafts.issue(draftKey) : '';
-  const bulkPending = scope === 'review' && drafts instanceof StocktakeDraftJournal && Boolean(drafts.readTask(`bulk:review:${month}:${line.inventory.building}`));
+  const bulkPending = drafts instanceof StocktakeDraftJournal && Boolean(drafts.readTask(`bulk:${scope}:${month}:${line.inventory.building}`));
   const staleDraft = cached?.baseVersion !== undefined && cached.baseVersion !== line.version && !unresolved;
   const actionLocked = photosBusy || Boolean(bulkPending) || readOnly || (!canUpdate && !canConfirm) || line.status === 'confirmed' || phase === 'submitting' || (drafts instanceof StocktakeDraftJournal && drafts.recoveryBlocked(draftKey)) || staleDraft;
   const canDiscardStaleDraft = !readOnly && (canUpdate || canConfirm) && !bulkPending && !unresolved && phase !== 'submitting' && !(drafts instanceof StocktakeDraftJournal && drafts.recoveryBlocked(draftKey));
@@ -396,6 +396,10 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
           />
         </label>
       )}
+      {!canUpdate && !canConfirm && line.status === 'draft' && <div className="stocktake-line-feedback">
+        {principal.stocktakeReadOnly ? '当前会话只读' : canUseStocktakeAction(principal,'update') || canUseStocktakeAction(principal,'confirm')
+          ? '此条目不在可办理的专业范围内，仅供查看' : '当前账号仅有查看权限'}
+      </div>}
       {bulkPending && <div role="status" className="stocktake-line-feedback">本楼批量请求结果待核对，请打开批量确认查询原任务。</div>}
       {unresolved && retryMode === 'refresh-line' && <Button size="sm" variant="outline" disabled={actionLocked || !canUpdate} onClick={() => void submit('refresh-line')}>核对原台账刷新</Button>}
       {journalIssue && <div role="alert" className="stocktake-line-feedback">{journalIssue}

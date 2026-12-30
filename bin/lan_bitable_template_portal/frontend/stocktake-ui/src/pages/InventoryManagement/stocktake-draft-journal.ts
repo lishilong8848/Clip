@@ -37,16 +37,16 @@ function validDraftBinding(key: string, draft: StocktakeLocalDraft): boolean {
 }
 
 function validBulkBinding(key: string, value: unknown): boolean {
-  if (!/^bulk:review:\d{4}-\d{2}:[^:]+$/.test(key) || !record(value)) return false;
+  if (!/^bulk:(review|sample):\d{4}-\d{2}:[^:]+$/.test(key) || !record(value)) return false;
   if (value.retry !== null) {
     if (!record(value.retry) || !record(value.retry.request) || typeof value.retry.signature !== 'string') return false;
     const {clientMutationId, ...payload} = value.retry.request;
-    if (typeof clientMutationId !== 'string' || !clientMutationId || !Number.isSafeInteger(payload.expectedVersion) || !Array.isArray(payload.lines) || !payload.lines.length || payload.scope !== 'review' ||
-      key !== `bulk:review:${payload.month}:${payload.building}` || JSON.stringify(payload) !== value.retry.signature) return false;
+    if (typeof clientMutationId !== 'string' || !clientMutationId || !Number.isSafeInteger(payload.expectedVersion) || !Array.isArray(payload.lines) || !payload.lines.length || (payload.scope !== 'review' && !(payload.scope === 'sample' && payload.balance === true)) ||
+      key !== `bulk:${payload.scope}:${payload.month}:${payload.building}` || JSON.stringify(payload) !== value.retry.signature) return false;
   }
   if (value.accepted !== null) {
     if (!record(value.accepted) || typeof value.accepted.id !== 'string' || !value.accepted.id ||
-      key !== `bulk:review:${value.accepted.month}:${value.accepted.building}` || !['queued','running','success','error'].includes(value.accepted.status)) return false;
+      key !== `bulk:${value.accepted.scope || 'review'}:${value.accepted.month}:${value.accepted.building}` || !['queued','running','success','error'].includes(value.accepted.status)) return false;
   }
   return Boolean(value.retry || value.accepted);
 }

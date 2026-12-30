@@ -872,6 +872,7 @@ class LanPortalStateStore:
         status: str = "",
         limit: int = 100,
         newest_first: bool = False,
+        updated_since: float = 0,
     ) -> list[dict[str, Any]]:
         if not self.db_path.exists():
             return []
@@ -884,11 +885,11 @@ class LanPortalStateStore:
                     rows = conn.execute(
                         f"""
                         SELECT * FROM notice_remote_operations
-                        WHERE status = ?
+                        WHERE status = ? AND updated_at >= ?
                         ORDER BY updated_at {order}
                         LIMIT ?
                         """,
-                        (self._text(status), limit),
+                        (self._text(status), float(updated_since), limit),
                     ).fetchall()
                 else:
                     order = "DESC" if newest_first else "ASC"

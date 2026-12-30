@@ -36,9 +36,9 @@ def install_inbox(app, controller, runtime):
         if action == 'configure':
             data = inbox.save(owner, body)
             return {**data,'pinned':inbox.pinned_groups(owner,data['profile'],data['groups'])}
-        if action in ('binding-targets','binding-preview','binding-apply'):
-            from .dingtalk_binding import bind
-            if action != 'binding-apply':
+        if action in ('binding-targets','binding-preview','binding-apply','binding-review'):
+            from .dingtalk_binding import bind, review
+            if action not in ('binding-apply','binding-review'):
                 return bind(inbox,session,action,body)
             if not inbox.busy.acquire(blocking=False):
                 raise DingTalkError('正在同步群消息，请稍后重试。',409)
@@ -49,6 +49,8 @@ def install_inbox(app, controller, runtime):
                 if not acquired:
                     raise DingTalkError('正在核验其他绑定，请稍后重试。',409)
                 lease=token
+                if action=='binding-review':
+                    return review(inbox,session,body)
                 return bind(inbox,session,action,body)
             finally:
                 if lease:
@@ -70,8 +72,9 @@ def install_inbox(app, controller, runtime):
             if inbox.check(owner, p) != before:
                 raise DingTalkError('监听设置已变更，请刷新。', 409)
         elif action == 'history':
-            return inbox.history(owner, p, cid, args.get('day'), args.get('cached') != '1',
-                                 args.get('since'), args.get('until'))
+            with inbox.store.keep_wal_open():
+                return inbox.history(owner, p, cid, args.get('day'), args.get('cached') != '1',
+                                     args.get('since'), args.get('until'))
         elif action == 'image':
             index = args.get('index', '0')
             if not index.isdecimal() or len(index) > 3:
@@ -102,7 +105,7 @@ def install_inbox(app, controller, runtime):
             action = request.path_params['action']
             body = {}
             if (request.method == 'POST') != (action in ('pin', 'pin-order', 'configure', 'login', 'login-status', 'login-cancel',
-                                                         'binding-targets','binding-preview','binding-apply')):
+                                                         'binding-targets','binding-preview','binding-apply','binding-review')):
                 raise DingTalkError('请求方式错误。', 405)
             if request.method == 'POST':
                 origin = urlsplit(request.headers.get('origin') or request.headers.get('referer') or '')

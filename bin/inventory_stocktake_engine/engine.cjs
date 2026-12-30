@@ -377,8 +377,18 @@ function routes(app, options, services, inflight) {
   for (const [path, action, kind] of [['draft','update','draft'], ['confirm','confirm','confirm'], ['refresh-line','update','refresh']])
     post(path, action, (input, p, actor) => sheets.writeLine(input, p, actor, kind));
   post('complete', 'confirm', (input, p, actor) => sheets.complete(input, p, actor));
-  post('bulk-confirm', 'confirm', (input, p, actor) => bulk.request(input, p, actor), 202);
-  post('bulk-undo', 'delete', (input, p, actor) => sheets.undoReview(input, p, actor));
+  post('bulk-confirm', 'confirm', (input, p, actor) => {
+    if (input.balance !== undefined || input.scope !== 'review') {
+      if (p.lighthouseStocktakeBalance !== true || input.balance !== true)
+        throw new ForbiddenException('仅授权管理员可一键盘平');
+    }
+    return bulk.request(input, p, actor);
+  }, 202);
+  post('bulk-undo', 'delete', (input, p, actor) => {
+    if (input.scope === 'sample' && p.lighthouseStocktakeBalance !== true)
+      throw new ForbiddenException('仅授权管理员可撤销抽盘盘平');
+    return sheets.undoReview(input, p, actor);
+  });
   post('retry-sync', 'update', (input, p, actor) => {
     if (options.mode === 'active' && closedHistoryMonth(input?.month))
       throw new ForbiddenException('该月盘点结果已按飞书历史核对，不能重放旧同步任务');

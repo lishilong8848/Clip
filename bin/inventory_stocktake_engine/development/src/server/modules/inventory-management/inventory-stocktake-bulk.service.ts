@@ -42,6 +42,7 @@ function summary(job: StocktakeBulkJob): StocktakeBulkTask {
   } = job;
   return {
     id,
+    scope: job.scope || 'review',
     month,
     building,
     status,
@@ -92,7 +93,7 @@ export class InventoryStocktakeBulkService
       !/^[a-zA-Z0-9_-]{8,128}$/.test(request.clientMutationId)
     )
       throw new BadRequestException('缺少有效变更号');
-    this.sheets.get(request.month, request.building, principal, 'review');
+    this.sheets.get(request.month, request.building, principal, request.scope);
     const fingerprint = this.sheets.reviewFingerprint(request, actor);
     const job = this.store.update((state) => {
       const jobs = (state.bulkJobs ||= []);
@@ -138,6 +139,7 @@ export class InventoryStocktakeBulkService
       const now = new Date().toISOString();
       const created: StocktakeBulkJob = {
         id: request.clientMutationId,
+        scope: request.scope,
         fingerprint,
         month: request.month,
         building: request.building,
@@ -178,7 +180,7 @@ export class InventoryStocktakeBulkService
     if (!job) throw new NotFoundException('未找到批量确认任务，请用原请求重试');
     if ((principal.accountId || job.principal.accountId || isProfessionalBusinessPrincipal(principal) || isProfessionalBusinessPrincipal(job.principal)) && businessAuthorizationIdentityKey(job.principal) !== businessAuthorizationIdentityKey(principal)) throw new NotFoundException('未找到本专业的批量确认任务');
     // Check the same accepted confirmation scope, not an unrelated list-read action.
-    this.sheets.get(month, building, { ...principal, permissionContext: job.principal.permissionContext, permissionRequirements: job.principal.permissionRequirements }, 'review');
+    this.sheets.get(month, building, { ...principal, permissionContext: job.principal.permissionContext, permissionRequirements: job.principal.permissionRequirements }, job.scope || 'review');
     return summary(job);
   }
   private wake() {

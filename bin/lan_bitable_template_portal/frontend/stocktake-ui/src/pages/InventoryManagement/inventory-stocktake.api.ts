@@ -160,7 +160,7 @@ export async function waitStocktakeBulkTask(
       const sheet = await getStocktakeSheet(
         task.month,
         task.building,
-        'review',
+        task.scope || 'review',
       );
       if (!sheet) throw new Error('批量确认结果读取失败，请重新查询');
       return sheet;

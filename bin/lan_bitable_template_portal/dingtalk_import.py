@@ -38,7 +38,7 @@ def earlier(runtime, text, action, target=''):
     key = notice(text)
     if not key or key[1] != action:
         return None
-    from .dingtalk_inbox import Archive
+    from .dingtalk_inbox import Archive, ignored
     store = getattr(runtime,'state_store',None)
     if store is None:
         return None
@@ -59,7 +59,7 @@ def earlier(runtime, text, action, target=''):
                 or not is_publisher(rule, proof['sender']) or not 0 <= time.time()-proof['sent'] <= 86400):
             continue
         row = Archive(store.db_path).get(room,proof['message'])
-        if not row or row['_edits'] or notice(row.get('text'))!=key:
+        if not row or ignored(row) or row['_edits'] or notice(row.get('text'))!=key:
             continue
         binding = store.get_document(BIND,digest(room,proof['message'])) or {}
         if target and binding and binding['record'] != target:

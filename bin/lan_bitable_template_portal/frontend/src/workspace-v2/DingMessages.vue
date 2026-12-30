@@ -3,12 +3,13 @@ import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, CircleCheck, GripVertical, MessagesSquare, Pin, RefreshCw, Search, SlidersHorizontal, X, UserPlus } from 'lucide-vue-next';
 import { usePinnedGroupSort } from './usePinnedGroupSort';
 import { requestJson } from './client';
+import { navigate } from './navigation';
 import { NQrCode } from 'naive-ui';
 import DingListenerSettings, { type ListenerRule as Rule } from './DingListenerSettings.vue';
 
 type Person = { id:string; name:string; bot?:boolean };
 type Group = Person & { count:number };
-type Message = { messageId:string; sender:string; createTime:string; text:string; messageType:string; mine:boolean; images:number; outcome?:string; syncStage?:string; personalState?:string;
+type Message = { messageId:string; sender:string; createTime:string; text:string; messageType:string; mine:boolean; images:number; outcome?:string; syncStage?:string; personalState?:string; reviewProof?:string; timeField?:string;
   work?:string;action?:string;quotedMessage?:Message; archivedField?:string; otherSource?:boolean;recall?:string;rolledBack?:boolean; intakeHint?:string; edits:{text:string;detected:string}[] };
 const base='/api/dingtalk-messages/';
 const stateLabels:Record<string,string>={synced:'发送时间已核对',confirmed:'许可已确认',photo:'照片已归档',event:'事件已接入',edited:'原文已更正',bound:'已绑定灯塔通告',review:'需人工核对',pending:'等待同步',edit_wait:'灯塔原文已更正，飞书原消息待核验'};
@@ -18,14 +19,23 @@ const intake:Record<string,string>={disabled:'未开启自动接入',publisher:'
 Object.assign(stateLabels,{closed:'已核对 · 通告已结束',duplicate_wait:'重复开始／新增 · 待复查',duplicate:'重复开始／新增 · 已提醒',duplicate_check:'重复开始／新增 · 提醒回执待核对'});
 stages.history='历史通告 · 待核对原单';
 const reviewReasons:Record<string,string>={
+  edited:'原文已修改，请核对当前版本',quote:'引用关系或许可人未核实',photo:'照片无法唯一关联',access:'请核对办理权限',
+  closed:'原单状态待核对',history:'请核对历史记录',busy:'原单仍在办理',personal:'请核对飞书接收人',
   identity:'存在同名或关联冲突',no_target:'未找到唯一原单',approval:'许可确认未完成',photos:'缺少现场照片',
   operation:'请核对作业状态',plan:'请核对关联计划',timeline:'请核对关联时间',time_conflict:'时间与原单不符',
   duplicate:'重复消息与原单不符',parse:'通告要素不完整',lookup:'原单无法唯一确认',verify:'请核对目标记录',
 };
 function outcomeLabel(m:Message){
   const stage=m.syncStage||'';
-  if(m.outcome==='review')return reviewReasons[stage]?'需核对 · '+reviewReasons[stage]:stateLabels.review;
-  return personal[m.personalState||''] || stages[stage] || stateLabels[m.outcome||''];
+  if(m.outcome==='ignored')return '已忽略 · 仅当前版本';
+  if(stage==='expired')return '需核对 · 已超过 24 小时，先核对原单和回执';
+  if(m.outcome==='review')return '需核对 · '+(reviewReasons[stage]||'未能唯一匹配原单');
+  if(m.intakeHint)return (m.intakeHint==='new'?'处理中':'仅浏览')+' · '+intake[m.intakeHint];
+  if(m.outcome==='closed')return '已接入 · 通告已结束';
+  const detail=personal[m.personalState||''] || stages[stage] || stateLabels[m.outcome||''];
+  if(m.outcome==='duplicate_wait'||m.outcome==='pending'||m.personalState==='pending')return '处理中 · '+detail;
+  if(needsReview(m))return '需核对 · '+detail;
+  return m.outcome==='event'?'已接入 · 事件通告':'已接入 · '+detail;
 }
 const today=()=>new Date(Date.now()+28800000).toISOString().slice(0,10);
 const day=ref(today()), profile=ref(''), profiles=ref<(Person & {org:string;current:boolean})[]>([]), rev=ref(0);
@@ -40,6 +50,19 @@ const memberCache=new Map<string,{at:number;rows:Person[]}>();
 const readAt=new Map<string,number>();
 const localOnly=ref(false), archivedOnly=ref(false);
 const canManage=ref(false);
+const canBind=ref(false),rolling=ref(true),sortNotice=ref('');
+const loadedImages=ref(new Set<string>());
+const groupFilters=new Map<string,string[]>();
+let sourceOpener:HTMLElement|null=null;
+function openBinding(m:Message){
+  if(!m.work||!canBind.value)return;
+  const key=String(Date.now());
+  try{
+    sessionStorage.setItem('ding-review-focus',JSON.stringify({key,profile:profile.value,cid:cid.value,
+      work:m.work,mid:m.messageId,day:m.createTime.slice(0,10)}));
+  }catch{error.value='请在通告办理中打开“绑定钉钉通告”，选择原群和日期。';return}
+  navigate('/workbench-lite?'+new URLSearchParams({work_type:m.work,ding_review:key}));
+}
 const searchOpen=ref(false),titleQuery=ref(''),sender=ref(''),category=ref(''),action=ref(''),media=ref('');
 const since=ref(today()+'T00:00'),until=ref(today()+'T23:59'),range=ref<{from:string;to:string}>();
 const limit=ref(100);
@@ -125,8 +148,8 @@ function classify(m:Message){
   const title=text.match(/【(?:名称|标题|演练名称|演练主题)】[：:\s]*([^【\n]+)/)?.[1]||'';
   return {kind,phase,title};
 }
-const filtersActive=computed(()=>!!(range.value||titleQuery.value||sender.value||category.value||action.value||media.value));
-const dateLabel=computed(()=>range.value?[range.value.from,range.value.to].map(s=>s.replace('T',' ')).join(' 至 '):day.value);
+const filtersActive=computed(()=>!!(!rolling.value&&range.value||titleQuery.value||sender.value||category.value||action.value||media.value));
+const dateLabel=computed(()=>rolling.value?'近 24 小时（北京时间）':range.value?[range.value.from,range.value.to].map(s=>s.replace('T',' ')).join(' 至 '):day.value);
 const group=computed(()=>groups.value.find(g=>g.id===cid.value));
 const ordered=computed(()=>{
   const rank=(g:Group)=>pinOrder.value.get(g.id)??(pinned.value.length+Number(!rules.value[g.id]));
@@ -140,9 +163,12 @@ const pinSort=usePinnedGroupSort(pinned,filter,busy,order=>{
     pinned.value=order;
     try{
       const data=await api('pin-order?'+new URLSearchParams({profile:account}),{previous,order});
-      if(account===profile.value)pinned.value=data.pinned;
+      if(account===profile.value){
+        pinned.value=data.pinned;
+        sortNotice.value='已保存置顶顺序。'+pinned.value.map((id,i)=>(i+1)+' '+groups.value.find(g=>g.id===id)?.name).join('，');
+      }
     }catch(e){
-      if(account===profile.value)pinned.value=previous;
+      if(account===profile.value){pinned.value=previous;sortNotice.value='未能保存置顶顺序，已恢复。'}
       throw e;
     }
   });
@@ -159,25 +185,37 @@ function togglePin(id:string){
   });
 }
 const needsReview=(m:Message)=>m.recall?m.recall==='review':!m.otherSource && (
-  ['review','pending','edit_wait','duplicate_check','duplicate_wait','duplicate'].includes(m.outcome||'') ||
+  ['review','edit_wait','duplicate_check','duplicate'].includes(m.outcome||'') || m.syncStage==='expired' ||
   ['blocked','verification_required'].includes(m.personalState||''));
-const reviewCount=computed(()=>messages.value.filter(needsReview).length);
+const reviewCount=computed(()=>matched.value.filter(needsReview).length);
 const summary=computed(()=>{
   const counts:Record<string,number>={};
-  for(const m of messages.value){
-    if(!m.recall && !m.otherSource && m.outcome)counts[m.outcome]=(counts[m.outcome]||0)+1;
+  for(const m of matched.value){
+    if(m.recall || m.otherSource || needsReview(m) || !(m.outcome||m.intakeHint==='new'))continue;
+    const group=m.outcome==='ignored'?'ignored':m.outcome==='closed'?'closed':
+      m.intakeHint==='new'||m.personalState==='pending'||['pending','duplicate_wait'].includes(m.outcome||'')?'processing':'accepted';
+    counts[group]=(counts[group]||0)+1;
   }
-  return Object.entries({bound:'已绑定',synced:'已校时',closed:'已结束',event:'已接入',edited:'已更正',confirmed:'许可确认',photo:'现场照片'})
+  return Object.entries({processing:'处理中',accepted:'已接入',closed:'已结束',ignored:'已忽略'})
     .filter(([key])=>counts[key]).map(([key,label])=>label+' '+counts[key]).join(' · ');
 });
-const displayed=computed(()=>messages.value.filter(m=>{
-  if(archivedOnly.value&&!m.archivedField||reviewOnly.value&&!needsReview(m))return false;
+const matched=computed(()=>messages.value.filter(m=>{
+  if(archivedOnly.value&&!m.archivedField)return false;
   if(!match(m.sender||'',sender.value)||!match([m.text,m.sender,m.quotedMessage?.text].join(' '),word.value))return false;
   if(media.value==='photo'&&!m.images||media.value==='reply'&&!m.quotedMessage||media.value==='edited'&&!m.edits.length)return false;
   const {kind,phase,title}=classify(m);
   return (!category.value||kind===category.value)&&(!action.value||action.value===phase)&&match(title,titleQuery.value);
 }));
+const displayed=computed(()=>reviewOnly.value?matched.value.filter(needsReview):matched.value);
 const shown=computed(()=>displayed.value.slice(-limit.value));
+const imageCount=computed(()=>{
+  let total=0,ok=0,failed=0;
+  for(const m of shown.value)for(let i=0;i<m.images;i++){
+    const url=image(m,i);total++;
+    if(failedImages.value.has(url))failed++;else if(loadedImages.value.has(url))ok++;
+  }
+  return {total,ok,failed};
+});
 watch([sender,titleQuery,category,action,media,word,reviewOnly,archivedOnly],()=>limit.value=100);
 async function older(){
   const list=viewport.value;if(!list)return;
@@ -188,14 +226,14 @@ async function older(){
 function resetFilters(){
   word.value=titleQuery.value=sender.value=category.value=action.value=media.value='';
   archivedOnly.value=reviewOnly.value=false;limit.value=100;
-  if(range.value)go(today());
+  if(range.value&&!rolling.value)go(today());
   since.value=day.value+'T00:00';until.value=day.value+'T23:59';
 }
 function queryRange(){
   if(!since.value||!until.value||since.value>until.value||since.value.slice(0,10)>today()||until.value.slice(0,10)>today()){
     error.value='请选择有效的起止时间，截止日期不能晚于今天。';return;
   }
-  range.value={from:since.value,to:until.value};
+  rolling.value=false;range.value={from:since.value,to:until.value};
   limit.value=100;messages.value=[];localOnly.value=false;searchOpen.value=false;void read();
 }
 function shortcut(days:number){
@@ -203,6 +241,15 @@ function shortcut(days:number){
   until.value=today()+'T23:59';queryRange();
 }
 const info=computed(()=>status.value[cid.value]||{});
+function recentWindow(){
+  const end=Date.now()+28800000;
+  return {from:new Date(end-86400000).toISOString().slice(0,16),to:new Date(end).toISOString().slice(0,16)};
+}
+function recent(){
+  rolling.value=true;range.value=recentWindow();limit.value=100;
+  since.value=range.value.from;until.value=range.value.to;
+  searchOpen.value=false;messages.value=[];void read();
+}
 const image=(m:Message,i:number)=>base+'image?'+new URLSearchParams({profile:profile.value,cid:cid.value,mid:m.messageId,index:String(i)});
 const time=(s:number)=>new Date(s*1000).toLocaleTimeString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai'});
 const bodyText=(m:Message)=>m.messageType==='image' && m.images?'':m.text||(!m.images?'['+m.messageType+']':'');
@@ -220,6 +267,7 @@ async function run(task:()=>Promise<void>){
   try{await task()}catch(e){error.value=problem(e)}finally{busy.value=false}
 }
 function reset(keepAccounts=false){
+  groupFilters.clear();sortNotice.value='';canBind.value=false;
   historyRead?.abort();
   ++seq; messages.value=[];groups.value=[];rules.value={};status.value={};cid.value='';filter.value='';word.value='';
   if(!keepAccounts){profiles.value=[];canManage.value=false}
@@ -237,6 +285,7 @@ async function accounts(refresh=false){
     const old=cid.value;reset();
     const data=await api(refresh?'settings?refresh=1':'settings');
     canManage.value=data.canManage===true;
+    canBind.value=canManage.value&&data.canBind===true;
     profiles.value=data.profiles;accept(data);
     if(data.accountError){error.value=data.accountError;return}
     if(profile.value && (!canManage.value || profiles.value.some(p=>p.id===profile.value))){
@@ -255,14 +304,18 @@ function choose(value:string){
 }
 function select(id:string){
   historyRead?.abort();
-  searchOpen.value=false;range.value=undefined;day.value=today();resetFilters();
+  if(cid.value)groupFilters.set(cid.value,[word.value,titleQuery.value,sender.value,category.value,action.value,media.value]);
+  searchOpen.value=false;range.value=recentWindow();rolling.value=true;
+  since.value=range.value.from;until.value=range.value.to;limit.value=100;
   localOnly.value=false;archivedOnly.value=false;
   ++seq;cid.value=id;word.value='';reviewOnly.value=false;day.value=today();messages.value=[];setting.value='';lightbox.value='';
-  failedImages.value=new Set();error.value='';note.value='';loading.value=false;
+  [word.value,titleQuery.value,sender.value,category.value,action.value,media.value]=groupFilters.get(id)||['','','','','',''];
+  loadedImages.value.clear();failedImages.value.clear();error.value='';note.value='';loading.value=false;
   if(id)void read(false,true);
 }
 async function read(cached=false,reuseRecent=false){
   if(!cid.value)return;
+  if(rolling.value)range.value=recentWindow();
   const background=cached;
   if(!canManage.value)cached=true;
   historyRead?.abort();
@@ -292,7 +345,7 @@ async function read(cached=false,reuseRecent=false){
     if(!cached && !messages.value.length){
       const saved=await load(true);
       if(request!==seq)return;
-      if(reuseRecent&&!range.value&&!saved.localOnly&&Date.now()-(readAt.get(roomDay)||0)<60000){
+      if(reuseRecent&&(!range.value||rolling.value)&&!saved.localOnly&&Date.now()-(readAt.get(roomDay)||0)<60000){
         messages.value=saved.messages;status.value=saved.status;localOnly.value=false;
         await nextTick();
         if(request===seq&&viewport.value)viewport.value.scrollTop=viewport.value.scrollHeight;
@@ -306,7 +359,7 @@ async function read(cached=false,reuseRecent=false){
     }
     const data=await load(cached);
     if(request!==seq)return;
-    if(!cached&&!range.value&&!data.localOnly)readAt.set(roomDay,Date.now());
+    if(!cached&&(!range.value||rolling.value)&&!data.localOnly)readAt.set(roomDay,Date.now());
     if(!background||data.localOnly)localOnly.value=!!data.localOnly;
     messages.value=data.messages;status.value=data.status;error.value='';
     await nextTick();
@@ -326,18 +379,18 @@ function go(date:string){
   if(!date||date>today())return;
   range.value=undefined;since.value=date+'T00:00';until.value=date+'T23:59';limit.value=100;
   localOnly.value=false;archivedOnly.value=false;
-  day.value=date;messages.value=[];word.value='';reviewOnly.value=false;void read();
+  rolling.value=false;day.value=date;messages.value=[];void read();
 }
 function step(n:number){go(new Date(Date.parse(day.value)+n*86400000).toISOString().slice(0,10))}
 function config(id=cid.value,fromList=false){
   if(!id||busy.value)return;
-  if(fromList)sourceDialog.value?.close();
+  if(fromList){sourceOpener=document.activeElement as HTMLElement;sourceDialog.value?.close()}
   else sourceDraft.value={...sources.value};
   note.value=error.value='';fromSources.value=fromList;setting.value=id;
 }
 function cancelConfig(){
   setting.value='';error.value='';
-  if(fromSources.value)sourceDialog.value?.showModal();
+  if(fromSources.value)void nextTick(()=>{sourceDialog.value?.showModal();sourceOpener?.focus()});
 }
 async function getMembers(id:string,signal:AbortSignal,refresh:boolean){
   const account=profile.value,cached=memberCache.get(id);
@@ -368,7 +421,7 @@ onMounted(()=>{
     if(document.hidden||loading.value||busy.value||setting.value||!rules.value[cid.value])return;
     const pending=messages.value.some(m=>m.personalState==='pending'||m.intakeHint==='new'||(m.outcome==='pending'&&!m.archivedField));
     if(!pending && Date.now()-lastCheck<20000)return;
-    if(!range.value&&day.value===today()&&!historyRead){lastCheck=Date.now();void read(true);}
+    if((rolling.value||!range.value&&day.value===today())&&!historyRead){lastCheck=Date.now();void read(true);}
   },5000);
 });
 type Login={id:string;state:'starting'|'waiting'|'done'|'expired'|'failed';url?:string;message?:string};
@@ -451,6 +504,7 @@ onBeforeUnmount(()=>{++seq;historyRead?.abort();cancelLogin();abort.abort();clea
       </nav>
     </aside>
     <main>
+      <span class="reader-note" role="status" aria-live="polite">{{sortNotice}}</span>
       <template v-if="group">
         <header class="room">
           <button class="icon back" title="返回群列表" @click="select('')"><ArrowLeft :size="19"/></button>
@@ -461,7 +515,7 @@ onBeforeUnmount(()=>{++seq;historyRead?.abort();cancelLogin();abort.abort();clea
         </header>
         <div class="tools">
           <button class="filter-toggle" :class="{on:filtersActive||searchOpen}" :aria-expanded="searchOpen" @click="searchOpen=!searchOpen"><SlidersHorizontal :size="15"/>筛选</button>
-          <button v-if="range" class="one-day" @click="go(today())">回到今天</button>
+          <button v-if="range" class="one-day" @click="go(today())" title="切换到今天">{{rolling?'近 24 小时':'回到今天'}}</button>
           <template v-else>
           <button class="icon" title="上一天" @click="step(-1)"><ChevronLeft :size="17"/></button>
           <input type="date" aria-label="聊天日期" :value="day" :max="today()" @change="go(($event.target as HTMLInputElement).value)">
@@ -483,7 +537,7 @@ onBeforeUnmount(()=>{++seq;historyRead?.abort();cancelLogin();abort.abort();clea
             <label>消息类型<select data-native-select v-model="media"><option value="">全部消息</option><option value="photo">含图片</option><option value="reply">引用回复</option><option value="edited">已修改</option></select></label>
           </div>
           <div class="query-actions">
-            <button type="button" @click="shortcut(1)">今天</button><button type="button" @click="shortcut(7)">近 7 天</button>
+            <button type="button" @click="recent">近 24 小时</button><button type="button" @click="shortcut(1)">今天</button><button type="button" @click="shortcut(7)">近 7 天</button>
             <button type="button" @click="resetFilters">重置</button><button type="submit">查询</button>
           </div>
         </form>
@@ -491,7 +545,10 @@ onBeforeUnmount(()=>{++seq;historyRead?.abort();cancelLogin();abort.abort();clea
           <span>{{[dateLabel,titleQuery,sender,categories[category],actions[action],({photo:'含图片',reply:'引用回复',edited:'已修改'} as Record<string,string>)[media]].filter(Boolean).join(' · ')}}</span>
           <button @click="resetFilters">清除筛选</button>
         </div>
-        <div v-if="info.error || info.deadline_error || info.deadline_pending || info.overdue || reviewCount || reviewOnly || summary" class="summary">
+        <div v-if="info.error || info.gapHours || info.timeJobs || info.deadline_error || info.deadline_pending || info.overdue || reviewCount || reviewOnly || summary" class="summary">
+          <span v-if="info.failures>=3" role="alert">已连续 {{info.failures}} 次同步失败</span>
+          <span v-if="info.gapHours">待补拉约 {{info.gapHours}} 小时{{info.gap_error?' · 稍后重试':''}}</span>
+          <span v-if="info.timeJobs">待核验时间 {{info.timeJobs}} 条</span>
           <span v-if="info.overdue">超时 {{info.overdue}} 条</span>
           <span v-if="info.deadline_error || info.deadline_pending">时限提醒待重试</span>
           <button v-if="reviewCount || reviewOnly" @click="reviewOnly=!reviewOnly">{{reviewOnly?'显示全部消息':'仅看待核对 · '+reviewCount}}</button>
@@ -500,6 +557,8 @@ onBeforeUnmount(()=>{++seq;historyRead?.abort();cancelLogin();abort.abort();clea
         <div class="stream" ref="viewport" aria-label="群聊记录">
           <div class="stamp">{{dateLabel}} · {{displayed.length}} 条消息{{localOnly?(loading?' · 正在核对最新消息':' · 仅显示本地记录'):''}}
             <button v-if="archivedOnly || messages.some(m=>m.archivedField)" class="history-filter" @click="archivedOnly=!archivedOnly;reviewOnly=false">{{archivedOnly?'全部消息':'历史通告'}}</button>
+            <span v-if="imageCount.total"> · 图片已加载 {{imageCount.ok}}/{{imageCount.total}}</span>
+            <button v-if="imageCount.failed" class="history-filter" @click="failedImages.clear()">重试 {{imageCount.failed}} 张失败图片</button>
           </div>
           <button v-if="displayed.length>shown.length" class="older" @click="older">查看更早消息 · 剩余 {{displayed.length-shown.length}} 条</button>
           <p v-if="!displayed.length" class="empty">{{loading?'正在读取钉钉消息…':error?'暂未取得聊天记录':'所选范围内没有匹配的消息'}}</p>
@@ -509,17 +568,17 @@ onBeforeUnmount(()=>{++seq;historyRead?.abort();cancelLogin();abort.abort();clea
               <div class="meta"><strong>{{m.mine?'我':m.sender||'群成员'}}</strong><time :title="m.createTime">{{range?m.createTime:m.createTime.slice(11)}}</time>
                 <span v-if="m.edits.length" class="edited">已修改</span>
                 <span v-if="m.recall" class="edited">已撤回{{m.recall==='completed'?' · 已同步':m.recall==='ignored'?'':m.rolledBack?' · 已回退，飞书待核对':m.recall==='review'?' · 需人工核对':' · 处理中'}}</span>
-                <span v-else-if="m.otherSource">非指定来源 · 仅浏览</span>
-                <span v-else-if="m.intakeHint">{{intake[m.intakeHint]}}</span>
-                <span v-else-if="m.outcome" :class="{edited:needsReview(m)}">{{outcomeLabel(m)}}</span>
+                <span v-else-if="m.otherSource">仅浏览 · 本群未被指定为该类通告来源</span>
+                <span v-else-if="m.outcome||m.intakeHint" :class="{edited:needsReview(m)}">{{outcomeLabel(m)}}</span>
                 <span v-else-if="m.archivedField" :title="m.archivedField+' · 钉钉发送于 '+m.createTime">历史通告</span>
+                <button class="history-filter" v-if="canBind && !m.recall && !m.otherSource && m.work && m.outcome==='review' && (m.timeField||m.reviewProof)" @click="openBinding(m)">去通告办理</button>
               </div>
               <div class="bubble">
                 <blockquote v-if="m.quotedMessage"><b>{{m.quotedMessage.sender}} · {{m.quotedMessage.createTime}}</b>{{m.quotedMessage.text||'[引用消息]'}}</blockquote>
                 <div v-if="bodyText(m)" class="text">{{bodyText(m)}}</div>
                 <template v-for="i in m.images" :key="i">
                   <button v-if="!failedImages.has(image(m,i-1))" class="photo" @click="lightbox=image(m,i-1)">
-                    <img loading="lazy" :src="image(m,i-1)" alt="查看群聊原图" @error="failedImages.add(image(m,i-1))">
+                    <img loading="lazy" :src="image(m,i-1)" alt="查看群聊原图" @load="loadedImages.add(image(m,i-1))" @error="failedImages.add(image(m,i-1))">
                   </button>
                   <button v-else @click="failedImages.delete(image(m,i-1))">图片未加载，重试</button>
                 </template>
@@ -587,7 +646,7 @@ onBeforeUnmount(()=>{++seq;historyRead?.abort();cancelLogin();abort.abort();clea
   </div>
 </template>
 <style scoped>
-.ding-chat .stamp button.history-filter{display:inline-flex;margin-left:6px;min-height:26px;padding:2px 6px;color:var(--blue)}
+.ding-chat .stream button.history-filter{display:inline-flex;margin-left:6px;min-height:26px;padding:2px 6px;color:var(--blue)}
 .ding-chat .scan{color:#155ac5;background:#edf5ff;border-color:#c8dfff;font-size:13px;padding:5px 8px}
 @media(min-width:761px) and (max-width:1180px){
   .ding-chat aside header{gap:3px}
@@ -667,6 +726,7 @@ onBeforeUnmount(()=>{++seq;historyRead?.abort();cancelLogin();abort.abort();clea
 @media(max-width:760px){.source-row{padding:6px 0}.ding-chat .source-panel{padding:14px 14px 20px}}
 .ding-chat .summary{display:flex;align-items:center;flex-wrap:wrap;gap:8px;background:#eef6ff;color:#335a86}
 .ding-chat .summary button{min-height:28px;padding:3px 9px;background:#fff7ec;color:#905010}
+.reader-note{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 .ding-chat .stream .mine .avatar{color:#fff!important;background:#2260cb!important}
 .ding-chat .stream .meta strong{color:#344e6d!important}
 .ding-chat .tools .search input,.ding-chat aside .search input{height:24px!important;min-height:0!important}

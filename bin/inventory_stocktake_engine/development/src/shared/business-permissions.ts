@@ -145,8 +145,11 @@ function validTargetSpecialties(value: unknown): ProfessionalSpecialty[] {
 function ruleMatches(rule: PersonalPermissionRule, target: BusinessPermissionTarget): boolean {
   if (rule.module !== target.module || !rule.actions.includes(target.action)) return false;
   const buildings = normalizedBusinessBuildings(target.building), specialties = validTargetSpecialties(target.specialty);
+  // Only explicitly blank warehouse specialties are shared. An unknown label is not a blank.
+  const shared = rule.id === 'lighthouse-stocktake-manage' && rule.module === 'stocktake' &&
+    rule.effect === 'allow' && typeof target.specialty === 'string' && !target.specialty.trim();
   return (rule.buildings === null || (buildings.length > 0 && buildings.every(value => rule.buildings!.includes(value)))) &&
-    (rule.specialties === null || (specialties.length > 0 && specialties.every(value => rule.specialties!.includes(value))));
+    (rule.specialties === null || shared || (specialties.length > 0 && specialties.every(value => rule.specialties!.includes(value))));
 }
 function denyCouldMatch(rule:PersonalPermissionRule,target:BusinessPermissionTarget):boolean {
   if(rule.effect!=='deny'||rule.module!==target.module||!rule.actions.includes(target.action))return false;

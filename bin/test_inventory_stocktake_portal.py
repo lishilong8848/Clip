@@ -335,6 +335,61 @@ class InventoryStocktakePortalTest(unittest.TestCase):
         self.assertTrue(all(x['status']=='draft' for x in undone['lines']))
         return photo_params
 
+    def test_admin_balance_both_scopes_and_undo_preserve_original_sheet(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app=FastAPI()
+            auth=Auth()
+            auth.is_admin=lambda session: session['user']['open_id']=='writer'
+            runtime=SimpleNamespace(auth_manager=auth,state_store=SimpleNamespace(db_path=Path(directory)/'test.sqlite3'))
+            module.install_inventory_stocktake_portal(app,Controller(),runtime,mode='fixture')
+            with TestClient(app) as client:
+                client.cookies.set('fixture','writer')
+                headers={'origin':'http://testserver'}
+                def write(route,data,status=201):
+                    result=client.post(prefix+'/'+route,json=data,headers=headers)
+                    self.assertEqual(result.status_code,status,result.text[:250])
+                    return result.json()
+                def read(route,**params):
+                    result=client.get(prefix+'/'+route,params=params)
+                    self.assertEqual(result.status_code,200,result.text[:250])
+                    return result.json()
+                self.assertTrue(read('session')['principal']['lighthouseStocktakeBalance'])
+                write('generate',dict(month=month,clientMutationId='balance-generate'),202)
+                for _ in range(80):
+                    if read('overview',month=month).get('generation',{}).get('status')=='success':
+                        break
+                    time.sleep(.15)
+                people=read('people',query='STK1')
+                person=(people['items'] if isinstance(people,dict) else people)[0]
+                for scope in ('sample','review'):
+                    params=dict(month=month,building='A楼',scope=scope)
+                    sheet=read('sheet',**params)
+                    lines=[dict(recordId=row['inventory']['recordId'],expectedVersion=row['version'],
+                                expectedBookQuantity=row['inventory']['quantity'],actualQuantity=None,
+                                confirmer=None,note='') for row in sheet['lines']]
+                    request=dict(**params,expectedVersion=sheet['version'],balance=True,lines=lines,
+                                 clientMutationId='balance-'+scope,confirmer=person)
+                    client.cookies.set('fixture','engineer')
+                    self.assertNotIn('lighthouseStocktakeBalance',read('session')['principal'])
+                    write('bulk-confirm',request,403)
+                    client.cookies.set('fixture','writer')
+                    write('bulk-confirm',{**request,'lines':[{**lines[0],'actualQuantity':99}]},409)
+                    batch=write('bulk-confirm',request,202)
+                    self.assertEqual(write('bulk-confirm',request,202)['id'],batch['id'])
+                    for _ in range(80):
+                        job=read('bulk-status',**params,id=batch['id'])
+                        if job['status'] not in ('queued','running'):
+                            break
+                        time.sleep(.15)
+                    self.assertEqual((job['scope'],job['status']), (scope,'success'),job)
+                    saved=read('sheet',**params)
+                    self.assertTrue(all(row['status']=='confirmed' and row['actualQuantity']==row['inventory']['quantity']
+                                        for row in saved['lines']))
+                    restored=write('bulk-undo',dict(**params,expectedVersion=saved['version'],
+                        batchId=saved['latestBulk']['id'],clientMutationId='balance-undo-'+scope))
+                    self.assertEqual(restored['scope'],scope)
+                    self.assertTrue(all(row['status']=='draft' and row['actualQuantity'] is None for row in restored['lines']))
+
     def test_grants_stay_with_account_and_building(self):
         with tempfile.TemporaryDirectory() as folder:
             runtime=SimpleNamespace(auth_manager=Auth(),state_store=SimpleNamespace(db_path=Path(folder)/'db'))

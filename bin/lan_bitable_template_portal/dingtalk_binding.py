@@ -2,7 +2,7 @@
 import re
 import time
 from .dingtalk_connector import timestamp, formatted
-from .dingtalk_inbox import digest, version, DingTalkError, source_allowed, RECALLS
+from .dingtalk_inbox import digest, version, DingTalkError, source_allowed, RECALLS, ignored
 from .dingtalk_match import progress_times, replace_progress
 from .dingtalk_reconcile import (notice, NAME, field_name, Reconcile, end_conflict, RECEIPTS,
                                 NOTICE_TYPE_BY_WORK_TYPE, query_record_by_id, update_bitable_record_fields)
@@ -14,6 +14,43 @@ from upload_event_module.services.handlers.base import notice_field_text
 MANUAL = 'ding_manual_binding'
 
 
+def review(inbox, session, body):
+    owner=session['user']['open_id']
+    profile,cid=body.get('profile'),body.get('cid')
+    items=body.get('items')
+    if (not isinstance(profile,str) or not isinstance(cid,str) or not cid or
+            not isinstance(items,list) or not 1<=len(items)<=100 or body.get('decision') not in ('ignore','restore')):
+        raise DingTalkError('请在同一群选择 1 至 100 条待处理通告。')
+    cfg=inbox.check(owner,profile)
+    inbox.connector.group(profile,cid)
+    room=digest(profile,cid)
+    timeline=inbox.controller._ding_timeline_manager()
+    timeline._write_access(session)
+    selected={}
+    checked_types=set()
+    originals=inbox.archive.by_ids(room,[i['mid'] for i in items if isinstance(i,dict) and isinstance(i.get('mid'),str)])
+    for item in items:
+        if not isinstance(item,dict):
+            raise DingTalkError('请重新选择通告。')
+        mid,proof=item.get('mid'),item.get('proof')
+        if not isinstance(mid,str) or not mid or mid in selected or not isinstance(proof,str):
+            raise DingTalkError('待核对消息无效或重复。')
+        msg=originals.get(mid)
+        parsed=notice(msg.get('text')) if msg else None
+        key=digest(room,mid)
+        if (not parsed or msg.get('conversationId')!=cid or msg.get('messageType') not in ('text','richText')
+                or not source_allowed(cfg,cid,parsed[0]) or
+                any(inbox.store.get_document(ns,key) for ns in (RECALLS,BIND,MANUAL,'ding_event_sources','ding_notice_starts'))):
+            raise DingTalkError('消息已绑定、撤回或不属于本群，请刷新。',409)
+        if parsed[0] not in checked_types:
+            timeline._user(session,parsed[0])
+            checked_types.add(parsed[0])
+        selected[mid]=proof
+    if cfg!=inbox.check(owner,profile):
+        raise DingTalkError('监听设置已变化，请刷新。',409)
+    return inbox.archive.set_review(room,owner,selected.items(),body['decision']=='restore')
+
+
 def source(inbox, owner, profile, cid, mid):
     cfg = inbox.check(owner,profile)
     inbox.connector.group(profile,cid)
@@ -21,6 +58,8 @@ def source(inbox, owner, profile, cid, mid):
     if inbox.store.get_document(RECALLS,digest(room,mid)):
         raise DingTalkError('该消息已被撤回，不能再用于时间绑定。',409)
     msg = inbox.archive.get(room,mid)
+    if msg and ignored(msg):
+        raise DingTalkError('请先恢复这条已忽略的通告，再进行绑定。',409)
     if not msg or msg.get('messageType') not in ('text','richText') or msg.get('conversationId') != cid:
         raise DingTalkError('请先读取原群当天的通告。')
     parsed = notice(msg.get('text'))

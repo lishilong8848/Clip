@@ -15,7 +15,7 @@ from upload_event_module.services.service_registry import (
     query_record_by_id, update_bitable_record_fields, upload_media_to_feishu,
 )
 from .dingtalk_connector import timestamp, formatted
-from .dingtalk_inbox import NS, RECALLS, digest, allowed, is_publisher, version, source_allowed
+from .dingtalk_inbox import NS, RECALLS, digest, allowed, is_publisher, version, source_allowed, ignored
 from .notice_history import NAMESPACE, ledger_timestamp
 from .portal_service import external_real_write_guard
 from .workbench_lite import NOTICE_TYPE_BY_WORK_TYPE
@@ -55,10 +55,10 @@ def approval(reply, original, rule):
     quote = reply.get('quotedMessage') or {}
     sender = reply.get('senderId')
     if (not rule.get('approval') or not isinstance(sender, str) or not sender or sender != sender.strip()
-            or not original or not is_publisher(rule, original.get('senderId'))
+            or not original or ignored(original) or not is_publisher(rule, original.get('senderId'))
             or sender == original['senderId']
             or (rule.get('allApprovers') is not True and sender not in rule.get('approvers', ()))
-            or reply.get('messageType') != 'reply' or reply.get('_edits') or original.get('_edits')
+            or reply.get('messageType') not in ('reply','text') or reply.get('_edits') or original.get('_edits')
             or original.get('messageType') not in ('text','richText')
             or not original.get('messageId') or not original.get('conversationId')
             or not timestamp(original.get('createTime'))
@@ -122,8 +122,8 @@ def candidates(store, since):
                'title': NAME.search(text)[1].strip().rstrip('；;')}
         found.setdefault(key, {})[op] = row
 
-    for op in store.list_notice_remote_operations(status='completed', limit=1000, newest_first=True):
-        if op['created_at'] < since:
+    for op in store.list_notice_remote_operations(status='completed', limit=1000, newest_first=True, updated_since=since):
+        if max(op['created_at'],op.get('updated_at',0)) < since:
             continue
         result, request = op['result'], op['request']
         if result.get('dingtalk_delivery_state') == 'superseded' or result.get('robot_delivery_state') == 'superseded':
@@ -161,7 +161,9 @@ def candidates(store, since):
 
 def unique(index, msg):
     items = index.get(notice(msg.get('text')), {})
-    hits = [r for r in items.values() if abs(r['created'] - timestamp(msg['createTime'])) < 86400]
+    sent = timestamp(msg['createTime'])
+    # Delayed dispatch is eligible only with a recorded DingTalk receipt at that second.
+    hits = [r for r in items.values() if abs(r['created'] - sent) < 86400 or sent and int(r.get('sent') or 0)==sent]
     return hits[0] if len(hits) == 1 else None
 
 
@@ -693,7 +695,7 @@ class Reconcile:
         from .event_notice_delivery import OPS
         events = DingEvents(self)
         hits, totals = [], {'synced': 0, 'confirmed': 0, 'photo': 0, 'review': 0, 'pending': 0, 'event':0, 'edited':0, 'bound':0}
-        totals.update(edit_wait=0,duplicate_wait=0,duplicate=0,duplicate_check=0)
+        totals.update(edit_wait=0,duplicate_wait=0,duplicate=0,duplicate_check=0,ignored=0)
         outcomes = {}
         conflicts = set()
         history_cache = {}
@@ -703,6 +705,8 @@ class Reconcile:
                 index = candidates(self.store, time.time() - 2*86400)
             return index
         def match(m):
+            if ignored(m):
+                return None
             key = m['messageId']
             if (parsed := notice(m.get('text'))) and parsed[1]=='start' and self.store.get_document(STARTS,digest(self.room,key)):
                 return None
@@ -738,10 +742,14 @@ class Reconcile:
             parsed = notice(msg.get('text'))
             if msg.get('conversationId') != self.cid or parsed and not self.accepts(msg,parsed[0]):
                 continue
-            if not parsed and not (self.rule['approval'] and msg.get('messageType')=='reply'
+            quoted_reply=msg.get('messageType')=='reply' or (msg.get('messageType')=='text' and bool(msg.get('quotedMessage')))
+            if not parsed and not (self.rule['approval'] and quoted_reply
                                   or self.rule['photos'] and self.inbox.connector.images(msg)):
                 continue
             revision = digest(version(msg))
+            if ignored(msg):
+                totals['ignored']+=1
+                continue
             receipt = 'action:' + digest(self.room, mid, self.rule)
             previous = self.store.get_document(NS, receipt)
             trusted = is_publisher(self.rule, msg.get('senderId')) and msg.get('messageType') in ('text','richText')
@@ -821,12 +829,14 @@ class Reconcile:
                     state = self.correct(hit, msg)
                     if state in ('synced','bound'):
                         self.store.put_document(BIND,digest(self.room,mid),{**hit,'done':True})
-                elif (self.rule['approval'] and msg.get('messageType') == 'reply'
+                elif (self.rule['approval'] and quoted_reply
                       and PERMISSION_REPLY.fullmatch(str(msg.get('text') or '').strip())):
+                    self.sync_stage='quote'
                     parent = self.inbox.archive.get(self.room, (msg.get('quotedMessage') or {}).get('messageId'))
                     hit = match(parent) if parent else None
                     state = self.approve(hit, parent, msg) if hit else 'review'
                 elif self.rule['photos'] and self.inbox.connector.images(msg) and is_publisher(self.rule, msg.get('senderId')):
+                    self.sync_stage='photo'
                     state = self.photo(msg, hits)
                 elif expected:
                     state = 'review'
@@ -846,7 +856,7 @@ class Reconcile:
                             type(exc).__name__, digest(self.room,mid)[:10])
                 totals['pending'] += 1
                 outcomes[mid] = revision, 'pending'
-            if normal and outcomes.get(mid, ('',''))[1] in ('pending','review'):
+            if outcomes.get(mid, ('',''))[1] in ('pending','review'):
                 self.store.put_document(NS,receipt,{'version':revision,'result':outcomes[mid][1],'stage':self.sync_stage})
         self.inbox.archive.results(self.room, outcomes)
         return totals
