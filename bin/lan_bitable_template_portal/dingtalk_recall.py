@@ -359,6 +359,11 @@ def handle(worker,key,job):
         return 'review'
     if key!=digest(worker.room,job['mid']) or msg.get('messageId')!=job['mid']:
         raise Review('原消息标识不一致')
+    from .dingtalk_duplicates import STARTS
+    if (store.get_document(STARTS,key) and not store.get_document(BIND,key)
+            and not store.get_document(LINKS,key)):
+        # The duplicate never created a notice. Its withdrawal cannot undo the original.
+        return 'ignored'
     worker.guard(work)
     if 'action' not in job:
         job['work']=work

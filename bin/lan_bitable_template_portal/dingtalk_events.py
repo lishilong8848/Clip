@@ -130,11 +130,13 @@ class DingEvents:
             self.store.put_document(LINKS, self.key(msg), {'event_id': row['event_id'], 'op': hit['op'],
                 'sender': msg['senderId'], 'sent': timestamp(msg['createTime']), 'version': digest(op['intent']['text'])})
 
-    def ingest(self, msg, action):
+    def ingest(self, msg, action, *, expected_event=''):
         w = self.worker
         key = self.key(msg)
         previous = self.store.get_document(LINKS, key)
         if previous:
+            if expected_event and previous['event_id'] != expected_event:
+                return 'review'
             if digest(msg['text']) != previous['version'] or previous.get('retry_edit'):
                 return self.edit(msg, previous)
             return 'event'
@@ -180,6 +182,8 @@ class DingEvents:
                 if last['intent'].get('action') == action and last['intent'].get('text') == msg['text']:
                     return 'review'
             event = row['event_id']
+        if expected_event and event != expected_event:
+            return 'review'
         route = None
         if w.rule.get('forward') and not local_level(meta['level']):
             if meta['level'] != 'I3':

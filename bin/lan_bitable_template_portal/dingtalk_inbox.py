@@ -95,6 +95,8 @@ class Archive:
                 room TEXT, mid TEXT, version TEXT, result TEXT, PRIMARY KEY(room,mid))""")
             db.execute("""CREATE TABLE IF NOT EXISTS time_jobs(
                 room TEXT, mid TEXT, fingerprint TEXT, due INTEGER, PRIMARY KEY(room,mid))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS closed_checks(
+                room TEXT, mid TEXT, revision TEXT, due INTEGER, PRIMARY KEY(room,mid))""")
             db.execute("""CREATE TABLE IF NOT EXISTS media(
                 room TEXT, mid TEXT, ref TEXT, mime TEXT, content BLOB, retry INTEGER DEFAULT 0,
                 PRIMARY KEY(room,mid,ref))""")
@@ -127,6 +129,7 @@ class Archive:
                     if version(before) != version(msg):
                         db.execute('INSERT OR REPLACE INTO changed VALUES(?,?,?)',(room,mid,observed))
                         revisions.append({'detected': formatted(observed // 1000000000),
+                                          'author':digest(room,mid,before.get('senderId'),before.get('createTime')),
                                           'text': before.get('text'), 'type': before.get('messageType')})
                         changed.append(mid)
                     elif before == msg:
@@ -182,6 +185,50 @@ class Archive:
                 JOIN outcomes AS o USING(room,mid) WHERE m.room=? AND m.stamp BETWEEN ? AND ?
                 AND o.result IN ('pending','edit_wait') ORDER BY m.stamp LIMIT 50""",
                 (room, now-86400, now-3601))]
+
+    def duplicate_window(self, room, since, now):
+        # Follow known live duplicate IDs after they leave the normal polling hour.
+        # Never feed other historical chat messages back into the dispatch pipeline.
+        with self.db() as db:
+            rows=db.execute("""SELECT m.mid,m.stamp FROM messages m JOIN outcomes o USING(room,mid)
+                LEFT JOIN changed c USING(room,mid)
+                WHERE m.room=? AND m.stamp>=? AND m.stamp<? AND (m.observed<? OR c.mid IS NOT NULL)
+                AND (o.result IN ('duplicate','duplicate_wait','duplicate_check')
+                    OR (o.result IN ('pending','review') AND m.revisions!='[]'))
+                ORDER BY m.observed LIMIT 24""",(room,max(since,now-86400),now-3600,(now-300)*10**9)).fetchall()
+        if not rows:
+            return []
+        return rows
+
+    def unresolved_notices(self, room, since, until, now):
+        # Older rows never go back to live ingestion. Rotate unsuccessful checks
+        # so an ambiguous record cannot block the rest of the archive.
+        with self.db() as db:
+            return db.execute("""SELECT m.mid,m.stamp,m.raw,o.version,o.result FROM messages m
+                JOIN outcomes o USING(room,mid) LEFT JOIN closed_checks c USING(room,mid)
+                LEFT JOIN time_jobs t USING(room,mid)
+                WHERE m.room=? AND m.stamp>=? AND m.stamp<? AND m.revisions='[]'
+                  AND o.result IN ('review','pending') AND t.mid IS NULL
+                  AND (c.mid IS NULL OR c.revision<>o.version OR c.due<=?)
+                  AND json_extract(m.raw,'$.messageType') IN ('text','richText')
+                  AND json_extract(m.raw,'$.text') LIKE '%【%】%'
+                ORDER BY COALESCE(c.due,0),m.stamp DESC LIMIT 12""",
+                (room,since,until,now)).fetchall()
+
+    def finish_closed_check(self, room, row, result, now):
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if result=='closed' or result=='review' and row['result']=='pending':
+                db.execute("""UPDATE outcomes SET result=? WHERE room=? AND mid=? AND version=?
+                    AND result=? AND EXISTS(SELECT 1 FROM messages WHERE room=? AND mid=? AND raw=?)
+                    AND NOT EXISTS(SELECT 1 FROM time_jobs WHERE room=? AND mid=?)""",
+                    (result,room,row['mid'],row['version'],row['result'],room,row['mid'],row['raw'],room,row['mid']))
+            if result=='closed':
+                db.execute('DELETE FROM closed_checks WHERE room=? AND mid=?',(room,row['mid']))
+            else:
+                delay = 300 if result=='pending' else 6*3600
+                db.execute('INSERT OR REPLACE INTO closed_checks VALUES (?,?,?,?)',
+                           (room,row['mid'],row['version'],now+delay))
 
     def queue_times(self, room, tasks):
         if not tasks:
@@ -623,7 +670,8 @@ class Inbox:
                 msg['archivedField'] = field_name(*parsed[:2]) or '发送时间'
             msg.update(mine=manage and m.get('senderId') == directory['me'], images=len(self.connector.images(m)),
                        outcome=m['_outcome'] if m['_version']==digest(version(m)) else '',
-                       edits=m['_edits'], quotedMessage=visible(m['quotedMessage']) if m.get('quotedMessage') else None)
+                       edits=[{k:v for k,v in edit.items() if k!='author'} for edit in m['_edits']],
+                       quotedMessage=visible(m['quotedMessage']) if m.get('quotedMessage') else None)
             if parsed and parsed[0]!='event' and not msg.get('otherSource') and not msg.get('recall'):
                 if msg['outcome']=='pending' and msg.get('archivedField'):
                     msg['syncStage']='history'
@@ -634,14 +682,17 @@ class Inbox:
                         msg['intakeHint']='publisher'
                     else:
                         msg['intakeHint']='new'
-            if parsed and parsed[0]!='event' and msg['outcome']=='bound':
+            if parsed and parsed[0]!='event' and msg['outcome'] in ('bound','synced'):
                 link = self.store.get_document(BIND,digest(room,m['messageId'])) or {}
                 if job_id := link.get('personal_job'):
                     job = self.runtime.service.get_job(job_id) or {}
                     msg['personalState'] = job.get('message_delivery_state') or 'unknown'
-            if parsed and msg['outcome']=='pending' and not msg.get('syncStage'):
+                elif link.get('closed'):
+                    msg['outcome']='closed'
+            if parsed and msg['outcome'] in ('pending','review') and not msg.get('syncStage'):
                 receipt = self.store.get_document(NS,'action:'+digest(room,m['messageId'],rule)) or {}
-                msg['syncStage'] = receipt.get('stage','')
+                if receipt.get('version')==m['_version']:
+                    msg['syncStage'] = receipt.get('stage','')
             result.append(msg)
         if self.view_access(owner, profile, cid) != (cfg,manage):
             raise DingTalkError('监听设置已变更，请刷新。', 409)
@@ -750,6 +801,7 @@ class Inbox:
                 return
             resumed = (self.store.get_document(NS, 'auth:' + digest(p)) or {}).get('resume_at', 0)
             def pull(cid):
+                from .dingtalk_duplicates import STARTS
                 room = digest(p, cid)
                 observed = time.time_ns()
                 rows = self.connector.messages(p, cid, now-3600, now)
@@ -767,13 +819,37 @@ class Inbox:
                 present = {m['messageId'] for m in rows}
                 pending = self.archive.changed(room)
                 current = [m for m in self.archive.rows(room, now-3600, now+1) if m['messageId'] in present]
+                # A restart can occur in the one-minute grace period. Recover only
+                # messages already held by this account and rule before the restart.
+                since = max(resumed,cfg.get('enabled_at',{}).get(room,0))
+                def held(mid):
+                    item=self.store.get_document(STARTS,digest(room,mid))
+                    return item and item.get('rule')==digest(owner,rules[cid]) and item['sent']>=since
+                watched = [r for r in self.archive.duplicate_window(room,since,now)
+                           if r['mid'] not in withdrawn and held(r['mid'])]
+                if watched:
+                    try:
+                        start=watched[0]['stamp']
+                        watched=[r for r in watched if start<=r['stamp']<start+3600]
+                        end=max(r['stamp'] for r in watched)+1
+                        ids={r['mid'] for r in watched}
+                        batch=self.connector.messages(p,cid,start,end)
+                        originals=[m for m in batch if m['messageId'] in ids and m.get('conversationId')==cid]
+                        self.archive.merge(room,originals,observed)
+                        present.update(m['messageId'] for m in originals)
+                        saved=self.archive.by_ids(room,[m['messageId'] for m in originals])
+                        current.extend(saved[m['messageId']] for m in originals
+                                       if version(saved[m['messageId']])==version(m))
+                    except Exception as exc:
+                        LOG.warning('钉钉重复通告复查待重试 %s',type(exc).__name__)
                 retries = (pending.keys() | set(self.archive.pending(room,now))) - present - withdrawn
                 for mid, m in self.archive.by_ids(room,sorted(retries)).items():
                     # Only resume an old edit tied to an existing event, never publish stale new events.
                     if (m and timestamp(m['createTime']) < now-3600
                             and self.store.get_document('ding_event_sources',digest(room,mid))):
                         current.append(m)
-                return sorted((m for m in current if m['messageId'] not in withdrawn and timestamp(m['createTime']) >= cutoff),
+                return sorted((m for m in current if m['messageId'] not in withdrawn and (
+                    timestamp(m['createTime']) >= cutoff or m['messageId'] in present and held(m['messageId']))),
                               key=lambda m:m['createTime']), pending, rows
             with ThreadPoolExecutor(max_workers=3) as pool:
                 futures = {pool.submit(pull, cid):cid for cid in rules}
@@ -810,6 +886,10 @@ class Inbox:
                         if worker:
                             for name, total in worker.backfill_times(fresh, now).items():
                                 counts[name] = counts.get(name, 0) + total
+                        if (rule.get('notices') or rule.get('time')) and has_publishers(rule):
+                            from .dingtalk_reconcile import Reconcile
+                            verifier = worker or Reconcile(self,cfg,cid)
+                            verifier.recheck_closed(now, max(now-3600,self.cutoff(cfg,p,cid)), received)
                         status[cid] = {'at': now, 'count': len(received), **counts, **gap, **alerts}
                         if cid in self.recall_streams:
                             status[cid]['recallReady']=bool(self.recall_streams[cid].get('ready'))

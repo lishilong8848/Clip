@@ -15,7 +15,18 @@ const stateLabels:Record<string,string>={synced:'发送时间已核对',confirme
 const stages:Record<string,string>={parse:'通告解析待重试',access:'请核对接入权限',lookup:'正在核对已有通告',busy:'同一通告办理中',create:'多维登记待核验',verify:'目标记录待核验',update:'更新写入待核验',plan:'关联计划待核验',projection:'活动列表同步中',personal:'飞书接收人或通知队列待核验'};
 const personal:Record<string,string>={sent:'已登记 · 飞书已送达',pending:'已登记 · 飞书投递中',blocked:'已登记 · 飞书投递已停止',verification_required:'已登记 · 飞书回执待核验',unknown:'已登记 · 无可用投递回执'};
 const intake:Record<string,string>={disabled:'未开启自动接入',publisher:'不在发布人范围内',new:'已识别 · 待核对通告'};
-stages.history='历史通告 · 请在通告办理中核对';
+Object.assign(stateLabels,{closed:'已核对 · 通告已结束',duplicate_wait:'重复开始／新增 · 待复查',duplicate:'重复开始／新增 · 已提醒',duplicate_check:'重复开始／新增 · 提醒回执待核对'});
+stages.history='历史通告 · 待核对原单';
+const reviewReasons:Record<string,string>={
+  identity:'存在同名或关联冲突',no_target:'未找到唯一原单',approval:'许可确认未完成',photos:'缺少现场照片',
+  operation:'请核对作业状态',plan:'请核对关联计划',timeline:'请核对关联时间',time_conflict:'时间与原单不符',
+  duplicate:'重复消息与原单不符',parse:'通告要素不完整',lookup:'原单无法唯一确认',verify:'请核对目标记录',
+};
+function outcomeLabel(m:Message){
+  const stage=m.syncStage||'';
+  if(m.outcome==='review')return reviewReasons[stage]?'需核对 · '+reviewReasons[stage]:stateLabels.review;
+  return personal[m.personalState||''] || stages[stage] || stateLabels[m.outcome||''];
+}
 const today=()=>new Date(Date.now()+28800000).toISOString().slice(0,10);
 const day=ref(today()), profile=ref(''), profiles=ref<(Person & {org:string;current:boolean})[]>([]), rev=ref(0);
 const groups=ref<Group[]>([]), cid=ref(''), filter=ref(''), word=ref(''), messages=ref<Message[]>([]), reviewOnly=ref(false);
@@ -147,8 +158,18 @@ function togglePin(id:string){
     if(account===profile.value)pinned.value=data.pinned;
   });
 }
-const needsReview=(m:Message)=>['review','pending','edit_wait'].includes(m.outcome||'') || ['blocked','verification_required'].includes(m.personalState||'');
+const needsReview=(m:Message)=>m.recall?m.recall==='review':!m.otherSource && (
+  ['review','pending','edit_wait','duplicate_check','duplicate_wait','duplicate'].includes(m.outcome||'') ||
+  ['blocked','verification_required'].includes(m.personalState||''));
 const reviewCount=computed(()=>messages.value.filter(needsReview).length);
+const summary=computed(()=>{
+  const counts:Record<string,number>={};
+  for(const m of messages.value){
+    if(!m.recall && !m.otherSource && m.outcome)counts[m.outcome]=(counts[m.outcome]||0)+1;
+  }
+  return Object.entries({bound:'已绑定',synced:'已校时',closed:'已结束',event:'已接入',edited:'已更正',confirmed:'许可确认',photo:'现场照片'})
+    .filter(([key])=>counts[key]).map(([key,label])=>label+' '+counts[key]).join(' · ');
+});
 const displayed=computed(()=>messages.value.filter(m=>{
   if(archivedOnly.value&&!m.archivedField||reviewOnly.value&&!needsReview(m))return false;
   if(!match(m.sender||'',sender.value)||!match([m.text,m.sender,m.quotedMessage?.text].join(' '),word.value))return false;
@@ -470,13 +491,11 @@ onBeforeUnmount(()=>{++seq;historyRead?.abort();cancelLogin();abort.abort();clea
           <span>{{[dateLabel,titleQuery,sender,categories[category],actions[action],({photo:'含图片',reply:'引用回复',edited:'已修改'} as Record<string,string>)[media]].filter(Boolean).join(' · ')}}</span>
           <button @click="resetFilters">清除筛选</button>
         </div>
-        <div v-if="info.error || info.deadline_error || info.deadline_pending || info.overdue || reviewCount || reviewOnly || info.event || info.bound || info.synced || info.edited || info.confirmed || info.photo" class="summary">
+        <div v-if="info.error || info.deadline_error || info.deadline_pending || info.overdue || reviewCount || reviewOnly || summary" class="summary">
           <span v-if="info.overdue">超时 {{info.overdue}} 条</span>
           <span v-if="info.deadline_error || info.deadline_pending">时限提醒待重试</span>
           <button v-if="reviewCount || reviewOnly" @click="reviewOnly=!reviewOnly">{{reviewOnly?'显示全部消息':'仅看待核对 · '+reviewCount}}</button>
-          {{info.bound?'已绑定 '+info.bound:''}}
-          {{info.error||''}} {{info.synced?'已校时 '+info.synced:''}} {{info.event?'已接入 '+info.event:''}} {{info.edited?'已更正 '+info.edited:''}}
-          {{info.confirmed?'许可确认 '+info.confirmed:''}} {{info.photo?'现场照片 '+info.photo:''}} {{info.review?'需核对 '+info.review+' 条':''}} {{info.pending?'等待同步 '+info.pending+' 条':''}}
+          {{info.error||''}} {{summary}}
         </div>
         <div class="stream" ref="viewport" aria-label="群聊记录">
           <div class="stamp">{{dateLabel}} · {{displayed.length}} 条消息{{localOnly?(loading?' · 正在核对最新消息':' · 仅显示本地记录'):''}}
@@ -492,7 +511,7 @@ onBeforeUnmount(()=>{++seq;historyRead?.abort();cancelLogin();abort.abort();clea
                 <span v-if="m.recall" class="edited">已撤回{{m.recall==='completed'?' · 已同步':m.recall==='ignored'?'':m.rolledBack?' · 已回退，飞书待核对':m.recall==='review'?' · 需人工核对':' · 处理中'}}</span>
                 <span v-else-if="m.otherSource">非指定来源 · 仅浏览</span>
                 <span v-else-if="m.intakeHint">{{intake[m.intakeHint]}}</span>
-                <span v-else-if="m.outcome" :class="{edited:needsReview(m)}">{{personal[m.personalState||''] || stages[m.syncStage||''] || stateLabels[m.outcome]}}</span>
+                <span v-else-if="m.outcome" :class="{edited:needsReview(m)}">{{outcomeLabel(m)}}</span>
                 <span v-else-if="m.archivedField" :title="m.archivedField+' · 钉钉发送于 '+m.createTime">历史通告</span>
               </div>
               <div class="bubble">

@@ -1,5 +1,6 @@
 """Project uniquely matched, trusted group messages through existing notice workflows."""
 import hashlib
+import json
 import logging
 import io
 from pathlib import Path
@@ -268,8 +269,26 @@ class Reconcile:
         work, target, name = hit['work'], hit['record'], hit['field']
         key = 'time:' + digest(work, target, hit['op'])
         sent = timestamp(msg['createTime'])
-        if not sent or not name:
+        if not sent:
             return 'review'
+        if not name:
+            if work=='event' or hit['action']!='update' or field_name(work,'update'):
+                return 'review'
+            from .dingtalk_import import parse, read, in_notice_window
+            item = parse(self.runtime.service,msg)
+            if not item or item['work']!=work or item['action']!='update':
+                return 'review'
+            self.guard(work)
+            values = read(self,item,target)
+            closed = self.runtime.service._target_status_is_finished(values.get(item['mapping']['status']))
+            if not in_notice_window(self.runtime.service,item,values,closed=closed):
+                return 'review'
+            if closed:
+                conflict = end_conflict(self.store,work,target,sent)
+                if conflict:
+                    return conflict
+                hit['closed']=True
+            return 'bound'
         if work == 'maintenance' and hit['action'] == 'start':
             prior_start = (self.store.get_document(RECEIPTS,'record:'+work+':'+target) or {}).get('start')
             if prior_start and prior_start != sent:
@@ -457,22 +476,26 @@ class Reconcile:
                       msg.get('senderId'), msg.get('createTime'), version(msg))
 
     def queue_times(self, rows):
+        from .dingtalk_duplicates import STARTS
         enabled = self.cfg.get('enabled_at', {}).get(self.room, 0)
         jobs = [(m['messageId'], self._time_proof(m)) for m in rows
                 if self.rule.get('time') and m.get('conversationId') == self.cid
                 and is_publisher(self.rule, m.get('senderId')) and m.get('messageType') in ('text','richText')
                 and timestamp(m['createTime']) >= enabled and (parsed := notice(m.get('text')))
-                and self.accepts(m,parsed[0])]
+                and self.accepts(m,parsed[0]) and not self.store.get_document(STARTS,digest(self.room,m['messageId']))]
         if jobs:
             self.inbox.archive.queue_times(self.room, jobs)
 
     def _correct_history(self, msg, index, cache):
+        from .dingtalk_duplicates import STARTS
         from .dingtalk_import import BIND, historical_target
         from .dingtalk_events import LINKS
         mid = msg['messageId']
         key = digest(self.room, mid)
         parsed = notice(msg.get('text'))
-        if (not parsed or msg.get('_edits') or not field_name(*parsed[:2])
+        if self.store.get_document(STARTS,key):
+            return 'review'
+        if (not parsed or msg.get('_edits')
                 or not is_publisher(self.rule, msg.get('senderId'))):
             return 'review'
         work, action = parsed[:2]
@@ -504,9 +527,131 @@ class Reconcile:
             if (taken and taken.get('key') != key) or known.get(action) not in (None,timestamp(msg['createTime'])):
                 return 'review'
         result = self.correct(hit,msg,historical=True)
-        if result == 'synced' and not bound:
+        if result in ('synced','bound') and not bound:
             self.store.put_document(BIND,key,{**hit,'done':True})
         return result
+
+    def _closed_proof(self, msg, parsed, index, cache):
+        """Read-only confirmation. A missing active card is never a completion receipt."""
+        from .dingtalk_import import BIND, parse, resolve, read, in_notice_window, existing_event
+        from .dingtalk_duplicates import STARTS
+        from .dingtalk_match import progress_times
+        from upload_event_module.services.handlers.base import notice_field_text
+
+        work, action = parsed[:2]
+        key = digest(self.room,msg['messageId'])
+        manual = self.store.get_document('ding_manual_binding',key)
+        bound = self.store.get_document(BIND,key)
+        if manual or self.store.get_document(STARTS,key) or (bound and (bound.get('personal_job') or bound.get('expected_patch') or bound.get('import_applied'))):
+            return 'review'
+        service=self.runtime.service
+        sent=timestamp(msg['createTime'])
+        title=NAME.search(msg['text'])[1].strip().rstrip('；;')
+        if work=='event':
+            from .dingtalk_events import DingEvents, LINKS, local_level
+            events=DingEvents(self)
+            meta=events.parse(msg)
+            if not self.rule.get('time') or local_level(meta.get('level')) or self.store.get_document(LINKS,key):
+                return 'review'
+            match=existing_event(self,meta,cache)
+            if not match:
+                return 'review'
+            target,fields=match
+            if any(row.get('state')!='ended' or row.get('target_record_id')!=target
+                   for row in events.matches(meta)):
+                return 'review'
+            start=ledger_timestamp(service,fields.get(field_name(work,'start')))
+            end=ledger_timestamp(service,fields.get(field_name(work,'end')))
+            if not start or not end or not start<=sent*1000<=end:
+                return 'review'
+        else:
+            item = parse(service,msg)
+            if not item:
+                return 'review'
+            target = resolve(self,item,cache=cache,closed_only=True)
+            if not target:
+                return 'review'
+            fields=read(self,item,target)
+            if (not service._target_status_is_finished(fields.get(item['mapping']['status']))
+                    or not in_notice_window(service,item,fields,closed=True)):
+                return 'review'
+        if not target or (bound and (bound.get('record'),bound.get('work'),bound.get('action'))!=(target,work,action)):
+            return 'review'
+        if any(hit['record']!=target for hit in index.get(parsed,{}).values()):
+            return 'review'
+        conflict=end_conflict(self.store,work,target,sent)
+        if conflict:
+            return conflict
+        name=field_name(work,action)
+        if action=='update':
+            if name and sent*1000 not in [ledger_timestamp(service,t) for t in progress_times(notice_field_text(fields.get(name)))]:
+                return 'review'
+        else:
+            if not name or ledger_timestamp(service,fields.get(name))!=sent*1000:
+                return 'review'
+            slot = digest(work,target,action,-1)
+            known = self.store.get_document(RECEIPTS,'record:'+work+':'+target) or {}
+            if self.store.get_document('ding_manual_binding','slot:'+slot) or known.get(action) not in (None,sent):
+                return 'review'
+            if self.rule.get('time'):
+                info=self.timeline.detail(self.session,work_type=work,record_id=target)
+                field=next((f for f in info['groups'][0]['fields'] if f['name']==name),None)
+                if (not field or field.get('relation_blocked') or info.get('warnings') or field['value']!=sent*1000
+                        or any(x['value']!=sent*1000 for x in field.get('linked_times',[]))):
+                    return 'review'
+        if not self.accepts(msg,work) or self.inbox.config()!=self.cfg:
+            return 'review'
+        if not bound:
+            hit = {'work':work,'record':target,'action':action,'field':name,'created':sent,'title':title,
+                   'op':'backfill:'+digest(work,target,action,sent),'done':True,'closed':True}
+            self.store.put_documents(BIND,{key:hit},only_missing=True)
+            if self.store.get_document(BIND,key)!=hit:
+                return 'review'
+        return 'closed'
+
+    def recheck_closed(self, now, until, received):
+        # Only revisit unresolved text originals. No calls to ingest, projection,
+        # time correction or delivery are allowed in this path.
+        archive = self.inbox.archive
+        since = self.cfg.get('enabled_at',{}).get(self.room,0)
+        rows = archive.unresolved_notices(self.room,since,until,now)
+        if not rows:
+            return
+        fresh = {m['messageId']:m for m in received}
+        cache, index = {}, None
+        older = [row['stamp'] for row in rows if row['stamp']<now-3600]
+        if older:
+            # One complete hour per pass; never fetch once per message.
+            end=max(older)+1
+            try:
+                batch=self.inbox.connector.messages(self.profile,self.cid,end-3600,end)
+            except Exception as exc:
+                LOG.warning('历史通告重新核验暂未完成 %s', type(exc).__name__)
+                return
+            fresh.update({m['messageId']:m for m in batch if end-3600<=timestamp(m['createTime'])<end})
+        for row in rows:
+            if self.inbox.stop.is_set() or self.cfg!=self.inbox.config():
+                return
+            if older and row['stamp']<end-3600:
+                continue
+            result='review'
+            try:
+                msg=fresh.get(row['mid'])
+                original=json.loads(row['raw'])
+                parsed=notice((msg or {}).get('text'))
+                if (parsed and not msg.get('_edits')
+                        and msg.get('messageType') in ('text','richText')
+                        and is_publisher(self.rule,msg.get('senderId')) and self.accepts(msg,parsed[0])
+                        and digest(version(msg))==row['version']
+                        and self._time_proof(original)==self._time_proof(msg)):
+                    self.guard(parsed[0])
+                    if index is None:
+                        index=candidates(self.store,min(r['stamp'] for r in rows)-86400)
+                    result=self._closed_proof(msg,parsed,index,cache)
+            except Exception as exc:
+                LOG.warning('已结束通告核验待重试 %s',type(exc).__name__)
+                result='pending'
+            archive.finish_closed_check(self.room,row,result,now)
 
     def backfill_times(self, fresh, now):
         # This path must not invoke process(), import a notice, close it or dispatch messages.
@@ -540,13 +685,15 @@ class Reconcile:
 
     def process(self, rows):
         from .dingtalk_import import BIND, ingest, observe
+        from .dingtalk_duplicates import STARTS, check
         self._human_members = None
         self.target_cache = {}
         index = None
         from .dingtalk_events import DingEvents, LINKS
+        from .event_notice_delivery import OPS
         events = DingEvents(self)
         hits, totals = [], {'synced': 0, 'confirmed': 0, 'photo': 0, 'review': 0, 'pending': 0, 'event':0, 'edited':0, 'bound':0}
-        totals['edit_wait'] = 0
+        totals.update(edit_wait=0,duplicate_wait=0,duplicate=0,duplicate_check=0)
         outcomes = {}
         conflicts = set()
         history_cache = {}
@@ -557,6 +704,8 @@ class Reconcile:
             return index
         def match(m):
             key = m['messageId']
+            if (parsed := notice(m.get('text'))) and parsed[1]=='start' and self.store.get_document(STARTS,digest(self.room,key)):
+                return None
             bound = self.store.get_document(BIND,digest(self.room,key))
             fresh = unique(recent(),m)
             if bound and fresh and bound['record'] != fresh['record']:
@@ -583,7 +732,7 @@ class Reconcile:
                 if hit:
                     hits.append((m, hit))
         by_id = {m['messageId']: h for m,h in hits}
-        for msg in rows:
+        for msg in sorted(rows,key=lambda m:m['createTime']):
             mid = msg['messageId']
             self.sync_stage = ''
             parsed = notice(msg.get('text'))
@@ -610,32 +759,59 @@ class Reconcile:
                 totals['review'] += 1
                 outcomes[mid] = revision, 'review'
                 continue
-            if msg['_edits'] and not inbound:
-                totals['review'] += 1
-                outcomes[mid] = revision, 'review'
-                continue
-            if previous and previous.get('version') == revision and previous.get('result') != 'pending':
+            if previous and previous.get('version') == revision and previous.get('result') not in ('pending','review','duplicate_wait'):
                 totals[previous['result']] += 1
                 outcomes[mid] = revision, previous['result']
                 continue
             state = ''
             try:
+                expected = ''
+                if trusted and parsed and (normal or inbound or self.rule['time']):
+                    self.sync_stage='duplicate'
+                    state, expected = check(self,events,msg,parsed)
+                    if state:
+                        totals[state] += 1
+                        outcomes[mid] = revision,state
+                        self.store.put_document(NS,receipt,{'version':revision,'result':state,'stage':'duplicate'})
+                        continue
+                    self.sync_stage=''
+                    if expected:
+                        # Retain all revisions in the archive. Only this validated correction
+                        # may use the regular stage pipeline as a new update/end.
+                        msg = {**msg,'_edits':[]}
+                if msg['_edits'] and not inbound:
+                    totals['review'] += 1
+                    outcomes[mid] = revision,'review'
+                    continue
                 if trusted and parsed and not msg['_edits'] and (normal or inbound or self.rule['time']):
-                    if not context:
+                    if not context or expected:
                         hit = match(msg)
+                        if expected and hit:
+                            if inbound:
+                                op = self.store.get_document(OPS,hit['op']) or {}
+                                if op.get('intent',{}).get('event_id')!=expected:
+                                    conflicts.add(mid)
+                            elif hit['record']!=expected:
+                                conflicts.add(mid)
                         if mid in conflicts:
                             totals['review'] += 1
                             outcomes[mid] = revision, 'review'
                             continue
                         if hit:
                             by_id[mid] = hit
-                    observe(self,msg,parsed)
+                    if not expected:
+                        observe(self,msg,parsed)
                 if inbound and (msg['_edits'] or mid not in by_id and self.store.get_document(LINKS,events.key(msg))):
                     state = events.ingest(msg, parsed[1])
                 elif inbound and mid not in by_id:
-                    state = 'review' if recent().get(parsed) else events.ingest(msg, parsed[1])
+                    if recent().get(parsed):
+                        state='review'
+                    elif expected:
+                        state=events.ingest(msg,parsed[1],expected_event=expected)
+                    else:
+                        state=events.ingest(msg,parsed[1])
                 elif normal and (mid not in by_id or by_id[mid].get('op','').startswith('import:')):
-                    state = 'review' if recent().get(parsed) else ingest(self,msg)
+                    state = 'review' if recent().get(parsed) else ingest(self,msg,expected_target=expected)
                     if state == 'bound':
                         hits.append((msg,self.store.get_document(BIND,digest(self.room,mid))))
                 elif trusted and (self.rule['time'] or inbound or normal) and mid in by_id:
@@ -643,7 +819,7 @@ class Reconcile:
                     if inbound:
                         events.capture_existing(msg, hit)
                     state = self.correct(hit, msg)
-                    if state=='synced':
+                    if state in ('synced','bound'):
                         self.store.put_document(BIND,digest(self.room,mid),{**hit,'done':True})
                 elif (self.rule['approval'] and msg.get('messageType') == 'reply'
                       and PERMISSION_REPLY.fullmatch(str(msg.get('text') or '').strip())):
@@ -652,7 +828,9 @@ class Reconcile:
                     state = self.approve(hit, parent, msg) if hit else 'review'
                 elif self.rule['photos'] and self.inbox.connector.images(msg) and is_publisher(self.rule, msg.get('senderId')):
                     state = self.photo(msg, hits)
-                elif self.rule['time'] and trusted and parsed and parsed[0]=='maintenance' and parsed[1] in ('start','end'):
+                elif expected:
+                    state = 'review'
+                elif self.rule['time'] and trusted and parsed and parsed[0]!='event':
                     state = self._correct_history(msg,recent(),history_cache)
                 elif self.rule['time'] and trusted and parsed:
                     state = 'review'
@@ -668,7 +846,7 @@ class Reconcile:
                             type(exc).__name__, digest(self.room,mid)[:10])
                 totals['pending'] += 1
                 outcomes[mid] = revision, 'pending'
-            if normal and outcomes.get(mid) == (revision, 'pending'):
-                self.store.put_document(NS,receipt,{'version':revision,'result':'pending','stage':self.sync_stage})
+            if normal and outcomes.get(mid, ('',''))[1] in ('pending','review'):
+                self.store.put_document(NS,receipt,{'version':revision,'result':outcomes[mid][1],'stage':self.sync_stage})
         self.inbox.archive.results(self.room, outcomes)
         return totals

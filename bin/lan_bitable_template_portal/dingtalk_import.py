@@ -138,7 +138,7 @@ def _target_rows(worker, kind, work, names, cache):
     return rows
 
 
-def resolve(worker, item, *, cache=None):
+def resolve(worker, item, *, cache=None, closed_only=False):
     """Require a complete target read and an independent live check for unsaved local jobs."""
     service=worker.runtime.service
     kind,work,f=item['kind'],item['work'],item['mapping']
@@ -149,6 +149,7 @@ def resolve(worker, item, *, cache=None):
     def same(title):
         return bool(title and title_key(title)==title_key(item['title']))
     options=set()
+    finished=set()
     for row in rows:
         values=row['raw_fields']
         if not same(service._repair_management_plain_text(values.get(f['title']))):
@@ -163,13 +164,23 @@ def resolve(worker, item, *, cache=None):
         done=service._target_status_is_finished(values.get(f['status']))
         if exact:
             options.add(row['record_id'])
+            if done:
+                finished.add(row['record_id'])
         elif work == 'maintenance' and any(
                 stamp and formatted(stamp/1000)[:10] == formatted(item['window'][0]/1000)[:10]
                 for stamp in (actual[0], ledger_timestamp(service, values.get(f['actual_start'])))):
             # A changed window on the same day is not proof of another occurrence.
             return None
         elif not done or not all(actual):
+            # A separate day's ongoing task must not hide a uniquely closed occurrence.
+            # This exception is strictly for read-only checks, never admission to a write.
+            if (closed_only and all(actual)
+                    and (actual[-1] < item['window'][0] or actual[0] > item['window'][-1])
+                    and formatted(actual[0]/1000)[:10] != formatted(item['window'][0]/1000)[:10]):
+                continue
             return None
+    if closed_only:
+        return next(iter(finished)) if len(options)==1 and options==finished else None
     active=worker.inbox.controller._get_ongoing('ALL',require_available=True,include_images=False)
     for row in active:
         if service._item_work_type(row)!=work or not same(row.get('title')):
@@ -195,6 +206,17 @@ def read(worker, item, target):
             or title_key(service._repair_management_plain_text(fields.get(f['title'])))!=title_key(item['title'])):
         raise ValueError('目标记录标识已变化')
     return fields
+
+
+def in_notice_window(service, item, fields, *, closed=False):
+    """Verify the planned occurrence and bound the group timestamp by the actual lifecycle."""
+    mapping = item['mapping']
+    if not same_period(item,[ledger_timestamp(service,fields.get(k)) for k in item['times']]):
+        return False
+    start = ledger_timestamp(service,fields.get(mapping.get('actual_start') or mapping.get('start_time')))
+    end = ledger_timestamp(service,fields.get(mapping.get('actual_end') or mapping.get('end_time')))
+    stamp = item['stamp'] * 1000
+    return bool(start and start <= stamp and (stamp <= end if end else not closed))
 
 
 def link_maintenance_plan(worker, target, msg, action, *, values=None):
@@ -267,35 +289,42 @@ def link_maintenance_plan(worker, target, msg, action, *, values=None):
     return worker.store.link_ding_maintenance_plan(payload)
 
 
+def existing_event(worker, meta, cache):
+    from .dingtalk_match import event_identity
+    service = worker.runtime.service
+    kind = '事件通告'
+    f = get_field_config(kind)
+    if not all(meta.get(k) for k in ('occurrence_time','building','level','summary')):
+        return None
+    names = [f[k] for k in ('occurrence_time','building','level','alarm_desc')]
+    matches = {r['record_id'] for r in _target_rows(worker,kind,'event',names,cache)
+               if event_identity(service,meta,r['raw_fields'],f)}
+    if len(matches) != 1:
+        return None
+    target = matches.pop()
+    ok, record = query_record_by_id(target,kind)
+    if not ok or not record or record.get('record_id') != target:
+        raise ValueError('事件记录未读回')
+    values = record['fields']
+    return (target, values) if event_identity(service,meta,values,f) else None
+
+
 def historical_target(worker, msg, parsed, cache):
     """Read existing records only. Never use ingest/projection for a missed notice."""
-    from .dingtalk_match import event_identity
     from .event_notice_delivery import SCOPES
     from .event_notice_web import parse_event_metadata
     work, action = parsed[:2]
     service = worker.runtime.service
     name = field_name(work, action)
     sent = timestamp(msg['createTime'])
-    if not name:
+    if not name and not (work!='event' and action=='update'):
         return None
     if work == 'event':
-        kind = '事件通告'
-        f = get_field_config(kind)
         meta = parse_event_metadata(service,msg['text'],SCOPES)
-        if not all(meta.get(k) for k in ('occurrence_time','building','level','summary')):
+        match = existing_event(worker,meta,cache)
+        if not match:
             return None
-        names = [f[k] for k in ('occurrence_time','building','level','alarm_desc')]
-        matches = {r['record_id'] for r in _target_rows(worker,kind,work,names,cache)
-                   if event_identity(service,meta,r['raw_fields'],f)}
-        if len(matches) != 1:
-            return None
-        target = matches.pop()
-        ok, record = query_record_by_id(target,kind)
-        if not ok or not record or record.get('record_id') != target:
-            raise ValueError('事件记录未读回')
-        values = record['fields']
-        if not event_identity(service,meta,values,f):
-            return None
+        target, values = match
     else:
         item = parse(service,msg)
         if not item:
@@ -429,7 +458,7 @@ def projection(worker, item, target, values):
     runtime.clear_payload_cache()
 
 
-def ingest(worker, msg):
+def ingest(worker, msg, *, expected_target=''):
     worker.sync_stage = 'parse'
     item=parse(worker.runtime.service,msg)
     if not item:
@@ -442,13 +471,29 @@ def ingest(worker, msg):
     worker.sync_stage = 'access'
     worker.guard(work)
     seen=worker.store.get_document(BIND,mid)
+    if seen and (seen.get('action')!=action or seen.get('work')!=work
+                 or expected_target and seen.get('record')!=expected_target):
+        worker.sync_stage='identity'
+        return 'review'
     if seen and seen.get('done'):
         return 'bound'
     worker.sync_stage = 'lookup'
     target=resolve(worker,item,cache=getattr(worker,'target_cache',None))
-    if target is None or seen and target and target!=seen['record']:
+    if target is None or seen and target and target!=seen['record'] or expected_target and target!=expected_target:
+        worker.sync_stage='identity'
         return 'review'
     previous=worker.store.get_document(BIND,'occurrence:'+signature) or {}
+    if expected_target and previous.get('mid') and previous['mid']!=mid:
+        prior=worker.store.get_document(BIND,previous['mid']) or {}
+        if prior.get('created',0)>=item['stamp'] or prior.get('action')=='end':
+            worker.sync_stage='time_conflict'
+            return 'review'
+    if expected_target and any(
+            op.get('operation_type') in ('update','qt_update','end','qt_end') and
+            op.get('status') not in ('failed','cancelled') and op.get('created_at',0)>item['stamp']
+            for op in worker.store.list_notice_remote_operations_for_target(expected_target)):
+        worker.sync_stage='time_conflict'
+        return 'review'
     if previous and previous['record']!=target:
         if not target and previous.get('mid')==mid and previous.get('created'):
             # A new row can be visible by ID before it reaches Bitable search.
@@ -458,6 +503,7 @@ def ingest(worker, msg):
     created=bool(previous.get('created') and previous.get('mid') == mid)
     if not target:
         if action!='start' or seen:
+            worker.sync_stage='no_target'
             return 'review'
         if _in_flight(worker,item):
             worker.sync_stage = 'busy'
@@ -494,25 +540,41 @@ def ingest(worker, msg):
                     op.get('operation_type') in ('end','qt_end') and op.get('status')=='completed'
                     for op in worker.store.list_notice_remote_operations_for_target(target)):
                 return 'review'
-        if done and action!='end' and not (work=='maintenance' and action=='start' and not created):
-            return 'review'
+        if done and action!='end':
+            # Late starts/updates must never resurrect an item in either active list.
+            conflict=end_conflict(worker.store,work,target,item['stamp'])
+            if conflict:
+                return conflict
+            if action=='update' and not in_notice_window(worker.runtime.service,item,fields,closed=True):
+                worker.sync_stage='time_conflict'
+                return 'review'
         hit={'work':work,'record':target,'title':item['title'],'action':action,'op':'import:'+digest(signature,action,mid if action=='update' else ''),
              'field':field_name(work,action),'created':item['stamp'],'baseline':None}
         if seen and seen.get('import_applied'):
             hit['import_applied']=True
         # A completed Lighthouse notice has already run its close workflow. Only
         # a previously interrupted import of this same message needs projection.
-        if (action=='start' and not created or done and not seen):
-            prior_time=ledger_timestamp(worker.runtime.service,fields.get(hit['field']))
-            if not prior_time and (not done or fields.get(hit['field']) not in (None,'',[])):
+        resume_end = (action=='end' and seen and (seen.get('import_applied') or (
+            seen.get('expected_patch') and all(fields.get(k)==v for k,v in seen['expected_patch'].items()))))
+        if done and action=='update' and not hit['field']:
+            worker.store.put_document(BIND,mid,{**hit,'done':True,'closed':True})
+            return 'bound'
+        if (action=='start' and not created or done and not resume_end):
+            if not same_period(item,[ledger_timestamp(worker.runtime.service,fields.get(k)) for k in item['times']]):
                 return 'review'
-            if prior_time and abs(prior_time-item['stamp']*1000)>12*3600000:
+            if done:
+                hit['closed']=True
+            prior_time=ledger_timestamp(worker.runtime.service,fields.get(hit['field']))
+            if action!='update' and not prior_time and (not done or fields.get(hit['field']) not in (None,'',[])):
+                return 'review'
+            if action!='update' and prior_time and abs(prior_time-item['stamp']*1000)>12*3600000:
                 return 'review'
             # Timeline owns this same record lock during its revision check and linked writes.
             worker.runtime._release_event_operation_lock(lock,owner)
             lock=None
-            hit['baseline']=prior_time
-            corrected=worker.correct(hit,msg)
+            worker.sync_stage='timeline'
+            hit['baseline']=fields.get(hit['field']) if action=='update' else prior_time
+            corrected=worker.correct(hit,msg,historical=action=='update')
             if corrected!='synced':
                 return corrected
             worker.store.put_document(BIND,mid,{**hit,'done':True})
@@ -541,11 +603,14 @@ def ingest(worker, msg):
         worker.store.put_documents(BIND,{mid:hit,'occurrence:'+signature:{'record':target,'created':created,'mid':mid}})
         if action!='start' and not done:
             if fields.get(end) or fields.get('是否涉及重要操作'):
+                worker.sync_stage='operation'
                 return 'review'
             if action=='end':
                 if requires_ali_confirmation(kind,fields) and (not fields.get('阿里确认截图') or fields.get('H楼确认') is not True):
+                    worker.sync_stage='approval'
                     return 'review'
                 if f.get('site_images') and not fields.get(f['site_images']):
+                    worker.sync_stage='photos'
                     return 'review'
             permitted={f.get(k) for k in ('status','progress','actual_end','end_time','update_time','today_in_progress')}
             patch={k:v for k,v in item['fields'].items() if k in permitted and v is not None and fields.get(k)!=v}

@@ -853,7 +853,9 @@ class InboxTests(unittest.TestCase):
         day=cli.formatted(self.now)[:10]
         text=f'【维保通告】状态：结束\n【名称】EA118_C01机房B楼机房维保\n【时间】{day} 09:30~{day} 18:30\n【位置】B楼\n【进度】维护完成'
         msg=self.msg(text=text)
-        values={'实际开始时间':(self.now-120)*1000,'实际结束时间':self.now*1000,'维保状态':'结束'}
+        values={**importer.parse(self.service,msg)['fields'],'实际开始时间':(self.now-120)*1000,
+                '实际结束时间':self.now*1000,'维保状态':'结束'}
+        values['计划开始时间'],values['计划结束时间']=importer.parse(self.service,msg)['window']
         self.worker.timeline.detail.return_value={'groups':[{'fields':[{'name':'实际结束时间','value':self.now*1000}]}]}
         with patch.object(importer,'resolve',return_value='recFirst') as resolve, \
                 patch.object(importer,'read',return_value=values),patch.object(importer,'projection') as projection, \
@@ -1566,6 +1568,324 @@ class InboxTests(unittest.TestCase):
         self.assertEqual(len({x[2] for x in self.sends}),6)
         self.insert.assert_called_once()
         self.assertFalse(self.store.list_outbox_events('notice_dingtalk'))
+
+    def duplicate_alerts(self):
+        from lan_bitable_template_portal import portal_service as portal
+        self.enterContext(patch.dict(portal.BUILDING_OPEN_ID_MAP,{'B':'ou_b','H':'ou_h'}))
+        self.enterContext(patch.object(portal,'LI_SHILONG_OPEN_ID','ou_li'))
+        return self.enterContext(patch.object(events.bot,'send_interactive_to_open_ids',return_value=(True,'ok',[])))
+
+    def process_fresh(self, offset, *messages):
+        room=self.worker.room
+        archive=self.inbox.archive
+        archive.merge(room,messages,time.time_ns())
+        fresh=archive.by_ids(room,[m['messageId'] for m in messages])
+        with patch.object(chat.time,'time',return_value=self.now+offset):
+            return self.worker.process(list(fresh.values()))
+
+    def test_duplicate_normal_edit_stays_on_original_through_photo_guard_and_end(self):
+        first=self.maintenance_source()
+        alert=self.duplicate_alerts()
+        second=self.msg('second',20,self.body.replace('开始','新增'))
+        result=self.process_fresh(30,second,first)
+        self.assertEqual((result['duplicate_wait'],result['bound']),(1,1),result)
+        self.assertIsNone(self.store.get_document(importer.BIND,chat.digest(self.worker.room,'second')))
+        self.assertEqual(self.process_fresh(89,second)['duplicate_wait'],1)
+        alert.assert_not_called()
+        self.assertEqual(self.process_fresh(90,first,second)['duplicate'],1)
+        self.assertEqual(self.process_fresh(180,second)['duplicate'],1)
+        self.assertCountEqual([c.args[1][0] for c in alert.call_args_list],['ou_b','ou_h','ou_li'])
+        self.assertEqual(len({c.kwargs['message_uuid'] for c in alert.call_args_list}),3)
+        self.change.assert_not_called()
+        corrected=dict(second,text=self.body.replace('开始','更新').replace('准备就绪','完成一半'))
+        result=self.process_fresh(190,corrected)
+        self.assertEqual(result['bound'],1,result)
+        self.process_fresh(199,corrected)
+        third=self.msg('third',210,self.body)
+        self.assertEqual(self.process_fresh(211,third)['duplicate_wait'],1)
+        end=dict(third,text=self.body.replace('开始','结束').replace('准备就绪','已完成'))
+        f=importer.parse(self.service,first)['mapping']
+        self.created_target[f['site_images']]=[]
+        self.assertEqual(self.process_fresh(220,end)['review'],1)
+        self.assertEqual(self.worker.sync_stage,'photos')
+        self.created_target[f['site_images']]=[dict(file_token='fixture')]
+        self.assertEqual(self.process_fresh(230,end)['bound'],1)
+        self.process_fresh(290,first,corrected,end)
+        self.assertEqual(alert.call_count,3)
+        self.insert.assert_called_once()
+        self.assertEqual(self.change.call_count,2)
+        self.assertTrue(all(c.args[0]=='recMaintenance' for c in self.change.call_args_list))
+        self.assertEqual(self.created_target[f['actual_start']],self.now*1000)
+        self.assertEqual(self.created_target[f['actual_end']],(self.now+210)*1000)
+        for mid,action in [('start','start'),('second','update'),('third','end')]:
+            hit=self.store.get_document(importer.BIND,chat.digest(self.worker.room,mid))
+            self.assertEqual((hit['record'],hit['action'],hit['done']),('recMaintenance',action,True))
+        self.assertEqual(len(self.inbox.archive.get(self.worker.room,'third')['_edits']),1)
+
+    def test_duplicate_event_corrected_before_reminder_keeps_one_chain(self):
+        alert=self.duplicate_alerts()
+        first=self.msg()
+        again=self.msg('again',45)
+        self.assertEqual(self.process_fresh(50,first,again)['duplicate_wait'],1)
+        self.manager.process_messages()
+        self.manager.process_metadata()
+        update=dict(again,text=self.text.replace('新增','更新').replace('已通知','正在现场处理'))
+        self.assertEqual(self.process_fresh(120,update)['event'],1)
+        self.manager.process_messages()
+        self.manager.process_metadata()
+        third=self.msg('third',160)
+        self.assertEqual(self.process_fresh(165,third)['duplicate_wait'],1)
+        end=dict(third,text=self.text.replace('新增','结束').replace('已通知','已经恢复'))
+        result=self.process_fresh(200,first,update,end)
+        self.assertEqual(result['event'],3,result)
+        self.manager.process_messages()
+        self.manager.process_metadata()
+        self.process_fresh(260,first,update,end)
+        self.manager.process_messages()
+        alert.assert_not_called()
+        self.create.assert_called_once()
+        self.assertEqual(self.delivery.call_count,3)
+        records=self.store.list_documents(delivery.NS)
+        self.assertEqual(len(records),1)
+        record=records[0]['payload']
+        self.assertEqual((record['state'],record['first_sent_at'],record['ended_at']),('ended',self.now,self.now+160))
+        self.assertEqual(list(record['update_times'].values()),[self.now+45])
+        self.assertEqual(len(record['operations']),3)
+
+    def test_duplicate_rejects_changed_identity_sender_timestamp_target_and_recall(self):
+        first=self.maintenance_source()
+        alert=self.duplicate_alerts()
+        other=self.msg('again',40,self.body)
+        self.process_fresh(41,first,other)
+        edited=dict(other,text=self.body.replace('开始','结束'))
+        for suspect in (dict(edited,text=edited['text'].replace('B楼','C楼')),
+                        dict(edited,text=edited['text'].replace('09:30','09:31')),
+                        dict(edited,text=edited['text'].replace('维护','维护二')),
+                        dict(edited,createTime=cli.formatted(self.now+42))):
+            self.assertEqual(self.process_fresh(60,suspect)['review'],1)
+        self.process_fresh(65,dict(edited,senderId='unknown'))
+        with patch.object(importer,'resolve',return_value='recOther'):
+            self.assertEqual(self.process_fresh(69,edited)['review'],1)
+        self.store.put_document(chat.RECALLS,chat.digest(self.worker.room,'start'),{'status':'pending'})
+        self.assertEqual(self.process_fresh(150,edited)['review'],1)
+        self.insert.assert_called_once()
+        self.change.assert_not_called()
+        alert.assert_not_called()
+
+    def test_duplicate_reminder_retries_only_definite_failure_and_deduplicates_h(self):
+        alert=self.duplicate_alerts()
+        first=self.msg(text=self.text.replace('B楼','H楼'))
+        again=dict(first,messageId='again',createTime=cli.formatted(self.now+10))
+        self.assertEqual(self.process_fresh(12,first,again)['duplicate_wait'],1)
+        alert.side_effect=[(False,'',[{'failure_kind':'not_sent'}]),(True,'',[]),(True,'',[])]
+        self.assertEqual(self.process_fresh(72,again)['duplicate_wait'],1)
+        self.worker=sync.Reconcile(self.inbox,self.inbox.config(),'cid1')
+        self.assertEqual(self.process_fresh(90,again)['duplicate_wait'],1)
+        self.assertEqual(self.process_fresh(140,again)['duplicate'],1)
+        self.assertEqual([c.args[1][0] for c in alert.call_args_list],['ou_h','ou_li','ou_h'])
+        self.assertEqual(alert.call_args_list[0].kwargs,alert.call_args_list[-1].kwargs)
+        self.assertEqual(self.process_fresh(180,dict(again,text=again['text']+'补充'))['duplicate'],1)
+        self.assertEqual(alert.call_count,3)
+
+    def test_duplicate_from_view_before_poll_and_i2_never_auto_upload(self):
+        first=self.msg(text=self.text.replace('I3','I2'))
+        alert=self.duplicate_alerts()
+        self.process_fresh(10,first)
+        again=dict(first,messageId='again',createTime=cli.formatted(self.now+30))
+        self.inbox.archive.merge(self.worker.room,[again],time.time_ns())
+        corrected=dict(again,text=again['text'].replace('新增','结束'))
+        self.assertEqual(self.process_fresh(80,corrected)['event'],1)
+        self.manager.process_messages()
+        self.manager.process_metadata()
+        self.create.assert_not_called()
+        self.delivery.assert_not_called()
+        alert.assert_not_called()
+        self.assertEqual(self.store.list_documents(delivery.NS)[0]['payload']['state'],'ended')
+
+    def test_duplicate_withdrawal_does_not_delete_original(self):
+        first=self.msg()
+        other=self.msg('again',15)
+        alert=self.duplicate_alerts()
+        self.process_fresh(16,first,other)
+        self.manager.process_messages()
+        self.manager.process_metadata()
+        self.assertEqual(self.recalled(other)['status'],'ignored')
+        self.process_fresh(130,first,other)
+        alert.assert_not_called()
+        self.assertEqual(self.store.list_documents(delivery.NS)[0]['payload']['state'],'active')
+        self.create.assert_called_once()
+        self.delivery.assert_called_once()
+
+    def test_closed_event_recheck_requires_exact_chain_and_end(self):
+        from lan_bitable_template_portal.event_notice_web import parse_event_metadata
+        from lan_bitable_template_portal.event_notice_delivery import SCOPES
+        meta=parse_event_metadata(self.service,self.text,SCOPES)
+        raw={fields['occurrence_time']:cli.timestamp('2026-12-21 13:56:00')*1000,
+             fields['level']:meta['level'],fields['building']:'B楼',fields['alarm_desc']:meta['summary'],
+             fields['response_time']:self.now*1000,fields['end_time']:(self.now+120)*1000}
+        end=self.msg('old-end',120,self.text.replace('新增','结束'))
+        dest={'record_id':'recExisting','raw_fields':raw}
+        self.worker.timeline.detail.return_value={'groups':[{'fields':[
+            {'name':fields['end_time'],'value':(self.now+120)*1000}]}]}
+        with patch.object(importer,'_target_rows',return_value=[dest]), patch.object(importer,
+                'query_record_by_id',return_value=(True,{'record_id':'recExisting','fields':raw})):
+            self.assertEqual(self.worker._closed_proof(end,sync.notice(end['text']),{},{}),'closed')
+            raw[fields['end_time']]=None
+            self.assertEqual(self.worker._closed_proof(end,sync.notice(end['text']),{},{}),'review')
+        self.create.assert_not_called()
+        self.delivery.assert_not_called()
+        self.worker.timeline.save.assert_not_called()
+
+    def test_duplicate_after_newer_progress_must_not_replace_latest(self):
+        first=self.maintenance_source()
+        again=self.msg('extra',10,self.body)
+        alert=self.duplicate_alerts()
+        self.process_fresh(15,first,again)
+        newer=self.msg('newer',60,self.body.replace('开始','更新').replace('准备就绪','快完成了'))
+        self.assertEqual(self.process_fresh(65,newer)['bound'],1)
+        corrected=dict(again,text=again['text'].replace('开始','更新').replace('准备就绪','刚开始'))
+        self.assertEqual(self.process_fresh(120,corrected)['review'],1)
+        self.change.assert_called_once()
+        self.insert.assert_called_once()
+        alert.assert_not_called()
+
+    def test_duplicate_tick_restart_and_late_correction_only_follows_live_id(self):
+        first=self.maintenance_source()
+        alert=self.duplicate_alerts()
+        again=self.msg('again',40,self.body)
+        self.inbox.started_at=self.now-5
+        self.inbox.connector.messages.return_value=[first,again]
+        with patch.object(chat.time,'time',return_value=self.now+55):
+            self.inbox.tick()
+        self.insert.assert_called_once()
+        alert.assert_not_called()
+        self.inbox.started_at=self.now+80
+        with patch.object(chat.time,'time',return_value=self.now+118):
+            self.inbox.tick()
+        self.assertEqual(alert.call_count,3)
+        unrelated=self.msg('unrelated',40,self.body.replace('空调点检','其他作业'))
+        end=dict(again,text=self.body.replace('开始','结束').replace('准备就绪','维护完成'))
+        def remote(profile,cid,start,finish):
+            return [end,unrelated] if start<=self.now+40<finish else []
+        self.inbox.connector.messages.side_effect=remote
+        with patch.object(chat.time,'time',return_value=self.now+4500):
+            self.inbox.tick()
+        self.change.assert_not_called()
+        photo=importer.parse(self.service,first)['mapping']['site_images']
+        self.created_target[photo]=[{'file_token':'mock'}]
+        with patch.object(chat.time,'time',return_value=self.now+4910):
+            self.inbox.tick()
+            self.inbox.tick()
+        self.insert.assert_called_once()
+        self.change.assert_called_once()
+        self.assertEqual(self.created_target['实际结束时间'],(self.now+40)*1000)
+        self.assertEqual(alert.call_count,3)
+        self.assertIsNone(self.store.get_document(importer.BIND,chat.digest(self.worker.room,'unrelated')))
+
+    def test_duplicate_unknown_alert_receipt_never_retries_or_echoes_same_id(self):
+        alert=self.duplicate_alerts()
+        first=self.msg()
+        self.process_fresh(10,first)
+        self.process_fresh(80,first)
+        alert.assert_not_called()
+        again=self.msg('extra',90)
+        self.assertEqual(self.process_fresh(91,again)['duplicate_wait'],1)
+        alert.side_effect=[TimeoutError(),(True,'',[]),(True,'',[])]
+        self.assertEqual(self.process_fresh(160,again)['duplicate_check'],1)
+        self.assertEqual(self.process_fresh(240,again)['duplicate_check'],1)
+        self.assertCountEqual([c.args[1][0] for c in alert.call_args_list],['ou_b','ou_h','ou_li'])
+        self.assertEqual(len(self.store.list_documents(delivery.NS)),1)
+
+    def test_duplicate_cannot_attach_when_original_was_edited_to_another_building(self):
+        alert=self.duplicate_alerts()
+        first=self.maintenance_source()
+        again=self.msg('second',25,self.body)
+        self.process_fresh(30,first,again)
+        self.inbox.archive.merge(self.worker.room,[dict(first,text=self.body.replace('B楼','C楼'))],time.time_ns())
+        corrected=dict(again,text=self.body.replace('开始','更新'))
+        self.assertEqual(self.process_fresh(100,corrected)['review'],1)
+        self.insert.assert_called_once()
+        self.change.assert_not_called()
+        alert.assert_not_called()
+
+    def closed_maintenance(self):
+        first=self.maintenance_source()
+        self.created_target.update(importer.parse(self.service,first)['fields'])
+        self.created_target.update(维保状态='结束',实际结束时间=(self.now+120)*1000)
+        self.worker.timeline.detail.return_value={'groups':[{'fields':[
+            {'name':'实际开始时间','value':self.now*1000},
+            {'name':'实际结束时间','value':(self.now+120)*1000}]}]}
+        return first,self.msg('update',60,self.body.replace('开始','更新')),self.msg('end',120,self.body.replace('开始','结束'))
+
+    def assert_no_closed_replay(self):
+        self.insert.assert_not_called()
+        self.change.assert_not_called()
+        self.private.assert_not_called()
+        self.runtime.dispatch_notice_personal_messages.assert_not_called()
+        self.runtime._queue_source_end_sync.assert_not_called()
+        self.worker.timeline.save.assert_not_called()
+        self.assertFalse(self.store.list_outbox_events('qt_action'))
+        self.assertFalse(self.store.list_outbox_events('notice_dingtalk'))
+
+    def test_closed_notice_late_start_update_end_bind_without_reopening(self):
+        rows=self.closed_maintenance()
+        self.inbox.archive.merge(self.worker.room,rows,time.time_ns())
+        with patch.object(importer,'projection',side_effect=AssertionError('已结束不可重放')):
+            for _ in range(2):
+                totals=self.worker.process(rows)
+                self.assertEqual(totals['bound'],3,totals)
+        with patch.object(self.inbox,'read_directory',return_value={'me':'owner'}):
+            history=self.inbox.history('admin','a:u','cid1',rows[0]['createTime'][:10],False)['messages']
+        self.assertEqual([m['outcome'] for m in history],['closed']*3)
+        self.assert_no_closed_replay()
+
+    def test_closed_no_update_time_column_matches_web_and_backfill_by_original_id(self):
+        first,update,end=self.closed_maintenance()
+        op=dict(operation_id='webUpdate',created_at=self.now+60,request={'action':'update'},
+                result={'robot_payload':{'text':update['text']}},target_record_id='recMaintenance')
+        with patch.object(self.store,'list_notice_remote_operations',return_value=[op]):
+            self.assertEqual(self.worker.process([update])['bound'],1)
+        self.assertEqual(self.worker._correct_history(dict(update,messageId='gap'),{},{}),'bound')
+        too_late=self.msg('wrong',600,update['text'])
+        self.assertEqual(self.worker._correct_history(too_late,{},{}),'review')
+        self.assert_no_closed_replay()
+
+    def test_closed_old_outcomes_rechecked_on_tick_without_active_cards_or_mass_replay(self):
+        first,update,end=self.closed_maintenance()
+        rows=[first,update,end]
+        room=self.worker.room
+        self.inbox.archive.merge(room,rows,time.time_ns())
+        self.inbox.archive.results(room,{m['messageId']:(chat.digest(chat.version(m)),state)
+                                        for m,state in zip(rows,['review','pending','review'])})
+        self.inbox.started_at=self.now-20
+        self.store.put_document(chat.NS,'status:'+chat.digest('a:u'),{'cid1':{'at':self.now+7100}})
+        self.inbox.connector.messages.side_effect=lambda p,c,start,stop:[m for m in rows if start<=cli.timestamp(m['createTime'])<stop]
+        with patch.object(time,'time',return_value=self.now+7200):
+            self.inbox.tick()
+            self.inbox.tick()
+        results=self.inbox.archive.rows(room,self.now,self.now+180)
+        self.assertEqual([m['_outcome'] for m in results],['closed']*3,self.inbox.status('a:u'))
+        self.assertEqual(self.inbox.connector.messages.call_count,3)
+        self.ctrl._get_ongoing.assert_not_called()
+        self.assert_no_closed_replay()
+
+    def test_closed_audit_preserves_ambiguous_edited_recalled_or_mismatched_evidence(self):
+        first,update,end=self.closed_maintenance()
+        archived=self.inbox.archive
+        rows=[dict(update,messageId='edited'),dict(update,messageId='withdrawn'),first,end,update]
+        archived.merge(self.worker.room,rows,time.time_ns())
+        archived.results(self.worker.room,{m['messageId']:(chat.digest(chat.version(m)),'review') for m in rows})
+        self.store.put_document(chat.RECALLS,chat.digest(self.worker.room,'withdrawn'),{'status':'pending'})
+        self.created_target['实际开始时间']+=1000
+        self.worker.timeline.detail.return_value['groups'][0]['fields'][1]['linked_times']=[{'value':None}]
+        self.store.put_document(importer.BIND,chat.digest(self.worker.room,'update'),{'done':True,'work':'maintenance','action':'update','record':'recOther'})
+        received=[dict(rows[0],text=update['text']+'改'),*rows[1:]]
+        self.worker.recheck_closed(self.now+220,self.now+180,received)
+        results=archived.rows(self.worker.room,self.now,self.now+180)
+        self.assertEqual([r['_outcome'] for r in results],['review']*len(rows))
+        self.rows.side_effect=lambda *args:[dict(record_id=rid,raw_fields=self.created_target) for rid in ('recA','recB')]
+        self.assertEqual(self.worker._closed_proof(dict(update,messageId='ambiguous'),sync.notice(update['text']),{},{}),'review')
+        self.assert_no_closed_replay()
 
     def test_maintenance_first_poll_accepts_only_trusted_current_window_and_shows_receipt(self):
         msg=self.maintenance_source()
