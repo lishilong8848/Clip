@@ -17,6 +17,9 @@ NS = 'notice_ding_inbox'
 PINS = 'ding_personal_pins'
 RECALLS = 'ding_recall_v1'
 AUTH_REMINDER_SECONDS = 30 * 60
+POLL_SECONDS = 15
+FULL_SCAN_SECONDS = 60
+FAST_WINDOW = 120
 LOG = logging.getLogger(__name__)
 
 
@@ -505,6 +508,13 @@ class Inbox:
                 if not isinstance(rule, dict) or cid not in joined:
                     raise DingTalkError('有群不属于当前账号，请重新选择。')
                 row = {k: rule.get(k) is True for k in ('time', 'approval', 'photos', 'events', 'forward','notices')}
+                if 'ea118Private' in rule:
+                    from .dingtalk_ea118 import matches_group
+                    if not matches_group(cid) or type(rule['ea118Private']) is not bool:
+                        raise DingTalkError('请在已核验的 IDC 运维通告群设置机器人告警转发。')
+                    if rule['ea118Private'] and 'event' not in self.runtime.auth_manager.account_profile(owner).get('modules',[]):
+                        raise DingTalkError('当前账号缺少事件通告权限。',403)
+                    row['ea118Private']=rule['ea118Private']
                 if rule.get('allPublishers') is True:
                     row['allPublishers'] = True
                 if rule.get('assignedOnly') is True:
@@ -687,6 +697,7 @@ class Inbox:
         recalls = {r['payload']['mid']:r['payload'] for r in self.store.list_documents(RECALLS)
                    if r['payload'].get('room')==room}
         from .dingtalk_reconcile import notice, field_name, HEADER, WORK, ACTIONS, body_text
+        from .dingtalk_ea118 import reserved
         from .dingtalk_import import BIND
         rule = cfg['accounts'].get(profile,{}).get(cid,{})
         result = []
@@ -696,7 +707,8 @@ class Inbox:
                 recalled=recalls[m['messageId']]
                 msg['recall']=recalled['status']
                 msg['rolledBack']=bool(recalled.get('rolled_back'))
-            parsed = notice(m.get('text')) if m.get('messageType') in ('text','richText') else None
+            ordinary = not reserved(m) and m.get('messageType') in ('text','richText')
+            parsed = notice(m.get('text')) if ordinary else None
             if parsed:
                 msg.update(work=parsed[0],action=parsed[1],timeField=field_name(*parsed[:2]))
             if parsed and not source_allowed(cfg,cid,parsed[0]):
@@ -708,7 +720,7 @@ class Inbox:
                        edits=[{k:v for k,v in edit.items() if k!='author'} for edit in m['_edits']],
                        quotedMessage=visible(m['quotedMessage']) if m.get('quotedMessage') else None)
             # Short / malformed notices are visible for review but cannot create a record.
-            if not parsed and m.get('messageType') in ('text','richText'):
+            if not parsed and ordinary:
                 header=HEADER.match(body_text(m.get('text')))
                 if header and header[1] in WORK:
                     msg.update(work=WORK[header[1]],action=ACTIONS[header[2]],outcome='review',syncStage='parse')
@@ -828,7 +840,7 @@ class Inbox:
             except Exception:
                 LOG.warning('钉钉群消息同步未完成，稍后核验。')
             if not self.stop.is_set():
-                self.wake.wait(max(2, 60 - (time.monotonic() - start)))
+                self.wake.wait(max(2, POLL_SECONDS - (time.monotonic() - start)))
 
     def tick(self):
         cfg = self.config()
@@ -857,8 +869,16 @@ class Inbox:
             def pull(cid):
                 from .dingtalk_duplicates import STARTS
                 room = digest(p, cid)
+                last=status.get(cid,{})
+                # Only a completed full scan advances the hour sweep. Recover gaps
+                # using a full window after a failure, restart or settings change.
+                sweep=last.get('sweepAt',0)
+                fast=(0 < now-last.get('at',0) < FULL_SCAN_SECONDS and 0 <= now-sweep < FULL_SCAN_SECONDS
+                      and not last.get('failed') and last.get('revision')==cfg.get('revision',0)
+                      and sweep>=max(self.started_at,resumed))
+                start_at=now-(FAST_WINDOW if fast else 3600)
                 observed = time.time_ns()
-                rows = self.connector.messages(p, cid, now-3600, now)
+                rows = self.connector.messages(p, cid, start_at, now)
                 withdrawn = {r['payload']['mid'] for r in self.store.list_documents(RECALLS)
                              if r['payload'].get('room')==room}
                 # Retain a late original for exact recall verification, never for new delivery.
@@ -872,14 +892,16 @@ class Inbox:
                 # Never process a message missing from a fresh complete window (e.g. recalled).
                 present = {m['messageId'] for m in rows}
                 pending = self.archive.changed(room)
-                current = [m for m in self.archive.rows(room, now-3600, now+1) if m['messageId'] in present]
+                current = [m for m in self.archive.rows(room, start_at, now+1) if m['messageId'] in present]
+                if fast:
+                    pending={mid:stamp for mid,stamp in pending.items() if mid in present}
                 # A restart can occur in the one-minute grace period. Recover only
                 # messages already held by this account and rule before the restart.
                 since = max(resumed,cfg.get('enabled_at',{}).get(room,0))
                 def held(mid):
                     item=self.store.get_document(STARTS,digest(room,mid))
                     return item and item.get('rule')==digest(owner,rules[cid]) and item['sent']>=since
-                watched = [r for r in self.archive.duplicate_window(room,since,now)
+                watched = [] if fast else [r for r in self.archive.duplicate_window(room,since,now)
                            if r['mid'] not in withdrawn and held(r['mid'])]
                 if watched:
                     try:
@@ -896,7 +918,7 @@ class Inbox:
                                        if version(saved[m['messageId']])==version(m))
                     except Exception as exc:
                         LOG.warning('钉钉重复通告复查待重试 %s',type(exc).__name__)
-                retries = (pending.keys() | set(self.archive.pending(room,now))) - present - withdrawn
+                retries = set() if fast else (pending.keys() | set(self.archive.pending(room,now))) - present - withdrawn
                 for mid, m in self.archive.by_ids(room,sorted(retries)).items():
                     # Only resume an old edit tied to an existing event, never publish stale new events.
                     if (m and timestamp(m['createTime']) < now-3600
@@ -904,18 +926,27 @@ class Inbox:
                         current.append(m)
                 return sorted((m for m in current if m['messageId'] not in withdrawn and (
                     timestamp(m['createTime']) >= cutoff or m['messageId'] in present and held(m['messageId']))),
-                              key=lambda m:m['createTime']), pending, rows
+                              key=lambda m:m['createTime']), pending, rows, fast, start_at
             with ThreadPoolExecutor(max_workers=3) as pool:
                 futures = {pool.submit(pull, cid):cid for cid in rules}
                 for future in as_completed(futures):
                     cid = futures[future]
                     try:
-                        rows, changes, received = future.result()
+                        rows, changes, received, fast, start_at = future.result()
                         if self.stop.is_set() or cfg != self.config():
                             return
                         rule = rules[cid]
                         counts = {}
                         alerts = {}
+                        from . import dingtalk_ea118 as ea118
+                        from .dingtalk_reconcile import Reconcile
+                        if ea118.matches_group(cid) and ea118.enabled(rule):
+                            try:
+                                ea118.process(Reconcile(self,cfg,cid),received,now)
+                            except Exception as exc:
+                                LOG.warning('EA118 告警转发待核验 %s',type(exc).__name__)
+                                counts['robot_error']=True
+                        rows=[m for m in rows if not ea118.reserved(m)]
                         if rule.get('deadlines',rule.get('events')):
                             from .dingtalk_deadlines import check
                             try:
@@ -924,27 +955,30 @@ class Inbox:
                                 LOG.warning('事件时限提醒待重试 %s',type(exc).__name__)
                                 alerts={'deadline_error':True}
                         if rows and any(rule.get(key) for key in ('time','photos','approval','events','notices')):
-                            from .dingtalk_reconcile import Reconcile
-                            counts = Reconcile(self, cfg, cid).process(rows)
+                            worker=Reconcile(self,cfg,cid)
+                            worker.window_start=start_at
+                            counts.update(worker.process(rows))
                         if not counts.get('pending'):
                             self.archive.checked(digest(p, cid), changes)
                         # The last hour may also contain missed messages from a short outage.
                         worker = None
-                        if rule.get('time') and has_publishers(rule):
-                            from .dingtalk_reconcile import Reconcile
+                        if not fast and rule.get('time') and has_publishers(rule):
                             worker = Reconcile(self, cfg, cid)
                         until = max(now-3600, resumed, min(self.started_at, now))
-                        gap, fresh = self.fill_gap(p, cid, status.get(cid,{}), until,
-                                                   worker=worker, recent=(now-3600,received))
+                        last=status.get(cid,{})
+                        if fast:
+                            gap={k:v for k,v in last.items() if k.startswith('gap') or k=='timeJobs'}
+                        else:
+                            gap, fresh = self.fill_gap(p,cid,last,until,worker=worker,recent=(start_at,received))
                         self.cache_images(owner,p,cid)
                         if worker:
                             for name, total in worker.backfill_times(fresh, now).items():
                                 counts[name] = counts.get(name, 0) + total
-                        if (rule.get('notices') or rule.get('time')) and has_publishers(rule):
-                            from .dingtalk_reconcile import Reconcile
+                        if not fast and (rule.get('notices') or rule.get('time')) and has_publishers(rule):
                             verifier = worker or Reconcile(self,cfg,cid)
                             verifier.recheck_closed(now, max(now-3600,self.cutoff(cfg,p,cid)), received)
-                        status[cid] = {'at': now, 'count': len(received), **counts, **gap, **alerts}
+                        status[cid] = {'at':now,'count':len(received),'revision':cfg.get('revision',0),
+                                       'sweepAt':last['sweepAt'] if fast else now,**counts,**gap,**alerts}
                         if gap.get('gap_from'):
                             status[cid]['gapHours']=max(1,(until-gap['gap_from']+3599)//3600)
                         if worker:

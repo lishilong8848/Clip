@@ -27,6 +27,11 @@ const reviewReasons:Record<string,string>={
 };
 function outcomeLabel(m:Message){
   const stage=m.syncStage||'';
+  if(m.outcome==='robot_sent')return canManage.value?'I3 通告 · 已私发李世龙':'I3 通告 · 已私发';
+  if(m.outcome==='robot_forwarded')return canManage.value?'I3 通告 · 已发李世龙及值班手机群':'I3 通告 · 已私发并转群';
+  if(m.outcome==='robot_duplicate')return '重复告警 · 未重复转发';
+  if(m.outcome==='robot_review')return '需核对 · 机器人来源、告警内容或转发回执未确认';
+  if(m.outcome==='robot_pending')return '处理中 · 设备告警转发待重试';
   if(m.outcome==='ignored')return '已忽略 · 仅当前版本';
   if(stage==='expired')return '需核对 · 已超过 24 小时，先核对原单和回执';
   if(m.outcome==='review')return '需核对 · '+(reviewReasons[stage]||'未能唯一匹配原单');
@@ -50,6 +55,7 @@ const memberCache=new Map<string,{at:number;rows:Person[]}>();
 const readAt=new Map<string,number>();
 const localOnly=ref(false), archivedOnly=ref(false);
 const canManage=ref(false);
+const ea118Room=ref('');
 const canBind=ref(false),rolling=ref(true),sortNotice=ref('');
 const loadedImages=ref(new Set<string>());
 const groupFilters=new Map<string,string[]>();
@@ -98,6 +104,7 @@ async function loadGroups(refresh=false){
   const data=await api('groups?'+new URLSearchParams({profile:profile.value,refresh:refresh?'1':'0'}));
   if(!Array.isArray(data.groups))throw Error('群列表读取失败，请重新刷新。');
   groups.value=data.groups;
+  ea118Room.value=data.ea118Room||'';
   pinned.value=data.pinned??[];
   if(cid.value&&!groups.value.some(g=>g.id===cid.value))select('');
   if(data.localOnly)note.value='群目录暂时不可用，仅显示最近核验过的监听群。';
@@ -141,6 +148,7 @@ const normalize=(s:string)=>s.normalize('NFKC').toLowerCase().replace(/\s+/g,'')
 const match=(text:string,q:string)=>!q||normalize(text).includes(normalize(q));
 function classify(m:Message){
   const text=m.text||'';
+  if(m.outcome?.startsWith('robot_'))return {kind:'event',phase:'start',title:text.match(/告警项[：:]\s*([^\n]+)/)?.[1]||''};
   const header=text.match(/^\s*【?([^】\n]+)】\s*状态\s*[:：]\s*(开始|新增|新建|首报|更新|结束)/);
   const aliases:Record<string,string>={'设备变更':'change','检修通告':'repair','上电通告':'power','下电通告':'power'};
   const kind=m.work||(header&&(aliases[header[1]]||Object.keys(categories).find(k=>categories[k]===header[1])))||'other';
@@ -185,7 +193,7 @@ function togglePin(id:string){
   });
 }
 const needsReview=(m:Message)=>m.recall?m.recall==='review':!m.otherSource && (
-  ['review','edit_wait','duplicate_check','duplicate'].includes(m.outcome||'') || m.syncStage==='expired' ||
+  ['review','edit_wait','duplicate_check','duplicate','robot_review'].includes(m.outcome||'') || m.syncStage==='expired' ||
   ['blocked','verification_required'].includes(m.personalState||''));
 const reviewCount=computed(()=>matched.value.filter(needsReview).length);
 const summary=computed(()=>{
@@ -193,7 +201,7 @@ const summary=computed(()=>{
   for(const m of matched.value){
     if(m.recall || m.otherSource || needsReview(m) || !(m.outcome||m.intakeHint==='new'))continue;
     const group=m.outcome==='ignored'?'ignored':m.outcome==='closed'?'closed':
-      m.intakeHint==='new'||m.personalState==='pending'||['pending','duplicate_wait'].includes(m.outcome||'')?'processing':'accepted';
+      m.intakeHint==='new'||m.personalState==='pending'||['pending','duplicate_wait','robot_pending'].includes(m.outcome||'')?'processing':'accepted';
     counts[group]=(counts[group]||0)+1;
   }
   return Object.entries({processing:'处理中',accepted:'已接入',closed:'已结束',ignored:'已忽略'})
@@ -267,17 +275,17 @@ async function run(task:()=>Promise<void>){
   try{await task()}catch(e){error.value=problem(e)}finally{busy.value=false}
 }
 function reset(keepAccounts=false){
-  groupFilters.clear();sortNotice.value='';canBind.value=false;
+  groupFilters.clear();sortNotice.value='';ea118Room.value='';
   historyRead?.abort();
   ++seq; messages.value=[];groups.value=[];rules.value={};status.value={};cid.value='';filter.value='';word.value='';
-  if(!keepAccounts){profiles.value=[];canManage.value=false}
+  if(!keepAccounts){profiles.value=[];canManage.value=false;canBind.value=false}
   profile.value='';pinned.value=[];memberCache.clear();readAt.clear();failedImages.value=new Set();
   lightbox.value='';setting.value='';loading.value=false;sources.value={};sourceDialog.value?.close();
 }
 function accept(data:any) {
   rev.value=data.revision;profile.value=data.profile;rules.value=data.rules;status.value=data.status;
   sources.value=data.sources||{};
-  if(data.groups)groups.value=data.groups;
+  if(data.groups){groups.value=data.groups;ea118Room.value=data.ea118Room||''}
   if(data.pinned)pinned.value=data.pinned;
 }
 async function accounts(refresh=false){
@@ -420,7 +428,7 @@ onMounted(()=>{
   timer=window.setInterval(()=>{
     if(document.hidden||loading.value||busy.value||setting.value||!rules.value[cid.value])return;
     const pending=messages.value.some(m=>m.personalState==='pending'||m.intakeHint==='new'||(m.outcome==='pending'&&!m.archivedField));
-    if(!pending && Date.now()-lastCheck<20000)return;
+    if(!pending && Date.now()-lastCheck<15000)return;
     if((rolling.value||!range.value&&day.value===today())&&!historyRead){lastCheck=Date.now();void read(true);}
   },5000);
 });
@@ -509,7 +517,7 @@ onBeforeUnmount(()=>{++seq;historyRead?.abort();cancelLogin();abort.abort();clea
         <header class="room">
           <button class="icon back" title="返回群列表" @click="select('')"><ArrowLeft :size="19"/></button>
           <div class="groupname"><h3>{{group.name}}</h3>
-            <small>{{group.count??'—'}} 人 · {{rules[cid]?'每分钟回查近 60 分钟':'仅浏览'}}{{info.at?' · 上次同步 '+time(info.at):''}}</small>
+            <small>{{group.count??'—'}} 人 · {{rules[cid]?'每 15 秒检查新消息':'仅浏览'}}{{info.at?' · 上次同步 '+time(info.at):''}}</small>
           </div>
           <button v-if="canManage" @click="config()" :disabled="busy"><SlidersHorizontal :size="15"/>监听设置</button>
         </header>
@@ -545,7 +553,8 @@ onBeforeUnmount(()=>{++seq;historyRead?.abort();cancelLogin();abort.abort();clea
           <span>{{[dateLabel,titleQuery,sender,categories[category],actions[action],({photo:'含图片',reply:'引用回复',edited:'已修改'} as Record<string,string>)[media]].filter(Boolean).join(' · ')}}</span>
           <button @click="resetFilters">清除筛选</button>
         </div>
-        <div v-if="info.error || info.gapHours || info.timeJobs || info.deadline_error || info.deadline_pending || info.overdue || reviewCount || reviewOnly || summary" class="summary">
+        <div v-if="info.error || info.robot_error || info.gapHours || info.timeJobs || info.deadline_error || info.deadline_pending || info.overdue || reviewCount || reviewOnly || summary" class="summary">
+          <span v-if="info.robot_error" role="alert">设备告警转发回执待核验</span>
           <span v-if="info.failures>=3" role="alert">已连续 {{info.failures}} 次同步失败</span>
           <span v-if="info.gapHours">待补拉约 {{info.gapHours}} 小时{{info.gap_error?' · 稍后重试':''}}</span>
           <span v-if="info.timeJobs">待核验时间 {{info.timeJobs}} 条</span>
@@ -623,7 +632,7 @@ onBeforeUnmount(()=>{++seq;historyRead?.abort();cancelLogin();abort.abort();clea
         <footer><span v-if="error" class="source-error" role="alert">{{error}}</span><button @click="sourceDialog?.close()">取消</button><button class="save" :disabled="busy" @click="saveSources()">保存来源</button></footer>
       </section>
     </dialog>
-    <DingListenerSettings v-if="setting" :key="profile+':'+setting" :room="setting"
+    <DingListenerSettings v-if="setting" :key="profile+':'+setting" :room="setting" :ea118-room="setting===ea118Room"
       :name="sourceGroups.find(g=>g.id===setting)?.label||setting" :rule="rules[setting]" :routes="sourceDraft"
       :types="sourceTypes" :labels="categories" :groups="sourceGroups" :busy="busy" :error="error"
       :from-sources="fromSources" :get-members="getMembers" :recall-ready="status[setting]?.recallReady" @cancel="cancelConfig" @save="save"/>

@@ -52,6 +52,7 @@ class InboxTests(unittest.TestCase):
         self.enterContext(patch.object(delivery.config,'group_name_event_i3','模拟事件群'))
         self.enterContext(patch.object(delivery,'dispatch'))
         self.enterContext(patch.object(events.bot,'_find_chat_id_by_name',return_value=('oc_fixture','')))
+        self.deliver_many = events.bot._deliver_many
         self.delivery=self.enterContext(patch.object(events.bot,'_deliver_many',return_value=(True,'',[{'message_id':'om_fixture','sender_app_id':'app'}])))
         self.enterContext(patch('requests.sessions.Session.request',side_effect=AssertionError('network')))
         self.cloud={}
@@ -69,6 +70,308 @@ class InboxTests(unittest.TestCase):
     def msg(self, mid='first', offset=0, text=None):
         return dict(messageId=mid,createTime=cli.formatted(self.now+offset),text=text or self.text,sender='B楼值班',
                     senderId='owner',messageType='text',conversationId='cid1',_edits=[])
+
+    def robot_setup(self):
+        from lan_bitable_template_portal import dingtalk_ea118 as robot
+        self.enterContext(patch.object(robot,'ROOM_HASH',robot._hash('cid1')))
+        self.enterContext(patch.object(robot,'SENDER_HASH',robot._hash('robot_01')))
+        self.enterContext(patch.object(robot.portal_service,'LI_SHILONG_OPEN_ID','ou_test_li'))
+        self.assertEqual(robot.CHAT_ID,'oc_afb27caf36b3bfeea2de20bd6f955d21')
+        self.enterContext(patch.object(robot,'CHAT_ID','oc_test_duty'))
+        self.delivery.return_value=(True,'ok',[dict(ok=True,chat_id='oc_test_duty',message_id='om_chat')])
+        self.dm=self.enterContext(patch.object(robot.bot,'send_text_to_open_ids',
+            return_value=(True,'ok',[dict(ok=True,open_id='ou_test_li',message_id='om_test')])))
+        self.robot=robot
+        self.inbox.started_at=self.now-2
+        self.raw_alarm=('## **【告警通知】**  \n  告警等级：2  \n  告警项：冷水机组故障 【基线】  \n'
+                        '  告警描述：机房:EA118 楼:D 包间:D-127.EA118 机列: 机柜: 发生冷水机组故障 【基线】【基线】。，'
+                        'CHL-3的系统故障状态[20201_120]:0.00(13:56:50)，，。  \n'
+                        '  告警发生时间：'+cli.formatted(self.now-37)+'  \n  ###### 发送时间：'+cli.formatted(self.now-9)+'\n')
+        return dict(self.msg('alarm',text=self.raw_alarm+'## **[Alert Notification]**\nAlert Level:2'),
+                    sender=robot.NAME,senderId='robot_01',messageType='markdown')
+
+    def robot_tick(self,now,*rows):
+        self.inbox.connector.messages.return_value=list(rows)
+        with patch.object(chat.time,'time',return_value=self.now+now):
+            self.inbox.tick()
+        status=self.inbox.status('a:u')['cid1']
+        self.assertNotIn('error',status,status)
+        return status
+
+    def test_ea118_two_destinations_i3_and_poll_cadence(self):
+        m=self.robot_setup()
+        # Seed the previous checkpoint so the separate midnight history pull is not needed.
+        self.store.put_document(chat.NS,'status:'+chat.digest('a:u'),{'cid1':{'at':self.now}})
+        # An ID on the ordinary publisher list must not be necessary for this pinned bot.
+        weather=dict(m,messageId='weather',text='## **[天气通知] 大风**')
+        m['text']=self.raw_alarm+m['text']
+        for offset in (1,16,31,46,61):
+            self.robot_tick(offset,m,weather)
+        self.assertEqual(chat.POLL_SECONDS,15)
+        self.assertEqual([c.args[-1]-c.args[-2] for c in self.inbox.connector.messages.call_args_list],
+                         [3600,120,120,120,3600])
+        self.dm.assert_called_once()
+        text,to=self.dm.call_args.args
+        self.assertEqual(to,['ou_test_li'])
+        self.assertTrue(text.startswith('【事件通告】状态：新增\n【标题】EA118机房D楼I3级事件通报'))
+        self.assertEqual(text.splitlines()[2:],[
+            '【来源】方舟平台','【时间】'+cli.formatted(self.now-37),
+            '【概述】方舟报D-127-CHL-3冷水机组故障','【影响】IT业务暂无影响',
+            '【进度】1、值班工程师已前往现场查看，请知晓！'])
+        self.assertNotIn('基线',text)
+        self.assertNotIn('Alert Level',text)
+        self.assertNotIn('告警等级',text)
+        self.assertEqual(self.inbox.archive.get(self.worker.room,'alarm')['_outcome'],'robot_forwarded')
+        self.assertEqual(self.inbox.archive.get(self.worker.room,'weather')['text'],weather['text'])
+        self.assertIsNone(self.inbox.archive.get(self.worker.room,'weather')['_outcome'])
+        self.assertFalse(self.store.list_documents(delivery.NS))
+        self.assertFalse(self.store.list_documents(importer.BIND))
+        self.create.assert_not_called()
+        self.delivery.assert_called_once()
+        kind,content,recipients,mode,uid=self.delivery.call_args.args
+        self.assertEqual((kind,recipients,mode),('text',['oc_test_duty'],'chat_id'))
+        self.assertTrue(content['text'].startswith(text+'\n\n机器人自动转发'))
+        self.assertNotEqual(uid,self.dm.call_args.kwargs['message_uuid'])
+
+    def test_ea118_dws_to_feishu_transport_offline(self):
+        # Exercise the real DWS adapter and Feishu routing, with only in-memory transports.
+        bot=events.bot
+        send_direct=bot.send_text_to_open_ids
+        alarm=self.robot_setup()
+        weather=dict(alarm,messageId='weather',text='## **[天气通知] 大风**')
+        repeated=dict(alarm,messageId='copy',createTime=cli.formatted(self.now+15),
+                      text=alarm['text'].replace('0.00(13:56:50)','0.02(13:57:05)'))
+        batch=[weather,alarm,alarm]
+        windows=[]
+        def dws(cmd,**kwargs):
+            action=cmd[1:3]
+            self.assertEqual(cmd[0],'dws-fixture')
+            if action==['profile','list']:
+                result={'profiles':[{'profile':'a:u'}]}
+            else:
+                self.assertEqual(cmd[-4:],['--format','json','--profile','a:u'])
+                if action==['auth','status']:
+                    result=dict(authenticated=True,token_valid=True,corp_id='a',user_id='u')
+                elif cmd[1:4]==['contact','user','get-self']:
+                    result=dict(result=dict(orgEmployeeModel=dict(corpId='a',userId='u',openDingTalkId='me')))
+                elif action==['chat','+my-groups']:
+                    result=dict(complete=True,hasMore=False,groups=[dict(conversationId='cid1')])
+                else:
+                    self.assertEqual(action,['chat','+chat-messages'])
+                    self.assertEqual(cmd[3:5],['--open-conversation-id','cid1'])
+                    self.assertIn('--page-all',cmd)
+                    start=cli.timestamp(cmd[cmd.index('--start')+1])
+                    end=cli.timestamp(cmd[cmd.index('--end')+1])
+                    windows.append(end-start)
+                    result=dict(complete=True,hasMore=False,messages=batch)
+            return SimpleNamespace(returncode=0,stdout=json.dumps(result).encode())
+
+        def accept(recipient,kind,content,mode,uid):
+            return bot.DeliveryAttempt('sent',receipt=dict(message_id='om_'+uid,
+                chat_id=recipient if mode=='chat_id' else 'oc_private',sender_app_id='fixture'))
+
+        sender=Mock(side_effect=accept)
+        self.enterContext(patch.object(cli,'command',return_value=['dws-fixture']))
+        self.enterContext(patch.object(cli.subprocess,'run',side_effect=dws))
+        self.enterContext(patch.object(bot,'_AGENT_SENDER',sender))
+        http=self.enterContext(patch.object(bot,'_request_json',side_effect=AssertionError('network')))
+        self.enterContext(patch.object(self.robot.portal_service,'external_real_write_guard',
+                                       return_value={'real_write_allowed':True}))
+        self.delivery.side_effect=self.deliver_many
+        self.dm.side_effect=send_direct
+        ingest=self.enterContext(patch.object(events.DingEvents,'ingest'))
+        writes=[self.enterContext(patch.object(remote,name)) for name in (
+            'create_bitable_record','create_bitable_record_by_payload','update_bitable_record',
+            'update_bitable_record_by_payload','upload_media_to_feishu')]
+        self.inbox.connector=cli.Connector()
+        self.addCleanup(self.inbox.connector.close)
+        self.store.put_document(chat.NS,'status:'+chat.digest('a:u'),{'cid1':{'at':self.now}})
+        for offset in (1,16,31,46,61):
+            if offset==16:
+                batch.append(repeated)
+            with patch.object(chat.time,'time',return_value=self.now+offset):
+                self.inbox.tick()
+            self.assertFalse(self.inbox.status('a:u')['cid1'].get('error'))
+        self.assertEqual(windows,[3600,120,120,120,3600])
+        self.assertEqual(sender.call_count,2)
+        private,group=[c.args for c in sender.call_args_list]
+        self.assertEqual((private[0],private[1],private[3]),('ou_test_li','text','open_id'))
+        self.assertEqual((group[0],group[1],group[3]),('oc_test_duty','text','chat_id'))
+        self.assertNotEqual(private[4],group[4])
+        self.assertIn('【来源】方舟平台',private[2]['text'])
+        self.assertIn('【概述】方舟报D-127-CHL-3冷水机组故障',private[2]['text'])
+        self.assertTrue(group[2]['text'].startswith(private[2]['text']))
+        self.assertNotIn('天气通知',group[2]['text'])
+        room=self.worker.room
+        self.assertEqual(self.inbox.archive.get(room,'alarm')['_outcome'],'robot_forwarded')
+        self.assertEqual(self.inbox.archive.get(room,'copy')['_outcome'],'robot_duplicate')
+        self.assertIsNone(self.inbox.archive.get(room,'weather')['_outcome'])
+        self.assertEqual(self.inbox.archive.get(room,'weather')['text'],weather['text'])
+        self.assertEqual(self.inbox.archive.backlog(room),0)
+        for call in [ingest,http,self.create,self.update,*writes]:
+            call.assert_not_called()
+        self.assertFalse(self.store.list_documents(delivery.NS))
+        self.assertFalse(self.store.list_documents(importer.BIND))
+
+    def test_ea118_summary_uses_device_not_measurements(self):
+        from lan_bitable_template_portal.dingtalk_ea118 import _summary
+        for item,detail,expected in [
+            ('冷却泵故障','CWP-1，冷却泵故障','D-127-CWP-1冷却泵故障'),
+            ('蓄电池组放电告警','蓄电池组放电告警，HVDC-162-2的电流:-70.80(13:34:40)，HVDC-162-2的电压:259.2(13:34:50)','D-127-HVDC-162-2蓄电池组放电告警'),
+            ('末端精密空调故障','末端精密空调故障，CRAH-07的开关机状态:1.00(15:46:50)','D-127-CRAH-07末端精密空调故障'),
+            ('UPS输入电压异常','UPS输入电压异常，UPS-101的AB_输入线电压_V:50.00(09:18:10)','D-127-UPS-101输入电压异常'),
+            ('冷冻水供回水温度异常','冷冻水供回水温度异常，B区二次侧冷冻水供水温度3的温度:43.65(15:15:00)','D-127冷冻水供回水温度异常'),
+            ('交流列头柜相超功耗100%','交流列头柜相超功耗100%，RPP-AC-008-B的功耗:1.00(01:30:00)','D-127-RPP-AC-008-B交流列头柜相超功耗100%'),
+        ]:
+            with self.subTest(item=item):
+                self.assertEqual(_summary('D-127',item,detail),'方舟报'+expected)
+
+    def test_ea118_same_time_different_assets_do_not_merge_or_repost(self):
+        m=self.robot_setup()
+        other=dict(m,messageId='other',text=m['text'].replace('CHL-3','CHL-4').replace('告警等级：2','告警等级：1'))
+        repeated=dict(m,messageId='duplicate',text=m['text'].replace('告警等级：2','告警等级：3'))
+        self.robot_tick(3,m,other,repeated)
+        self.assertEqual(self.dm.call_count,2)
+        self.assertEqual(len({c.kwargs['message_uuid'] for c in self.dm.call_args_list}),2)
+        self.assertTrue(all('I3级' in c.args[0] for c in self.dm.call_args_list))
+        self.assertEqual(self.inbox.archive.get(self.worker.room,'duplicate')['_outcome'],'robot_duplicate')
+        self.robot_tick(20,dict(m,text=m['text'].replace('D-127','D-128')))
+        self.assertEqual(self.dm.call_count,2)
+        self.assertEqual(self.delivery.call_count,2)
+        self.assertEqual(self.inbox.archive.get(self.worker.room,'alarm')['_outcome'],'robot_review')
+        combined=dict(m,text=self.raw_alarm+other['text'])
+        self.assertEqual(len(self.robot.drafts(combined)),2)
+        self.assertIsNone(self.robot.drafts(dict(m,text=m['text'].replace('D-127','B-127'))))
+        self.assertIsNone(self.robot.drafts(dict(m,text=m['text'].replace('告警发生时间','缺少时间'))))
+        alternate=dict(m,text=self.raw_alarm.replace('机房:EA118 楼:D 包间:D-127.EA118 机列: 机柜: 发生',
+                  '机房: EA118_C01,楼栋: B,包间: B-127.EA118、 发生CWP-1 , '))
+        self.assertIn('B楼I3级',next(iter(self.robot.drafts(alternate).values())))
+
+    def test_ea118_repost_with_new_sample_after_restart_and_new_occurrence(self):
+        alarm=self.robot_setup()
+        self.robot_tick(1,alarm)
+        # Restart with the same SQLite file but no in-memory receipt cache.
+        restarted=chat.Inbox(self.ctrl,self.runtime)
+        restarted.connector=self.inbox.connector
+        self.inbox=restarted
+        self.inbox.started_at=self.now+5
+        copy=dict(alarm,messageId='resampled',createTime=cli.formatted(self.now+10),
+                  text=alarm['text'].replace('0.00(13:56:50)','-2.56(13:57:00)'))
+        self.robot_tick(16,copy)
+        self.assertEqual(self.inbox.archive.get(self.worker.room,'resampled')['_outcome'],'robot_duplicate')
+        self.dm.assert_called_once()
+        self.delivery.assert_called_once()
+        new=dict(copy,messageId='next',createTime=cli.formatted(self.now+20),
+                 text=copy['text'].replace(cli.formatted(self.now-37),cli.formatted(self.now+18)))
+        self.robot_tick(31,copy,new)
+        self.assertEqual(self.dm.call_count,2)
+        self.assertEqual(self.delivery.call_count,2)
+        self.assertEqual(self.inbox.archive.get(self.worker.room,'next')['_outcome'],'robot_forwarded')
+        self.create.assert_not_called()
+        self.update.assert_not_called()
+
+    def test_ea118_rejects_spoofed_recalled_archived_and_disabled(self):
+        m=self.robot_setup()
+        recalled=dict(m,messageId='withdrawn')
+        self.store.put_document(chat.RECALLS,chat.digest(self.worker.room,'withdrawn'),
+                                {'room':self.worker.room,'mid':'withdrawn','status':'ignored'})
+        self.robot_tick(1,recalled,dict(m,messageId='fake',senderId='owner'),
+                        dict(m,messageId='archived',createTime=cli.formatted(self.now-3)),
+                        dict(m,messageId='quote',quotedMessage=m),
+                        dict(m,messageId='foreign',conversationId='other'),
+                        dict(m,messageId='wrong_site',text=m['text'].replace('EA118','EA119')))
+        self.dm.assert_not_called()
+        self.inbox.connector.messages.return_value=[m]
+        self.inbox.history('admin','a:u','cid1',m['createTime'][:10],True)
+        self.dm.assert_not_called()
+        with patch.object(chat.time,'time',return_value=self.now-5):
+            self.inbox.save('admin',dict(profile='a:u',revision=2,rules={'cid1':dict(self.rule,ea118Private=False)}))
+        self.robot_tick(20,m)
+        self.dm.assert_not_called()
+        self.create.assert_not_called()
+        self.delivery.assert_not_called()
+
+    def test_ea118_retry_only_known_non_delivery_and_skip_uncertain(self):
+        m=self.robot_setup()
+        self.dm.side_effect=[(False,'',[{'failure_kind':'not_sent'}]), self.dm.return_value,TimeoutError()]
+        self.robot_tick(1,m)
+        self.assertEqual(self.inbox.archive.get(self.worker.room,'alarm')['_outcome'],'robot_pending')
+        self.robot_tick(5,m)
+        self.assertEqual(self.dm.call_count,1)
+        self.robot_tick(17,m)
+        self.assertEqual(self.dm.call_count,2)
+        self.assertEqual(self.dm.call_args_list[0].kwargs,self.dm.call_args_list[1].kwargs)
+        other=dict(m,messageId='unconfirmed',text=m['text'].replace('CHL-3','CHL-7'))
+        self.robot_tick(34,m,other)
+        self.robot_tick(80,m,other)
+        self.assertEqual(self.dm.call_count,3)
+        self.assertEqual(self.inbox.archive.get(self.worker.room,'unconfirmed')['_outcome'],'robot_review')
+        self.assertEqual(self.delivery.call_count,2)
+
+    def test_ea118_group_retry_is_independent_and_uncertain_group_does_not_resend(self):
+        m=self.robot_setup()
+        self.delivery.side_effect=[(False,'',[dict(failure_kind='not_sent')]),self.delivery.return_value,
+            (True,'',[dict(ok=True,chat_id='oc_other',message_id='om_other')])]
+        self.robot_tick(1,m)
+        self.assertEqual(self.inbox.archive.get(self.worker.room,'alarm')['_outcome'],'robot_pending')
+        self.robot_tick(5,m)
+        self.delivery.assert_called_once()
+        self.robot_tick(17,m)
+        self.dm.assert_called_once()
+        self.assertEqual(self.delivery.call_count,2)
+        self.assertEqual(self.delivery.call_args_list[0],self.delivery.call_args_list[1])
+        self.assertEqual(self.inbox.archive.get(self.worker.room,'alarm')['_outcome'],'robot_forwarded')
+        other=dict(m,messageId='unclear',text=m['text'].replace('CHL-3','CHL-6'))
+        self.robot_tick(35,m,other)
+        self.robot_tick(80,m,other)
+        self.assertEqual(self.delivery.call_count,3)
+        self.assertEqual(self.dm.call_count,2)
+        self.assertEqual(self.inbox.archive.get(self.worker.room,'unclear')['_outcome'],'robot_review')
+        self.create.assert_not_called()
+        self.assertFalse(self.store.list_documents(importer.BIND))
+
+    def test_ea118_previous_private_delivery_is_not_replayed_to_new_group(self):
+        m=self.robot_setup()
+        key,=self.robot.drafts(m)
+        self.store.put_document(self.robot.NS,key,dict(mid=m['messageId'],state='sent'))
+        self.robot_tick(1,m,dict(m,messageId='copy'))
+        self.assertEqual(self.inbox.archive.get(self.worker.room,'alarm')['_outcome'],'robot_sent')
+        self.assertEqual(self.inbox.archive.get(self.worker.room,'copy')['_outcome'],'robot_duplicate')
+        self.dm.assert_not_called()
+        self.delivery.assert_not_called()
+
+    def test_ea118_dedicated_switch_works_without_enabling_event_import(self):
+        m=self.robot_setup()
+        with patch.object(chat.time,'time',return_value=self.now-2):
+            result=self.inbox.save('admin',dict(profile='a:u',revision=2,rules={'cid1':dict(ea118Private=True)}))
+        self.assertTrue(result['rules']['cid1']['ea118Private'])
+        self.assertFalse(result['rules']['cid1']['events'])
+        self.robot_tick(1,m)
+        self.dm.assert_called_once()
+        self.assertEqual(self.inbox.history('admin','a:u','cid1',m['createTime'][:10],False)['messages'][0]['outcome'],'robot_forwarded')
+        with patch.object(self.robot,'ROOM_HASH','some-other-room'),self.assertRaises(cli.DingTalkError):
+            self.inbox.save('admin',dict(profile='a:u',revision=3,rules={'cid1':dict(ea118Private=True)}))
+        self.assertFalse(self.store.list_documents(delivery.NS))
+        self.delivery.assert_called_once()
+        self.create.assert_not_called()
+
+    def test_ea118_quick_poll_then_hour_sweep_catches_delayed_alert(self):
+        m=self.robot_setup()
+        self.robot_tick(1)
+        self.robot_tick(16)
+        self.robot_tick(31)
+        self.robot_tick(46)
+        self.dm.assert_not_called()
+        self.robot_tick(61,m)
+        self.dm.assert_called_once()
+        self.inbox.connector.messages.side_effect=cli.DingTalkError('incomplete')
+        with patch.object(chat.time,'time',return_value=self.now+76):
+            self.inbox.tick()
+        self.assertEqual(self.inbox.status('a:u')['cid1']['at'],self.now+61)
+        self.inbox.connector.messages.side_effect=None
+        self.robot_tick(91,m)
+        self.assertEqual(self.inbox.connector.messages.call_args.args[-2],self.now+91-3600)
+        self.dm.assert_called_once()
 
     def test_auth_status_requires_selected_identity_and_explicit_failure(self):
         adapter = cli.Connector()
@@ -675,12 +978,20 @@ class InboxTests(unittest.TestCase):
         before=self.now-8000
         msg=self.msg('missed',-7200)
         self.store.put_document(chat.NS,'status:'+chat.digest('a:u'),{'cid1':{'at':before}})
-        self.inbox.connector.messages.side_effect=[[],cli.DingTalkError('partial',502),[],[msg]]
-        with patch.object(sync.Reconcile,'process') as reconcile:
+        self.inbox.connector.messages.side_effect=[[],cli.DingTalkError('partial',502),[],[],[msg]]
+        # A quick poll preserves the missed window; only the next full scan retries it.
+        start=self.now+300
+        with patch.object(sync.Reconcile,'process') as reconcile, patch.object(chat.time,'time',return_value=start) as clock:
             self.inbox.tick()
             self.assertEqual(self.inbox.status('a:u')['cid1']['gap_from'],before)
+            clock.return_value=start+chat.POLL_SECONDS
+            self.inbox.tick()
+            self.assertEqual(self.inbox.status('a:u')['cid1']['gap_from'],before)
+            self.assertEqual(self.inbox.connector.messages.call_count,3)
+            clock.return_value=start+chat.FULL_SCAN_SECONDS
             self.inbox.tick()
             self.assertNotIn('gap_from',self.inbox.status('a:u')['cid1'])
+            self.assertEqual(self.inbox.connector.messages.call_args.args[-2],before)
             reconcile.assert_not_called()
         self.assertEqual(self.inbox.archive.get(self.worker.room,'missed')['text'],self.text)
 

@@ -469,7 +469,8 @@ class Reconcile:
             self.runtime._release_event_operation_lock(lock, token)
 
     def accepts(self, msg, work):
-        return (msg.get('conversationId') == self.cid
+        from .dingtalk_ea118 import reserved
+        return (not reserved(msg) and msg.get('conversationId') == self.cid
                 and source_allowed(self.cfg,self.cid,work,timestamp(msg.get('createTime')))
                 and not self.store.get_document(RECALLS,digest(self.room,msg['messageId'])))
 
@@ -727,7 +728,7 @@ class Reconcile:
         context = []
         if self.rule['photos'] and any(self.inbox.connector.images(m) and is_publisher(self.rule, m.get('senderId')) for m in rows):
             now = int(time.time())
-            earlier = self.inbox.archive.rows(self.room, now-86400, now-3600)
+            earlier = self.inbox.archive.rows(self.room, now-86400, getattr(self,'window_start',now-3600))
             context = earlier + rows
         for m in context:
             if (is_publisher(self.rule, m.get('senderId')) and not m.get('_edits')

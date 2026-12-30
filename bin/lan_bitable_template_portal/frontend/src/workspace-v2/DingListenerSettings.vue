@@ -6,10 +6,10 @@ type Member = { id:string; name:string; bot?:boolean };
 export type ListenerRule = {
   time:boolean; approval:boolean; photos:boolean; events:boolean; deadlines?:boolean;
   recalls?:boolean; forward:boolean; notices:boolean; publishers:string[]; approvers:string[];
-  allPublishers?:boolean; allApprovers?:boolean; assignedOnly?:boolean;
+  allPublishers?:boolean; allApprovers?:boolean; assignedOnly?:boolean; ea118Private?:boolean;
 };
 const props=defineProps<{
-  room:string; name:string; rule?:ListenerRule; routes:Record<string,string>;
+  room:string; name:string; rule?:ListenerRule; routes:Record<string,string>; ea118Room?:boolean;
   types:string[]; labels:Record<string,string>; groups:{id:string;label:string}[];
   busy:boolean; error:string; fromSources:boolean; recallReady?:boolean|null;
   getMembers:(cid:string,signal:AbortSignal,refresh:boolean)=>Promise<Member[]>;
@@ -20,6 +20,7 @@ const abort=new AbortController();
 onMounted(()=>dialog.value?.showModal());
 onBeforeUnmount(()=>{abort.abort();dialog.value?.close()});
 const monitoring=ref(!!props.rule||props.fromSources);
+const privateRobot=ref(props.rule?.ea118Private ?? (!props.rule || !!(props.rule.time||props.rule.events||props.rule.notices)));
 const draft=ref<ListenerRule>({
   time:props.fromSources, approval:false, photos:false, events:false, forward:false, notices:false,
   ...props.rule, publishers:[...(props.rule?.publishers||[])],approvers:[...(props.rule?.approvers||[])],
@@ -66,6 +67,7 @@ function save(){
   if(props.busy||invalid.value)return;
   if(!monitoring.value){emit('save',null,{...props.routes});return}
   emit('save',{...actions.value,assignedOnly:!fallback.value,allPublishers:auto.value&&!!draft.value.allPublishers,
+    ...(props.ea118Room?{ea118Private:privateRobot.value}:{}),
     publishers:draft.value.allPublishers?[]:draft.value.publishers,
     allApprovers:actions.value.approval&&!!draft.value.allApprovers,
     approvers:actions.value.approval&&!draft.value.allApprovers?draft.value.approvers:[]},outgoing.value);
@@ -109,13 +111,18 @@ watch([monitoring,auto,specified],()=>{
         <button :disabled="busy" aria-label="关闭监听设置" @click="emit('cancel')"><X :size="19"/></button>
       </header>
       <div class="scroll">
-        <label class="master"><span><b>监听本群</b><small>每分钟回查近 60 分钟，保存群消息和图片</small></span>
+        <label class="master"><span><b>监听本群</b><small>每 15 秒检查新消息，每分钟复查近 60 分钟</small></span>
           <input type="checkbox" role="switch" aria-label="监听本群" v-model="monitoring"></label>
         <p v-if="!monitoring">关闭后停止本群自动拉取和处理，已保存的历史消息保留。</p>
         <template v-else>
+          <section v-if="ea118Room">
+            <label class="master"><span><b>EA118 设备告警转发</b><small>按 I3 新增通告格式，发给李世龙和飞书「值班手机群」。</small></span>
+              <input type="checkbox" role="switch" aria-label="EA118 设备告警转发" v-model="privateRobot"></label>
+            <p>仅转发已核验机器人的设备告警，不建单、不写多维表。天气通知仅供查看。</p>
+          </section>
           <section>
             <div class="line"><h4>处理哪些通告</h4>
-              <button class="plain" @click="selected=[];fallback=false">仅保存消息</button></div>
+              <button class="plain" @click="selected=[];fallback=false;privateRobot=false">仅保存消息</button></div>
             <p>可以多选。只选事件通告时，其余消息仅保留在聊天记录里。</p>
             <div class="kinds">
               <button v-for="k in types" :key="k" :aria-pressed="active.includes(k)" @click="toggle(k)">
@@ -125,7 +132,7 @@ watch([monitoring,auto,specified],()=>{
             <label v-if="fallback||(!selected.length&&unassigned.length)" class="option">
               <input type="checkbox" v-model="fallback">处理未指定来源的分类（{{unassigned.length}} 类）</label>
             <p v-for="hint in moved" :key="hint" class="warn">{{hint}}</p>
-            <p v-if="!active.length">当前仅保存消息，不会自动建单、回填或发送提醒。</p>
+            <p v-if="!active.length">{{ea118Room&&privateRobot?'仅转发设备告警，其他消息只保存。':'当前仅保存消息，不会自动建单、回填或发送提醒。'}}</p>
           </section>
           <section v-if="active.length">
             <h4>自动处理</h4>
@@ -185,7 +192,7 @@ watch([monitoring,auto,specified],()=>{
       <footer>
         <p v-if="error||invalid" role="alert" class="warn">{{error||invalid}}</p>
         <p v-else-if="monitoring&&auto">保存后对新消息生效，匹配不唯一时留待人工核对。</p>
-        <div class="line"><span>{{!monitoring?'停止监听':auto?'自动处理 '+active.length+' 类通告':'仅保存群消息'}}</span>
+        <div class="line"><span>{{!monitoring?'停止监听':auto?'自动处理 '+active.length+' 类通告':ea118Room&&privateRobot?'仅转发设备告警':'仅保存群消息'}}</span>
           <button :disabled="busy" @click="emit('cancel')">取消</button>
           <button class="primary" :disabled="busy||!!invalid" @click="save">{{busy?'正在保存…':'保存设置'}}</button>
         </div>

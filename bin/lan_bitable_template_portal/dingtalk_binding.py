@@ -52,12 +52,15 @@ def review(inbox, session, body):
 
 
 def source(inbox, owner, profile, cid, mid):
+    from .dingtalk_ea118 import reserved
     cfg = inbox.check(owner,profile)
     inbox.connector.group(profile,cid)
     room = digest(profile,cid)
     if inbox.store.get_document(RECALLS,digest(room,mid)):
         raise DingTalkError('该消息已被撤回，不能再用于时间绑定。',409)
     msg = inbox.archive.get(room,mid)
+    if msg and reserved(msg):
+        raise DingTalkError('机器人告警仅作私聊提示，不作为正式通告时间依据。',409)
     if msg and ignored(msg):
         raise DingTalkError('请先恢复这条已忽略的通告，再进行绑定。',409)
     if not msg or msg.get('messageType') not in ('text','richText') or msg.get('conversationId') != cid:

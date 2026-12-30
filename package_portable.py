@@ -483,6 +483,7 @@ SMOKE_IMPORT_MODULES = [
     "lan_bitable_template_portal.dingtalk_inbox_routes",
     "lan_bitable_template_portal.dingtalk_import",
     "lan_bitable_template_portal.dingtalk_duplicates",
+    "lan_bitable_template_portal.dingtalk_ea118",
     "lan_bitable_template_portal.dingtalk_events",
     "lan_bitable_template_portal.dingtalk_reconcile",
     "lan_bitable_template_portal.dingtalk_auto",

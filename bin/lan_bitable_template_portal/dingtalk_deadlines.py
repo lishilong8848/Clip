@@ -12,6 +12,7 @@ from .account_policy import categorize_position
 from .dingtalk_connector import ZONE, formatted, timestamp
 from .dingtalk_inbox import allowed, digest, has_publishers, is_publisher, source_allowed, source_since, RECALLS
 from .dingtalk_match import canonical
+from .dingtalk_ea118 import reserved
 from .event_notice_delivery import SCOPES
 from .event_notice_web import parse_event_metadata
 from .portal_service import BUILDING_OPEN_ID_MAP, LI_SHILONG_OPEN_ID, external_real_write_guard
@@ -274,7 +275,7 @@ def daily_report(inbox, now, chat_id):
         state = {'entries':{},'active':{},'jobs':[]}
         for msg in sorted(history,key=lambda m:m['createTime']):
             sent = timestamp(msg['createTime'])
-            if (sent>=end or not is_publisher(rule, msg.get('senderId'))
+            if (sent>=end or reserved(msg) or not is_publisher(rule, msg.get('senderId'))
                     or msg.get('messageType') not in ('text','richText')):
                 continue
             meta = parse(inbox.runtime.service,msg.get('text'))
@@ -407,7 +408,7 @@ def check(inbox,cfg,cid,rows,now):
             LOG.warning('历史超时消息复核延后 %s',type(exc).__name__)
     for msg in sorted(history.values(),key=lambda m:m['createTime']):
         mid=msg['messageId']
-        if msg.get('messageType') not in ('text','richText') or not is_publisher(rule, msg.get('senderId')):
+        if reserved(msg) or msg.get('messageType') not in ('text','richText') or not is_publisher(rule, msg.get('senderId')):
             continue
         if mid not in state['entries'] and mid in state['seen']:
             continue

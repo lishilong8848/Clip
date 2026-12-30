@@ -34,8 +34,10 @@ def install_inbox(app, controller, runtime):
         if action in ('login-status', 'login-cancel'):
             return inbox.connector.login_status(session_key, body.get('id'), action == 'login-cancel')
         if action == 'configure':
+            from .dingtalk_ea118 import matches_group
             data = inbox.save(owner, body)
-            return {**data,'pinned':inbox.pinned_groups(owner,data['profile'],data['groups'])}
+            return {**data,'pinned':inbox.pinned_groups(owner,data['profile'],data['groups']),
+                    'ea118Room':next((g['id'] for g in data['groups'] if matches_group(g['id'])), '')}
         if action in ('binding-targets','binding-preview','binding-apply','binding-review'):
             from .dingtalk_binding import bind, review
             if action not in ('binding-apply','binding-review'):
@@ -65,6 +67,9 @@ def install_inbox(app, controller, runtime):
             if not manage:
                 data = {'groups': [g for g in data['groups'] if g['id'] in cfg['accounts'].get(p, {})],
                         'localOnly': bool(data.get('localOnly'))}
+            if manage:
+                from .dingtalk_ea118 import matches_group
+                data={**data,'ea118Room':next((g['id'] for g in data['groups'] if matches_group(g['id'])), '')}
             return {**data,'pinned':inbox.pinned_groups(owner,p,data['groups'])}
         elif action == 'members':
             before = inbox.check(owner, p)
