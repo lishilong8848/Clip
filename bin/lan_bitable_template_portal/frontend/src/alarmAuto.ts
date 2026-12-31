@@ -107,7 +107,7 @@ export function copyRule(rule: AlarmRule, template: AlarmTemplate, scope: string
 }
 
 // 编辑时只在本地排版，调用模拟接口会登记命中核对记录。
-export function sampleFormat(body: string, row?: AlarmRecord, rule?: AlarmRule, exampleScope?: string) {
+export function sampleFormat(body: string, row?: AlarmRecord, rule?: Pick<AlarmRule,'scopes'|'specialty'|'level'|'event_source'>, exampleScope?: string) {
   const scope = row?.scope || exampleScope || rule?.scopes[0] || 'B';
   const time = row ? new Date(row.time * 1000 + 8 * 3600000).toISOString().slice(0,16)
     .replace(/^(\d+)-(\d+)-(\d+)T/, '$1年$2月$3日 ') : '2026年01月01日 10:00';
@@ -119,6 +119,20 @@ export function sampleFormat(body: string, row?: AlarmRecord, rule?: AlarmRule, 
   };
   return (scope === '110' ? body.replace(/\{楼栋\}楼/g, '110站') : body)
     .replace(/\{([^{}]+)\}/g, (match, name) => fields.includes(name) ? String(values[name] ?? '') || '〔缺少'+name+'〕' : match);
+}
+
+// A preview is never submitted to the alarm pipeline. Raw severity is not an event grade.
+export function alarmNotice(row: AlarmRecord) {
+  if (row.text?.startsWith('【事件通告】')) return { text: row.text, draft: false };
+  const clean = (s: string) => s.replace(/[\r\n【】]+/g, ' ').trim();
+  const progress = row.recovery_mismatch ? '告警恢复状态待核对。' :
+    recovered(row) ? '系统显示告警已恢复，待现场核实。' : '已收到告警，待值班人员核查。';
+  const body = ['【事件通告】状态：新增', '【标题】EA118机房{楼栋}楼{事件等级}级事件通报',
+    '【来源】{来源}', '【时间】{时间}', '【概述】{监控对象} {告警内容}',
+    '【影响】影响范围待现场核实', '【进展】1、'+progress].join('\n');
+  const text = sampleFormat(body, { ...row, point:clean(row.point), content:clean(row.content) },
+    { scopes:[row.scope], level:'I3', specialty:'/', event_source:'BMS动环系统告警' });
+  return { text, draft: true };
 }
 
 export function templateIssue(template: AlarmTemplate) {

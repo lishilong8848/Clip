@@ -13,20 +13,15 @@ EVENT_ID=re.compile(r'(?:web_[a-f0-9]{32}|remote_rec[A-Za-z0-9_-]+)')
 
 
 def repair_decision(text):
-    """Only an affirmative, unconditional conclusion can open a repair."""
-    if not re.match(r'^\s*【事件通告】\s*状态\s*[：:]\s*结束(?:[；;。\s【]|$)', text or ''):
+    """A literal keyword anywhere in an event notice is sufficient, even before close."""
+    compact = re.sub(r'[\s\u200b-\u200d\ufeff]', '', text or '')
+    if not compact.startswith('【事件通告】'):
         return None
-    lines = re.findall(r'【(?:进度|进展|处理结果|后续处理|结论|是否转检修)】[：:\s]*([^【]*)', text)
-    relevant = [s.strip() for s in lines if '转检修' in s or '转入检修' in s]
-    explicit = re.findall(r'【是否转检修】[：:\s]*(是|否)(?=[\s，,；;。【]|$)', text)
-    if '否' in explicit or re.search(r'不(?:用|需|再|必|能)?转入?检修|无需转入?检修|暂不|取消转|未转|不需要转|是否需|待定|待确认|待核实|待审批|拟转|视情况|可能转|如(?:果|有|需|再|仍)|若|假如|建议转|暂缓|不予|暂未|尚未|[?？]', ''.join(relevant)):
-        return None
-    if explicit == ['是']:
+    if '转检修' in compact:
         return True
-    for line in relevant:
-        for clause in re.split(r'[；;，,。！!\n]', line):
-            if re.fullmatch(r'(?:\d+[、.])?(?:后续|故障|本次|该事件|本事件|已|确定|决定|需要|需|将)*转入?检修(?:处理|跟进|办理|工单|继续跟进|进行处理)?', re.sub(r'\s+', '', clause)):
-                return True
+    # Retain the previously supported affirmative variant without matching standalone 检修.
+    if re.search(r'(?:】|[，,；;。！!、])(?:后续|该事件|本事件|事件|已|确定|决定|需要|需|将)*转入检修(?:处理|跟进|办理|工单|继续跟进|进行处理)?(?:[；;，,。！!【]|$)', compact):
+        return True
     return None
 
 
@@ -334,10 +329,18 @@ def install_event_notice_web(app,controller,runtime):
                             current=row['metadata']
                             manual=body.get('manual_fields')
                             protected={k for k in manual if isinstance(k,str)} if isinstance(manual,list) else set()
+                            if 'transfer_to_overhaul' in protected:
+                                row['manual_repair_decision']=True
+                                row.pop('repair_review',None)
+                            if 'specialty' in protected:
+                                row['manual_specialty']=True
+                                row.pop('ding_specialty_ai',None)
                             auto=body.get('auto_fields') if isinstance(body.get('auto_fields'),dict) else {}
                             keys=set(parsed) | (set(auto) if body.get('action')=='start' else set())
                             fill={k:parsed.get(k,'') for k in keys if k not in protected and
                                   (k not in current or k in auto and current[k]==auto[k])}
+                            if parsed.get('transfer_to_overhaul') and not row.get('manual_repair_decision'):
+                                fill['transfer_to_overhaul']=True
                             if fill:
                                 manager._apply_metadata(row,scopes,fill,current)
                                 row['metadata_issues'].update(manual_issues)

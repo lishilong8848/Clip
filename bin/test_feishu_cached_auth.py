@@ -1,6 +1,8 @@
 """Offline auth-cache checks using synthetic Qt credentials and fake transports."""
 from contextlib import ExitStack
 import hashlib
+import json
+from urllib.parse import urlencode
 from pathlib import Path
 import sys
 import tempfile
@@ -425,6 +427,50 @@ class MirrorCachedAuthTests(AuthFixture):
         part = {'record_id': 'recFixture', 'file_token': 'fileFixture', 'size': 3,
                 'sha256': hashlib.sha256(b'abc').hexdigest()}
         return mirror, part
+
+    def test_bitable_attachment_uses_only_matching_extra_and_retains_it_on_auth_refresh(self):
+        calls = []
+        def handler(request):
+            calls.append(request)
+            if not request.url.params.get('extra'):
+                return httpx.Response(400)
+            if len(calls) == 1:
+                return httpx.Response(401, json={'code': 99991663})
+            return httpx.Response(200, content=b'abc', headers={'content-type':'application/json'})
+        mirror, part = self.download(handler)
+        endpoint = 'https://open.feishu.cn/open-apis/drive/v1/medias/fileFixture/download'
+        extra = json.dumps({'bitablePerm': {'tableId': mirror.table, 'rev': 42}}, separators=(',', ':'))
+        attachments = mirror.client.request_json.return_value['data']['record']['fields']['安装包']
+        attachments.insert(0, {'file_token':'other', 'url':endpoint + '?extra=wrong'})
+        attachments[1]['url'] = endpoint + '?' + urlencode({'extra': extra, 'unexpected':'discard'})
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / 'profile.json'
+            mirror.download_part(part, target)
+            self.assertEqual(target.read_bytes(), b'abc')
+        self.assertEqual(len(calls), 2)
+        for request in calls:
+            self.assertEqual(str(request.url).split('?')[0], endpoint)
+            self.assertEqual(dict(request.url.params), {'extra':extra})
+
+    def test_attachment_cannot_redirect_credentials_or_substitute_another_table(self):
+        calls = []
+        def handler(request):
+            calls.append(request)
+            return httpx.Response(400)
+        mirror, part = self.download(handler)
+        endpoint = 'https://open.feishu.cn/open-apis/drive/v1/medias/fileFixture/download'
+        attachment = mirror.client.request_json.return_value['data']['record']['fields']['安装包'][0]
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / 'profile.json'
+            attachment['url'] = 'https://example.invalid/download?extra=untrusted'
+            with self.assertRaisesRegex(AssistantError, 'HTTP 400'):
+                mirror.download_part(part, target)
+            self.assertEqual(str(calls[0].url), endpoint)
+            attachment['url'] = endpoint + '?' + urlencode({'extra':json.dumps({'bitablePerm':{'tableId':'other'}})})
+            with self.assertRaisesRegex(AssistantError, '分发表不匹配'):
+                mirror.download_part(part, target)
+            self.assertEqual(len(calls), 1)
+            self.assertFalse(target.exists())
 
     def test_download_expiry_refreshes_once_then_strips_bearer_on_safe_cdn(self):
         calls = []

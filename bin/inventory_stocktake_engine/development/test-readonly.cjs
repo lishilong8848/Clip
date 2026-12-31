@@ -6,7 +6,8 @@ const { join } = require('node:path');
 const test = require('node:test');
 const runtime = require('./test-runtime.cjs');
 const load = name => require(join(runtime, 'dist/server/modules/inventory-management', name));
-const { InventoryStocktakeStore, ReadonlyInventoryStocktakeStore } = load('inventory-stocktake.store');
+const { InventoryStocktakeStore, ReadonlyInventoryStocktakeStore, STOCKTAKE_LEDGER_MAX_BYTES } = load('inventory-stocktake.store');
+const { openLedgerAuthority } = require('../ledger_authority.cjs');
 const { InventoryStocktakePhotoService } = load('inventory-stocktake-photo.service');
 const photoId = '00000000-0000-4000-8000-000000000001';
 const month = '2026-10';
@@ -67,13 +68,34 @@ test('missing, malformed, oversized and same-size invalid ledgers fail closed an
   unavailable(); unavailable();
   fs.writeFileSync(path, '{');
   unavailable();
-  fs.truncateSync(path, 32*1024*1024+1);
+  fs.truncateSync(path, STOCKTAKE_LEDGER_MAX_BYTES+1);
   unavailable();
   fs.unlinkSync(path);
   unavailable();
   replace();
   assert.deepEqual(store.read(), first);
   assert.notEqual(store.read(), first);
+});
+
+test('large stocktake ledger survives a write, restart, and receipt replay above 32 MiB', t => {
+  const {dir}=fixture(t);
+  const file=join(dir,'large.json');
+  const options={store:file,mode:'fixture'};
+  const open=()=>{
+    const authority=openLedgerAuthority(options,STOCKTAKE_LEDGER_MAX_BYTES);
+    assert.ok(authority);
+    const writer=new InventoryStocktakeStore(file);
+    authority.guard(writer);
+    return writer;
+  };
+  const writer=open();
+  writer.mutate('fixture-previous-month','first',()=>({history:'x'.repeat(32*1024*1024)}));
+  assert.ok(fs.statSync(file).size>32*1024*1024);
+  const reopened=open();
+  reopened.mutate('fixture-current-month','second',()=>({count:290}));
+  assert.deepEqual(reopened.mutate('fixture-current-month','second',()=>assert.fail('duplicate')), {count:290});
+  assert.equal(new ReadonlyInventoryStocktakeStore(file).read().receipts.length,2);
+  assert.equal(open().replay('fixture-previous-month','first').history.length,32*1024*1024);
 });
 
 test('readonly photo owner and file variant follow the verified ledger and current principal', async t => {

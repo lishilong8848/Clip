@@ -74,8 +74,9 @@ export interface StocktakeDraft {
   note: string;
 }
 export interface StocktakeLine extends StocktakeDraft {
-  /** Last revision produced solely by a verified inventory renumbering. */
+  /** Last automatic ledger revision of an untouched line. */
   autoInventoryVersion?: number;
+  previousCount?: { quantity: number; unit: string };
   /** A unit change requires an explicit quantity in the new unit before confirmation. */
   quantityReviewRequired?: true;
   photos?: StocktakePhoto[];

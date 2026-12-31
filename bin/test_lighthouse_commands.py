@@ -53,7 +53,7 @@ class CommandsTests(unittest.TestCase):
 
     def test_tool_selection_only_freezes_no_api_execution(self):
         chosen, context = commands.resolve(self.store, ACTOR, self.catalog,
-            [{'kind': 'tool', 'id': self.catalog.rows[1]['id']}, {'kind': 'tool', 'id': 'weather'}])
+            [{'kind': 'tool', 'id': self.catalog.rows[1]['id']}, {'kind': 'tool', 'id': 'table_catalog'}])
         self.assertEqual(len(chosen), 2)
         self.assertFalse(context[0]['read_only'])
         self.assertEqual(context[0]['guide'], 'lighthouse-repairs')
@@ -106,10 +106,15 @@ class CommandsTests(unittest.TestCase):
     def test_duplicates_and_empty_backward_compatibility(self):
         self.assertEqual(commands.resolve(self.store, ACTOR, None, []), ([], []))
         selected, context = commands.resolve(self.store, ACTOR, self.catalog,
-            [{'kind': 'tool', 'id': 'weather'}] * 2)
+            [{'kind': 'tool', 'id': 'table_catalog'}] * 2)
         self.assertEqual(len(selected), 1)
         self.assertEqual(len(context), 1)
         self.assertEqual(commands.selection_hint([]), '')
+
+    def test_public_sources_cannot_be_selected(self):
+        for tool in ('weather','public_page','research_public','public_search'):
+            with self.assertRaises(AssistantError):
+                commands.resolve(self.store, ACTOR, self.catalog, [{'kind':'tool','id':tool}])
 
     def test_catalogue_pagination_and_validation(self):
         found = commands.commands(self.store, ACTOR, self.catalog, page=500)

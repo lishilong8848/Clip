@@ -12,7 +12,7 @@ from .workbench_calendar import FINISHED_SCHEDULE_STATUSES
 from .zhihang_data_sources import _date, _drill_months
 from .zhihang_data_sync import NS, TZ, WORKBENCH_DRILL_KEY
 
-_MODULES = {'drill': 'drills', 'maintenance': 'maintenance', 'risk': 'risk_inspection'}
+_MODULES = {'drill': 'drills', 'maintenance': 'maintenance', 'risk': 'risk_inspection', 'training':'daily'}
 _DONE = FINISHED_SCHEDULE_STATUSES | {'已排查', '正常排查完成', '延期排查完成', '延迟排查完成', '维护完成'}
 _OPEN = {'未开始', '延期未开始', '延迟未开始', '维护中', '实施中', '进行中', '待排查', '排查中',
          '未排查', '待开始', '已开始', '未完成', '逾期未完成', '逾期未排查', '待审核'}
@@ -110,6 +110,46 @@ def _zhihang(store, runs, kind, month, scopes, professions):
     return {'error': '该月暂无已核验的智航同步数据'}
 
 
+
+def _training(store, month, scopes, allowed, professions):
+    """Only explicit training tasks count. A quiz, meeting or attendance is not completion."""
+    from .portal_service import DAILY_WORK_REPORT_NAMESPACE
+    latest = {}
+    stamp = None
+    for doc in store.list_documents(DAILY_WORK_REPORT_NAMESPACE, key_prefix=month+'-'):
+        payload = doc['payload']
+        for code in scopes:
+            report = (payload.get('reports') or {}).get(code) or {}
+            if report.get('scope') != code:
+                continue
+            at = _date(report.get('generated_at') or payload.get('generated_at'))
+            if not at:
+                continue
+            for task in report.get('tasks') or ():
+                if task.get('category') != 'training' or not task.get('task_id'):
+                    continue
+                places = set(task.get('building_codes') or [code])
+                if code not in places or places - allowed or not professional_record_visible(professions, {'专业':task.get('specialty')}):
+                    continue
+                day = task.get('sort_date') or doc['key']
+                if str(day)[:7] != month:
+                    continue
+                identity = (code, task['task_id'])
+                if identity in latest and latest[identity][0] >= at:
+                    continue
+                state = task.get('status')
+                if state in ('已取消','取消','作废','已作废','终止'):
+                    latest[identity] = (at, 'cancelled')
+                else:
+                    latest[identity] = (at, _state(state) if state else
+                        {'completed':True,'ongoing':False}.get(task.get('status_tone')))
+                stamp = max(stamp or at, at)
+    if not stamp:
+        return {'error':'每日工作汇总中没有可核实的培训计划，学练答题不计作培训完成'}
+    return {**_counts([v for _,v in latest.values() if v != 'cancelled'], stamp),
+            'partial':True,'coverage':'只统计每日工作汇总中已记录的培训任务，未核实整月计划'}
+
+
 def monthly_progress(runtime, actor, payload):
     month, metrics = payload.get('month'), payload.get('metrics')
     if (not isinstance(month, str) or not re.fullmatch(r'20\d\d-(?:0[1-9]|1[0-2])', month)
@@ -133,6 +173,8 @@ def monthly_progress(runtime, actor, payload):
             try:
                 if kind == 'maintenance':
                     results[kind] = _maintenance(store, month, scopes, allowed, professions)
+                elif kind == 'training':
+                    results[kind] = _training(store, month, scopes, allowed, professions)
                 else:
                     if runs is None:
                         runs = []

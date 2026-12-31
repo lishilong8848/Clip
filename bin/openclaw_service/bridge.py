@@ -85,7 +85,9 @@ class PortalBridge:
 
     async def acall(self, action, payload=None, context=None):
         lease, url, body = self._request(action, payload, context)
-        timeout = 135 if action == 'invoke' else 35 if action in {'table_records', 'staff_count', 'roster_count', 'feishu_document'} else 12
+        timeout = 135 if action == 'invoke' else 35 if action in {'table_records', 'staff_count', 'roster_count', 'feishu_document', 'monthly_progress'} else 12
+        if action == 'project_query':
+            timeout = 180 if (payload.get('query') or {}).get('action')=='audit' else 70
         try:
             client = await self.async_client()
             async with client.stream('POST', url, json=body, headers={'Authorization': 'Bearer ' + self.host.key}, timeout=timeout) as response:

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { RefreshCw, Plus, ToggleLeft, ToggleRight } from 'lucide-vue-next';
+import AlarmNoticeCopy from './AlarmNoticeCopy.vue';
 import { ApiError, requestJson } from '../api/client';
 import { navigate, registerNavigationGuard } from '../navigation';
 import { warnBeforeUnload } from '../pageResources';
@@ -582,6 +583,7 @@ onBeforeUnmount(() => {
             <template v-if="manualPreview">
               <small>钉钉 · {{ manualPreview.dingtalk.join('、') }}<template v-if="manualPreview.feishu">　飞书 · {{ manualPreview.feishu }}</template></small>
               <pre>{{ manualPreview.text }}</pre>
+              <AlarmNoticeCopy :text="manualPreview.text" />
             </template>
             <p v-if="manualError" class="aa-alert" role="alert">{{ manualError }}</p>
             <div class="aa-row">
@@ -770,8 +772,17 @@ onBeforeUnmount(() => {
 .alarm-auto .aa-row {display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;min-width:0}
 .alarm-auto .aa-spacer {flex:1}
 .alarm-auto .aa-top {padding-top:4px}
-.alarm-auto .aa-switches {display:flex;flex-wrap:wrap;gap:8px}
-.alarm-auto .aa-switch-group {display:flex;flex-wrap:wrap;align-items:center;gap:6px 9px;padding:6px 8px;border:1px solid var(--aa-edge);border-radius:8px}
+.alarm-auto .aa-switches {display:flex;flex-wrap:wrap;gap:8px;min-width:0}
+.alarm-auto .aa-switch-group {display:flex;flex-wrap:wrap;align-items:center;gap:6px 9px;padding:6px 8px;background:var(--aa-face);border:1px solid var(--aa-edge);border-radius:8px;min-width:0}
+.alarm-auto .aa-switch-group:has([aria-checked=true]) {border-color:color-mix(in srgb,var(--aa-accent) 32%,var(--aa-edge))}
+.alarm-auto .aa-tabs button[aria-pressed=true] {box-shadow:inset 0 -2px var(--aa-accent)}
+@container alarm-auto (max-width:740px) {
+  .alarm-auto .aa-switches,.alarm-auto .aa-switch-group {width:100%;box-sizing:border-box}
+  .alarm-auto .aa-switch-group button[role=switch] {flex:1 1 auto;font-size:13px;padding:5px}
+  .alarm-auto .aa-switch-group small {flex-basis:100%}
+  .alarm-auto .aa-top .aa-spacer {display:none}
+  .alarm-auto .aa-top>button:first-of-type {margin-left:auto}
+}
 .alarm-auto .aa-manual-form {background:var(--aa-tint);scroll-margin-bottom:64px}
 .alarm-auto .aa-manual-form button[type=submit] {scroll-margin-bottom:64px}
 .alarm-auto .aa-manual-fields {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,135px),1fr));gap:8px}

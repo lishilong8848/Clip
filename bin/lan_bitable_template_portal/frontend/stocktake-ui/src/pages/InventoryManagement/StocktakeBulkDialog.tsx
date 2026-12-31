@@ -49,6 +49,7 @@ export function StocktakeBulkDialog({
   onSubmitting,
   onSaved,
   onAccepted,
+  onSelectionExpired,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -62,6 +63,7 @@ export function StocktakeBulkDialog({
   searchPeople: StocktakePeopleSearch;
   onSubmitting: (value: boolean) => void;
   onSaved: (sheet: StocktakeSheet) => void;
+  onSelectionExpired?: () => void;
   onAccepted?: (task: StocktakeBulkTask) => void;
 }) {
   const journal = drafts instanceof StocktakeDraftJournal ? drafts : null;
@@ -149,12 +151,25 @@ export function StocktakeBulkDialog({
       const sameSelection = expected.length === current.size && expected.every(
         item => current.get(item.recordId) === item.expectedVersion);
       // With a changed filter an earlier request may be queried, never posted again.
-      if (original && !accepted.current && !sameSelection) {
+      if (original && !accepted.current && (!sameSelection || original.expectedVersion !== sheet.version)) {
         lock.current = true;
         setPhase('accepted');
         onSubmitting(true);
         const task = await getStocktakeBulkTask({ ...original, id: original.clientMutationId });
-        if (task.status === 'error') throw new Error('原批次未完成，请恢复原筛选范围后重试。');
+        if (task.id !== original.clientMutationId || task.month !== sheet.month ||
+          task.building !== sheet.building || (task.scope || 'review') !== scope)
+          throw new Error('原批次信息不匹配，已保留请求，请稍后核对。');
+        if (task.status === 'error') {
+          if (original.expectedVersion !== sheet.version && !task.confirmedCount) {
+            // Only a verified failed batch can release an obsolete selection. Keep the line drafts.
+            retry.current = null;
+            journal?.deleteTask(journalKey);
+            onOpenChange(false);
+            onSelectionExpired?.();
+            return;
+          }
+          throw new Error('原批次未完成，请恢复原筛选范围后重试。');
+        }
         accepted.current = task;
       }
       if (accepted.current) {

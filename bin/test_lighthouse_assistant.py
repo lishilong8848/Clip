@@ -147,6 +147,7 @@ class AssistantTests(unittest.TestCase):
             self.service.chat(restricted, self.request)
 
     def test_interactions_only_open_authorized_server_pages_not_model_commands(self):
+        from openclaw_service.assistant.lighthouse_output import CHINESE_OUTPUT_NOTICE
         sources = [
             {"url": "/repair-management?scope=A", "title": "A楼维修", "scopes": ["A"]},
             {"url": "/repair-management?scope=B", "title": "B楼维修", "scopes": ["B"]},
@@ -163,7 +164,8 @@ class AssistantTests(unittest.TestCase):
         first = self.service.chat(ACTOR, self.request)
         actions = first["turns"][0]["interactions"]
         self.assertEqual(actions, [{"kind": "navigate", "label": "查看维修单", "url": "/repair-management?scope=A", "title": "A楼维修"}])
-        self.assertEqual(first["turns"][0]["answer"], self.model.complete.return_value)
+        self.assertEqual(first["turns"][0]["answer"], CHINESE_OUTPUT_NOTICE)
+        self.assertNotIn('/api/repair/projects/delete', first["turns"][0]["answer"])
         self.assertEqual(self.service.conversation({**ACTOR, "scopes": ["B"]})["turns"], [])
         self.assertEqual(self.service._interactions([sources[0], sources[0]], ACTOR), actions)
 

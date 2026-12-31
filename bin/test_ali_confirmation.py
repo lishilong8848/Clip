@@ -464,6 +464,13 @@ class SharedModelTests(unittest.TestCase):
                 response = await http.post(endpoint, headers=headers, json=payload)
                 self.assertEqual(response.json(), {"ok":True,"data":evidence()})
                 self.client.request_json.assert_called_once()
+                self.set_response(json.dumps({'specialty':'暖通','confidence':0.97,'evidence':'冷水机组'}))
+                path='/classify-event-specialty'
+                event={'instance':'fixture','lease':'lease','material':'冷水机组故障'}
+                self.assertEqual((await http.post(path,json=event)).status_code,403)
+                self.assertEqual((await http.post(path,headers=headers,json={**event,'lease':'old'})).status_code,409)
+                self.assertEqual((await http.post(path,headers=headers,json=event)).json(),{'ok':True,'data':'暖通'})
+                self.assertEqual(self.client.request_json.call_count,2)
         with patch.object(resident,"process_stamp",return_value="stamp"), patch.object(
                 routes,"LighthouseAssistant",return_value=SimpleNamespace(model=self.model)):
             asyncio.run(run())

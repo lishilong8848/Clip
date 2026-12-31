@@ -16,7 +16,7 @@ function sample(scope, i) {
   return { key:scope+i, id:'fixture-'+i, point, content:'隔离告警'+i, time:time+i,
     level:2, is_recover:i===9, trigger_value:0, state:'试运行', reason:'不发送',
     ...(i===9 ? {recover_time:time+35} : {}),
-    ...(scope==='B' && i===10 ? {event_id:eventId, text:'模拟首报'} : {}) };
+    ...(scope==='B' && i===10 ? {event_id:eventId, text:'【事件通告】状态：新增\n【标题】B楼I2级事件通报\n【概述】原始告警'} : {}) };
 }
 function fixture() {
   return {
@@ -143,6 +143,9 @@ async function run(v2, browser) {
     const click=name=>button(section,name).click();
     const confirm=name=>button(page.getByRole('dialog'),name).click();
     const pending=()=>writes.filter(row=>row.path.endsWith('settings'));
+    await page.addInitScript(()=>{
+      Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.__notice=text}}});
+    });
     await go(admin);
     await section.locator('.aa-record').first().waitFor({timeout:45000});
     assert.equal(await section.locator('.aa-record').count(),20);
@@ -160,6 +163,24 @@ async function run(v2, browser) {
     assert.equal(await section.getByText(/采集超时/).count(),0);
     assert.equal(await section.locator('.aa-record').count(),10);
     assert.equal(await section.getByText('隔离告警0',{exact:true}).count(),0);
+    const alarmSearch=field(section,'搜索告警');
+    const copiesBefore=writes.length;
+    await alarmSearch.fill('fixture-8');
+    const only=section.locator('.aa-record');
+    await button(only,'预览草稿').click();
+    const preview=await only.locator('pre').innerText();
+    assert.match(preview,/【标题】EA118机房B楼I3级事件通报[\s\S]*【时间】2026年12月11日 22:40[\s\S]*【概述】模拟测点 隔离告警8/);
+    await button(only,'复制通告').click();
+    assert.equal(await page.evaluate(()=>window.__notice),preview);
+    await alarmSearch.fill('');
+    await field(section,'恢复状态').selectOption('recovered');
+    assert.equal(await only.count(),1);
+    await field(section,'恢复状态').selectOption('');
+    await click('处理记录');
+    await button(only,'复制通告').click();
+    assert.equal(await page.evaluate(()=>window.__notice),status.history[0].text);
+    await click('实时告警');
+    assert.equal(writes.length,copiesBefore);
     const master=section.getByRole('switch',{name:'自动通报总开关'});
     await master.click(); await confirm('取消');
     assert.equal(await master.getAttribute('aria-checked'),'false');
@@ -479,6 +500,10 @@ async function run(v2, browser) {
     await field(form,'本次同时发送飞书群').check();
     await button(form,'预览首报').click();
     await form.getByText('隔离首报预览',{exact:true}).waitFor();
+    const beforeCopy=writes.length;
+    await button(form,'复制通告').click();
+    assert.equal(await page.evaluate(()=>window.__notice),'隔离首报预览');
+    assert.equal(writes.length,beforeCopy);
     await form.getByText(/钉钉 · 乙组.*飞书 · 隔离事件群/).waitFor();
     for(const width of [1440,768,375]){
       await page.setViewportSize({width,height:900});

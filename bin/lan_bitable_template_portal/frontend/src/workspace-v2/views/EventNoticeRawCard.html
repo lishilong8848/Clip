@@ -10,6 +10,8 @@
     <div><small>{{[stateLabel,metadata.level,metadata.specialty].filter(Boolean).join(' · ')}}</small><h3>{{title}}</h3>
       <small v-if="current.auto_alarm">{{alarmDeliveryLabel(current)}}</small>
       <small v-if="current.ding_origin">钉钉群接入{{current.ding_edited?' · 原文已修改':''}}{{current.ding_local_only?' · I2 仅保存在本地，不自动上传或群发':''}}</small>
+      <small v-if="current.specialty_ai">{{ specialtyStatus }}</small>
+      <small v-if="current.repair_review">转检修结论有变或不明确，请人工核对。</small>
     </div>
     <button v-if="current.auto_alarm && !focused && isAlarmEventId(current.event_id)" type="button" :disabled="busy" @click="openOriginal">打开原单</button>
     <button v-if="current.state==='ended' && current.rollback_token" type="button" :disabled="busy||saving" @click="rollbackError='';rollbackOpen=true">{{current.rollback_pending?'继续核验回退':'回退结束'}}</button>

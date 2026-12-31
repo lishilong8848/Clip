@@ -75,6 +75,7 @@ export interface StocktakeDraft {
 }
 export interface StocktakeLine extends StocktakeDraft {
   quantityReviewRequired?: boolean;
+  previousCount?: { quantity: number; unit: string };
   photos?: StocktakePhoto[];
   sync?: StocktakeSyncState;
   lastUndoneAt?: string | null;

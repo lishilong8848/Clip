@@ -101,7 +101,7 @@ COUNT = re.compile(r"多少|几(?:条|个|项|份|单|件|道|台|柜|起|宗|�
 DETAIL = re.compile(r"明细|详情|哪些|哪几(?:条|个|项)|列出|列一下|清单|列表|逐条|分别(?:是|哪些|什么)|具体(?:是|有)?什么|(?:还有|有)(?:什么|啥)(?:工作|任务|活|事)")
 PENDING = re.compile(r"未(?:结束|完成|闭环|处理|提交|开始|发|答题|作答)|待(?:完成|处理|提交|开始|发|答题|作答)|进行中|处理中|维修中|待办|没(?:做完|完成|答题)|维修.{0,16}(?:还没好|没修好|尚未修复|没有修好)")
 DATE_TOKEN = re.compile(
-    r"\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d{4}[-/年]\d{1,2}月?|(?<!\d)\d{1,2}月\d{1,2}日|(?<!\d)\d{1,2}月份?"
+    r"(?<![A-Za-z0-9])\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(?!\d)|(?<![A-Za-z0-9])\d{4}[-/年]\d{1,2}月?(?!\d)|(?<!\d)\d{1,2}月\d{1,2}日|(?<!\d)\d{1,2}月份?"
     r"|今天|今日|昨天|昨日|前天|明天|明日|后天|本周|这周|上周|本星期|这个星期|上星期"
     r"|本月|这个月|上个月|上月|今年|本年|去年"
     r"|(?:最近|近|过去)(?:\d{1,3}天|一个星期|一星期|一个月|一周|两周|二周|三周|四周|一月|半年|一年)"
@@ -1083,55 +1083,142 @@ def query_result_page(data, path, offset=0, limit=20):
             "has_more": next_offset is not None}
 
 
-def query_statistics(data, path, operation='count', field=None):
-    """Deterministic snapshot aggregates. Missing/partial data never become zero totals."""
+def _stat_scalar(row, field):
+    """Unwrap only single Bitable values. Never concatenate different people or units."""
     import math
+    try:
+        value = _query_value(row, field)
+    except AssistantError as exc:
+        if not str(exc).startswith('未返回需要的关联字段：'):
+            raise
+        return None
+    if isinstance(row,dict) and field[0]=='fields' and row.get('record_id'):
+        if isinstance(value,dict) and 'type' in value and 'value' in value:
+            value = value['value']
+        if isinstance(value,list) and len(value)<=1:
+            value = value[0] if value else None
+        if isinstance(value,dict) and value.get('type')=='text':
+            value = value.get('text')
+    if value is None or value=='':
+        return None
+    if type(value) not in (str,int,float) or type(value) is float and not math.isfinite(value):
+        raise AssistantError('统计字段必须是有限数值或文本标识，不接受嵌套对象。')
+    if safe_data({field[-1]:value}).get(field[-1])!=value:
+        raise AssistantError('统计字段含受限资料，不能用于分组或计算。')
+    return value
+
+
+def _summarize_values(operation, values, accepted):
+    import math
+    from collections import Counter
     from decimal import Decimal
-    if operation not in {'count', 'distinct', 'group_count', 'sum', 'mean'}:
-        raise AssistantError('不支持此统计方式。')
-    rows = _query_value(data, path)
-    if not isinstance(rows, (list, tuple)) or len(rows) > 5000:
-        raise AssistantError('统计需要不超过5000项的已授权列表，请先缩小范围。')
-    values, missing = [], 0
-    if operation != 'count':
-        if not field:
-            raise AssistantError('请指定原记录中实际存在的统计字段路径。')
-        for row in rows:
-            try:
-                value = _query_value(row, field)
-            except AssistantError as exc:
-                if not str(exc).startswith('未返回需要的关联字段：'):
-                    raise
-                missing += 1
-                continue
-            if value is None or value == '':
-                missing += 1
-                continue
-            if not isinstance(value, (str, int, float)) or isinstance(value, bool) \
-                    or isinstance(value, float) and not math.isfinite(value):
-                raise AssistantError('统计字段必须是有限数值或文本标识，不接受嵌套对象。')
-            if safe_data({field[-1]: value}).get(field[-1]) != value:
-                raise AssistantError('统计字段含受限资料，不能用于分组或计算。')
-            values.append(value)
-    complete = query_result_state({'ok': True, 'data': data})[0] in {'found', 'empty'}
-    result = {'operation': operation, 'loaded_count': len(rows), 'missing_count': missing,
-              'complete': complete and not missing, 'snapshot_only': True,
-              'scope': 'loaded_snapshot', 'note': '仅统计本轮已读取快照；不代表完整数据库或刚同步云端。'}
-    if operation == 'count':
-        result['value'] = len(rows)
-    elif operation == 'distinct':
-        result['value'] = len(set(values)) if values or not rows else None
-    elif operation == 'group_count':
-        from collections import Counter
-        counts = Counter(values)
-        if len(counts) > 200:
+    if operation=='count':
+        return {'value':len(values)}
+    if operation=='distinct':
+        return {'value':len(set(values))}
+    if operation=='group_count':
+        counts=Counter(values)
+        if len(counts)>200:
             raise AssistantError('分组超过200组，请先缩小范围。')
-        result['groups'] = [{'value': value, 'count': count} for value, count in counts.items()]
+        return {'groups':[{'value':k,'count':n} for k,n in counts.items()]}
+    if operation=='rate':
+        matched=sum(v in accepted for v in values)
+        return {'matched':matched,'denominator':len(values),
+                'value':round(100*matched/len(values), 2) if values else None}
+    if any(type(v) not in (int,float) for v in values):
+        raise AssistantError('数值统计只接受原字段中的数值，不猜测文本、百分号或单位。')
+    if not values:
+        return {'value':None}
+    if operation in ('min','max'):
+        return {'value':(min if operation=='min' else max)(values)}
+    total=sum((Decimal(str(v)) for v in values), Decimal(0))
+    n=total/len(values) if operation=='mean' else total
+    value=float(n)
+    if not math.isfinite(value):
+        raise AssistantError('统计结果超出有效数值范围。')
+    return {'value':int(n) if n==n.to_integral_value() else value}
+
+
+def query_statistics(data, path, operation='count', field=None, *, group_by=None, accepted=None):
+    """Total and breakdown always use the same authorized rows, never sums of displayed subtotals."""
+    from collections import defaultdict
+    if operation not in {'count','distinct','group_count','sum','mean','min','max','rate'}:
+        raise AssistantError('不支持此统计方式。')
+    if operation!='count' and not field:
+        raise AssistantError('请指定原记录中实际存在的统计字段路径。')
+    if operation=='rate' and (not isinstance(accepted,list) or not 1<=len(accepted)<=20
+            or not all(isinstance(x,str) and x.strip() and len(x)<=80 for x in accepted)):
+        raise AssistantError('请明确原始状态字段和计入比例的状态值。')
+    if group_by and operation=='group_count':
+        raise AssistantError('按单个字段计数请使用 count 和 group_by。')
+    multi = isinstance(data,dict) and isinstance(data.get('buildings'),list) and bool(data['buildings'])
+    across = multi and path and path[0] not in data
+    valid_parts=True
+    if across:
+        rows=[]
+        for section in data['buildings']:
+            part=section.get('data')
+            if (not section.get('ok') or section.get('truncated')
+                    or query_result_state({'ok':True,'data':part})[0] not in ('found','empty')):
+                valid_parts=False
+                continue
+            entries=_query_value(part,path)
+            if not isinstance(entries,list) or any(not isinstance(item,dict) for item in entries):
+                raise AssistantError('各楼栋返回的统计列表结构不一致。')
+            rows.extend({**entry,'楼栋范围':section['scope']} for entry in entries)
     else:
-        if any(type(value) not in {int, float} for value in values):
-            raise AssistantError('数值统计只接受原字段中的数值，不猜测文本、百分号或单位。')
-        total = sum((Decimal(str(value)) for value in values), Decimal(0))
-        result['value'] = float(total / len(values) if operation == 'mean' and values else total) if values else None
-        if result['value'] is not None and not math.isfinite(result['value']):
-            raise AssistantError('统计结果超出有效数值范围。')
-    return safe_data(result, list_limit=None)
+        rows=_query_value(data,path)
+    if not isinstance(rows,(list,tuple)) or len(rows)>5000:
+        raise AssistantError('统计需要不超过5000项的已授权列表，请先缩小范围。')
+    grouped,seen,values=defaultdict(list),{},[]
+    missing=duplicates=0
+    for row in rows:
+        rid=row.get('record_id') if isinstance(row,dict) else None
+        if isinstance(rid,str) and rid:
+            # A shared record is counted once in an overall total. In a per-scope
+            # breakdown, a conflicting assignment cannot be resolved by order.
+            comparison = ({k:v for k,v in row.items() if k!='楼栋范围'}
+                          if across and group_by!=['楼栋范围'] else row)
+            if rid in seen:
+                if seen[rid]!=comparison:
+                    raise AssistantError('同一记录出现不同内容，须重新读取后再统计。')
+                duplicates+=1
+                continue
+            seen[rid]=comparison
+        key=_stat_scalar(row,group_by) if group_by else None
+        v=_stat_scalar(row,field) if operation!='count' else 1
+        if v is None or group_by and key is None:
+            missing+=1
+            continue
+        if operation=='rate' and not isinstance(v,str):
+            raise AssistantError('比例统计只接受原始文本状态值。')
+        values.append(v)
+        if group_by:
+            grouped[key].append(v)
+    if len(grouped)>200:
+        raise AssistantError('分组超过200组，请先缩小范围。')
+    state=query_result_state({'ok':True,'data':data})[0]
+    complete=state in {'found','empty'}
+    if across:
+        complete=data.get('complete') is True and valid_parts
+    if isinstance(data,dict):
+        coverage = data.get('coverage') or {}
+        if (state=='empty_page' and not rows and data.get('complete') is True
+                and isinstance(coverage,dict) and coverage.get('complete') is True
+                and coverage.get('scope')=='authorized_filtered_records'
+                and coverage.get('started_from_first_page') and coverage.get('records_read')==0):
+            complete=True
+        if isinstance(data.get('coverage'),dict) and data['coverage'].get('complete') is False:
+            complete=False
+        if data.get('sample_limited') or data.get('snapshot_only') and not data.get('complete'):
+            complete=False
+    result={'operation':operation,'loaded_count':len(rows),'missing_count':missing,
+            'duplicate_count':duplicates,'complete':complete and not missing,'snapshot_only':True,
+            'scope':'loaded_snapshot','note':'仅统计本轮已读取快照；缺值或未读全时不能报告完整总数。',
+            **_summarize_values(operation,values,accepted)}
+    if group_by:
+        result['breakdown']=[{'group':label,**_summarize_values(operation,items,accepted)}
+                             for label,items in grouped.items()]
+    if operation=='distinct' and not values and rows:
+        result['value']=None
+    return safe_data(result,list_limit=None)

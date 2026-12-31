@@ -22,6 +22,7 @@ def install_assistant_routes(app, host):
     tagging_pool = None
     sharing_slot = asyncio.Semaphore(1)
     review_slot = asyncio.Semaphore(1)
+    specialty_slot = asyncio.Semaphore(1)
     knowledge = None
     knowledge_lock = threading.Lock()
     extensions = None
@@ -69,6 +70,13 @@ def install_assistant_routes(app, host):
             return recommend(model, notices)
         return await asyncio.get_running_loop().run_in_executor(tagging_pool, work)
 
+    async def classify_event_specialty(payload):
+        from .lighthouse_event_specialty import classify
+        if closing:
+            raise AssistantError("助手正在关闭。", 503)
+        async with specialty_slot:
+            return await asyncio.to_thread(classify, get_service().model, payload.get('material'))
+
     async def review_ali_screenshot(payload):
         from .lighthouse_ali_review import inspect_screenshot
         if closing:
@@ -100,6 +108,8 @@ def install_assistant_routes(app, host):
                 from .lighthouse_agent import PortalAgent
                 from .lighthouse_files import LighthouseFiles
                 agent = PortalAgent(current, host.catalog, LighthouseFiles(host.store, root=host.state / 'files'))
+                # Both Feishu and the web client use this same server-owned agent.
+                agent.project_only = True
                 agent.get_knowledge = get_knowledge
                 agent.get_extensions = get_extensions
             return agent
@@ -349,7 +359,7 @@ def install_assistant_routes(app, host):
                         selected = await asyncio.to_thread(current_agent.assistant.model_for(actor).profile, state.get('model_id', ''))
                         data = {'voice': data, 'sandbox': await asyncio.to_thread(status),
                             'vision': model_capabilities(selected)['image_input'],
-                            'documents': True, 'packages': True, 'memory': True, 'research': True,
+                            'documents': True, 'packages': True, 'memory': True, 'research': False,
                             'video': {'available': False, 'note': '尚未接入视频理解服务，可上传关键帧。'},
                             'image_generation': {'available': False, 'note': '尚未接入图像生成服务。'}}
                 fresh = await actor_for(request)
@@ -576,4 +586,4 @@ def install_assistant_routes(app, host):
             streams.engine.bridge.active.clear()
     return {'startup': startup, 'shutdown': shutdown, 'disconnect': disconnect, 'get_streams': get_streams,
             'recommend_notice_tags': recommend_notice_tags, 'generate_sharing_questions': generate_sharing_questions,
-            'review_ali_screenshot': review_ali_screenshot}
+            'review_ali_screenshot': review_ali_screenshot, 'classify_event_specialty': classify_event_specialty}

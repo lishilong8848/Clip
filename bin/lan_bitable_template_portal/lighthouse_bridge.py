@@ -372,17 +372,36 @@ class PortalAuthority:
             if context.get('schedule'):
                 raise AssistantError('定时任务不能再次创建或修改定时任务。', 403)
             return await self.runtime.assistant_scheduler.manage(context, actor, payload)
-        if action in {'feishu_document', 'table_catalog', 'table_records', 'staff_count', 'roster_count', 'question_bank', 'question_material', 'search', 'cached', 'work_orders', 'monthly_progress'}:
+        if action in {'feishu_document', 'table_catalog', 'table_records', 'staff_count', 'roster_count', 'question_bank', 'question_material', 'search', 'cached', 'work_orders', 'monthly_progress', 'project_query'}:
             shared = actor.get('_shared_business_queries')
             actor = reader_actor(actor) if shared else self.personal_actor(actor)
             actor.pop('_topic_capabilities', None)
             if context.get('feishu_topic'):
                 self.record_access(context, {'shared_business_read': True} if shared else
                     {'legacy': {k: actor.get(k) for k in ('scopes', 'modules', 'is_admin')}, 'source_owner': actor['id']})
+        if action == 'project_query':
+            from .assistant_evidence import project_query
+            from .assistant_tables import AssistantTables
+            if not shared or 'links' not in actor.get('modules', ()):
+                raise AssistantError('请通过授权的原业务入口查询。', 403)
+            scoped = self.narrowed(actor, payload.get('scopes'))
+            if self.tables is None:
+                self.tables = AssistantTables(self.runtime.service,self.runtime.state_store)
+            result = await asyncio.to_thread(project_query,self.tables,self.runtime.state_store,scoped,
+                                             payload.get('query'),bool(context.get('feishu_topic')))
+            await self.authorize(message.get('context_id'))
+            return result
         if action == 'monthly_progress':
             from .assistant_monthly import monthly_progress
-            self.narrowed(actor, payload.get('scopes'))
-            return await asyncio.to_thread(monthly_progress, self.runtime, actor, payload)
+            scoped = self.narrowed(actor, payload.get('scopes'))
+            result = await asyncio.to_thread(monthly_progress, self.runtime, actor, payload)
+            if not shared:
+                return result
+            from .assistant_monthly_tables import reconcile_monthly
+            from .assistant_tables import AssistantTables
+            if self.tables is None:
+                self.tables = AssistantTables(self.runtime.service, self.runtime.state_store)
+            return await reconcile_monthly(self.tables, scoped, payload, result)
         if action == 'feishu_document':
             from openclaw_service.assistant.lighthouse_documents import read_document
             if set(payload) - {'url', 'offset', 'scopes'}:

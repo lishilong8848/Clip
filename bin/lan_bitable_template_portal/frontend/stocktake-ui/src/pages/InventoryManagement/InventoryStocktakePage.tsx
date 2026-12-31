@@ -266,7 +266,7 @@ export default function InventoryStocktakePage({
   const inventoryKey = JSON.stringify([principal.accountId, sheetIdentity, cacheKey]);
   const canReadPendingInventory = !snapshotOnly && !!sheet && (sheet.browseStatus || sheet.status) === 'open' &&
     sheet.month === month && sheet.building === building && sheet.scope === scope &&
-    month === currentMonth() && (sheet.lines.some(line => line.status === 'draft') || !!sheet.browseLines?.some(line => line.status === 'draft'));
+    month === currentMonth() && (scope === 'review' || sheet.lines.some(line => line.status === 'draft') || !!sheet.browseLines?.some(line => line.status === 'draft'));
   const liveInventory = canReadPendingInventory && inventory?.key === inventoryKey ? inventory : undefined;
   const displayedSheet = useMemo(() => {
     if (!sheet || !liveInventory?.value?.rows.length) return sheet;
@@ -293,7 +293,7 @@ export default function InventoryStocktakePage({
       try {
         const result = await getStocktakePendingQuantities(month, building, scope, request.signal, force);
         if (!request.signal.aborted && result.sheetVersion && result.sheetVersion !== sheet?.version) {
-          await refresh(true);
+          await refresh(true, false);
           return;
         }
         if (!request.signal.aborted) setInventory({ key: inventoryKey, value: result, unavailable: false });
@@ -306,11 +306,13 @@ export default function InventoryStocktakePage({
       }
     }
     void refreshInventory();
-    const timer = setInterval(() => void refreshInventory(), 30_000);
+    const timer = setInterval(() => void refreshInventory(), 10_000);
+    window.addEventListener('focus', refreshInventory);
     document.addEventListener('visibilitychange', refreshInventory);
     return () => {
       request.abort();
       clearInterval(timer);
+      window.removeEventListener('focus', refreshInventory);
       document.removeEventListener('visibilitychange', refreshInventory);
     };
   }, [canReadPendingInventory, inventoryKey, inventoryEpoch, month, building, scope, sheet?.version]);
@@ -385,12 +387,12 @@ export default function InventoryStocktakePage({
   const scopeLabel = scope === 'review' ? '库存核盘' : '重点抽盘';
   const editable = month === currentMonth();
   const refresh = useCallback(
-    async (force = false) => {
+    async (force = false, resetInventory = true) => {
       const sequence = ++requestSequence.current;
       if (force) {
         setGenerationPollEpoch((value) => value + 1);
         setSyncEpoch((value) => value + 1);
-        setInventoryEpoch((value) => value + 1);
+        if (resetInventory) setInventoryEpoch((value) => value + 1);
       }
       setError('');
       const key = `${scope}:${month}:${building}`;
@@ -1247,11 +1249,6 @@ export default function InventoryStocktakePage({
                   canUseStocktakeAction(principal, 'update') &&
                   <p className="stocktake-photo-hint">可将照片拖到对应记录，或选中记录后按 Ctrl+V 粘贴。</p>}
                 {liveInventory?.unavailable && <p className="stocktake-shortfall" role="status">台账暂未更新，显示最近可用的数量。</p>}
-                {!liveInventory?.unavailable && !!liveInventory?.value?.unavailable &&
-                  <p className="stocktake-shortfall" role="status">
-                    {liveInventory.value.unavailable} 项待核对
-                    {Object.entries(liveInventory.value.reasons || {}).map(([reason, n]) => ` · ${reason} ${n} 项`)}
-                  </p>}
                 <div
                   className="stocktake-row stocktake-column-head"
                   aria-hidden="true"
@@ -1367,6 +1364,7 @@ export default function InventoryStocktakePage({
             pending={bulkSelection ?? []}
             balance={balance}
             currentMatches={balance ? balanceLines() : bulkLines}
+            onSelectionExpired={() => setError('原批次未写入，库存清单已更新。请按当前清单重新选择确认人并办理。')}
             profession={profession}
             search={appliedFilter.search.trim()}
             drafts={drafts}

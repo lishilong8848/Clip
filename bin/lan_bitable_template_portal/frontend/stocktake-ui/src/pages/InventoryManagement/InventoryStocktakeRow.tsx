@@ -272,7 +272,10 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
       <div className="stocktake-actual">
         <label>
           <span className="stocktake-mobile-label">实盘</span>
-          {line.quantityReviewRequired && <small>单位已变更，请按{unit || '新单位'}重新填写数量</small>}
+          {line.quantityReviewRequired && <small>
+            {line.previousCount && <>原实盘 {line.previousCount.quantity}{line.previousCount.unit}，</>}
+            请按{unit || '当前单位'}填写实盘数量
+          </small>}
           <Input
             aria-label={`${line.inventory.name}实际数量`}
             inputMode="decimal"

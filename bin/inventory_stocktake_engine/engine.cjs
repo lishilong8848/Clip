@@ -402,7 +402,7 @@ async function main() {
   const options = settings();
   const requestedMode = options.mode;
   let fence = await acquireWriter(options);
-  const authority = fence ? openLedgerAuthority(options) : null;
+  const authority = fence ? openLedgerAuthority(options, moduleOf('inventory-stocktake.store').STOCKTAKE_LEDGER_MAX_BYTES) : null;
   if (fence && !authority) {
     Object.assign(options, {mode:'readonly', readLive:false, auto:false, sync:false, reminders:false});
     await new Promise(resolve => fence.close(resolve));
@@ -489,11 +489,11 @@ async function main() {
             .catch(() => console.warn('库存核对未完成，下次重新读取'))
             .finally(() => {
               inflight.delete(job);
-              if (!options.stopping) inventoryTimer = setTimeout(checkInventory, 30 * 60_000);
+              if (!options.stopping) inventoryTimer = setTimeout(checkInventory, 60_000);
             });
           inflight.add(job);
         };
-        inventoryTimer = setTimeout(checkInventory, 30_000);
+        inventoryTimer = setTimeout(checkInventory, 5_000);
       }
     }
   } catch (error) {

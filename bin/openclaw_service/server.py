@@ -392,6 +392,9 @@ def build_app(host, *, request_stop=lambda _: None):
             elif action == 'recommend-notice-tags':
                 host.current_lease(payload)
                 data = await host.backend_hooks['recommend_notice_tags'](payload)
+            elif action == 'classify-event-specialty':
+                host.current_lease(payload)
+                data = await host.backend_hooks['classify_event_specialty'](payload)
             elif action == 'review-ali-screenshot':
                 host.current_lease(payload)
                 data = await host.backend_hooks['review_ali_screenshot'](payload)

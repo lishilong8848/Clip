@@ -15,25 +15,113 @@ from .feishu_delivery import PublicFeishuSender
 LINKS = 'ding_event_sources'
 
 
+def _same_summary(first, later):
+    # Some authors append the disposition (and mentions) directly to the summary.
+    # Keep all device and fault details in the identity check.
+    def identity(value):
+        value = value.rstrip('，,。；;！! \r\n')
+        text = re.sub(r'(?:此事件|该事件|事件|后续)?转检修(?:处理)?[，,。；;！!\s]*(?:[@＠][\w.\-]+\s*)*$', '', value)
+        return text.rstrip('，,。；;！! \r\n')
+    if first == later:
+        return True
+    canonical = identity(first)
+    return bool(canonical and '转检修' in first+later and canonical == identity(later))
+
+
 def local_level(level):
     from upload_event_module.config import LEVEL_I2, EVENT_LEVEL_UPGRADE_I3_TO_I2
     return str(level or '').strip().upper() in (LEVEL_I2, EVENT_LEVEL_UPGRADE_I3_TO_I2)
 
 
 def can_forward(runtime, source, target):
-    if local_level(source.get('level')):
+    if not can_classify(runtime, source, require_forward=True):
+        return False
+    return target.get('channel') == 'feishu' and target.get('name') == alarm_feishu_destination(source['level'])['name']
+
+
+def can_classify(runtime, source, *, require_forward=False):
+    if not source or local_level(source.get('level')):
         return False
     cfg = runtime.state_store.get_document(SETTINGS, 'settings') or {}
     owner, profile = cfg.get('owner'), cfg.get('profile')
     rule = cfg.get('accounts', {}).get(profile, {}).get(source['cid'], {})
-    if (not allowed(runtime, owner) or owner != source['owner']
-            or 'event' not in runtime.auth_manager.account_profile(owner).get('modules', [])
-            or digest(profile, source['cid']) != source['room'] or not rule.get('events')
-            or not source_allowed(cfg,source['cid'],'event',source.get('sent',0))
-            or runtime.state_store.get_document(RECALLS,source['key'])
-            or not is_publisher(rule, source['publisher']) or not rule.get('forward')):
-        return False
-    return target.get('channel') == 'feishu' and target.get('name') == alarm_feishu_destination(source['level'])['name']
+    return (allowed(runtime, owner) and owner == source['owner'] and rule.get('events')
+            and 'event' in runtime.auth_manager.account_profile(owner).get('modules', [])
+            and digest(profile, source['cid']) == source['room']
+            and (not require_forward or rule.get('forward'))
+            and source_allowed(cfg, source['cid'], 'event', source.get('sent',0))
+            and not runtime.state_store.get_document(RECALLS, source['key'])
+            and is_publisher(rule, source['publisher']))
+
+
+def schedule_specialty(row, op, *, linked_source=None):
+    if row.get('manual_specialty') or row.get('ding_local_only') or not (op.get('ding_source') or linked_source):
+        return
+    if row['metadata'].get('specialty') not in (None, '', '/'):
+        return
+    row['ding_specialty_ai'] = dict(state='pending', op=op['operation_id'], version=digest(row['text']),
+                                    attempt=0, next_at=0)
+    if linked_source:
+        row['ding_specialty_ai']['linked_source'] = linked_source
+
+
+def run_specialty(manager, event_id):
+    """Model I/O never holds the event/sync lane or sends a message."""
+    from .event_notice_delivery import external_real_write_guard
+    from upload_event_module.config import SPECIALTY_OPTIONS
+    infer = getattr(manager.runtime, 'classify_event_specialty', None)
+    if not callable(infer):
+        return
+
+    def eligible(row, job):
+        if (not job or job['state'] != 'pending' or job['next_at'] > time.time()
+                or row.get('state') not in ('active', 'ended') or row.get('manual_specialty')
+                or row.get('metadata_issues') or row.get('delete_requested') or manager._delete_status(row)
+                or (row.get('end_rollback') or {}).get('state') == 'pending' or row.get('ding_local_only')
+                or row['metadata'].get('specialty') not in (None, '', '/')
+                or row.get('operations', [])[-1:] != [job['op']] or digest(row.get('text')) != job['version']):
+            return False
+        op = manager.store.get_document(OPS, job['op']) or {}
+        linked = job.get('linked_source')
+        if linked:
+            binding = manager.store.get_document(LINKS, linked['key']) or {}
+            if (op.get('state')!='sent' or binding.get('event_id')!=event_id or binding.get('op')!=job['op']
+                    or binding.get('version')!=job['version'] or row.get('target_record_id')!=linked['record']):
+                return False
+        elif op.get('receipts', {}).get('dingtalk:source', {}).get('state') != 'sent':
+            return False
+        return (op.get('state') != 'superseded' and op.get('intent', {}).get('event_id') == event_id
+                and can_classify(manager.runtime, linked or op.get('ding_source'))
+                and external_real_write_guard().get('real_write_allowed'))
+
+    with manager.lock('specialty:'+event_id, 60):
+        snapshot = manager.get(event_id) or {}
+        job = snapshot.get('ding_specialty_ai')
+        if not eligible(snapshot, job):
+            return
+        sections = re.findall(r'【(?:概述|告警描述|进度|进展|处理结果|结论)】[：:\s]*([^【]*)', snapshot['text'])
+        clean = [re.sub(r'[@＠]\S+|https?://\S+|(?<!\d)1\d{10}(?!\d)', '', s).strip() for s in sections]
+        material = '\n'.join([clean[0][:800], '\n'.join(clean[1:])[-1500:]]).strip() if clean else ''
+        attempt = job['attempt'] + 1
+        try:
+            specialty = infer(material) if material else ''
+            retry = False
+        except Exception:
+            specialty, retry = '', attempt < 3
+        with manager.lock('event:'+event_id):
+            row = manager.get(event_id) or {}
+            if (row.get('ding_specialty_ai') != job or not eligible(row, job)
+                    or (snapshot.get('target_record_id') and row.get('target_record_id') != snapshot['target_record_id'])):
+                return
+            if specialty in SPECIALTY_OPTIONS and specialty not in ('', '/'):
+                manager._apply_metadata(row, row['access_scopes'], {'specialty': specialty}, row['metadata'])
+                row['ding_specialty_ai'] = {**job, 'state': 'filled', 'value': specialty}
+            else:
+                row['ding_specialty_ai'] = {**job, 'state': 'pending' if retry else 'review',
+                    'attempt': attempt, 'next_at': time.time()+30*attempt}
+            manager.store.put_document(NS, event_id, row)
+        manager._repair_qt_projection(row)
+        manager.runtime.clear_payload_cache()
 
 
 def register_receipt(manager, row, op, source, documents):
@@ -57,6 +145,7 @@ def register_receipt(manager, row, op, source, documents):
                auto_dirty=sorted(set(row.get('auto_dirty', [])) | set(changed)))
     if local_level(source['level']):
         row.update(ding_local_only=True, sync_state='local_only', sync_error='')
+    schedule_specialty(row, op)
     documents[(LINKS, source['key'])] = {'event_id': row['event_id'], 'op': op['operation_id'],
         'sender': source['publisher'], 'sent': stamp, 'version': digest(op['intent']['text'])}
     documents.update(manager._priority_documents(row, stamp))
@@ -125,10 +214,36 @@ class DingEvents:
         op = self.store.get_document(OPS, hit['op'])
         if not op or op['intent']['action'] != hit['action']:
             return
-        row = self.manager.get(op['intent']['event_id'])
-        if row and row.get('target_record_id') == hit['record'] and not self.store.get_document(LINKS,self.key(msg)):
-            self.store.put_document(LINKS, self.key(msg), {'event_id': row['event_id'], 'op': hit['op'],
-                'sender': msg['senderId'], 'sent': timestamp(msg['createTime']), 'version': digest(op['intent']['text'])})
+        identity, key = op['intent']['event_id'], self.key(msg)
+        with self.manager.lock('event:'+identity):
+            row = self.manager.get(identity)
+            if (not row or row.get('target_record_id') != hit['record'] or self.store.get_document(LINKS,key)
+                    or row.get('delete_requested') or self.manager._delete_status(row) or row['state']=='deleted'):
+                return
+            link = {'event_id':identity, 'op':hit['op'], 'sender':msg['senderId'],
+                    'sent':timestamp(msg['createTime']), 'version':digest(op['intent']['text'])}
+            documents = {(LINKS,key):link}
+            # Enrich only the current, exact original. Never replace a web delivery/receipt.
+            if (row.get('operations',[])[-1:]==[hit['op']] and op.get('state')=='sent'
+                    and row['text']==op['intent']['text']==msg['text'] and not row.get('metadata_issues')
+                    and not row.get('ding_local_only') and not op.get('ding_source')
+                    and (row.get('end_rollback') or {}).get('state')!='pending'):
+                meta = self.parse(msg)
+                source = dict(key=key,room=self.worker.room,cid=self.worker.cid,owner=self.worker.owner,
+                              publisher=link['sender'],sent=link['sent'],level=meta.get('level'),record=hit['record'])
+                if meta.get('level')=='I3' and can_classify(self.worker.runtime,source):
+                    patch = {}
+                    if meta.get('transfer_to_overhaul') and not row.get('manual_repair_decision'):
+                        patch['transfer_to_overhaul']=True
+                        row['ding_repair_match']=True
+                        row.pop('repair_review',None)
+                    if meta.get('specialty') and not row.get('manual_specialty') and row['metadata'].get('specialty') in (None,'','/'):
+                        patch['specialty']=meta['specialty']
+                    if patch:
+                        self.manager._apply_metadata(row,row['access_scopes'],patch,row['metadata'])
+                    schedule_specialty(row,op,linked_source=source)
+                    documents[(NS,identity)] = row
+            self.store.put_documents_atomic(documents)
 
     def ingest(self, msg, action, *, expected_event=''):
         w = self.worker
@@ -164,7 +279,7 @@ class DingEvents:
             escalation = row['metadata'].get('level') == 'I3' and local_level(meta['level'])
             if (row['metadata'].get('occurrence_time') != meta['occurrence_time']
                     or (not escalation and row['metadata'].get('level') != meta['level']) or stamp < row.get('first_sent_at', 0)
-                    or row['metadata'].get('summary') != meta['summary']):
+                    or not _same_summary(row['metadata'].get('summary') or '', meta['summary'])):
                 return 'review'
             if row['operations']:
                 last = self.store.get_document(OPS, row['operations'][-1])
@@ -193,12 +308,18 @@ class DingEvents:
                'owner': w.owner, 'level': meta['level'], 'feishu': route}
         def prepare(row, _):
             patch = {k:v for k,v in meta.items() if not row['metadata'].get(k)}
+            if row.get('manual_specialty'):
+                patch.pop('specialty', None)
+            elif meta.get('specialty') and (row.get('ding_specialty_ai') or row['metadata'].get('specialty')=='/'):
+                patch['specialty'] = meta['specialty']
+                row.pop('ding_specialty_ai', None)
             if local_level(meta['level']):
                 patch['level'] = meta['level']
             if row.get('manual_repair_decision'):
                 patch.pop('transfer_to_overhaul', None)
-            if action=='end':
-                row['repair_review'] = '检修' in msg['text'] and not meta.get('transfer_to_overhaul') and not row.get('manual_repair_decision')
+            if action=='end' or meta.get('transfer_to_overhaul'):
+                row['repair_review'] = ('检修' in msg['text'] and not meta.get('transfer_to_overhaul')
+                    and not row['metadata'].get('transfer_to_overhaul') and not row.get('manual_repair_decision'))
             self.manager._apply_metadata(row, [meta['building']], patch, row['metadata'])
             if row.get('metadata_issues'):
                 raise ValueError('事件资料未确认')
@@ -242,9 +363,18 @@ class DingEvents:
                 if normalized(row['text']) != normalized(old):
                     return 'review'
                 patch = {k:v for k,v in after.items() if v != before.get(k)}
+                if row.get('manual_specialty'):
+                    patch.pop('specialty', None)
+                elif 'specialty' in patch and row.get('ding_specialty_ai'):
+                    before['specialty'] = row['metadata'].get('specialty','')
+                    row.pop('ding_specialty_ai', None)
                 if row.get('manual_repair_decision'):
                     patch.pop('transfer_to_overhaul', None)
-                if op['intent']['action'] == 'end':
+                if after.get('transfer_to_overhaul'):
+                    row.pop('repair_review',None)
+                    if not row.get('manual_repair_decision'):
+                        patch['transfer_to_overhaul']=True
+                elif before.get('transfer_to_overhaul') or op['intent']['action'] == 'end':
                     row['repair_review'] = not row.get('manual_repair_decision') and (
                         bool(before.get('transfer_to_overhaul')) or '检修' in new) and not after.get('transfer_to_overhaul')
                 self.manager._apply_metadata(row, row['access_scopes'], patch, before)
@@ -273,6 +403,9 @@ class DingEvents:
                 except Exception:
                     retry[key]=baseline
             op['intent']['text'] = new
+            if current:
+                linked = (row.get('ding_specialty_ai') or {}).get('linked_source')
+                schedule_specialty(row,op,linked_source=linked)
             op['ding_edited_at'] = time.time()
             documents = {(NS, identity):row, (OPS,link['op']):op, (LINKS,self.key(msg)):{**link,'version':digest(new),'retry_edit':retry}}
             if current:

@@ -11,7 +11,7 @@ import {
 } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
-import type { WarehouseBuilding } from '../../../shared/inventory-management.interface';
+import type { InventoryManagementItem, WarehouseBuilding } from '../../../shared/inventory-management.interface';
 import type {
   StocktakeCompleteRequest,
   StocktakeLine,
@@ -53,6 +53,14 @@ export interface StocktakeLineResult {
 
 type InventoryCheck = Awaited<ReturnType<InventoryStocktakeSource['inspectPending']>>;
 
+function sameLedgerItem(a: InventoryManagementItem, b: InventoryManagementItem) {
+  // Compare values used by the stocktake, not expiring attachment URLs.
+  return a.sku === b.sku && a.name === b.name && a.specification === b.specification &&
+    a.brand === b.brand && a.primaryCategory === b.primaryCategory && a.secondaryCategory === b.secondaryCategory &&
+    a.specialty === b.specialty && a.location === b.location && a.storageType === b.storageType &&
+    a.unit === b.unit && a.quantity === b.quantity && a.managementNote === b.managementNote;
+}
+
 function untouched(line: StocktakeLine) {
   return line.status === 'draft' && (line.version === 1 || line.version === line.autoInventoryVersion) && !line.photos?.length &&
     line.actualQuantity === null && !line.confirmer && !line.note && !line.lastUndoneAt &&
@@ -86,7 +94,7 @@ export class InventoryStocktakeService {
       ? sheet.lines.filter(line => line.status === 'draft') : [];
     if (!pending.length) return { rows: [], unavailable: 0, sheetVersion: sheet?.version };
 
-    const inventoryRevisions = pending.map(line => [line.inventory.recordId, line.stockFingerprint]).sort();
+    const inventoryRevisions = pending.map(line => [line.inventory.recordId, line.stockFingerprint, line.version]).sort();
     const key = JSON.stringify([month, building, scope, inventoryRevisions]);
     const now = Date.now();
     for (const [readKey, read] of this.pendingInventoryReads) {
@@ -110,13 +118,17 @@ export class InventoryStocktakeService {
       });
       const attempt = { expiresAt: Infinity, data };
       this.pendingInventoryReads.set(key, attempt);
-      void data.then(() => { attempt.expiresAt = Date.now() + 15_000; }, () => { attempt.expiresAt = Date.now() + 5_000; });
+      const expire = () => { attempt.expiresAt = Date.now() + 5_000; };
+      void data.then(expire, expire);
       read = attempt;
     }
     const check = await read.data;
+    if (this.autoReconcile) await this.reconcileInventory(month, pending, check);
+    const latest = this.get(month, building, principal, scope);
     const reasons: Record<string, number> = {};
     const issues: Record<string, string> = Object.create(null);
-    const rows = pending.flatMap(line => {
+    const current = latest?.status === 'open' ? latest.lines.filter(line => line.status === 'draft') : [];
+    const rows = current.flatMap(line => {
       const old = line.inventory;
       const id = old.recordId;
       const item = check.items.get(id);
@@ -136,28 +148,68 @@ export class InventoryStocktakeService {
       }
       return [{ recordId: id, stockFingerprint: line.stockFingerprint, quantity: item.quantity }];
     });
-    if (this.autoReconcile && (check.missing.size || check.renumbered.size)) {
-      await this.reconcileInventory(month, pending, check);
-    }
-    const latest = this.store.read().sheets.find(s => s.month === month && s.building === building);
-    const sheetVersion = scope === 'review' ? latest?.review?.version : latest?.version;
-    return { rows, unavailable: pending.length - rows.length, reasons, issues, sheetVersion };
+    return { rows, unavailable: current.length - rows.length, reasons, issues, sheetVersion: latest?.version };
   }
 
   async reconcileCurrentMonth() {
     const month = stocktakeMonth();
-    const pending = this.store.read().sheets.filter(sheet => sheet.month === month)
+    const sheets = this.store.read().sheets.filter(sheet => sheet.month === month);
+    const pending = sheets
       .flatMap(sheet => [sheet, sheet.review])
       .flatMap(section => section?.status === 'open' ? section.lines.filter(line => line.status === 'draft') : []);
-    if (!pending.some(untouched)) return;
-    const check = await this.source.inspectPending(pending.map(line => line.inventory), AbortSignal.timeout(180_000));
+    if (!pending.length && !sheets.some(sheet => sheet.review?.status === 'open')) return;
+    const check = await this.source.inspectPending(pending.map(line => line.inventory), AbortSignal.timeout(180_000), true);
+    const known = new Set(sheets.flatMap(s => [...s.lines, ...(s.review?.lines || [])].map(l => l.inventory.recordId)));
+    const additions = [...check.items.values()].filter(item => item.sku && !known.has(item.recordId) &&
+      item.building !== '未配置' && Number.isFinite(item.quantity) && item.quantity >= 0);
+    if (additions.length) this.appendInventory(month, additions);
     await this.reconcileInventory(month, pending, check);
+  }
+
+  // Preserve the original monthly draw. New stock belongs to the open review for its own building.
+  private appendInventory(month: string, items: InventoryManagementItem[]) {
+    const changed = this.store.update(state => {
+      if (month !== stocktakeMonth()) return false;
+      const sheets = state.sheets.filter(sheet => sheet.month === month);
+      const known = new Set(sheets.flatMap(s => [...s.lines, ...(s.review?.lines || [])].map(l => l.inventory.recordId)));
+      let changed = false;
+      const now = new Date().toISOString();
+      for (const sheet of sheets) {
+        const review = sheet.review;
+        if (review?.status !== 'open' || state.bulkJobs?.some(job => job.month === month &&
+          job.building === sheet.building && ['queued', 'running'].includes(job.status))) continue;
+        const before = review.lines.length;
+        for (const inventory of items) {
+          if (inventory.building !== sheet.building || known.has(inventory.recordId)) continue;
+          const line: StocktakeLine = {
+            inventory, reasons: [], movementIds: [], stockFingerprint: stocktakeFingerprint(inventory),
+            version: 1, status: 'draft', updatedAt: now, confirmedAt: null, operatorFingerprint: null,
+            actualQuantity: null, confirmer: null, note: '',
+          };
+          queueStocktakeResult(line);
+          review.lines.push(line);
+          known.add(inventory.recordId);
+        }
+        if (review.lines.length === before) continue;
+        review.version++;
+        sheet.inventoryCount += review.lines.length - before;
+        changed = true;
+      }
+      return changed;
+    });
+    if (changed) this.onResultsQueued?.();
   }
 
   private async reconcileInventory(month: string, pending: StocktakeLine[], check: InventoryCheck) {
     if (month !== stocktakeMonth()) return;
-    const candidates = pending.filter(line => untouched(line) &&
-      (check.missing.has(line.inventory.recordId) || check.renumbered.has(line.inventory.recordId)));
+    const candidates = pending.filter(line => {
+      const id = line.inventory.recordId;
+      if (check.forbidden.has(id) || check.invalid.has(id)) return false;
+      if (check.missing.has(id)) return untouched(line);
+      const item = check.items.get(id);
+      return item && item.recordId === id && item.sku && item.building === line.inventory.building &&
+        Number.isFinite(item.quantity) && item.quantity >= 0 && !sameLedgerItem(line.inventory, item);
+    });
     if (!candidates.length) return;
     // Require a readable source and an independent second check before removing a draft.
     const missing = candidates.filter(line => check.missing.has(line.inventory.recordId));
@@ -165,7 +217,7 @@ export class InventoryStocktakeService {
       ? (await this.source.inspectPending(missing.map(line => line.inventory), AbortSignal.timeout(24_000))).missing
       : new Set<string>();
     const originals = new Map(candidates.map(line => [line.inventory.recordId, line]));
-    if (!verified.size && !check.renumbered.size) return;
+    if (!verified.size && candidates.length === missing.length) return;
     const changed = this.store.update(state => {
       let changed = false;
       const now = new Date().toISOString();
@@ -179,23 +231,30 @@ export class InventoryStocktakeService {
           section.lines = section.lines.filter(line => {
             const id = line.inventory.recordId;
             const before = originals.get(id);
-            if (!before || !untouched(line) || line.version !== before.version ||
+            if (!before || line.status !== 'draft' || line.sync?.status === 'syncing' || line.version !== before.version ||
                 line.stockFingerprint !== before.stockFingerprint || line.inventory.building !== sheet.building ||
                 stocktakeFingerprint(line.inventory) !== line.stockFingerprint) return true;
             if (verified.has(id)) {
-              if (state.resultCreation?.ids.includes(id) ||
+              if (!untouched(line) || state.resultCreation?.ids.includes(id) ||
                   section.latestBulk?.failures?.some(failure => failure.recordId === id)) return true;
               (sheet.removedInventory ??= []).push({ recordId: id, at: now });
               sheet.inventoryCount = Math.max(0, sheet.inventoryCount - 1);
               updated = true;
               return false;
             }
-            if (check.renumbered.has(id)) {
-              line.inventory = check.items.get(id)!;
+            const item = check.items.get(id);
+            if (item && item.building === sheet.building && !check.missing.has(id)) {
+              const blank = untouched(line);
+              if (line.inventory.unit !== item.unit && line.actualQuantity !== null) {
+                line.previousCount = { quantity: line.actualQuantity, unit: line.inventory.unit };
+                line.actualQuantity = null;
+                line.quantityReviewRequired = true;
+              }
+              line.inventory = item;
               line.stockFingerprint = stocktakeFingerprint(line.inventory);
               line.updatedAt = now;
               line.version++;
-              line.autoInventoryVersion = line.version;
+              if (blank) line.autoInventoryVersion = line.version;
               queueStocktakeResult(line);
               updated = true;
             }
@@ -868,7 +927,8 @@ export class InventoryStocktakeService {
       const { sheet, line } = this.findLine(state, request);
       const now = new Date().toISOString();
       if (mode === 'refresh') {
-        if (line.inventory.unit !== current.unit) {
+        if (line.inventory.unit !== current.unit && line.actualQuantity !== null) {
+          line.previousCount = { quantity: line.actualQuantity, unit: line.inventory.unit };
           line.actualQuantity = null;
           line.quantityReviewRequired = true;
         }
@@ -876,7 +936,10 @@ export class InventoryStocktakeService {
         line.stockFingerprint = stocktakeFingerprint(current);
       } else {
         line.actualQuantity = request.actualQuantity;
-        if (request.actualQuantity !== null) delete line.quantityReviewRequired;
+        if (request.actualQuantity !== null) {
+          delete line.quantityReviewRequired;
+          delete line.previousCount;
+        }
         line.confirmer = canonicalPerson;
         line.note = request.note.trim();
       }

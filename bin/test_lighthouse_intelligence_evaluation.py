@@ -195,6 +195,44 @@ class IndependentReviewTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SnapshotStatisticsTests(unittest.TestCase):
+    def test_multi_scope_statistics_use_actual_rows_and_reject_missing_buildings(self):
+        from openclaw_service.assistant.lighthouse_queries import query_statistics
+        parts=[{'scope':s,'ok':True,'data':{'items':[{'record_id':s,'v':n}], 'complete':True}}
+               for s,n in [('D',2),('E',3)]]
+        data={'complete':True,'buildings':parts}
+        grouped=query_statistics(data,['items'],'sum',['v'],group_by=['楼栋范围'])
+        self.assertEqual(grouped['value'],5)
+        self.assertTrue(grouped['complete'])
+        self.assertEqual(grouped['breakdown'],[{'group':'D','value':2},{'group':'E','value':3}])
+        parts[1]['data']=parts[0]['data']
+        self.assertEqual(query_statistics(data,['items'])['value'],1)
+        parts[1]['ok']=False
+        self.assertFalse(query_statistics(data,['items'])['complete'])
+
+    def test_program_aggregates_group_totals_and_record_identity(self):
+        from openclaw_service.assistant.lighthouse_queries import query_statistics
+        def item(i,b,n,s):
+            return {'record_id':i,'fields':{'楼栋':b,'金额':{'type':2,'value':[n]},'状态':s}}
+        a=item('r1','A楼',0.1,'完成')
+        rows=[a,a,item('r2','A楼',0.2,'未完成'),item('r3','B楼',0.6,'完成')]
+        data={'complete':True,'items':rows}
+        def stat(op,name='金额',**kwargs):
+            return query_statistics(data,['items'],op,['fields',name],group_by=['fields','楼栋'],**kwargs)
+        total=stat('sum')
+        self.assertTrue(total['complete'])
+        self.assertEqual(total['value'],.9)
+        self.assertEqual(total['duplicate_count'],1)
+        self.assertEqual(total['breakdown'][0]['value'],.3)
+        self.assertEqual(stat('mean')['value'],.3)
+        self.assertEqual(stat('min')['value'],.1)
+        self.assertEqual(stat('max')['value'],.6)
+        rate=stat('rate','状态',accepted=['完成'])
+        self.assertEqual((rate['value'],rate['matched'],rate['denominator']),(66.67,2,3))
+        self.assertEqual(rate['breakdown'][0]['value'],50)
+        rows.append(item('r1','A楼',.1,'未完成'))
+        with self.assertRaises(AssistantError):
+            stat('sum')
+
     def test_automatic_pagination_requires_a_real_supported_source_page(self):
         from openclaw_service.assistant.lighthouse_queries import query_has_pending_pages
         api = 'GET /api/assistant/work-orders'

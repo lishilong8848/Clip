@@ -41,6 +41,82 @@ class GeneralToolTests(unittest.IsolatedAsyncioTestCase):
                                      list(history), self.request, emit or AsyncMock(), AsyncMock(return_value=actor), {})
         return result, calls
 
+    async def test_project_only_requires_evidence_on_both_channels(self):
+        from openclaw_service.assistant.lighthouse_model import PROJECT_SCOPE
+        self.portal.project_only=True
+        public=AsyncMock()
+        for channel in ('web','feishu:oc_fixture'):
+            answer,_ = await self.run_tools('火星上有多少人？',['有九百万人。','有九百万人。'],
+                                            channel=channel,public_sources=public)
+            self.assertEqual(answer['answer'],PROJECT_SCOPE)
+            self.assertNotIn('九百万人',str(answer))
+            answer,calls = await self.run_tools('/深入研究 外网新闻',[],channel=channel,public_sources=public)
+            self.assertEqual(answer['answer'],PROJECT_SCOPE)
+            self.assertEqual(calls,[])
+        public.search.assert_not_called()
+
+    async def test_project_only_uses_registered_records(self):
+        self.portal.project_only=True
+        self.assistant.search.return_value=([{'title':'现场巡查记录','data':{'位置':'B楼','名称':'培训教室'},
+                                               'url':'/daily-tasks'}],[])
+        answer,_=await self.run_tools('培训教室在哪个楼？',[('search_local',{'text':'培训教室'}),'培训教室在B楼。'])
+        self.assertIn('B楼',answer['answer'])
+        self.assertEqual(len(answer['sources']),1)
+
+    async def test_project_finds_a_registered_table_after_local_miss(self):
+        from types import SimpleNamespace
+        self.portal.project_only=True
+        async def query(action, payload, _context):
+            if action=='table_catalog':
+                return {'items':[{'name':'机柜管理台账','table_id':'tblFixture'}]}
+            self.assertEqual(action,'table_records')
+            self.assertTrue(payload['query']['complete'])
+            return {'name':'机柜管理台账','complete':True,'total':1,'has_more':False,
+                    'items':[{'fields':{'机柜编号':'B101','状态':'已上电'}}]}
+        self.portal.catalog.bridge=SimpleNamespace(acall=AsyncMock(side_effect=query))
+        answer,calls=await self.run_tools('查询机柜B101的供电状态',[
+            ('search_local',{'text':'机柜 B101'}),
+            ('table_records',{'table_id':'tblFixture','fields':['机柜编号','状态'],'complete':True}),
+            'B101 已上电。'])
+        self.assertIn('candidate_tables',str(calls[1]))
+        self.assertEqual([x.args[0] for x in self.portal.catalog.bridge.acall.call_args_list],
+                         ['table_catalog','table_records'])
+        self.assertEqual(answer['sources'][0]['title'],'机柜管理台账')
+        self.assertIn('已上电',answer['answer'])
+
+    async def test_full_count_is_computed_before_another_model_round(self):
+        from types import SimpleNamespace
+        self.portal.project_only=True
+        full=[{'record_id':'r'+str(i),'fields':{'楼栋':[{'type':'text','text':'ABCDE'[i%5]+'楼'}]}}
+              for i in range(1170)]
+        self.portal.catalog.bridge=SimpleNamespace(acall=AsyncMock(return_value={
+            'name':'智航风险排查数据','complete':True,'total':1170,'items':full,'has_more':False}))
+        q='查询智航风险排查数据，按楼栋统计所有记录的条数和总数'
+        steps=[('table_records',{'table_id':'tblFixture','fields':['楼栋']}),'虚构总数为9999条']
+        for channel in ('web','feishu:oc_fixture'):
+            result,calls=await self.run_tools(q,steps,channel=channel)
+            self.assertNotIn('9999',result['answer'])
+            self.assertIn('1170',result['answer'])
+            self.assertEqual(result['answer'].count('234'),5)
+            self.assertTrue(self.portal.catalog.bridge.acall.call_args.args[1]['query']['complete'])
+            self.assertEqual(len(calls),1)
+
+    async def test_verified_group_sum_overrides_an_invented_answer(self):
+        from types import SimpleNamespace
+        self.portal.project_only=True
+        data={'name':'设备台账','complete':True,'items':[
+            {'record_id':str(i),'fields':{'楼栋':'AB'[i%2]+'楼','数量':i}} for i in range(1,5)]}
+        self.portal.catalog.bridge=SimpleNamespace(acall=AsyncMock(return_value=data))
+        from openclaw_service.assistant import lighthouse_model
+        with patch.object(lighthouse_model,'uuid', SimpleNamespace(uuid4=lambda:SimpleNamespace(hex='c'*32))):
+            answer,_=await self.run_tools('设备台账按楼栋统计数量之和',[
+                ('table_records',{'table_id':'tblFixture','fields':['楼栋','数量']}),
+                ('query_statistics',{'query_ref':'query_'+'c'*32,'path':['items'],'operation':'sum',
+                    'field':['fields','数量'],'group_by':['fields','楼栋']}),'总数为9999'])
+        self.assertNotIn('9999',answer['answer'])
+        self.assertIn('A楼 6',answer['answer'])
+        self.assertIn('B楼 4',answer['answer'])
+
     async def test_chinese_public_lookup_is_shared_by_web_and_feishu(self):
         import httpx
         from openclaw_service.assistant.lighthouse_public import PublicSources

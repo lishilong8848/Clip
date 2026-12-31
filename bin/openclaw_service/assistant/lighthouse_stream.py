@@ -418,6 +418,12 @@ class LighthouseStream:
             from .lighthouse_model import LighthouseModel, native_work_question
             from .lighthouse_monthly import monthly_request
             monthly = monthly_request(turn) if self.monthly_reader and not actor.get('_scheduled_task') else None
+            from .lighthouse_project import route
+            project = None
+            if not monthly and self.monthly_reader and not public_context and getattr(getattr(self.portal,'catalog',None),'bridge',None):
+                project = route(turn, previous, actor)
+                if project and project['action']=='detail':
+                    monthly = {'metrics':['maintenance'],'month':project['month']}
             if (not monthly and self.monthly_reader and parent and parent.get('_monthly_query')
                     and parent.get('status') == 'completed' and parent.get('feishu_topic', '') == topic_id
                     and filter_only and not read_filter(clean_question)['shift']
@@ -426,13 +432,13 @@ class LighthouseStream:
                 # Reuse only the reporting period and metric names. Resolve access
                 # again and read the current data for the newly selected building.
                 monthly = copy.deepcopy(parent['_monthly_query'])
-            skip_history = bool(monthly or topic_id or (isinstance(self.engine, LighthouseModel) and native_work_question(
+            skip_history = bool(monthly or project or topic_id or (isinstance(self.engine, LighthouseModel) and native_work_question(
                 {**actor, 'allowed_scopes': actor['scopes'], 'scopes': scopes}, turn)))
             run = {**observed, "owner": actor["id"], "conversation_id": state["id"], "operation_id": operation,
                    "execution_lane": execution_lane(actor),
                    "source_channel": turn['source_channel'], "feishu_topic": topic_id,
                    "scopes": scopes, "access_scopes": actor["scopes"], "access_modules": list(actor.get('modules', [])),
-                   "status": "queued", "label": "等待处理", "events": [], "revision": 1, "_monthly": monthly,
+                   "status": "queued", "label": "等待处理", "events": [], "revision": 1, "_monthly": monthly, "_project":project,
                    "answer": "", "process": [], "created_at": time.time(), "_turn": {**copy.deepcopy(turn),
                        "_profile": {**profile, '_automatic_selection': not bool(state.get('model_id'))}},
                    "_history": [] if skip_history else copy.deepcopy([t for t in state["turns"] if t is not turn and not t.get('display_only')
@@ -579,17 +585,30 @@ class LighthouseStream:
                         model_history = eligible[-6:]
                     except Exception:
                         await emit("status", {"label": "上下文整理暂未完成，保留原记录继续"})
+                project=run.get('_project')
+                result=None
+                if project and not monthly:
+                    from .lighthouse_project import project_answer
+                    runtime_milestone(run, 'tool')
+                    await emit('status', {'label':'正在核对授权记录与关联依据'})
+                    result=await project_answer(self.assistant,public_actor,run['_turn'],self.portal.catalog.bridge,project,request)
                 if monthly:
-                    from .lighthouse_monthly import monthly_reply
+                    from .lighthouse_monthly import monthly_focus, monthly_reply
                     runtime_milestone(run, 'tool')
                     await emit('status', {'label': '正在核对月度计划和完成记录'})
                     try:
-                        data = await asyncio.wait_for(self.monthly_reader(monthly, run['scopes']), timeout=6)
+                        data = await asyncio.wait_for(self.monthly_reader(monthly, run['scopes']),
+                                                      timeout=28)
                     except (TimeoutError, OSError) as exc:
                         raise AssistantError('本次月度数据读取超时，未将缺失数据计为零。', 503) from exc
-                    result = monthly_reply(monthly, run['scopes'], data)
+                    focus = await monthly_focus(self.assistant, public_actor, run['_turn'], monthly, data)
+                    result = monthly_reply(monthly, run['scopes'], data, focus)
                     result['_monthly_query'] = monthly
-                else:
+                    pending=data.get('maintenance') or {}
+                    if pending.get('pending_ids'):
+                        result['_project_query']={'kind':'maintenance','month':monthly['month'],
+                            'table_id':pending['table_id'],'refs':pending['pending_ids']}
+                elif result is None:
                     runtime_milestone(run, 'model')
                     result = await self.engine.answer(public_actor, run["_turn"], model_history, request, emit, authorize, context)
                 result = public_result(result, run['_turn'].get('question'))

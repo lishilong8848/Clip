@@ -72,7 +72,7 @@ function prepareFrozenHistory(state) {
 
 // The checkpoint is local installation state, not a claim imported with a ledger.
 // Call only after the exclusive writer fence is acquired. Readonly mounts never call this.
-function openLedgerAuthority(options) {
+function openLedgerAuthority(options, maxLedgerBytes = 32 * 1024 * 1024) {
   const ledger = options.store;
   const stateRoot = options.mode === 'fixture' ? dirname(ledger)
     : process.platform === 'win32' ? process.env.LOCALAPPDATA
@@ -85,7 +85,7 @@ function openLedgerAuthority(options) {
   const identity = hash(JSON.stringify([canonical(fs.realpathSync.native(__dirname)), canonical(ledger),
     hostname(), options.mode, options.mode === 'active' ? process.env.FEISHU_APP_ID : 'fixture']));
   const exists = fs.existsSync(ledger);
-  if (exists && fs.statSync(ledger).size > 32 * 1024 * 1024) return null;
+  if (exists && fs.statSync(ledger).size > maxLedgerBytes) return null;
   const bytes = exists ? fs.readFileSync(ledger) : null;
   const current = bytes ? hash(bytes) : null;
   const handoff = options.mode === 'active' && options.supervised && current === FROZEN_HISTORY_SHA256;

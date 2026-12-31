@@ -84,7 +84,10 @@ export interface StocktakeLedger {
   generationJobs: StocktakeGenerationJob[];
   reminderBatches?: StocktakeReminderBatch[];
 }
-const MAX_BYTES = 32 * 1024 * 1024;
+// Both the active store and the startup checkpoint must accept the same ledger.
+// A large monthly batch retains the original replay receipt and the undo snapshot.
+export const STOCKTAKE_LEDGER_MAX_BYTES = 128 * 1024 * 1024;
+const MAX_BYTES = STOCKTAKE_LEDGER_MAX_BYTES;
 interface StocktakeCheckpoint {
   verify: (original: Buffer | null) => void;
   stage: (serialized: Buffer) => void;

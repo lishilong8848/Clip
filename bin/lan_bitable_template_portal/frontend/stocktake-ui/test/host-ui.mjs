@@ -18,7 +18,7 @@ export function fixture() {
   function session(){
     const buildings=state.buildings,actions=['read','export',...(state.write?['create','update','confirm','delete']:[])];
     return {mode:state.unverified||!state.write?'readonly':'fixture',readOnlyReason:state.unverified?'unverified-ledger':undefined,canManage:state.write,allowedBuildings:buildings,principal:{role:'inventory_admin',accountId:state.account,
-      displayName:'盘点测试',purchaseBuilding:buildings[0],buildings,effectiveAuthorization:{mode:'independent',baseline:{nativeRole:null,pages:[],
+      displayName:'盘点测试',lighthouseStocktakeBalance:!!state.balance,purchaseBuilding:buildings[0],buildings,effectiveAuthorization:{mode:'independent',baseline:{nativeRole:null,pages:[],
       rules:[{id:'lighthouse-stocktake',effect:'allow',module:'stocktake',actions,buildings,specialties:null}]},overrides:{rules:[],allowPages:[],denyPages:[]}}}};
   }
   function sheet(building,scope,period=month) {
@@ -39,13 +39,15 @@ export function fixture() {
       if(action==='overview')return send(200,{month:q.get('month'),historyStartedAt:at,buildings:state.buildings.map(building=>({
         building,total:1,confirmed:0,differences:0,status:'open',shortfall:0,review:{total:1,confirmed:0,differences:0,status:'open',shortfall:0}}))});
       if(action==='sheet'||action==='export')return state.sheetDenied?send(403,{}):send(200,state.unstarted?null:sheet(q.get('building'),q.get('scope'),q.get('month')));
-      if(action==='pending-quantities')return send(200,{unavailable:0,rows:
+      if(action==='pending-quantities')return send(200,{unavailable:0,
+        sheetVersion:sheet(q.get('building'),q.get('scope'),q.get('month')).version,rows:
         sheet(q.get('building'),q.get('scope'),q.get('month')).lines.filter(line=>line.status==='draft').map(line=>({
           recordId:line.inventory.recordId,stockFingerprint:line.stockFingerprint,
           quantity:state.liveQuantities?.[q.get('scope')] ?? line.inventory.quantity,
         }))});
       if(action==='sync-status')return send(200,state.syncSummary||{pending:0,syncing:0,success:1,error:0,message:'测试同步完成'});
       if(action==='people')return send(200,[person]);
+      if(action==='bulk-status' && state.failedBatch?.id===q.get('id'))return send(200,state.failedBatch);
       if(action==='photo'){res.writeHead(200,{'Content-Type':'image/png'});return res.end(pixel);}
     } else {
       const body=Buffer.concat(await Array.fromAsync(req));
@@ -58,6 +60,12 @@ export function fixture() {
         return send(200,photo);
       }
       const payload=JSON.parse(body.toString());state.writes.push({action,id:payload.clientMutationId,body:payload});
+      if(action==='bulk-confirm' && state.balance){
+        assert.equal(payload.balance,true);
+        state.failedBatch={id:payload.clientMutationId,building:payload.building,scope:payload.scope,
+          month:payload.month,status:'error',count:payload.lines.length,error:'盘点记录容量已达上限，请联系管理员归档'};
+        return send(202,state.failedBatch);
+      }
       if(action==='notify'){
         assert.ok(payload.month===month && payload.buildings.length && payload.buildings.every(b=>state.buildings.includes(b)));
         return send(200,{results:payload.buildings.map(building=>({building,status:'sent',sent:1}))});
@@ -131,6 +139,25 @@ for(const mode of ['legacy','workspace']){
     await page.getByRole('button',{name:'生成本月清单'}).click();
     const generated=page.getByText('B楼测试工具',{exact:true});
     await generated.waitFor();
+    for(const [scope,label] of [['sample','重点抽盘'],['review','库存核盘']]){
+      await page.getByRole('button',{name:label,exact:true}).click();
+      await page.waitForFunction(scope=>new URL(location.href).searchParams.get('scope')===scope,scope==='sample'?'focus':scope);
+      await generated.waitFor();
+      const source=state.sheets.get(['B楼',scope,month].join('/'));
+      source.version++;
+      source.lines[0].version++;
+      Object.assign(source.lines[0].inventory,{unit:'套',quantity:7,name:label+'新名称'});
+      await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+      await page.getByText(label+'新名称',{exact:true}).waitFor({timeout:15000});
+      await page.getByText('套',{exact:true}).waitFor();
+      assert.equal(await page.getByText(/项待核对|单位变更/).count(),0);
+      source.version++;
+      source.lines[0].version++;
+      Object.assign(source.lines[0].inventory,{unit:'件',quantity:2,name:'B楼测试工具'});
+      await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+      await generated.waitFor({timeout:15000});
+    }
+    assert.equal(state.writes.filter(w=>w.action==='confirm'||w.action==='bulk-confirm').length,0);
     const search=page.getByRole('textbox',{name:'查找盘点条目'});
     await search.fill('１０１库房 test-01 电气');
     await page.locator('.stocktake-filter-summary').getByText('筛选结果 1 / 1 项').waitFor();
@@ -167,7 +194,7 @@ for(const mode of ['legacy','workspace']){
     scopedReview.lines[0].inventory.unit='箱';scopedReview.lines[0].quantityReviewRequired=true;
     scopedReview.lines[0].version++;scopedReview.version++;
     await page.getByRole('button',{name:'刷新盘点状态'}).click();
-    await page.getByText('单位已变更，请按箱重新填写数量').waitFor();
+    await page.getByText('请按箱填写实盘数量').waitFor();
     assert.equal(await counted.inputValue(),'');assert.equal(await localNote.inputValue(),'现场备注');
     await counted.fill('0');await page.reload();await counted.waitFor();
     assert.equal(await counted.inputValue(),'0');
@@ -177,6 +204,8 @@ for(const mode of ['legacy','workspace']){
     const name='A楼测试工具';const amount=page.getByRole('textbox',{name:name+'实际数量'});
     async function checkPhotoPlacement(){
       const controls=page.getByRole('group',{name:name+'核验照片上传'});
+      await controls.waitFor();
+      await page.evaluate(async()=>{await document.fonts.ready;await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)))});
       const [input, camera, album]=await Promise.all([
         amount.boundingBox(),controls.getByRole('button',{name:'拍照',exact:true}).boundingBox(),
         controls.getByRole('button',{name:'选择相册',exact:true}).boundingBox(),
@@ -391,6 +420,27 @@ for(const mode of ['legacy','workspace']){
     await page.clock.runFor(30100);
     await page.getByText('飞书已同步',{exact:true}).waitFor();
     assert.equal(state.writes.length,storedWrites);
+    state.balance=true;
+    state.account='balance-recovery';
+    state.sheets.delete(['B楼','review',month].join('/'));
+    await page.goto(target('review','B楼'));
+    const balanceButton=page.getByRole('button',{name:'一键盘平',exact:true});
+    await balanceButton.click();
+    await batchEmployee.fill('核盘');
+    await page.getByRole('option',{name:/核盘测试员/}).click();
+    await batchDialog.getByRole('button',{name:'确认这 1 项',exact:true}).click();
+    await batchDialog.getByText(/盘点记录容量已达上限/).waitFor();
+    await batchDialog.getByRole('button',{name:'取消'}).click();
+    const revised=state.sheets.get(['B楼','review',month].join('/'));
+    revised.lines[0].version++;
+    revised.version++;
+    await page.reload();
+    await page.getByRole('button',{name:'查看处理结果'}).click();
+    await batchDialog.getByRole('button',{name:'核对原批量请求'}).click();
+    await page.getByText(/原批次未写入，库存清单已更新/).waitFor();
+    await balanceButton.waitFor();
+    assert.equal(state.writes.filter(w=>w.action==='bulk-confirm').length,1);
+    console.log(mode+': obsolete failed balance unlocked without duplicate confirmation');
     assert.deepEqual(errors,[]);console.log(mode+': deep link, navigation, 3 widths, draft recovery/isolation, attachment preview, people, per-row idempotency, xlsx download and read/denial checks passed');
   }catch(err){console.error({mode,body:(await page.locator('body').innerText()).slice(0,2100),errors,reads:state.reads.slice(-5),writes:state.writes.map(w=>w.action)});throw err}
   finally{await ctx.close();await server.close()}

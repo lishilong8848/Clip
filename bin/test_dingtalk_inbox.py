@@ -1569,11 +1569,169 @@ class InboxTests(unittest.TestCase):
         self.assertEqual(self.delivery.call_count,3)
         self.assertEqual(self.store.list_outbox_events('notice_dingtalk'),[])
 
+    def test_ding_transfer_wording_and_rejection(self):
+        for state in ('新增','更新','结束'):
+            prefix='【事件通告】状态：'+state+'\n'
+            self.assertTrue(server.PortalRuntime._effective_event_transfer_to_overhaul(
+                {'text':prefix+'【进度】事件转检修！@通报组','transfer_to_overhaul':False}, {}))
+            for text in ('【进度】故障可能是采集模块异常，事件转检修。','此事件转检修@值班',
+                         '【内容】后续转检修请知晓！','【概述】转 检修','不转检修','是否转检修？','【是否转检修】否'):
+                with self.subTest(text=text,state=state):
+                    self.assertTrue(repair_decision(prefix+text))
+            self.assertIsNone(repair_decision(prefix+'【进度】检修人员排查'))
+            self.assertIsNone(repair_decision(prefix.replace('事件通告','维保通告')+'转检修'))
+
+    def test_ding_ai_through_transfer_and_later_manual_priority(self):
+        from openclaw_service.assistant.lighthouse_event_specialty import classify
+        model=Mock()
+        model.complete.return_value=json.dumps(dict(specialty='暖通',confidence=0.98,evidence='温湿度'))
+        self.runtime.enqueue_event_repair_project=Mock()
+        for i,state in enumerate(('新增','更新','结束')):
+            text=self.text.replace('新增',state)
+            if state=='结束':
+                text+='故障已确认，事件转检修，请知晓！@通报组 '
+            self.assertEqual(self.worker.process([self.msg(state,60*i,text)])['event'],1)
+            self.manager.process_messages()
+            row=self.store.list_documents(delivery.NS)[0]['payload']
+            if not i:
+                with patch.object(self.runtime,'classify_event_specialty',create=True,
+                                  side_effect=lambda s:classify(model,s)):
+                    events.run_specialty(self.manager,row['event_id'])
+                    events.run_specialty(self.manager,row['event_id'])
+            self.manager.process_metadata()
+            self.assertEqual(self.cloud['专业'],'暖通')
+        model.complete.assert_called_once()
+        self.assertEqual(self.create.call_count,1)
+        self.assertEqual(self.delivery.call_count,3)
+        self.assertTrue(self.cloud[fields['transfer_to_overhaul']])
+        self.runtime.enqueue_event_repair_project.assert_called_once()
+        self.assertEqual(self.runtime.enqueue_event_repair_project.call_args.kwargs['event_record_id'],'recEvent')
+        row=self.manager.get(row['event_id'])
+        self.manager.save_metadata(row['event_id'],'admin',['B'],{'specialty':'弱电'},row['metadata'])
+        self.manager.process_metadata()
+        self.assertEqual(self.cloud['专业'],'弱电')
+        self.assertNotIn('ding_specialty_ai',self.manager.get(row['event_id']))
+        self.runtime.enqueue_event_repair_project.assert_called_once()
+
+    def test_ding_transfer_in_update_only_is_durable_and_idempotent(self):
+        self.runtime.enqueue_event_repair_project=Mock()
+        for i,state in enumerate(('新增','更新','结束')):
+            text=self.text.replace('新增',state)
+            if i==1:
+                text=text.replace('显示异常','显示异常转检修@接收人')
+            msg=self.msg(state,60*i,text)
+            self.worker.process([msg])
+            self.manager.process_messages()
+            self.manager.process_metadata()
+            self.worker.process([msg])
+            self.manager.process_metadata()
+            if i:
+                self.assertTrue(self.cloud[fields['transfer_to_overhaul']])
+                self.runtime.enqueue_event_repair_project.assert_called_once()
+        self.create.assert_called_once()
+        self.assertEqual(self.delivery.call_count,3)
+
+    def test_ding_ai_revoked_source_and_i2_never_call_model(self):
+        self.worker.process([self.msg()])
+        row=self.store.list_documents(delivery.NS)[0]['payload']
+        self.runtime.auth_manager.account_profile.return_value['modules']=[]
+        with patch.object(self.runtime,'classify_event_specialty',create=True) as model:
+            events.run_specialty(self.manager,row['event_id'])
+            model.assert_not_called()
+        local={'metadata':{},'ding_local_only':True}
+        events.schedule_specialty(local,{'ding_source':{'level':'I2'}})
+        self.assertNotIn('ding_specialty_ai',local)
+
+    def test_linked_current_web_operation_fills_blanks_without_new_delivery(self):
+        msg=self.msg(text=self.text+'事件转检修。')
+        self.worker.process([msg])
+        self.manager.process_messages()
+        self.manager.process_metadata()
+        row=self.store.list_documents(delivery.NS)[0]['payload']
+        op=self.store.get_document(delivery.OPS,row['operations'][0])
+        op.pop('ding_source')
+        op['receipts'].pop('dingtalk:source')
+        row.pop('ding_specialty_ai')
+        row.pop('ding_origin')
+        row['metadata'].pop('transfer_to_overhaul')
+        self.cloud.pop(fields['transfer_to_overhaul'])
+        self.store.put_documents_atomic({(delivery.NS,row['event_id']):row,(delivery.OPS,op['operation_id']):op})
+        self.runtime.enqueue_event_repair_project=Mock()
+        received={**msg,'messageId':'linked'}
+        hit=dict(action='start',record='recEvent',op=op['operation_id'])
+        linked=events.DingEvents(self.worker)
+        linked.capture_existing(received,hit)
+        linked.capture_existing(received,hit)
+        with patch.object(self.runtime,'classify_event_specialty',create=True,return_value='暖通') as model:
+            events.run_specialty(self.manager,row['event_id'])
+            model.assert_called_once()
+        self.manager.process_metadata()
+        self.assertTrue(self.cloud[fields['transfer_to_overhaul']])
+        self.assertEqual(self.cloud['专业'],'暖通')
+        self.runtime.enqueue_event_repair_project.assert_called_once()
+        self.delivery.assert_called_once()
+        self.create.assert_called_once()
+
+    def test_late_ai_answer_cannot_overwrite_edited_text_or_duplicate_transfer(self):
+        msg=self.msg()
+        self.runtime.enqueue_event_repair_project=Mock()
+        self.worker.process([msg])
+        self.manager.process_messages()
+        self.manager.process_metadata()
+        row=self.store.list_documents(delivery.NS)[0]['payload']
+        def revised(_):
+            corrected={**msg,'text':msg['text']+'转检修。\n【专业】弱电','_edits':[{'text':msg['text']}]}
+            self.worker.process([corrected])
+            return '暖通'
+        with patch.object(events,'update_feishu') as edited,patch.object(self.runtime,'classify_event_specialty',create=True,side_effect=revised):
+            events.run_specialty(self.manager,row['event_id'])
+            edited.assert_called_once()
+        self.manager.process_metadata()
+        self.assertTrue(self.cloud[fields['transfer_to_overhaul']])
+        self.assertEqual(self.cloud['专业'],'弱电')
+        self.runtime.enqueue_event_repair_project.assert_called_once()
+        self.delivery.assert_called_once()
+
+    def test_ding_ai_skips_manual_conflict_and_wrong_source(self):
+        self.worker.process([self.msg()])
+        row=self.store.list_documents(delivery.NS)[0]['payload']
+        def classify(_):
+            self.manager.save_metadata(row['event_id'],'admin',['B'],{'specialty':'电气'},row['metadata'])
+            return '暖通'
+        with patch.object(self.runtime,'classify_event_specialty',create=True,side_effect=classify) as model:
+            events.run_specialty(self.manager,row['event_id'])
+            events.run_specialty(self.manager,row['event_id'])
+            model.assert_called_once()
+        self.assertEqual(self.manager.get(row['event_id'])['metadata']['specialty'],'电气')
+
+    def test_ding_ai_retries_on_progress_and_preserves_remote(self):
+        self.worker.process([self.msg()])
+        self.manager.process_messages()
+        self.manager.process_metadata()
+        row=self.store.list_documents(delivery.NS)[0]['payload']
+        with patch.object(self.runtime,'classify_event_specialty',create=True,return_value=''):
+            events.run_specialty(self.manager,row['event_id'])
+        self.assertEqual(self.manager.get(row['event_id'])['ding_specialty_ai']['state'],'review')
+        self.assertEqual(self.worker.process([self.msg('upd',30,self.text.replace('新增','更新')+'排查空调中。')])['event'],1)
+        self.cloud['专业']='弱电'
+        with patch.object(self.runtime,'classify_event_specialty',create=True,return_value='暖通'):
+            events.run_specialty(self.manager,row['event_id'])
+        self.manager.process_metadata()
+        self.assertEqual(self.cloud['专业'],'弱电')
+        self.assertEqual(self.manager.get(row['event_id'])['metadata']['specialty'],'弱电')
+
+    def test_ding_ai_rejects_ambiguous_output(self):
+        from openclaw_service.assistant.lighthouse_event_specialty import classify
+        for label,confidence,quote in [('电气',.3,'空调'),('电气',.99,'配电箱'),('错误',1,'空调'),('暖通',True,'空调')]:
+            model=Mock()
+            model.complete.return_value=json.dumps(dict(specialty=label,confidence=confidence,evidence=quote))
+            self.assertFalse(classify(model,'空调温度异常'))
+
     def test_repair_intent_and_post_close_supplement(self):
         prefix='【事件通告】状态：结束\n【进度】'
         for conclusion in ('待确认是否转检修','建议转检修','无需转检修','如有异常，转检修','后续转检修？','不转检修','先转检修，暂不转检修'):
             with self.subTest(conclusion=conclusion):
-                self.assertIsNone(repair_decision(prefix+conclusion))
+                self.assertIs(repair_decision(prefix+conclusion),True)
         for conclusion in ('后续转检修处理，请知晓','已转入检修','【是否转检修】是'):
             self.assertIs(repair_decision(prefix+conclusion),True)
         self.runtime.enqueue_event_repair_project=Mock()

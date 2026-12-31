@@ -318,7 +318,7 @@ export class InventoryStocktakeSource {
       assertProfessionalRecordScope(principal, current.specialty, current.building);
     return current;
   }
-  async inspectPending(previous: InventoryManagementItem[], signal?: AbortSignal) {
+  async inspectPending(previous: InventoryManagementItem[], signal?: AbortSignal, scan = false) {
     const { appToken } = await this.config();
     const tableId = readEnv('FEISHU_WAREHOUSE_INVENTORY_TABLE_ID');
     if (!tableId) throw new BadRequestException('库存台账未配置');
@@ -326,7 +326,9 @@ export class InventoryStocktakeSource {
     const forbidden = new Set<string>();
     const invalid = new Set<string>();
     const renumbered = new Set<string>();
-    const records = await this.gateway.getRecords(appToken, tableId, previous.map(i => i.recordId), '库存台账', {
+    const records = scan ? (await this.readFreshTables([{
+      appToken, tableId, tableName: '库存台账', forceRefresh: true, strict: true, allowStale: false,
+    }]))[0] : await this.gateway.getRecords(appToken, tableId, previous.map(i => i.recordId), '库存台账', {
       allowMissing: true,
       allowForbidden: true,
       signal,
@@ -338,9 +340,12 @@ export class InventoryStocktakeSource {
     const projected = new Map(projectInventoryItems(records).map(i => [i.recordId, i]));
     const originals = new Map(previous.map(i => [i.recordId, i]));
     const items = new Map<string, InventoryManagementItem>();
+    const seen = new Set<string>();
     for (const row of records) {
-      const id = row.record_id!;
-      const old = originals.get(id)!;
+      const id = row.record_id || row.id;
+      if (!id || seen.has(id)) throw new BadRequestException('库存台账记录 ID 缺失或重复');
+      seen.add(id);
+      const old = originals.get(id);
       const current = projected.get(id);
       const quantity = extractNumberValue(row.fields['剩余库存']);
       if (!current || quantity === null || quantity < 0) {
@@ -349,7 +354,7 @@ export class InventoryStocktakeSource {
       }
       items.set(id, current);
       // A renumbering must be documented on the same source row. Never match a different row by name.
-      if (current.sku && old.sku && current.sku !== old.sku &&
+      if (current.sku && old?.sku && current.sku !== old.sku &&
           extractDisplayText(row.fields['原物品类别号']).trim() === old.sku &&
           (current.name === old.name || extractDisplayText(row.fields['原名称']).trim() === old.name) &&
           old.building === current.building && old.location === current.location &&
@@ -357,6 +362,8 @@ export class InventoryStocktakeSource {
         renumbered.add(id);
       }
     }
+    // Absence from a full listing is only a hint. The service verifies by ID before removal.
+    if (scan) for (const id of originals.keys()) if (!seen.has(id)) missing.add(id);
     return { items, missing, forbidden, invalid, renumbered };
   }
 

@@ -80,6 +80,29 @@ class AutomaticCompanyKnowledge(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.model.complete.call_args.kwargs['profile']['reasoning'])
         self.assertTrue(self.profile['reasoning'])
 
+    async def test_project_knowledge_does_not_require_a_manual_command(self):
+        from openclaw_service.assistant.lighthouse_context import task_context, execution_lane
+        self.portal.project_only=True
+        reviewer = SimpleNamespace(run=AsyncMock(side_effect=lambda actor,turn,history,result,authorize:result))
+        engine=LighthouseModel(self.portal,model_factory=Mock(side_effect=AssertionError('no public fallback')),
+                               answer_reviewer=reviewer)
+        question='本项目的巡检交接规程有哪些要求？'
+        self.model.complete.return_value='依据已核实的现场规程处理。[1]'
+        with patch('openclaw_service.assistant.lighthouse_query_intent.resolve_query_intent',
+                   new=AsyncMock(return_value={'kind':'knowledge','query':question,'task_type':'document','continued':False})):
+            for channel in ('web','feishu:oc_group'):
+                self.actor['channel']=channel
+                result=await engine.answer(self.actor,{'question':question,'_profile':self.profile,
+                                           'scopes':['E'],'execution_lane':execution_lane(self.actor),
+                                           '_task_context':task_context(question,None,self.actor,scopes=['E'])},
+                                           [],None,self.emit,self.authorize,{})
+                self.assertEqual(result['sources'][0]['kind'],'company_knowledge')
+                self.assertEqual(self.kb.search.call_args.args[1], question)
+            self.assertEqual(self.kb.search.call_count,2)
+            self.actor['modules']=[]
+            await engine.answer(self.actor,{'question':question,'_profile':self.profile},[],None,self.emit,self.authorize,{})
+            self.assertEqual(self.kb.search.call_count,2)
+
     async def test_parent_routes_web_and_feishu_explicit_queries_before_general_agent(self):
         reviewer = SimpleNamespace(run=AsyncMock(side_effect=lambda actor, turn, history, result, authorize: result))
         portal = Mock(assistant=self.assistant, get_knowledge=self.portal.get_knowledge)

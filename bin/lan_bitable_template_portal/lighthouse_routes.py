@@ -111,7 +111,7 @@ def install_lighthouse_routes(app, controller, runtime):
             raise AssistantError("截图初审暂不可用。", 503)
         return result['data']
 
-    def review_ali_screenshot(image):
+    def background_request(factory, payload, timeout):
         # The scheduler is synchronous. Keep the resident connection on its own event loop.
         if closing or review_loop is None or not review_loop.is_running():
             raise AssistantError("助手服务未就绪。", 503)
@@ -120,20 +120,36 @@ def install_lighthouse_routes(app, controller, runtime):
         except RuntimeError:
             running = None
         if running is review_loop:
-            raise AssistantError("截图初审须在后台运行。", 503)
-        coroutine = request_ali_review(image)
+            raise AssistantError("模型识别须在后台运行。", 503)
+        coroutine = factory(payload)
         try:
             future = asyncio.run_coroutine_threadsafe(coroutine, review_loop)
         except RuntimeError:
             coroutine.close()
             raise
         try:
-            return future.result(timeout=45)
+            return future.result(timeout=timeout)
         except TimeoutError:
             future.cancel()
             raise
 
+    async def request_event_specialty(material):
+        current, _ = await ready()
+        http = await current.http_client()
+        response = await http.post(f"http://127.0.0.1:{current.descriptor['port']}/classify-event-specialty",
+            headers={'Authorization': 'Bearer ' + current.key}, timeout=20,
+            json={'instance': current.instance, 'lease': current.lease, 'material': material})
+        response.raise_for_status()
+        result = response.json()
+        if result.get('ok') is not True:
+            raise AssistantError("事件专业识别暂不可用。", 503)
+        return result['data']
+
+    def review_ali_screenshot(image):
+        return background_request(request_ali_review, image, 45)
+
     runtime.review_ali_screenshot = review_ali_screenshot
+    runtime.classify_event_specialty = lambda material: background_request(request_event_specialty, material, 24)
 
     async def recommend_notice_tags(owner, notices):
         current, _ = await ready()

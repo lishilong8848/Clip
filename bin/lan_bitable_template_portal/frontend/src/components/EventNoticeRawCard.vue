@@ -8,6 +8,7 @@
       <span v-if="current.repair_review">转检修结论有变或不明确，请人工核对。</span>
       <button v-if="current.state==='ended'" type="button" @click="metadataOpen=true">补充事件资料</button>
     </div>
+    <div v-if="current.specialty_ai" class="feedback">{{ specialtyStatus }}</div>
     <div v-if="current.auto_alarm" class="feedback">{{ alarmDeliveryLabel(current) }}
       <button v-if="!focused && isAlarmEventId(current.event_id)" type="button" :disabled="busy" @click="openOriginal">打开原单</button>
     </div>
@@ -73,6 +74,8 @@ const rollbackOpen=ref(false),rollbackError=ref('');
 const fields:Record<string,string>={summary:'告警描述',building:'楼栋',specialty:'专业',level:'事件等级',event_source:'来源',occurrence_time:'发生时间'};
 const empty=()=>({summary:'',building:'',specialty:'',level:'',event_source:'',occurrence_time:'',recover_time:'',transfer_to_overhaul:false});
 const base=ref<Dict>({...empty(),...(props.row?.metadata||{})}),metadata=ref<Dict>({...base.value});
+const specialtyStatus=computed(()=>current.value.specialty_ai==='filled'?'AI 识别专业 · '+current.value.metadata?.specialty:
+  current.value.specialty_ai==='pending'?'AI 正在识别专业':'专业待补充');
 const deliveryLabels:Record<string,string>={pending:'等待发送',posting:'发送中',sent:'已送达',failed:'部分或全部未送达',uncertain:'结果待核对',superseded:'已由后续通告替代'};
 const title=computed(()=>current.value.metadata?.summary||String(current.value.text||'事件通告').split('\n').slice(0,2).join(' ').slice(0,140));
 const stateLabel=computed(()=>props.creation?(composerOpen.value?'粘贴通告原文，事件资料可后补':'独立通告'):current.value.state==='ended'?'已结束':current.value.state==='active'?'进行中':'等待发送');

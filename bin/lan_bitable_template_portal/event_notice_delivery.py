@@ -192,6 +192,10 @@ class EventNoticeDelivery:
             self._apply_metadata(row,scopes,patch,base)
             if 'transfer_to_overhaul' in patch and 'transfer_to_overhaul' not in row.get('metadata_issues',{}):
                 row['manual_repair_decision']=True
+                row.pop('repair_review',None)
+            if 'specialty' in patch and 'specialty' not in row.get('metadata_issues',{}):
+                row['manual_specialty']=True
+                row.pop('ding_specialty_ai',None)
             self.store.put_document(NS,event_id,row)
             return self.public(row)
 
@@ -318,6 +322,7 @@ class EventNoticeDelivery:
             value['ding_local_only']=bool(row.get('ding_local_only'))
             value['ding_edited']=bool(row.get('ding_edited'))
             value['repair_review']=bool(row.get('repair_review'))
+        value['specialty_ai']=(row.get('ding_specialty_ai') or {}).get('state','')
         if row.get('auto_alarm'):
             value.update(auto_alarm=True,auto_delivery=row['auto_delivery'],auto_count=row['auto_count'],
                          alarm_trigger=row['auto_alarm'].get('trigger','auto'))
@@ -885,13 +890,15 @@ class EventNoticeDelivery:
 
     def _enqueue_verified_repair(self, row, remote):
         """Use the same durable, record-ID keyed handoff as a Qt end notice."""
-        if (row.get('state') != 'ended' or row.get('sync_state') != 'synced'
-                or row.get('delete_requested') or not row.get('target_record_id')
+        ding_active = (row.get('ding_origin') or row.get('ding_repair_match')) and row.get('state') == 'active'
+        if ((row.get('state') != 'ended' and not ding_active) or row.get('sync_state') != 'synced'
+                or row.get('delete_requested') or row.get('repair_review') or not row.get('target_record_id')
+                or row.get('repair_enqueued_target') == row['target_record_id']
                 or not row.get('metadata', {}).get('transfer_to_overhaul')):
             return
         try:
             service = self.runtime.service
-            if (not remote.get(EVENT_NOTICE_FIELDS['end_time'])
+            if ((not ding_active and not remote.get(EVENT_NOTICE_FIELDS['end_time']))
                     or not service._repair_transfer_eligible(remote)):
                 return
             from .notice_history import ZONE, ledger_timestamp
@@ -905,6 +912,11 @@ class EventNoticeDelivery:
                 scope=scopes[0] if len(scopes)==1 else 'ALL',
                 source_month=datetime.fromtimestamp(occurred / 1000,ZONE).strftime('%Y-%m'),
             )
+            with self.lock('event:'+row['event_id']):
+                latest = self.get(row['event_id'])
+                if latest and latest.get('target_record_id') == row['target_record_id']:
+                    latest['repair_enqueued_target'] = row['target_record_id']
+                    self.store.put_document(NS,row['event_id'],latest)
         except Exception as exc:
             # The event is already verified. Failure of the fast path must not
             # retry the message or modify the event. The regular scan recovers it.
@@ -925,7 +937,14 @@ class EventNoticeDelivery:
         writable=external_real_write_guard().get('real_write_allowed')
         from upload_event_module.services.service_registry import create_bitable_record_fields,update_bitable_record_fields,query_record_by_id
         attempted=0
-        for item in sorted(self.store.list_documents(NS),key=lambda item:item['payload'].get('last_sync_attempt',0)):
+        items=sorted(self.store.list_documents(NS),key=lambda item:item['payload'].get('last_sync_attempt',0))
+        if writable and callable(getattr(self.runtime,'classify_event_specialty',None)):
+            pending = [item['payload']['event_id'] for item in items
+                       if (job:=item['payload'].get('ding_specialty_ai')) and job.get('state')=='pending'
+                       and job.get('next_at',0)<=time.time()]
+            if pending:
+                _start_specialty_worker(self,pending)
+        for item in items:
             row=item['payload']
             self._repair_qt_projection(row)
             if self._ding_upload_blocked(row):continue
@@ -996,6 +1015,16 @@ class EventNoticeDelivery:
                     preserved={key:(remote.get('fields') or {}).get(key) for key in self.system_fields(snapshot)
                         if key!=progress_key and key in fields and key in baseline and not same((remote.get('fields') or {}).get(key),baseline[key])
                         and not same((remote.get('fields') or {}).get(key),fields[key])}
+                    # An AI suggestion only fills a blank. A human edit in Bitable always wins.
+                    specialty_key=EVENT_NOTICE_FIELDS['specialty']
+                    ai=snapshot.get('ding_specialty_ai') or {}
+                    remote_specialty=''
+                    if ai.get('state')=='filled' and specialty_key in fields:
+                        from upload_event_module.services.handlers.base import notice_field_text
+                        actual=(remote.get('fields') or {}).get(specialty_key)
+                        remote_specialty=notice_field_text(actual).strip()
+                        if remote_specialty and remote_specialty not in ('/',fields[specialty_key]):
+                            preserved[specialty_key]=actual
                     fields={key:value for key,value in fields.items() if key not in preserved}
                     changed={key:value for key,value in fields.items() if not same((remote.get('fields') or {}).get(key),value)}
                     if changed:
@@ -1008,6 +1037,11 @@ class EventNoticeDelivery:
                     with self.lock('event:'+row['event_id']):
                         current=self.get(row['event_id'])
                         current.setdefault('first_uploaded_at',time.time())
+                        if specialty_key in preserved and current.get('ding_specialty_ai')==ai:
+                            current['metadata']['specialty']=remote_specialty
+                            current['manual_specialty']=True
+                            current.pop('ding_specialty_ai',None)
+                            current.pop('qt_projection',None)
                         dirty=[key for key in current.get('dirty_keys',[]) if key not in snapshot.get('dirty_keys',[]) or current['metadata'].get(key)!=snapshot['metadata'].get(key)]
                         automatic=[key for key in current.get('auto_dirty',[]) if key not in snapshot.get('auto_dirty',[]) or self.system_fields(current).get(key)!=self.system_fields(snapshot).get(key)]
                         current.update(sync_revision=snapshot['metadata_revision'],dirty_keys=dirty,auto_dirty=automatic,synced_fields={**(current.get('synced_fields') or {}),**fields,**preserved},sync_error='',sync_state='synced' if current['metadata_revision']==snapshot['metadata_revision'] else 'pending')
@@ -1029,6 +1063,21 @@ _worker_lock=threading.Lock()
 _workers={}
 _message_executor=ThreadPoolExecutor(max_workers=4,thread_name_prefix='web-event-operation')
 _message_jobs=[]
+
+def _start_specialty_worker(service, pending):
+    from .dingtalk_events import run_specialty
+    def classify():
+        for event_id in pending:
+            try:
+                run_specialty(service,event_id)
+            except Exception as exc:
+                logging.getLogger(__name__).warning('钉钉事件专业待重试 %s',type(exc).__name__)
+    with _worker_lock:
+        previous=_workers.get('specialty')
+        if previous is not None and previous.is_alive():return
+        thread=threading.Thread(target=classify,name='ding-event-specialty',daemon=True)
+        _workers['specialty']=thread
+        thread.start()
 
 def _start_metadata_worker(service):
     previous=_workers.get('metadata')

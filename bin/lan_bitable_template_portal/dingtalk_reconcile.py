@@ -825,10 +825,10 @@ class Reconcile:
                         hits.append((msg,self.store.get_document(BIND,digest(self.room,mid))))
                 elif trusted and (self.rule['time'] or inbound or normal) and mid in by_id:
                     hit = by_id[mid]
-                    if inbound:
-                        events.capture_existing(msg, hit)
                     state = self.correct(hit, msg)
                     if state in ('synced','bound'):
+                        if inbound:
+                            events.capture_existing(msg, hit)
                         self.store.put_document(BIND,digest(self.room,mid),{**hit,'done':True})
                 elif (self.rule['approval'] and quoted_reply
                       and PERMISSION_REPLY.fullmatch(str(msg.get('text') or '').strip())):

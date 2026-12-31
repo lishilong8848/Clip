@@ -837,7 +837,8 @@ class LighthouseOpenClaw(LighthouseModel):
 
     def __init__(self, portal, *, bridge_url, state_root=None, cached_reader=None, runtime_root=None, manager=None):
         from .lighthouse_public import PublicSources
-        super().__init__(portal, cached_reader=cached_reader, model_factory=profile_model, agent_factory=self.make_agent, public_sources=PublicSources())
+        super().__init__(portal, cached_reader=cached_reader, model_factory=profile_model, agent_factory=self.make_agent,
+                         public_sources=None if getattr(portal,'project_only',False) is True else PublicSources())
         from .lighthouse_review import AnswerReviewer
         self.answer_reviewer = AnswerReviewer(self.assistant)
         self.bridge_url = bridge_url
@@ -851,7 +852,9 @@ class LighthouseOpenClaw(LighthouseModel):
         self.gateways = {}
 
     async def answer(self, actor, turn, history, request, emit, authorize, context, *, warm_only=False):
-        if not warm_only and self._simple_question(actor, turn, history):
+        if (not warm_only and (not self.project_only or re.fullmatch(
+                r'(你好|您好|hi|hello|hey|谢谢(?:你|了)?|多谢)[。！!？?\s]*', turn['question'].strip(), re.I))
+                and self._simple_question(actor, turn, history)):
             return await self._direct_reply(actor, turn, history, emit, authorize)
         return await super().answer(actor, turn, history, request, emit, authorize, context, warm_only=warm_only)
 

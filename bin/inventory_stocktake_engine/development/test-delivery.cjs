@@ -383,6 +383,11 @@ async function testLiveInventoryReconciliation(folder) {
     return ids.filter(id => records.has(id) && !denied.has(id)).map(id => records.get(id));
   }});
   live.config=async()=>({appToken:'fixture'});
+  live.readFreshTables=async queries=>{
+    assert.equal(queries.length,1);
+    assert.equal(queries[0].allowStale,false);
+    return [[...records.values()].filter(row=>!denied.has(row.record_id))];
+  };
   process.env.FEISHU_WAREHOUSE_INVENTORY_TABLE_ID='fixture';
   const sheets = new InventoryStocktakeService(store,live,people);
   const original = await live.inspectPending(snapshot.items);
@@ -390,10 +395,28 @@ async function testLiveInventoryReconciliation(folder) {
   const sheet = sheets.generateMissing(month,building,snapshot);
   const removed = sheet.lines[0].inventory.recordId;
   const [renamed,restricted] = sheet.review.lines.map(line => line.inventory.recordId);
+  sheets.autoReconcile=true;
+  for(const [id,scope] of [[removed,'sample'],[renamed,'review']]){
+    Object.assign(records.get(id).fields,{'计数单位':'盒','名称':'新版物资','剩余库存':0,'存放位置（程序）':'新库位'});
+    const result=await sheets.pendingQuantities(month,building,principal,scope,true);
+    assert.equal(result.unavailable,0);
+    const current=sheets.get(month,building,principal,scope);
+    const line=current.lines.find(row=>row.inventory.recordId===id);
+    assert.equal(result.sheetVersion,current.version);
+    assert.equal(line.inventory.unit,'盒');
+    assert.equal(line.inventory.quantity,0);
+    assert.equal(line.inventory.name,'新版物资');
+    assert.equal(line.inventory.location,'新库位');
+    assert.equal(line.quantityReviewRequired,undefined);
+    assert.equal(line.sync.status,'pending');
+    await sheets.pendingQuantities(month,building,principal,scope,true);
+    assert.equal(sheets.get(month,building,principal,scope).version,current.version);
+  }
+  sheets.autoReconcile=false;
   records.delete(removed);
   records.get(renamed).fields['物品类别号']='NEW-01';
   denied.add(restricted);
-  const preview=await sheets.pendingQuantities(month,building,principal,'review');
+  const preview=await sheets.pendingQuantities(month,building,principal,'review',true);
   assert.deepEqual(preview.reasons,{'类别号变更':1,'无读取权限':1});
   await sheets.reconcileCurrentMonth();
   await sheets.reconcileCurrentMonth();
@@ -413,14 +436,41 @@ async function testLiveInventoryReconciliation(folder) {
   records.delete(restricted);
   await sheets.reconcileCurrentMonth();
   assert.equal(store.read().sheets[0].review.lines[1].note,'已填写');
-  const first=records.get(renamed);
+  const originalRestricted=sheet.review.lines[1].inventory;
   records.delete(renamed);
-  records.set(restricted, {record_id:restricted,fields:{...first.fields,'物品类别号':'OTHER'}});
+  records.set(restricted, {record_id:restricted,fields:{
+    '楼栋':building,'计数单位':originalRestricted.unit,'存放位置（程序）':originalRestricted.location,
+    '名称':originalRestricted.name,'剩余库存':0,'所属设备':'电气','物品类别号':'OTHER'}});
   const after=await sheets.pendingQuantities(month,building,principal,'review',true);
   assert.equal(after.issues[renamed],'源记录已删除');
   assert.equal(after.issues[restricted],'类别号变更');
   await sheets.reconcileCurrentMonth();
   assert.equal(store.read().sheets[0].review.lines.length,1);
+  sheets.autoReconcile=true;
+  const remaining=store.read().sheets[0].review.lines[0];
+  const last=records.get(remaining.inventory.recordId);
+  store.update(state=>{const row=state.sheets[0].review.lines[0];row.note='保留草稿';row.actualQuantity=8;return true});
+  last.fields['计数单位']='箱';
+  last.fields['剩余库存']=9;
+  const prior=remaining.inventory.unit;
+  const updated=await sheets.pendingQuantities(month,building,principal,'review',true);
+  assert.equal(updated.unavailable,0);
+  const copy=store.read().sheets[0].review.lines[0];
+  assert.equal(copy.note,'保留草稿');
+  assert.deepEqual(copy.previousCount,{quantity:8,unit:prior});
+  assert.equal(copy.inventory.unit,'箱');
+  assert.equal(copy.actualQuantity,null);
+  assert.equal(copy.quantityReviewRequired,true);
+  const add='new-record';
+  records.set(add,{record_id:add,fields:{...last.fields,'物品类别号':'NEW-02'}});
+  records.set('other',{record_id:'other',fields:{...last.fields,'楼栋':'B楼'}});
+  await sheets.reconcileCurrentMonth();
+  await sheets.reconcileCurrentMonth();
+  const review=store.read().sheets[0].review;
+  assert.deepEqual(review.lines.map(l=>l.inventory.recordId),[restricted,add]);
+  assert.equal(review.lines[1].inventory.quantity,9);
+  assert.equal(review.lines[1].sync.status,'pending');
+  console.log('PASS both live scopes refresh names, units, zero balances, locations, drafts and new records by ID');
   console.log('PASS missing records, verified renumbering, permission, invalid quantity and saved draft protection');
 }
 

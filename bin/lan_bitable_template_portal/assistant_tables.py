@@ -25,6 +25,22 @@ class AssistantTables:
         self.service, self.store = service, store
         self.directory = LinkDirectory(store, LinkRemote(service))
         self.locks = [threading.Lock() for _ in range(16)]
+        # Volatile only. An authorized row/attachment lookup precedes every reuse.
+        self.excerpts = {}
+        self.excerpt_locks = [threading.Lock() for _ in range(8)]
+
+    def attachment_excerpt(self, owner, file, terms, extract):
+        key=hashlib.sha256(json.dumps([owner,file.get('file_token'),file.get('size'),
+            file.get('name'),sorted(terms)],ensure_ascii=False).encode()).hexdigest()
+        with self.excerpt_locks[int(key[:2],16)%len(self.excerpt_locks)]:
+            entry=self.excerpts.get(key)
+            if entry and time.monotonic()-entry[0]<300:
+                return entry[1]
+            value=extract(self,file,terms)
+            if len(self.excerpts)>=32:
+                self.excerpts.pop(next(iter(self.excerpts)),None)
+            self.excerpts[key]=(time.monotonic(),value)
+            return value
 
     def cached(self, key, ttl, load, *, source_identity=None):
         # Fixed lock stripes bound memory and coalesce identical concurrent reads.
@@ -128,7 +144,9 @@ class AssistantTables:
                 data = self.request('GET', f"bitable/v1/apps/{base}/tables/{item['table_id']}/fields",
                     params={'page_size': 100, **({'page_token': cursor} if cursor else {})})
                 self.valid_page(data)
-                fields.extend({'name': f['field_name'], 'type': f['type']} for f in data['items'])
+                fields.extend({'name': f['field_name'], 'type': f['type'],
+                               **({'related_table': (f.get('property') or {}).get('table_id')}
+                                  if f['type'] in (18, 21) else {})} for f in data['items'])
                 if not data['has_more']:
                     return fields
                 cursor = data['page_token']
@@ -136,7 +154,7 @@ class AssistantTables:
                     break
                 seen.add(cursor)
             raise AssistantError('字段分页不完整，未继续读取记录。', 503)
-        saved = self.cached('schema:' + item['table_id'], ttl, load, source_identity=[base, item['url']])
+        saved = self.cached('schema:' + item['table_id'], ttl, load, source_identity=[base, item['url'], 2])
         return base, saved if receipt else saved['value']
 
     @staticmethod
@@ -146,7 +164,7 @@ class AssistantTables:
                 or data['has_more'] and not data['page_token']):
             raise AssistantError('多维表分页不完整，不能判断为零条。', 503)
 
-    def read(self, actor, query):
+    def read(self, actor, query, *, scope_names=SCOPE_NAMES, _audit=None):
         allowed_keys = {'table_id', 'fields', 'filters', 'cursor', 'limit', 'metadata_only', 'complete'}
         if not isinstance(query, dict) or set(query) - allowed_keys:
             raise AssistantError('只读表格查询参数无效。')
@@ -155,9 +173,12 @@ class AssistantTables:
         if query.get('complete') and not query.get('metadata_only'):
             current = {key: value for key, value in query.items() if key != 'complete'}
             rows, cursors, deadline = {}, set(), time.monotonic() + 25
+            # Audit the full remote page before scope filtering. Never expose hidden
+            # IDs/counts through the result or mistake a final short page for a full read.
+            audit = {'ids':set(), 'totals':set(), 'duplicate':False}
             observed, expiries, cache_hits, revisions, totals = [], [], [], set(), set()
             for pages in range(1, 21):
-                page = self.read(actor, current)
+                page = self.read(actor, current, scope_names=scope_names, _audit=audit)
                 observed.append(page['observed_at'])
                 expiries.append(page['freshness']['expires_at'])
                 cache_hits.append(page['freshness']['cache_hit'])
@@ -170,13 +191,14 @@ class AssistantTables:
                         raise AssistantError('分页期间记录已变化，请重新核对；未返回不一致的汇总。', 409)
                     rows[rid] = row
                 cursor = page['cursor']
-                if not page['has_more'] or time.monotonic() >= deadline:
+                if not page['has_more'] or time.monotonic() >= deadline or len(audit['ids']) >= 5000:
                     break
                 if not cursor or cursor in cursors:
                     raise AssistantError('多维表分页游标未前进，未将部分数据当作完整结果。', 503)
                 cursors.add(cursor)
                 current['cursor'] = cursor
             complete = (not query.get('cursor') and not page['has_more'] and len(revisions) == 1
+                and not audit['duplicate'] and (not audit['totals'] or audit['totals']=={len(audit['ids'])})
                 and len(totals) <= 1 and (not totals or totals == {len(rows)})
                 and (pages > 1 or page['complete']))
             return {**page, 'items': list(rows.values()), 'visible_page_count': len(rows),
@@ -226,7 +248,7 @@ class AssistantTables:
                     or any(not isinstance(x, str) or len(x) > 200 for x in condition['value'])):
                 raise AssistantError('筛选条件无效或涉及禁止查询字段。')
         scoped = not actor.get('is_admin') or set(actor['scopes']) != set(SCOPES)
-        scope_fields = [f['name'] for f in schema if f['name'] in SCOPE_NAMES]
+        scope_fields = [f['name'] for f in schema if f['name'] in scope_names]
         if scoped and not scope_fields:
             raise AssistantError('该表缺少可核验的楼栋字段，请通过原业务入口查询；未扩大当前账号权限。', 403)
         selected = list(dict.fromkeys(fields + scope_fields))
@@ -239,8 +261,18 @@ class AssistantTables:
             body['view_id'] = view
         if filters:
             body['filter'] = {'conjunction': 'and', 'conditions': filters}
-        params = {'page_size': limit, **({'page_token': cursor} if cursor else {})}
-        key = hashlib.sha256(json.dumps([item['url'], body, params], sort_keys=True).encode()).hexdigest()
+        # Only the bounded internal full reader sees larger pages. Interactive
+        # reads and the model-facing preview keep their original limit.
+        def page_key(params):
+            return 'page:'+hashlib.sha256(json.dumps([item['url'],body,params],sort_keys=True).encode()).hexdigest()
+        if _audit is not None and 'page_size' not in _audit:
+            old = self.store.get_document(NS,page_key({'page_size':limit})) or {}
+            total = (old.get('value') or {}).get('total')
+            reuse = (not cursor and old.get('source_identity')==base
+                     and type(total) is int and total<=20*limit and 0<=time.time()-old.get('observed_at',0)<120)
+            _audit['page_size'] = limit if reuse or cursor else 500
+        params = {'page_size': _audit['page_size'] if _audit is not None else limit,
+                  **({'page_token': cursor} if cursor else {})}
         def load():
             data = self.request('POST', f"bitable/v1/apps/{base}/tables/{item['table_id']}/records/search", params=params, body=body)
             self.valid_page(data)
@@ -248,9 +280,16 @@ class AssistantTables:
             return {**{k: data[k] for k in ('has_more', 'page_token', 'total') if k in data},
                 'items': [{'record_id': r['record_id'], 'fields': safe_data(
                     {k: v for k, v in (r.get('fields') or {}).items() if k in selected}, list_limit=100)} for r in data['items']]}
-        saved = self.cached('page:' + key, 120, load, source_identity=base)
+        saved = self.cached(page_key(params), 120, load, source_identity=base)
         data = saved['value']
         rows = data['items']
+        if _audit is not None:
+            if type(data.get('total')) is int:
+                _audit['totals'].add(data['total'])
+            for record in rows:
+                if not record['record_id'] or record['record_id'] in _audit['ids']:
+                    _audit['duplicate'] = True
+                _audit['ids'].add(record['record_id'])
         if scoped:
             from openclaw_service.assistant.lighthouse_people_stats import building_codes
             rows = [r for r in rows if (scopes := set().union(*(building_codes(plain(r['fields'].get(k))) for k in scope_fields)))

@@ -10,7 +10,7 @@ import uuid
 import zipfile
 from itertools import chain
 from pathlib import Path
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
 
 from .lighthouse_ai import AssistantError
 from .lighthouse_startup_log import emit as startup_log
@@ -262,10 +262,25 @@ class FeishuRuntimeMirror:
         if fields.get('启用') is False:
             raise AssistantError('依赖镜像已停用，未安装。', 503)
         attachments = fields.get('安装包') or []
-        if not any(value.get('file_token') == part['file_token'] for value in attachments):
+        attachment = next((value for value in attachments if isinstance(value, dict)
+                           and value.get('file_token') == part['file_token']), None)
+        if attachment is None:
             raise AssistantError('依赖镜像附件已变化，未安装。', 409)
         url = 'https://open.feishu.cn/open-apis/drive/v1/medias/' + quote(part['file_token'], safe='') + '/download'
         download_path = urlsplit(url).path
+        # Bitable can require the current table/revision context even for a valid file_token.
+        # Use only the matching record's extra, never an attachment-supplied host or path.
+        link = attachment.get('url')
+        if isinstance(link, str) and link.startswith(url + '?'):
+            extra = parse_qs(urlsplit(link).query, keep_blank_values=True).get('extra')
+            if extra:
+                try:
+                    permission = json.loads(extra[0])['bitablePerm']
+                    if len(extra) != 1 or permission['tableId'] != self.table:
+                        raise ValueError()
+                except (KeyError, ValueError, TypeError):
+                    raise AssistantError('飞书附件与当前分发表不匹配，请重新核验附件。', 409) from None
+                url += '?' + urlencode({'extra': extra[0]})
         if self._managed_auth:
             from upload_event_module.config import config
             download_app = config.app_id
@@ -317,6 +332,8 @@ class FeishuRuntimeMirror:
                         raise AssistantError('依赖分片下载认证未完成。', 503)
                     chunks = chain((prefix,), chunks)
                 if response.status_code != 200:
+                    if api_download and response.status_code == 400:
+                        raise AssistantError('飞书依赖附件下载失败（HTTP 400），请核对分发表附件及读取权限。', 502)
                     raise AssistantError('依赖分片下载未完成（HTTP ' + str(response.status_code) + '）。', 502)
                 size = 0
                 with Path(target).open('wb') as output:

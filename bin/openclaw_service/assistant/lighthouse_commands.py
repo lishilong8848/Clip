@@ -7,9 +7,6 @@ from .lighthouse_shared_skills import SharedSkills
 TOOLS = {
     'calculate': ('计算', '本地计算算式、百分比和整数次方，不执行代码'),
     'date_time': ('日期与时间', '当前北京时间、星期与两个日期的间隔'),
-    'weather': ('天气查询', '实时及历史天气，标注数据源和查询时间'),
-    'public_search': ('联网搜索', '查询公开网页，不发送内部业务资料'),
-    'public_page': ('读取公开网页', '读取原文及同站点链接，不访问内部记录或执行网页脚本'),
     'company_documents': ('查询公司资料', '本轮按权限查询公司知识库并核对原文'),
     'pending_work': ('未完成工作', '查询当前权限内各模块的待办与未结束工作'),
     'search_history': ('业务历史', '检索当前权限内的历史业务记录'),
@@ -25,7 +22,6 @@ TOOLS = {
     'analyze_spreadsheets': ('Excel跨表分析', '合并附件、核对关键列差异、分类汇总，不改原件'),
     'process_pdf': ('PDF整理', '合并、提取、拆分与旋转PDF页面，只生成新文件'),
     'create_flowchart': ('流程图生成', '按节点与连线离线绘制流程图，不上传公司数据'),
-    'research_public': ('深入研究', '分步检索与核对公开来源，中断可保留读取检查点'),
     'personal_workspace': ('文档与资料包', '局部编辑、版本比较恢复、资料包和可管理的长期记忆'),
     'prepare_image': ('图片增强分析', '裁剪、长图分段、OCR与像素比较；视觉理解须启用图片输入'),
     'analysis_sandbox': ('隔离代码分析', '仅配置隔离容器后可用，不在正式程序执行代码'),
@@ -40,7 +36,7 @@ def skills(store, actor):
                    'assistant-general': '通用问答与写作', 'assistant-calculation': '计算与时间',
                    'lighthouse-extension': '扩展工具边界', 'company-knowledge': '公司知识库'})
     return [{**item, 'display_name': item.get('display_name') or labels.get(item['name'], item['name']),
-             'source': 'builtin', 'removable': False} for item in catalog()] + SharedSkills(store).catalog(actor)
+             'source': 'builtin', 'removable': False} for item in catalog() if item['name']!='public-research'] + SharedSkills(store).catalog(actor)
 
 
 def read_skill(store, actor, name, reference='', offset=0):

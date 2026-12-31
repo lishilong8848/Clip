@@ -7561,7 +7561,10 @@ class PortalRuntime:
         data: dict[str, Any] | None,
         remote_fields: dict[str, Any] | None,
     ) -> bool:
+        from .event_notice_web import repair_decision
         current = dict(data or {})
+        if repair_decision(str(current.get("text") or "")):
+            return True
         remote = dict(remote_fields or {})
         local_value = MaintenancePortalService._truthy_flag(
             current.get("transfer_to_overhaul")
@@ -14879,6 +14882,10 @@ class PortalRuntime:
                 uploaded_site_photo_count,
             )
 
+        if notice_type == "事件通告" and action_type == "upload":
+            from .event_notice_web import repair_decision
+            if repair_decision(str(data.get("text") or "")):
+                data["transfer_to_overhaul"] = True
         if notice_type == "事件通告" and action_type in {"update", "end"}:
             prequery_fields = (
                 prequery_result.get("fields")
