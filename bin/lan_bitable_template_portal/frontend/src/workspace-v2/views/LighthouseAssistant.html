@@ -77,6 +77,14 @@
                     <ol class="process-rows"><li v-for="(step,i) in turn.process" :key="i">{{ step.label }}</li></ol></details>
                   <div v-if="turn.status==='pending' && !turn.answer" class="assistant-thinking" role="status"><span class="thinking-dots" aria-hidden="true"><i/><i/><i/></span>{{ assistantProgressText(turn) }}</div>
                   <AnimatedReply v-if="turn.answer || turn.status==='pending'" v-show="!!turn.answer" :text="turn.answer || ''" :streaming="turn.status==='pending'"/>
+                  <div v-if="turn.status==='completed' && turn.answer && !turn.plan && !turn.history_loaded && !turn.feedback_ack" class="answer-review">
+                    <button type="button" class="review-toggle" :aria-expanded="reviewId===turn.operation_id" @click="openAnswerReview(turn)">反馈与核对 <span aria-hidden="true">{{ reviewId===turn.operation_id ? '−' : '＋' }}</span></button>
+                    <div v-if="reviewId===turn.operation_id" class="review-options" role="group" aria-label="回答反馈">
+                      <button type="button" v-for="choice in ['回答正确','回答不准确','数据遗漏','重新核对']" :key="choice" :disabled="busy || uploading" @click="answerFeedback(turn, choice)">{{ choice }}</button>
+                      <label>补充依据<input v-model="reviewNote" maxlength="200" placeholder="说明遗漏的表名或记录编号" @keydown.enter.prevent="answerFeedback(turn,'补充依据')"/></label>
+                      <button type="button" class="review-add" :disabled="busy || uploading || !reviewNote.trim()" @click="answerFeedback(turn,'补充依据')">提交依据</button>
+                    </div>
+                  </div>
                   <p v-if="turn.error" class="failure ld-alert">{{ turn.error }}</p>
                   <LighthouseDeskFiles :files="turn.output_files || []" :safe-url="safeAttachmentUrl" @preview="openArtifact"/>
                   <LighthouseDownloads v-if="turn.downloads?.length" :items="turn.downloads"/>

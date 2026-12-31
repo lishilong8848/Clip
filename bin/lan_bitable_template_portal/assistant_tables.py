@@ -24,10 +24,15 @@ class AssistantTables:
     def __init__(self, service, store):
         self.service, self.store = service, store
         self.directory = LinkDirectory(store, LinkRemote(service))
-        self.locks = [threading.Lock() for _ in range(16)]
+        self.locks = [threading.Lock() for _ in range(64)]
+        # A single portal serves both channels. Bound upstream reads across concurrent turns.
+        self.read_slots = threading.BoundedSemaphore(6)
         # Volatile only. An authorized row/attachment lookup precedes every reuse.
         self.excerpts = {}
         self.excerpt_locks = [threading.Lock() for _ in range(8)]
+        self.projections = {}
+        self.month_counts = {}
+        self.projection_lock = threading.RLock()
 
     def attachment_excerpt(self, owner, file, terms, extract):
         key=hashlib.sha256(json.dumps([owner,file.get('file_token'),file.get('size'),
@@ -61,7 +66,7 @@ class AssistantTables:
     def source_metadata(item, schema=None):
         return {'kind': 'structured_table', 'source': item['url'], 'source_version': None,
             'fields': None if schema is None else [dict(field) for field in schema
-                if field_allowed(field['name']) and field['type'] not in {17, 18}],
+                if field_allowed(field['name']) and field['type'] not in {17, 18, 21}],
             'field_lookup': {'table_id': item['table_id'], 'metadata_only': True},
             'history': {'coverage': 'unknown', 'start': None, 'end': None},
             'refresh': {'mode': 'on_demand', 'schema_ttl_seconds': 3600, 'records_ttl_seconds': 120},
@@ -75,9 +80,10 @@ class AssistantTables:
         if not (method == 'GET' or method == 'POST' and re.fullmatch(
                 r'bitable/v1/apps/[A-Za-z0-9]+/tables/tbl[A-Za-z0-9]+/records/search', path)):
             raise AssistantError('多维表直连仅支持只读查询。', 403)
-        data = self.service._request_payload(method, 'https://open.feishu.cn/open-apis/' + path,
-            context='助手多维表只读查询', headers=self.service._auth_headers(), params=params or {},
-            **({'json_payload': body} if body is not None else {}))
+        with self.read_slots:
+            data = self.service._request_payload(method, 'https://open.feishu.cn/open-apis/' + path,
+                context='助手多维表只读查询', headers=self.service._auth_headers(), params=params or {},
+                **({'json_payload': body} if body is not None else {}))
         if not isinstance(data, dict) or data.get('code') != 0 or not isinstance(data.get('data'), dict):
             raise AssistantError('飞书未返回有效查询结果，请检查应用的表格读取权限；数量未知。', 503)
         return data['data']
@@ -95,7 +101,10 @@ class AssistantTables:
             if url.hostname != 'vnet.feishu.cn' or not re.fullmatch(r'/(base|wiki)/[A-Za-z0-9]+', url.path):
                 continue
             table = parse_qs(url.query).get('table', [''])[0]
-            if table in {'tbluozblhRAjbljX', 'tblRV9KeWFh9xCkm'}:
+            # 暖通设备参数旧副本经字段接口与同一应用的表目录交叉确认已失效。
+            # 只过滤失效 ID，不按名称过滤主表、空表或新建副本。
+            if table in {'tbluozblhRAjbljX', 'tblRV9KeWFh9xCkm',
+                         'tblVbt0SSIy1zEVs'}:
                 continue
             if re.fullmatch(r'tbl[A-Za-z0-9]+', table):
                 result.append({**item, 'table_id': table})
@@ -164,7 +173,7 @@ class AssistantTables:
                 or data['has_more'] and not data['page_token']):
             raise AssistantError('多维表分页不完整，不能判断为零条。', 503)
 
-    def read(self, actor, query, *, scope_names=SCOPE_NAMES, _audit=None):
+    def read(self, actor, query, *, scope_names=SCOPE_NAMES, _audit=None, extended=False, refresh=False):
         allowed_keys = {'table_id', 'fields', 'filters', 'cursor', 'limit', 'metadata_only', 'complete'}
         if not isinstance(query, dict) or set(query) - allowed_keys:
             raise AssistantError('只读表格查询参数无效。')
@@ -177,7 +186,10 @@ class AssistantTables:
             # IDs/counts through the result or mistake a final short page for a full read.
             audit = {'ids':set(), 'totals':set(), 'duplicate':False}
             observed, expiries, cache_hits, revisions, totals = [], [], [], set(), set()
-            for pages in range(1, 21):
+            if extended:
+                audit['refresh']=refresh
+                deadline=time.monotonic()+135
+            for pages in range(1, 101 if extended else 21):
                 page = self.read(actor, current, scope_names=scope_names, _audit=audit)
                 observed.append(page['observed_at'])
                 expiries.append(page['freshness']['expires_at'])
@@ -191,7 +203,7 @@ class AssistantTables:
                         raise AssistantError('分页期间记录已变化，请重新核对；未返回不一致的汇总。', 409)
                     rows[rid] = row
                 cursor = page['cursor']
-                if not page['has_more'] or time.monotonic() >= deadline or len(audit['ids']) >= 5000:
+                if not page['has_more'] or time.monotonic() >= deadline or len(audit['ids']) >= (50000 if extended else 5000):
                     break
                 if not cursor or cursor in cursors:
                     raise AssistantError('多维表分页游标未前进，未将部分数据当作完整结果。', 503)
@@ -224,7 +236,7 @@ class AssistantTables:
             # Missing columns may have been added remotely; coalesce a bounded schema re-read.
             base, schema_saved = self.schema(item, ttl=10, receipt=True)
             schema = schema_saved['value']
-        safe_fields = [f['name'] for f in schema if field_allowed(f['name']) and f['type'] not in {17, 18}]
+        safe_fields = [f['name'] for f in schema if field_allowed(f['name']) and f['type'] not in {17, 18, 21}]
         # Questions/answers retain the learning module's original visibility rules.
         if not actor.get('is_admin') and re.search(r'题库|学练|权限|账户|账号|密钥|配置|程序日志', item['name'] + item['category']):
             raise AssistantError('该表请使用原业务模块查询，不能通过直连扩大原权限。', 403)
@@ -235,7 +247,7 @@ class AssistantTables:
                 'schema_observed_at': schema_saved['observed_at'],
                 'schema_freshness': {key: schema_saved[key] for key in ('cache_hit', 'age_seconds', 'expires_at')}}
         fields = query.get('fields') or safe_fields[:40]
-        if not isinstance(fields, list) or len(fields) > 60 or any(x not in safe_fields for x in fields):
+        if not fields or not isinstance(fields, list) or len(fields) > 60 or any(x not in safe_fields for x in fields):
             raise AssistantError('字段不存在或属于禁止提供的敏感字段。', 403)
         filters = query.get('filters') or []
         if not isinstance(filters, list) or len(filters) > 8:
@@ -268,7 +280,7 @@ class AssistantTables:
         if _audit is not None and 'page_size' not in _audit:
             old = self.store.get_document(NS,page_key({'page_size':limit})) or {}
             total = (old.get('value') or {}).get('total')
-            reuse = (not cursor and old.get('source_identity')==base
+            reuse = ('refresh' not in _audit and not cursor and old.get('source_identity')==base
                      and type(total) is int and total<=20*limit and 0<=time.time()-old.get('observed_at',0)<120)
             _audit['page_size'] = limit if reuse or cursor else 500
         params = {'page_size': _audit['page_size'] if _audit is not None else limit,
@@ -280,7 +292,7 @@ class AssistantTables:
             return {**{k: data[k] for k in ('has_more', 'page_token', 'total') if k in data},
                 'items': [{'record_id': r['record_id'], 'fields': safe_data(
                     {k: v for k, v in (r.get('fields') or {}).items() if k in selected}, list_limit=100)} for r in data['items']]}
-        saved = self.cached(page_key(params), 120, load, source_identity=base)
+        saved = self.cached(page_key(params), 0 if (_audit or {}).get('refresh') else 120, load, source_identity=base)
         data = saved['value']
         rows = data['items']
         if _audit is not None:

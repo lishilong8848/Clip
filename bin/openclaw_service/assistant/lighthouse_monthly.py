@@ -157,7 +157,7 @@ def monthly_reply(query, scopes, data, focus=None):
         if row.get('as_of'):
             times.setdefault(row['as_of'], []).append(name)
         sources.append({'number':len(sources)+1, 'title':name+'月度进度', 'url':row.get('url') or url,
-                        'scopes':list(scopes), 'data':{'month':month, **{k:v for k,v in row.items() if k!='url'}}})
+                        'scopes':list(scopes), 'data':{'month':month, **{k:v for k,v in row.items() if k not in ('url','pending_ids','table_id')}}})
     if unfinished:
         lines.insert(1,'尚未全部完成，未完成的有'+'、'.join(unfinished)+'。')
     elif not unverified:

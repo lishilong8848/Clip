@@ -161,7 +161,8 @@ def _exercise(tables, actor, month, catalog):
         if key in tasks and tasks[key][1] != state:
             state = None
         tasks[key] = (codes,state)
-    return _result(list(tasks.values()),stamp,'智航演练',partial=partial,
+    details=[f'{code}楼 · {shift} · {serial}' for (serial,code,shift),(_,v) in tasks.items() if v is False]
+    return _result(list(tasks.values()),stamp,'智航演练',details,partial=partial,
                    coverage='部分计划缺少唯一班组或计划编号',basis='审批通过的计划和班组，排除终止项')
 
 
@@ -191,7 +192,8 @@ def _risks(tables, actor, month, catalog):
         if identity in tasks and tasks[identity]!=(codes,state):
             state=None
         tasks[identity]=(codes,state)
-    return _result(list(tasks.values()),stamp,'风险排查',partial=incomplete,
+    details=['、'.join(sorted(places))+'楼 · '+serial for serial,(places,v) in tasks.items() if v is False]
+    return _result(list(tasks.values()),stamp,'风险排查',details,partial=incomplete,
                    coverage='有明细的排查月份或编号无法确认',basis='按实际排查月份，含审核核验')
 
 
@@ -284,6 +286,7 @@ def _reconcile_training(plans, grades, summary, exam_total, stamp):
             invalid.add(code)
     states=[]
     unclosed=0
+    details=[]
     for key,row in plans:
         code,course=key
         if not text(row.get(_PLAN_STATUS)) and not row.get('培训考核完成时间'):
@@ -292,13 +295,23 @@ def _reconcile_training(plans, grades, summary, exam_total, stamp):
         verified = (code and course and course_counts[key]==1 and code not in invalid and
                     key not in conflicting and members and text(row.get('考核方式'))=='理论考核')
         state = all(signed and scored for signed,scored in members.values()) if verified else None
+        if state is False:
+            from openclaw_service.assistant.lighthouse_ai import safe_text
+            details.append(f"{code}楼 · {safe_text(course,limit=70)} · 缺签到 {sum(not a for a,_ in members.values())}，缺成绩 {sum(not b for _,b in members.values())}")
         states.append(({code},state))
     partial=any(v is None for _,v in states) or bool(invalid)
-    metrics = {} if partial else {'attendance':dict(sum(counts.values(), Counter())),
+    # Signed/scored headcounts can be verified independently of a missing assessment type.
+    aligned=(not invalid and not conflicting and set(course_counts)==set(grouped)
+             and all(k[0] and k[1] and n==1 and grouped[k] for k,n in course_counts.items()))
+    missing_method=Counter(key[0] for key,row in plans if not text(row.get('考核方式')))
+    coverage='有课程、应考人次或统计表未能对应，未据此认定全部完成'
+    if aligned and missing_method:
+        coverage='、'.join(f'{k}楼 {n} 项' for k,n in sorted(missing_method.items()))+'缺少考核方式，未判定为完成'
+    metrics = {} if not aligned else {'attendance':dict(sum(counts.values(), Counter())),
                                   'by_building_attendance':{code:dict(c) for code,c in counts.items()}}
-    return _result(states,stamp,'在岗培训',partial=partial,unclosed=unclosed,
+    return _result(states,stamp,'在岗培训',details,partial=partial,unclosed=unclosed,
                    basis='按计划月份、楼栋和课程核对签到及成绩',**metrics,
-                   coverage='有课程、应考人次或统计表未能对应，未据此认定全部完成')
+                   coverage=coverage)
 
 
 _READERS = {'maintenance':_maintenance_plans, 'drill':_exercise, 'risk':_risks, 'training':_training}

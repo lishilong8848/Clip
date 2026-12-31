@@ -387,8 +387,23 @@ class PortalAuthority:
             scoped = self.narrowed(actor, payload.get('scopes'))
             if self.tables is None:
                 self.tables = AssistantTables(self.runtime.service,self.runtime.state_store)
-            result = await asyncio.to_thread(project_query,self.tables,self.runtime.state_store,scoped,
-                                             payload.get('query'),bool(context.get('feishu_topic')))
+            query = payload.get('query')
+            if not isinstance(query,dict) or context.get('feishu_topic'):
+                raise AssistantError('此入口仅支持个人业务查询。',403)
+            if query.get('action')=='guide':
+                descriptors=list((await asyncio.to_thread(self.get_catalog))._descriptors.values())
+                from .assistant_operations import catalog_info
+                result=await asyncio.to_thread(catalog_info,self.tables,scoped,str(query.get('question',''))[:600],descriptors)
+            else:
+                result = await asyncio.to_thread(project_query,self.tables,self.runtime.state_store,scoped,
+                                                 query,False)
+                if query.get('action')=='diagnose' and original_actor(actor).get('is_admin'):
+                    from .assistant_operations import endpoint_performance
+                    snapshot=getattr(self.controller,'_perf_snapshot',None)
+                    if callable(snapshot):
+                        stats=await asyncio.to_thread(snapshot)
+                        result['lines'].extend(endpoint_performance(stats))
+                        result['sources'].append('本实例接口指标')
             await self.authorize(message.get('context_id'))
             return result
         if action == 'monthly_progress':

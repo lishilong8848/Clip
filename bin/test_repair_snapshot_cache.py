@@ -453,6 +453,69 @@ class RepairSnapshotCacheTests(unittest.TestCase):
             self.assertEqual(operation["status"], "sync_pending")
             self.assertEqual(operation["result"]["attempts"], 0)
 
+    def test_reopened_project_keeps_cloud_workflow_after_forced_sync(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        service = MaintenancePortalService(enable_repair_snapshots=True)
+        service._state_store = LanPortalStateStore(Path(tmp) / "state.sqlite3")
+        self.addCleanup(service._state_store.shutdown_write_worker)
+        flow = FieldMeta("fld_flow", "流程", "SingleSelect", 3, False,
+                         {"opt_running": "维修中"}, ["维修中", "维修完成"], False)
+        fields = {
+            "维修名称-L": "E楼设备检修",
+            "所属数据中心/楼栋-使用-L": "南通E楼",
+            "流程-L": "维修完成",
+            "维修结束时间（2026）-L": "2026-12-16 17:36",
+        }
+
+        def projects():
+            return [flow], [service._normalize_record(
+                {"record_id": "rec_project", "fields": fields},
+                meta_by_name={"流程": flow}, source_table_id=REPAIR_MANAGEMENT_TABLE_ID,
+            )]
+
+        service._load_repair_management_project_records_remote = projects
+        service._load_repair_followup_records_remote = lambda: ([], [{
+            "record_id": "rec_followup",
+            "raw_fields": {REPAIR_FOLLOWUP_PARENT_ID_FIELD_NAME: "rec_project", "维修进度": 1},
+            "display_fields": {REPAIR_FOLLOWUP_PARENT_ID_FIELD_NAME: "rec_project"},
+        }])
+
+        service._refresh_notice_target_replica = lambda **kw: {"remote_count": 0}
+        service._load_repair_management_event_records = lambda **kw: ([], {}, [])
+
+        def records(state):
+            return service.get_repair_management_records(
+                scope="E", state=state, summary_only=True,
+            )["records"]
+
+        def sync(workflow):
+            fields["流程-L"] = workflow
+            result = service.refresh_repair_source()
+            self.assertFalse(result["repair_refresh_warning"])
+
+        sync("维修完成")
+        self.assertEqual(len(records("completed")), 1)
+        self.assertEqual(service.get_repair_management_status(scope="E", state="completed")["total"], 1)
+        sync("维修中")
+        reopened = records("in_progress")
+        self.assertEqual([r["record_id"] for r in reopened], ["rec_project"])
+        self.assertFalse(reopened[0]["is_completed"])
+        self.assertEqual(reopened[0]["progress_percent"], 100)
+        self.assertEqual(records("completed"), [])
+        self.assertEqual(records("active")[0]["workflow"], "维修中")
+        status = service.get_repair_management_status(scope="E", state="in_progress")
+        self.assertEqual(status["stats"]["in_progress"], 1)
+        self.assertEqual(status["stats"]["completed_total"], 0)
+        overview = service.get_repair_management_scope_overview(scopes=["E"])
+        self.assertEqual(overview["aggregate"]["in_progress"], 1)
+
+        sync("opt_running")
+        self.assertEqual(len(records("in_progress")), 1)
+        sync("维修完成")
+        self.assertEqual(records("in_progress"), [])
+        self.assertEqual(len(records("completed")), 1)
+        self.assertEqual(service.get_repair_management_status(scope="E", state="in_progress")["total"], 0)
+
     def test_project_status_index_pages_active_and_completed_records(self):
         with tempfile.TemporaryDirectory() as tmp:
             service = MaintenancePortalService(enable_repair_snapshots=True)

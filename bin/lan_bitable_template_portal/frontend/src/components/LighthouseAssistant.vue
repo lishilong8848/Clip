@@ -188,6 +188,14 @@
                   </details>
                   <div v-if="turn.status === 'pending' && !turn.answer" class="assistant-thinking" role="status"><span class="thinking-dots" aria-hidden="true"><i /><i /><i /></span><span>{{ assistantProgressText(turn) }}</span></div>
                   <AnimatedReply v-if="(turn.answer || turn.status === 'pending') && turn.plan?.status !== 'failed'" :text="turn.answer || ''" :streaming="turn.status === 'pending' && turn.reply_mode !== 'validated' && !!turn.run_id && turn.run_id === state.active_run_id" />
+                  <div v-if="turn.status==='completed' && turn.answer && !turn.plan && !turn.history_loaded && !turn.feedback_ack" class="answer-review">
+                    <button type="button" class="review-toggle" :aria-expanded="reviewId===turn.operation_id" @click="openAnswerReview(turn)">反馈与核对 <span aria-hidden="true">{{ reviewId===turn.operation_id ? '−' : '＋' }}</span></button>
+                    <div v-if="reviewId===turn.operation_id" class="review-options" role="group" aria-label="回答反馈">
+                      <button type="button" v-for="choice in ['回答正确','回答不准确','数据遗漏','重新核对']" :key="choice" :disabled="busy || uploading" @click="answerFeedback(turn, choice)">{{ choice }}</button>
+                      <label>补充依据<input v-model="reviewNote" maxlength="200" placeholder="说明遗漏的表名或记录编号" @keydown.enter.prevent="answerFeedback(turn,'补充依据')"/></label>
+                      <button type="button" class="review-add" :disabled="busy || uploading || !reviewNote.trim()" @click="answerFeedback(turn,'补充依据')">提交依据</button>
+                    </div>
+                  </div>
                   <p v-if="!turn.answer && turn.status === 'superseded'" class="muted">已结合补充信息继续处理</p>
                   <p v-else-if="!turn.answer && turn.status !== 'pending' && !turn.plan" class="failure">{{ turn.error || '上次回答已中断，可重试。' }}</p>
                   <p v-if="turn.answer && ['stopped', 'failed'].includes(turn.status)" class="muted">{{ turn.error || '回答未完成' }}</p>
@@ -1138,7 +1146,19 @@ async function answerQuestion(turn:Dict,answer:string):Promise<void>{
 }
 function turnAction(turn: Dict): string { return recoveryAction(turn, state.value.active_run_id); }
 
-async function send(retry?: Dict, regenerate = false, clarification?:{operationId:string;answer:string}): Promise<void> {
+const reviewId = ref(''), reviewNote = ref('');
+function openAnswerReview(turn: Dict) {
+  reviewId.value = reviewId.value === turn.operation_id ? '' : turn.operation_id;
+  reviewNote.value = '';
+}
+function answerFeedback(turn: Dict, label: string) {
+  if (busy.value || uploading.value || sending.value) return;
+  const note = label === '补充依据' ? reviewNote.value.trim() : '';
+  if (label === '补充依据' && !note) return;
+  reviewId.value = ''; reviewNote.value = '';
+  void send(undefined, false, {operationId:'', feedbackId:turn.operation_id, answer:note ? label+' '+note : label});
+}
+async function send(retry?: Dict, regenerate = false, clarification?:{operationId:string;answer:string;feedbackId?:string}): Promise<void> {
   const fromDraft = !retry && !clarification;
   if (sending.value || loading.value || uploading.value || (fromDraft && !draft.value.trim() && !draftFiles.value.some(f => f.id))) return;
   let retryOfRun = '';
@@ -1179,6 +1199,7 @@ async function send(retry?: Dict, regenerate = false, clarification?:{operationI
   if (fromDraft && commandsMenu.value?.visible) return;
   const question = fromDraft ? draft.value.trim() : clarification?.answer ?? retry?.question ?? '';
   const clarificationOperationId=clarification?.operationId||retry?.clarification_operation_id||'';
+  const feedbackId = clarification?.feedbackId || retry?.feedback_operation_id || '';
   if (!retry && !clarificationOperationId && /^(?:请)?确认发送[。！!\s]*$/.test(question) && !draftFiles.value.length) {
     const pending = [...planTurns.value.values()].filter(turn => ['needs_input', 'awaiting_confirmation', 'awaiting_second_confirmation'].includes(turn.plan.status));
     if (pending.some((turn: Dict) => turn.plan.planned_notice)) {
@@ -1202,9 +1223,9 @@ async function send(retry?: Dict, regenerate = false, clarification?:{operationI
   const conversation = state.value.conversation_id, owner = props.userId;
   sending.value = true; error.value = '';
   abortRead();
-  rememberOutgoing({ conversation_id: state.value.conversation_id, operation_id: operation, attempt_id: attempt, retry_of_run: retryOfRun, question: question || '请处理附件', attachments, preview_file: previewFile, commands, submitted_commands: submittedCommands, clarification_operation_id:clarificationOperationId, at });
+  rememberOutgoing({ conversation_id: state.value.conversation_id, operation_id: operation, attempt_id: attempt, feedback_operation_id:feedbackId, retry_of_run: retryOfRun, question: question || '请处理附件', attachments, preview_file: previewFile, commands, submitted_commands: submittedCommands, clarification_operation_id:clarificationOperationId, at });
   if (!retry) {
-    state.value.turns.push({ question: question || '请处理附件', attachments, preview_file: previewFile, commands: [...commands], submitted_commands: submittedCommands, clarification_operation_id:clarificationOperationId, operation_id: operation, attempt_id: attempt, status: 'pending', client_pending: true, at });
+    state.value.turns.push({ question: question || '请处理附件', attachments, preview_file: previewFile, commands: [...commands], submitted_commands: submittedCommands, feedback_operation_id:feedbackId, clarification_operation_id:clarificationOperationId, operation_id: operation, attempt_id: attempt, status: 'pending', client_pending: true, at });
     if(!clarification){draft.value = '';selectedCommands.value = [];
       for (const file of [...draftFiles.value]) if (attachments.some((sent: Dict) => sent.id === file.id)) removeDraftFile(file.localId);}
   } else { retry.status = 'pending'; retry.error = ''; retry.attempt_id = attempt; retry.client_pending = true; }
@@ -1213,7 +1234,7 @@ async function send(retry?: Dict, regenerate = false, clarification?:{operationI
   scheduleRead();
   const previousRun = state.value.active_run_id;
   try {
-    const result = await call('messages', 'POST', { question, commands: submittedCommands, file_ids: attachments.map((file: Dict) => file.id), preview_file_id: previewFile?.id || '', operation_id: operation, attempt_id: attempt, conversation_id: state.value.conversation_id, ...(clarificationOperationId?{clarification_operation_id:clarificationOperationId}:{}) }, 20000);
+    const result = await call('messages', 'POST', { question, commands: submittedCommands, file_ids: attachments.map((file: Dict) => file.id), preview_file_id: previewFile?.id || '', operation_id: operation, attempt_id: attempt, conversation_id: state.value.conversation_id, ...(feedbackId?{feedback_operation_id:feedbackId}:{}), ...(clarificationOperationId?{clarification_operation_id:clarificationOperationId}:{}) }, 20000);
     if (disposed || owner !== props.userId || conversation !== state.value.conversation_id) return;
     forgetOutgoing(operation, attempt);
     const saved = state.value.turns.find((turn: Dict) => turn.operation_id === operation);
@@ -2735,6 +2756,17 @@ watch(() => workspaceOpen.value ? 'workspace' : settingsOpen.value ? 'settings' 
 </script>
 
 <style scoped>
+.answer-review{margin:6px 0 2px;min-width:0;font-size:12px}
+.answer-review button{display:inline-flex;align-items:center;gap:5px;min-height:30px;padding:4px 9px;font:inherit;color:inherit;background:transparent;border:1px solid color-mix(in srgb,currentColor 17%,transparent);border-radius:7px;cursor:pointer}
+.answer-review .review-toggle{padding:2px 0;border:0;color:inherit;opacity:.82}
+.answer-review button:hover:not(:disabled){color:#2563eb}
+.review-options{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:9px;background:color-mix(in srgb,#4981da 6%,transparent);border-radius:9px}
+.review-options label{display:flex;align-items:center;gap:6px;flex:1 1 220px;min-width:0;white-space:nowrap}
+.review-options input{min-width:0;flex:1;padding:7px 8px;font:inherit;background:transparent;color:inherit;border:1px solid color-mix(in srgb,currentColor 20%,transparent);border-radius:6px}
+.review-options .review-add{background:#245bd4;color:white}
+.review-options .review-add:hover:not(:disabled){background:#204eb5;color:white}
+.review-options button:disabled{opacity:.48;cursor:default}
+@media(max-width:560px){.review-options button{min-height:38px}.review-options label{flex-basis:100%}.review-options input{font-size:16px}.review-options .review-add{margin-left:auto}}
 .lighthouse {
   --lh-charcoal: #e2e8e2;
   --lh-charcoal-strong: #f2f5ef;

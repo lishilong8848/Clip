@@ -282,6 +282,15 @@ class LighthouseStream:
                            and item.get('execution_lane', execution_lane(actor)) == execution_lane(actor)
                            and (not topic_id or item.get('feishu_topic') == topic_id)]
             previous = next((item for item in reversed(topic_turns) if item is not old and item.get('question')), None)
+            feedback_id=payload.get('feedback_operation_id') or (old or {}).get('_feedback_operation_id')
+            if feedback_id:
+                from .lighthouse_dialog import FEEDBACK
+                if topic_id or files or selections or not FEEDBACK.fullmatch(clean_question):
+                    raise AssistantError('反馈只能关联当前个人会话的已完成回答。',403)
+                previous=next((item for item in topic_turns if item.get('operation_id')==feedback_id
+                               and item.get('status')=='completed' and not item.get('plan')),None)
+                if previous is None:
+                    raise AssistantError('原回答已不可见，请重新查询。',403)
             awaiting_clarification = bool(previous and previous.get('status') == 'completed' and previous.get('clarification')
                 and self.assistant._allowed(previous, actor))
             clarification_id = payload.get('clarification_operation_id')
@@ -294,7 +303,22 @@ class LighthouseStream:
             refining = clarification_reply or task_followup(clean_question) and not awaiting_clarification
             filter_only = bool(read_filter(clean_question)) and not clarification_reply
             prior_scopes = None if public_context else previous.get('scopes') if previous else lane.get('query_scopes')
-            scopes = resolve_scopes(actor, question, prior_scopes if refining else None)
+            from .lighthouse_dialog import CONTINUE, BREAK, domains, resume, FEEDBACK
+            continuation=bool(previous and not public_context and (CONTINUE.search(clean_question)
+                or FEEDBACK.fullmatch(clean_question)) and not BREAK.search(clean_question))
+            if (previous and not public_context and (previous.get('_project_query') or {}).get('kind')=='inquiry'
+                    and not BREAK.search(clean_question)):
+                from .lighthouse_periods import TIME
+                if TIME.search(clean_question) and not domains(clean_question):
+                    continuation=True
+            if continuation and domains(clean_question) and not domains(clean_question).intersection(
+                    domains(previous.get('question',''))) and not re.search('这|其中|继续核对',clean_question):
+                continuation=False
+            scopes=resolve_scopes(actor,question,prior_scopes if (refining or continuation) and not BREAK.search(clean_question) else None)
+            previous_state=None
+            if clean_question.rstrip('。！')=='继续上次查询' and not topic_id and actor.get('_shared_business_queries') and not files and not selections:
+                previous_state=resume(self.store,actor)
+                scopes=previous_state.get('scopes') or scopes
             from .lighthouse_ai import is_business_query
             from .lighthouse_knowledge_answer import company_request
             if not scopes and (actor['scopes'] or is_business_query(question)) and company_request({
@@ -399,6 +423,8 @@ class LighthouseStream:
                         run_id=run_id, attempt_id=attempt, model_name=profile["name"], plan=None, clarification=None,
                         runtime=runtime_progress(observed),
                         _clarification_reply=clarification_reply or bool(old and old['question'] == clean_question and old.get('_clarification_reply')))
+            if feedback_id:
+                turn['_feedback_operation_id']=feedback_id
             if not old:
                 state["turns"].append(turn)
             # Migrate the previous generation once, then only save changed turns.
@@ -422,9 +448,21 @@ class LighthouseStream:
             project = None
             if not monthly and self.monthly_reader and not public_context and getattr(getattr(self.portal,'catalog',None),'bridge',None):
                 project = route(turn, previous, actor)
+                if project and project['action']=='monthly':
+                    monthly=project.pop('metrics')
+                if project and project['action']=='feedback':
+                    if previous_state:
+                        project={**previous_state,'action':'table'}
+                        if previous_state.get('kind')=='maintenance':
+                            monthly={'metrics':['maintenance'],'month':previous_state['month']}
+                    elif clean_question.rstrip('。！')=='重新核对' and previous and previous.get('_project_query'):
+                        project=copy.deepcopy(previous['_project_query'])
+                        project['action']={'maintenance':'audit','inquiry':'inquiry'}.get(project['kind'],'table')
+                    elif previous:
+                        project['previous']={k:previous[k] for k in ('operation_id','_project_query','_feedback_target','status') if k in previous}
                 if project and project['action']=='detail':
                     monthly = {'metrics':['maintenance'],'month':project['month']}
-            if (not monthly and self.monthly_reader and parent and parent.get('_monthly_query')
+            if (not monthly and not project and self.monthly_reader and parent and parent.get('_monthly_query')
                     and parent.get('status') == 'completed' and parent.get('feishu_topic', '') == topic_id
                     and filter_only and not read_filter(clean_question)['shift']
                     and not any((files, selections, selected_commands, command_context, preview_file,
@@ -432,7 +470,7 @@ class LighthouseStream:
                 # Reuse only the reporting period and metric names. Resolve access
                 # again and read the current data for the newly selected building.
                 monthly = copy.deepcopy(parent['_monthly_query'])
-            skip_history = bool(monthly or project or topic_id or (isinstance(self.engine, LighthouseModel) and native_work_question(
+            skip_history = bool(monthly or project and project['action']!='table' or topic_id or (isinstance(self.engine, LighthouseModel) and native_work_question(
                 {**actor, 'allowed_scopes': actor['scopes'], 'scopes': scopes}, turn)))
             run = {**observed, "owner": actor["id"], "conversation_id": state["id"], "operation_id": operation,
                    "execution_lane": execution_lane(actor),
@@ -606,7 +644,7 @@ class LighthouseStream:
                     result['_monthly_query'] = monthly
                     pending=data.get('maintenance') or {}
                     if pending.get('pending_ids'):
-                        result['_project_query']={'kind':'maintenance','month':monthly['month'],
+                        result['_project_query']={'kind':'maintenance','domain':'maintenance','month':monthly['month'],
                             'table_id':pending['table_id'],'refs':pending['pending_ids']}
                 elif result is None:
                     runtime_milestone(run, 'model')
@@ -623,6 +661,13 @@ class LighthouseStream:
                     raise AssistantError("登录权限已变化，请重新提问。", 403)
                 if actor.get('_feishu_topic'):
                     result['topic_access'] = copy.deepcopy(current.get('_topic_access', []))
+                if result.get('_project_query') and not result.get('_feedback_target') and (result.get('answer_review') or {}).get('reason')!='presentation_rejected':
+                    from .lighthouse_dialog import remember
+                    result['_project_query']['scopes']=list(run['scopes'])
+                    try:
+                        await asyncio.to_thread(remember,self.store,current,result)
+                    except (OSError,ValueError,RuntimeError):
+                        result['answer']+='\n跨端查询条件未能保存。'
                 from .lighthouse_artifacts import package_long_reply
                 result['answer'] = result.get('answer') or run.get('_candidate_answer', '')
                 # Preserve tool-updated intent even when the engine returns only answer/sources.

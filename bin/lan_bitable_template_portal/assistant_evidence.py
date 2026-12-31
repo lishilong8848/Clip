@@ -57,6 +57,29 @@ def attachment_parts(tables, file, terms):
         raise ValueError('incomplete file')
     doc = extract_document(data, suffix)
     candidates = []
+    if suffix=='.pdf' and doc.get('pages_without_text'):
+        # Bounded local OCR is supporting evidence only. Never promote scans to signed completion.
+        import io
+        from pypdf import PdfReader
+        from openclaw_service.assistant.lighthouse_files import recognize_text
+        reader=PdfReader(io.BytesIO(data))
+        for page_number in doc['pages_without_text'][:3]:
+            try:
+                page=reader.pages[page_number-1]
+                if not len(page.images):
+                    continue
+                image=page.images[0].image
+                if image.width*image.height>16000000:
+                    continue
+                image.thumbnail((1600,2000))
+                image_bytes=io.BytesIO()
+                image.convert('RGB').save(image_bytes,format='PNG')
+                recognized=recognize_text(image_bytes.getvalue(),timeout=5)
+                for line in recognized.splitlines()[:120]:
+                    if not PRIVATE.search(line) and any(t in line for t in terms):
+                        candidates.append((1,f'第{page_number}页 图片识别待复核 '+clean(line,110)))
+            except Exception:
+                continue
     for ref in doc['references']:
         block = doc['text'][ref['start']:ref['end']]
         location = (f"第{ref['row']}行" if 'row' in ref else f"第{ref.get('page',ref.get('paragraph',1))}页/段")
@@ -130,22 +153,25 @@ def resources(tables, actor, item, rows, terms, *, related=True, attachments=Tru
                 continue
             try:
                 target = tables.table(target_id)
-                if tables.base(target) != base:
+                if tables.base(target) != base or PRIVATE.search(target['name'] + target['category']):
                     raise ValueError()
-                ids = set(value.get('link_record_ids',[])) if isinstance(value,dict) else {
-                    key for v in value if isinstance(v,dict) and v.get('table_id',target_id)==target_id
-                    for key in (v.get('record_ids') or [v.get('record_id')]) if key}
-                if not ids and isinstance(value,list) and not any(v.get('record_ids') or v.get('record_id') for v in value if isinstance(v,dict)):
-                    continue
+                from .assistant_relations import link_ids
+                ids, complete = link_ids(value, target_id)
+                if not complete:
+                    raise ValueError()
                 if not ids:
-                    raise ValueError()
+                    continue
                 allowed = tables.read(actor,dict(table_id=target_id,metadata_only=True))['fields']
                 cols = [k for k in allowed if allowed_field(k) and re.search('编号|编码|状态|标题|名称|简述|进度|结果|结论|楼栋|时间|日期',k)][:10]
+                if not cols:
+                    cols = [k for k in allowed if allowed_field(k)][:5]
                 if not cols:
                     raise ValueError()
                 linked = []
                 if 'view=' in target['url']:
-                    linked = [r for r in full_rows(tables,actor,target,cols) if r['record_id'] in ids]
+                    from .assistant_operations import indexed_rows
+                    projected, _ = indexed_rows(tables,actor,target,cols,[])
+                    linked = [r for r in projected if r['record_id'] in ids]
                 else:
                     for key in sorted(ids)[:5]:
                         if not re.fullmatch(r'rec[A-Za-z0-9]+',key):
@@ -153,7 +179,9 @@ def resources(tables, actor, item, rows, terms, *, related=True, attachments=Tru
                         doc = tables.request('GET',f"bitable/v1/apps/{base}/tables/{target_id}/records/{key}").get('record',{})
                         if doc.get('record_id')==key:
                             linked.append({'record_id':key,'fields':doc['fields'],'_verified':doc})
-                if len(linked)!=len(ids):
+                if len(ids) > 5:
+                    notes.append(f'{name}共有 {len(ids)} 条引用，仅展示前五条可核验记录。')
+                if len(linked) < min(len(ids), 5):
                     notes.append(name+'部分关联记录不可见。')
                 for link in linked[:5]:
                     parts.append({'来源':target['name'], '关联字段':name,
@@ -182,7 +210,7 @@ def month_range(month):
     return start, (start.replace(day=28)+dt.timedelta(days=4)).replace(day=1)
 
 
-def ding_evidence(store, actor, month, terms, scopes):
+def ding_evidence(store, actor, month, terms, scopes, *, work=None, candidates=None):
     from .dingtalk_inbox import NS, RECALLS, digest, source_allowed, ignored
     from .dingtalk_reconcile import HEADER, WORK, NAME
     formats = {**WORK,'设备变更':'change','计划变更':'change','设备维保':'maintenance','维护通告':'maintenance'}
@@ -223,6 +251,8 @@ def ding_evidence(store, actor, month, terms, scopes):
                 header, title = HEADER.match(body), NAME.search(body)
                 if not header or not title or header[1] not in formats or not source_allowed(cfg,cid,formats[header[1]]):
                     continue
+                if work and formats[header[1]] != work:
+                    continue
                 title = clean(title[1],85)
                 if not title:
                     continue
@@ -231,12 +261,20 @@ def ding_evidence(store, actor, month, terms, scopes):
                 floors = set(building_codes(title+' '+values.get('位置','')))
                 if scopes!=SCOPES and (not floors or not floors <= scopes):
                     continue
+                if candidates is not None:
+                    day = dt.datetime.fromtimestamp(stamp,TZ).strftime('%m-%d')
+                    if candidates.get((day,compact(title))) != 1:
+                        continue
+                    hits.append([dt.datetime.fromtimestamp(stamp,TZ).strftime('%m-%d %H:%M:%S'), title, header[2], '', ''])
+                    continue
                 if not relevant(title,desc,terms):
                     continue
                 progress = clean(re.split('请知|@|联系人|联系方式',values.get('进度',''))[0],90)
                 hits.append([dt.datetime.fromtimestamp(stamp,TZ).strftime('%m-%d %H:%M:%S'),
                              title, header[2], desc, progress])
     # Retain the first and last notices, and updates mentioning the requested work.
+    if candidates is not None:
+        return hits, ['钉钉仅覆盖当前监听群本地归档，未命中不代表未执行。']
     if len(hits)>45:
         hits.sort(key=lambda x:(-len(terms & keywords(x[1]+' '+x[3]+' '+x[4])),x[2]=='更新'))
         notes.append('钉钉候选较多，已按主题选取45条。')
@@ -267,8 +305,11 @@ def month_notices(tables,actor,item,month,cols,terms):
 
 def format_cell(key,v):
     value = clean(v,115)
-    if re.search('时间|日期',key) and re.fullmatch('[12][0-9]{12}',value):
-        return dt.datetime.fromtimestamp(int(value)/1000,TZ).strftime('%Y-%m-%d %H:%M:%S')
+    if re.search('时间|日期',key):
+        from .zhihang_data_sources import _date
+        stamp=_date(value)
+        if stamp:
+            return stamp.strftime('%Y-%m-%d %H:%M:%S')
     return value
 
 
@@ -377,8 +418,22 @@ def project_query(tables,store,actor,query,topic=False):
         if not isinstance(month,str) or not re.fullmatch(r'20\d{2}-(?:0[1-9]|1[0-2])',month):
             raise AssistantError('月份无效。')
         return audit_plans(tables,store,actor,month,refs)
+    if action in ('diagnose','scan'):
+        from .assistant_operations import diagnose,scan
+        return (diagnose(store, actor, str(query.get('question',''))[:600]) if action=='diagnose'
+                else scan(tables, store, actor, str(query.get('question',''))[:600]))
+    if action == 'relations':
+        from .assistant_relations import relation_query
+        return relation_query(tables, actor, query)
+    if action=='compare':
+        from .assistant_operations import compare_sources
+        return compare_sources(tables,actor,query)
     if action=='directory':
-        return [{'table_id':r['table_id'],'name':r['name'],'category':r['category']} for r in tables.directory_rows()
+        from .assistant_operations import BUSINESS
+        labels={tid:(name,aliases) for name,(tid,aliases) in BUSINESS.items()}
+        return [{'table_id':r['table_id'],'name':r['name'],'category':r['category'],
+                 'domain':labels.get(r['table_id'],('',''))[0],'aliases':labels.get(r['table_id'],('',''))[1]}
+                for r in tables.directory_rows()
                 if not PRIVATE.search(r['name']+r['category'])]
     item=tables.table(query.get('table_id'))
     if PRIVATE.search(item['name']+item['category']):
@@ -386,7 +441,19 @@ def project_query(tables,store,actor,query,topic=False):
     meta=tables.read(actor,dict(table_id=item['table_id'],metadata_only=True))
     fields=[k for k in meta['fields'] if allowed_field(k)]
     if action=='schema':
-        return {'name':item['name'],'fields':fields}
+        from .assistant_operations import BUSINESS
+        from .assistant_crosscheck import MIRRORS
+        domain=next((k for k,(tid,_) in BUSINESS.items() if tid==item['table_id']), '')
+        preferred = MIRRORS[domain][2] if domain in MIRRORS else {
+            'cabinet':'实际完成时间','risk':'排查时间','zhihang':'计划开始时间','drill':'计划演练时间',
+            'inspection':'提交时间'
+        }.get(domain)
+        if preferred not in fields:
+            # Prefer a single business date over created/modified metadata. Never guess between two.
+            dates=[k for k in ('统计日期','执行日期','日期','产生时间','发生日期','业务日期') if k in fields]
+            if len(dates)==1:
+                preferred=dates[0]
+        return {'name':item['name'],'fields':fields,**({'date':preferred} if preferred in fields else {})}
     if action!='rows':
         raise AssistantError('未知的查询类型。')
     wanted=query.get('fields')
@@ -395,16 +462,91 @@ def project_query(tables,store,actor,query,topic=False):
     filters=query.get('filters',[])
     if not isinstance(filters,list) or any(not isinstance(f,list) or len(f)!=3 or f[0] not in fields for f in filters):
         raise AssistantError('筛选条件无效。')
-    rows=full_rows(tables,actor,item,wanted,filters)
+    from .assistant_operations import indexed_rows
+    projection = wanted
+    series = []
+    if 'verify' in query:
+        from .assistant_crosscheck import crosscheck
+        extra = crosscheck(tables,store,actor,item,None,fields,query['verify'],series=series)
+        projection = list(dict.fromkeys(wanted + extra))
+    try:
+        opts=query.get('verify') or {}
+        analysis=query.get('analysis') or {}
+        if (opts.get('periods') and opts.get('period_only') is True and not refs and
+                not any(opts.get(k) for k in ('focus','target','ding','compare')) and
+                not query.get('related') and not query.get('attachments') and
+                isinstance(analysis,dict) and analysis.get('op')=='count' and
+                not any(analysis.get(k) for k in ('group','column','date','end')) and
+                wanted==[opts.get('date')]):
+            from .assistant_operations import period_counts
+            from openclaw_service.assistant.lighthouse_periods import describe, summarize
+            date=opts['date']
+            totals,receipt=period_counts(tables,actor,item,date,filters,query.get('refresh') is True,
+                                         meta.get('schema_observed_at'),indexed_rows)
+            months=opts['periods']['months']
+            notes=[f'按{date}统计 {describe(months)}。'+
+                   (f'筛选范围内另有 {totals[""]} 条日期无法归月。' if totals[''] else '')]
+            lines=summarize([],opts['periods'],analysis,date,format_cell,counts=totals)
+            return dict(name=item['name'],items=[],notes=notes,links=[],receipt=receipt,
+                        analysis=lines,total=sum(totals[m] for m in months))
+        rows,receipt=indexed_rows(tables,actor,item,projection,filters,query.get('refresh') is True,refs)
+    except AssistantError as exc:
+        if 'verify' not in query or refs or exc.status not in (502,503,504):
+            raise
+        from .assistant_crosscheck import alternate_numbers
+        notes = alternate_numbers(tables,actor,item,filters)
+        if not notes:
+            raise
+        return dict(name=item['name'],items=[],notes=['原表未读完，数量未知。',*notes],links=[],unavailable=True)
     if refs:
         wanted_ids=set(refs)
         rows=[r for r in rows if r['record_id'] in wanted_ids]
         if not filters and len(rows)!=len(wanted_ids):
             raise AssistantError('原记录已变更或超出授权范围，请重新查询。',409)
-    data={'name':item['name'],'items':[], 'notes':[], 'links':[]}
+    notes = []
+    if 'verify' in query:
+        no_hits=not rows
+        rows,notes = crosscheck(tables,store,actor,item,rows,fields,query['verify'],refresh=query.get('refresh') is True,series=series)
+        if no_hits and not refs:
+            from .assistant_crosscheck import alternate_numbers
+            notes.extend(alternate_numbers(tables,actor,item,filters))
+    data={'name':item['name'],'items':[], 'notes':notes, 'links':[], 'receipt':receipt}
+    if len(rows)>5000 and not query.get('analysis'):
+        raise AssistantError('明细超过5000条，请按月份或楼栋缩小范围，或改用汇总统计。',409)
     for row in rows:
         data['items'].append([row['record_id'],[format_cell(k,row['fields'].get(k)) for k in wanted]])
+    period_spec = (query.get('verify') or {}).get('periods')
+    if query.get('analysis') and (rows or period_spec):
+        from openclaw_service.assistant.lighthouse_analytics import OPS, analyze
+        from openclaw_service.assistant.lighthouse_project import statistics
+        spec=query['analysis']
+        if not isinstance(spec,dict) or any(v and v not in wanted for v in
+                [spec.get('group'),spec.get('column'),spec.get('date'),spec.get('end')]):
+            raise AssistantError('统计列不在授权字段范围。',403)
+        op=spec.get('op')
+        if period_spec:
+            from openclaw_service.assistant.lighthouse_periods import summarize
+            date=query['verify'].get('date')
+            if not date or date not in fields:
+                raise AssistantError('分期统计时间列无效。',403)
+            lines=summarize(series,period_spec,spec,date,format_cell)
+            data.update(total=len(rows),analysis=lines,items=[])
+            return data
+        if op in OPS:
+            lines=analyze([dict(zip(wanted,values)) for _,values in data['items']],op,
+                metric=spec.get('column',''),group=spec.get('group',''),date=spec.get('date',''),
+                end=spec.get('end',''),period=spec.get('period',''),top=spec.get('top',10))
+        elif op in ('sum','average','min','max','count'):
+            lines=statistics(wanted,data['items'],op,spec.get('column',''),spec.get('group',''))
+        else:
+            raise AssistantError('统计方法不受支持。')
+        data.update(total=len(rows),analysis=lines[:60],items=[[r['record_id'],[]] for r in rows] if len(rows)<=5000 else [])
+        if len(lines)>60:
+            data['notes'].append('已统计全部匹配记录，仅显示前60行。')
+    elif len(rows)>12:
+        data['items'][12:]=[[r['record_id'],[]] for r in rows[12:]]
     if query.get('related') or query.get('attachments'):
-        data['links'],data['notes']=resources(tables,actor,item,rows,wanted,
+        data['links'],notes=resources(tables,actor,item,rows,wanted,
             related=True,attachments=bool(query.get('attachments')))
+        data['notes'].extend(notes)
     return data

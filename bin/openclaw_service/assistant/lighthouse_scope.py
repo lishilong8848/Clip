@@ -6,7 +6,7 @@ from .lighthouse_ai import AssistantError, explicit_general_question
 from .lighthouse_sources import SCOPES, codes
 
 ALL = re.compile(r"(?<![A-Z0-9])ALL(?![A-Z0-9])|全部(?:楼栋|楼|范围)|所有楼栋|全楼|^\s*(?:看)?全部\s*$")
-CAMPUS = re.compile(r"(?<![A-Z0-9])(?:CAMPUS|ABCDE)(?![A-Z0-9])|园区")
+CAMPUS = re.compile(r"(?<![A-Z0-9])(?:CAMPUS|ABCDE)(?![A-Z0-9])|园区(?!(?:维护|维修|变更)底表)")
 
 
 def resolve_scopes(actor, text, previous=None):
@@ -14,6 +14,12 @@ def resolve_scopes(actor, text, previous=None):
     if explicit_general_question(str(text or "")):
         return sorted(allowed)
     text = unicodedata.normalize("NFKC", str(text or "")).upper()
+    # Names printed in the table directory are not additional floor restrictions.
+    # Keep the user's own scopes and any explicit building outside the title.
+    if '多维表' in text:
+        text = re.sub(r'(?:机柜数量)?月度数据汇总-园区|02-园区水耗登记|05-110站数据汇总|'
+                      r'00-设备台账底表-C楼|H楼巡检表(?:版本控制表|记录)|当日园区工作统计|'
+                      r'园区(?:低压配电柜备用空开统计表|列头柜故障统计表|交接班记录回溯)', '表名', text)
     named_text = CAMPUS.sub(" ", ALL.sub(" ", text))
     named = codes(named_text)
     named.update(re.findall(r"(?:只看|仅看|查看|范围|楼栋|还有|也看|也包括|加上)\s*[:：]?\s*(110|[ABCDEH])(?![A-Z0-9])", named_text))

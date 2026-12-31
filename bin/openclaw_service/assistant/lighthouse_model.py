@@ -727,6 +727,11 @@ class LighthouseModel:
         if warm_only:
             return await self._answer_candidate(actor, turn, history, request, emit, authorize, context, warm_only=warm_only)
         clear_goal_assessments(turn)
+        if actor.get('_scheduled_task') and actor.get('_scheduled_mode') == 'reminder':
+            answer = turn['question']
+            await authorize()
+            await emit('text', {'delta': answer})
+            return {'answer': answer, 'sources': [], 'answer_review': {'status': 'original_flow', 'reason': 'scheduled_reminder', 'repairs': 0}}
         if self.project_only and (turn.get('_research_mode') or turn['question'].strip().startswith('/深入研究')):
             await authorize()
             await emit('text', {'delta':PROJECT_SCOPE})
@@ -736,11 +741,6 @@ class LighthouseModel:
         turn['_answer_deadline'] = time.monotonic() + 270
         # Writer and reviewer share one clock even if retries cross midnight.
         turn['_reference_time'] = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).isoformat(timespec='seconds')
-        if actor.get('_scheduled_task') and actor.get('_scheduled_mode') == 'reminder':
-            answer = turn['question']
-            await authorize()
-            await emit('text', {'delta': answer})
-            return {'answer': answer, 'sources': [], 'answer_review': {'status': 'original_flow', 'reason': 'scheduled_reminder', 'repairs': 0}}
         from .lighthouse_context import MAINTENANCE_COMPLETION_FEEDBACK, maintenance_feedback_ack
         feedback = MAINTENANCE_COMPLETION_FEEDBACK.fullmatch(turn['question'].strip())
         if feedback and not actor.get('_scheduled_task') and not any(turn.get(key) for key in (

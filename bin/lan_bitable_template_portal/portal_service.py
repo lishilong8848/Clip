@@ -14876,12 +14876,16 @@ class MaintenancePortalService(RepairOperationsMixin):
             if isinstance(record.get("raw_fields"), dict)
             else {}
         )
+        # 飞书重新打开维修项目时，旧的结束时间和 100% 跟进可能仍保留。
+        # 只认汇总表实际存储的流程（流程-L 在读取后映射为流程）。
+        raw_workflow = cls._repair_management_workflow_storage_text({"raw_fields": raw_fields})
+        if raw_workflow.startswith("opt"):
+            raw_workflow = cls._repair_management_workflow_text(record, meta_by_name)
+        if raw_workflow == REPAIR_MANAGEMENT_IN_PROGRESS_WORKFLOW:
+            return raw_workflow
         # Historical records may have an explicitly corrected cloud workflow
         # without followup rows. Reading them must not reopen the repair.
-        if not has_followup and cls._repair_management_plain_text(
-            raw_fields.get(REPAIR_MANAGEMENT_WORKFLOW_STORAGE_FIELD_NAME,
-                           raw_fields.get(REPAIR_MANAGEMENT_WORKFLOW_FIELD_NAME))
-        ) == REPAIR_MANAGEMENT_COMPLETED_WORKFLOW:
+        if not has_followup and raw_workflow == REPAIR_MANAGEMENT_COMPLETED_WORKFLOW:
             return REPAIR_MANAGEMENT_COMPLETED_WORKFLOW
         display_fields = (
             record.get("display_fields")

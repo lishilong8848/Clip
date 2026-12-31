@@ -1809,6 +1809,9 @@ class FeishuAssistant:
                            if source.get('kind') == 'company_knowledge' and source.get('number') in cited]
         if company_sources:
             text += _company_source_footer(company_sources)
+        if (message.get('chat_type')=='p2p' and not message.get('_scheduled_task') and not turn.get('plan')
+                and not turn.get('feedback_ack') and str(turn.get('model_name','')).startswith('灯塔业务查询')):
+            text += '\n\n可回复「重新核对」「数据遗漏」或「回答不准确」，也可回复「补充依据」并附记录编号。'
         from .feishu_assistant_questions import prepare_question_card
         try:
             card = await asyncio.to_thread(prepare_question_card, self, message, actor, conversation, turn)
