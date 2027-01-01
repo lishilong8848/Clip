@@ -61,6 +61,48 @@ class PersonnelSourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '其他日期'):
             source.dated_learning_roster(service, day)
 
+    def test_dated_learning_uses_rotation_across_buildings_without_guessing(self):
+        from lan_bitable_template_portal.learning_reminders import read_roster
+        day = '2026-12-31'
+        ms = int(dt.datetime.fromisoformat(day + 'T00:00:00+08:00').timestamp() * 1000)
+
+        def schedule(scope, shift, names):
+            return {'fields': {'排班日期': ms, '机楼': scope, '班次': shift, '值班人员（实际）': names}}
+
+        def person(rid, name, scope, job, group='长白'):
+            return row(rid, name=name, oid='ou_' + rid, 班组=group, 岗位=job, **{'机楼/专业': scope})
+
+        staff = [
+            person('tech', '专业甲', 'A楼', '电气工程师'),
+            person('rotating', '专业乙', 'E楼', '暖通工程师', 'A班'),
+            person('intern', '实习甲', 'E楼', '运维实习生'),
+            person('lead', '班长甲', 'H楼', '运维值班长', 'A班'),
+            person('guest', '班长乙', 'B楼', '运维值班长', 'B班'),
+            person('same1', '同名甲', 'A楼', '运维实习生'),
+            person('same2', '同名甲', 'B楼', '电气工程师'),
+        ]
+        shifts = [
+            schedule('E楼', '长白', '专业甲、实习甲、同名甲'),
+            schedule('E楼', '白', '专业乙、实习甲、班长甲'),
+            schedule('E楼', '夜', '班长甲、班长甲'),
+            schedule('H楼', '夜班', '班长甲'),
+            schedule('A楼', '夜', '班长乙、未知甲'),
+            schedule('A楼', '夜班', '班长乙'),
+            schedule('B楼', '长白', '班长乙'),
+        ]
+        for schedule_rows in (shifts, list(reversed(shifts))):
+            with patch.object(source, 'read_records', side_effect=[schedule_rows, staff]):
+                result = read_roster(Mock(), day, dated=True, with_status=True)
+            self.assertCountEqual([(p['record_id'], p['scope'], p['shift'], p.get('home_scope')) for p in result['people']],
+                                  [('guest', 'A', '夜', 'B'), ('intern', 'E', '白', None), ('lead', 'H', '夜', None),
+                                   ('lead', 'E', '白', 'H'), ('rotating', 'E', '白', None)])
+            self.assertCountEqual([(i['name'], i['shift']) for i in result['issues']],
+                                  [('同名甲', '白'), ('未知甲', '夜')])
+        with patch.object(source, 'read_records', side_effect=[shifts + [schedule('C楼', '夜', '班长乙')], staff]):
+            unclear = read_roster(Mock(), day, dated=True, with_status=True)
+        self.assertFalse(any(p['record_id'] == 'guest' for p in unclear['people']))
+        self.assertEqual(sum('多个替班楼栋' in i['reason'] for i in unclear['issues']), 1)
+
     def test_lookup_option_ids_are_resolved_from_metadata_not_hardcoded(self):
         service = Mock()
         source_fields = [{'field_name': '班次', 'property': {'filter_info': {'target_table': 'tblSchedule'}, 'target_field': 'fldShift'}},

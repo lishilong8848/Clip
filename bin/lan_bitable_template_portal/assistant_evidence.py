@@ -1,4 +1,5 @@
 """Read evidence only for rows returned by the scoped table reader. No attachment URLs in chat."""
+from collections import Counter
 import datetime as dt
 import json
 import re
@@ -15,7 +16,7 @@ from .assistant_monthly_tables import text, TZ, _table, _period
 from .assistant_shared_read import original_actor
 
 PRIVATE = re.compile('签字|签名|人脸|授权|密码|密钥|凭证|身份证|个人|头像|电话|通讯录|账号|二维码|水印|操作人|提交人|审批人|责任人|人员|签收|证件|手机号|地址|用户名|姓名|联系方式|邮箱|token|secret', re.I)
-FLOORS = SCOPE_NAMES | {'变更楼栋', '实施区域', '所属楼栋/专业'}
+FLOORS = SCOPE_NAMES | {'变更楼栋', '实施区域', '所属楼栋/专业', '所属数据中心/楼栋-使用','所属数据中心/楼栋-使用-L','楼栋-L'}
 EXTENSIONS = {'.xlsx', '.xlsm', '.docx', '.pdf', '.png', '.jpg', '.jpeg', '.webp', '.txt', '.pptx'}
 
 
@@ -403,6 +404,11 @@ def compact(name):
     return re.sub(r'EA\d+|C\d+|机房|[^一-龥A-Za-z0-9]','',name)
 
 
+def period_points(spec, totals):
+    from openclaw_service.assistant.lighthouse_periods import required_months
+    return {month:totals[month] for month in sorted(required_months(spec))}
+
+
 def project_query(tables,store,actor,query,topic=False):
     """Only the private assistant's read bridge may use these scoped projections."""
     if topic or not isinstance(query,dict) or not actor.get('_shared_business_queries'):
@@ -411,6 +417,9 @@ def project_query(tables,store,actor,query,topic=False):
     refs=query.get('refs') or []
     if not isinstance(refs,list) or len(refs)>5000 or any(not isinstance(i,str) or len(i)>96 for i in refs):
         raise AssistantError('记录范围无效。')
+    if action=='trace':
+        from .assistant_graph import trace
+        return trace(tables,store,actor,query)
     if action=='audit':
         if not {'maintenance','change'} <= set(actor.get('modules',())):
             raise AssistantError('当前账号没有维护和变更查询权限。',403)
@@ -469,6 +478,14 @@ def project_query(tables,store,actor,query,topic=False):
         from .assistant_crosscheck import crosscheck
         extra = crosscheck(tables,store,actor,item,None,fields,query['verify'],series=series)
         projection = list(dict.fromkeys(wanted + extra))
+    # Inspect only trusted columns from the same scoped, filtered query.
+    watch = bool(query.get('analysis') and not (query.get('verify') or {}).get('period_only')
+                 and re.search('维护底表|变更底表|维保统计表|设备检修统计表|采购|库存',item['name']))
+    if watch:
+        extras = [k for k in fields if k in ('楼栋','维护编号','工单号','检修编号','维护实施状态','变更进度',
+            '维保状态','检修状态','采购状态','状态','计划结束时间','计划延时结束时间','计划结束维护时间',
+            '计划结束日期（阿里）','实际开始时间','实际结束时间','剩余库存','安全库存','库存数量')]
+        projection=list(dict.fromkeys(projection+extras))[:35]
     try:
         opts=query.get('verify') or {}
         analysis=query.get('analysis') or {}
@@ -488,7 +505,8 @@ def project_query(tables,store,actor,query,topic=False):
                    (f'筛选范围内另有 {totals[""]} 条日期无法归月。' if totals[''] else '')]
             lines=summarize([],opts['periods'],analysis,date,format_cell,counts=totals)
             return dict(name=item['name'],items=[],notes=notes,links=[],receipt=receipt,
-                        analysis=lines,total=sum(totals[m] for m in months))
+                        analysis=lines,total=sum(totals[m] for m in months),
+                        points=period_points(opts['periods'],totals))
         rows,receipt=indexed_rows(tables,actor,item,projection,filters,query.get('refresh') is True,refs)
     except AssistantError as exc:
         if 'verify' not in query or refs or exc.status not in (502,503,504):
@@ -510,6 +528,12 @@ def project_query(tables,store,actor,query,topic=False):
         if no_hits and not refs:
             from .assistant_crosscheck import alternate_numbers
             notes.extend(alternate_numbers(tables,actor,item,filters))
+    if watch and rows and len(projection) < 35:
+        from .assistant_operations import inspect_records
+        counts, hits=inspect_records(item['name'],rows,dt.datetime.now(TZ))
+        if counts:
+            notes.append('同时发现待复核项 · '+'，'.join(f'{k} {n}' for k,n in counts.items()))
+            notes.extend(hits[:3])
     data={'name':item['name'],'items':[], 'notes':notes, 'links':[], 'receipt':receipt}
     if len(rows)>5000 and not query.get('analysis'):
         raise AssistantError('明细超过5000条，请按月份或楼栋缩小范围，或改用汇总统计。',409)
@@ -530,6 +554,9 @@ def project_query(tables,store,actor,query,topic=False):
             if not date or date not in fields:
                 raise AssistantError('分期统计时间列无效。',403)
             lines=summarize(series,period_spec,spec,date,format_cell)
+            if op=='count' and not spec.get('column'):
+                totals=Counter(format_cell(date,r['fields'].get(date))[:7] for r in series)
+                data['points']=period_points(period_spec, totals)
             data.update(total=len(rows),analysis=lines,items=[])
             return data
         if op in OPS:
@@ -540,6 +567,21 @@ def project_query(tables,store,actor,query,topic=False):
             lines=statistics(wanted,data['items'],op,spec.get('column',''),spec.get('group',''))
         else:
             raise AssistantError('统计方法不受支持。')
+        if not spec.get('column') and op in ('rank','count') and spec.get('group'):
+            i=wanted.index(spec['group'])
+            groups=Counter(v[i] or '未填' for _,v in data['items'])
+            data['groups']={k:n for k,n in groups.most_common(min(12, spec.get('top') or 10))}
+        if not spec.get('column') and op in ('trend','mom','yoy') and spec.get('date'):
+            from openclaw_service.assistant.lighthouse_analytics import _parse_dt
+            i=wanted.index(spec['date'])
+            totals=Counter(d.strftime('%Y-%m') for _,v in data['items'] if (d:=_parse_dt(v[i])))
+            if op=='trend':
+                data['points']={k:totals[k] for k in sorted(totals)[-12:]}
+            elif re.fullmatch(r'20\d\d-(0[1-9]|1[0-2])', spec.get('period','')):
+                now=spec['period']
+                y,m=map(int,now.split('-'))
+                old=f'{y-1:04d}-{m:02d}' if op=='yoy' else f'{y-1}-12' if m==1 else f'{y}-{m-1:02d}'
+                data['points']={k:totals.get(k) for k in (old,now)}
         data.update(total=len(rows),analysis=lines[:60],items=[[r['record_id'],[]] for r in rows] if len(rows)<=5000 else [])
         if len(lines)>60:
             data['notes'].append('已统计全部匹配记录，仅显示前60行。')

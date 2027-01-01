@@ -8,11 +8,12 @@ from uuid import NAMESPACE_URL, uuid5
 
 from .personnel_source import APP_TOKEN, TABLE_ID
 from .learning_onboarding import daily_eligibility
+from .learning_schedule import roster_home
 VIEW_ID = ''
 TZ = dt.timezone(dt.timedelta(hours=8))
 SHIFT_TIMES = {'夜': '20:00', '白': '13:00'}
 ROSTER_VERSION = 6
-ROSTER_POLICY_VERSION = 4
+ROSTER_POLICY_VERSION = 6
 LONG_DAY_ALIAS_NO_BACKFILL_DATE = '2026-11-24'
 APP_ACCESS_URL = 'https://applink.feishu.cn/T9aTCORtUJLb'
 
@@ -107,7 +108,7 @@ def resolve_roster(people, directory, *, allowed_scopes=tuple('ABCDEH')):
         candidates = [row for row in candidates
                       if str(row.get('name') or '').strip() == person['name']
                       and _hr_active(row) and person['scope'] in allowed_scopes
-                      and list(dict.fromkeys(s for s in row.get('scopes') or [] if s)) == [person['scope']]]
+                      and list(dict.fromkeys(s for s in row.get('scopes') or [] if s)) == [roster_home(person)]]
         ids = []
         if len(candidates) == 1:
             ids = [oid for oid in candidates[0].get('login_ids') or []
@@ -213,7 +214,7 @@ def shift_learners(service, day, shift, *, current=None):
         if duty['shift'] != shift or daily_eligibility(duty, day, directory)[0] == 'exempt':
             continue
         rows = [rid for rid, row in directory.items() if str(row.get('name') or '').strip() == duty['name']
-                and _hr_learning_scopes(row) == [duty['scope']] and duty['open_id'] in (row.get('login_ids') or [])]
+                and _hr_learning_scopes(row) == [roster_home(duty)] and duty['open_id'] in (row.get('login_ids') or [])]
         if len(rows) == 1:
             resolved = resolve_self(service, 'personnel_' + rows[0])
             if resolved.get('person_id'):
@@ -269,7 +270,7 @@ def enqueue_shift_reminders(service, current, day=None):
                 continue
             service._put('notification', key, {'id': key, 'kind': 'shift', 'scope': '', 'date': day,
                 'open_id': person['open_id'], 'shift': person['shift'], 'status': 'pending',
-                'expires_at': expires_at, 'roster_record_id': person.get('record_id', ''),
+                'expires_at': expires_at, 'roster_record_id': person.get('record_id', ''), 'duty_scope': person['scope'],
                 'message': f"【画像学练】{day} {person['shift']}班\n请登录本人的灯塔账号，进入今日学练完成答题。"}, conn)
     return {(person['shift'], person['open_id']) for person in people}
 
@@ -312,7 +313,7 @@ def notification_jobs(service, current, assignments):
             fallback = nature == '无账号' and bool(job.get('error') or job.get('retry_at') or job.get('delivery'))
             if not access_denied and not fallback:
                 continue
-            groups[day, scopes[0], shift].append((job['id'], person.get('name') or '未命名人员', fallback))
+            groups[day, job.get('duty_scope') or scopes[0], shift].append((job['id'], person.get('name') or '未命名人员', fallback))
         with service.transaction() as conn:
             for (day, scope, shift), members in groups.items():
                 identities = sorted(member[0] for member in members)

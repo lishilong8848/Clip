@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation
 
 from .lighthouse_ai import AssistantError, safe_text
 from .lighthouse_dialog import (ANALYTIC, CONTINUE, FEEDBACK, FLOOR, PERIOD, BREAK,
-                                domains, follow_month, merge_query, reporting_month)
+                                data_followup, domains, follow_month, merge_query, reporting_month)
 from .lighthouse_queries import read_filter
 
 _DETAIL = re.compile('哪些|哪几|明细|详细|清单|列出|具体|哪条|分别|项目名|看看|还有|编号|这几|剩下')
@@ -40,6 +40,24 @@ def route(turn, previous, actor):
     prior = previous.get('_project_query') if previous and previous.get('status')=='completed' else None
     if BREAK.search(question):
         prior=None
+    code_matches=re.findall(r'(?<![A-Za-z0-9])(?:SJ\d{6}-\d+|20\d{6}-\d+)(?!\d)',question,re.I)
+    chain=bool(re.search('事件|维修|检修',question) and (
+        re.search('追溯|流向|全链路|全流程|关联路径|关联链|关联到哪些备件|哪些转了检修',question)
+        or re.search('备件|采购|出库|入库',question) and re.search('关联|对应|转检修',question)))
+    trace_follow=prior and prior.get('kind')=='trace' and not re.search('换业务|新问题',question) and (
+        re.fullmatch(r'(?:那|再查|换成|改看|只看|看|列出|给我|其中|再看)*(?:明细|详情|具体记录|哪些|单号|采购|出库|库存|备件|入库|跟进|检修通告|[A-EH]楼|110站|上个月|本月|上月|(?:20\d\d年)?\d{1,2}月)[呢？?。！]*',question))
+    if chain or trace_follow or (prior and prior.get('kind')=='trace' and code_matches):
+        from .lighthouse_periods import periods
+        if len(code_matches)>1:
+            raise AssistantError('请每次指定一个事件编号或维修单号，以免混用关联范围。',409)
+        ref=code_matches[0].upper() if code_matches else prior.get('reference','') if trace_follow else ''
+        before=prior.get('months') if trace_follow else []
+        interval=periods(re.sub(r'(?:SJ\d{6}-\d+|20\d{6}-\d+)','',question,flags=re.I),{'months':before} if before else {})
+        months=interval.get('months') or before
+        if not months and ref:
+            months=[('20'+ref[2:4]+'-'+ref[4:6]) if ref.startswith('SJ') else ref[:4]+'-'+ref[4:6]]
+        return dict(kind='trace',action='trace',months=months or [reporting_month(question)],reference=ref,
+                    details=bool(ref or re.search('明细|哪些|详情|单号|具体',question)))
     from .lighthouse_investigate import inquiry_state
     if not BREAK.search(question) and previous and previous.get('status')=='completed' and previous.get('_monthly_query'):
         from .lighthouse_periods import TIME
@@ -47,6 +65,8 @@ def route(turn, previous, actor):
             prior={'kind':'inquiry', **previous['_monthly_query']}
     inquiry = inquiry_state(question,prior)
     if inquiry and not (prior and prior.get('kind')=='maintenance' and _AUDIT.search(question) and _CONTINUE.search(question)):
+        if prior and prior.get('kind') in ('inquiry', 'table') and data_followup(question, previous):
+            inquiry['follow_read'] = True
         return inquiry
     if is_scan(intent):
         return {'action':'scan'}
@@ -64,6 +84,26 @@ def route(turn, previous, actor):
         monthly=follow_month(question,previous)
         if monthly:
             return {'action':'monthly','metrics':monthly}
+    from .lighthouse_periods import TIME
+    continuing = data_followup(question, previous)
+    calendar = bool(PERIOD.search(question) or TIME.search(question))
+    counts = re.search(r'有多少|条数|数量|几条|几项|多少[条项个次张台份]|共计|各有|按.+统计', question)
+    # A directory-backed query can change source even if it has no hard-coded domain.
+    # Transfer the calendar only; each table resolves its own field names and filters.
+    if continuing and not _ID.search(question) and not _AUDIT.search(question):
+        old_month = (previous.get('_monthly_query') or {}).get('month', '')
+        if prior and prior.get('kind') == 'inquiry':
+            return {**prior, 'action': 'inquiry'}
+        if old_month and not (prior and prior.get('kind') == 'maintenance' and _DETAIL.search(question)):
+            return {'kind':'inquiry', 'action':'inquiry', 'month':old_month, 'follow_read':True}
+        if prior and prior.get('kind') == 'table' and not _LINK_QUERY.search(question):
+            if calendar or re.search(r'呢[?？。!！]*$|换成|改看|再看|按月|跨月', question):
+                return {'kind':'inquiry', 'action':'inquiry', 'steps':[prior],
+                        'month':prior.get('period',''), 'follow_read':True}
+            if not re.search('多维表|表名|底表|数据表|记录表', question) and not _MAP.search(question):
+                return {**prior, 'action':'table'}
+    if calendar and counts and not _ID.search(question) and not _AUDIT.search(question):
+        return {'kind':'inquiry', 'action':'inquiry', 'follow_read':True}
     changed=bool(topics and prior and prior.get('domain') and prior['domain'] not in topics)
     if prior and prior.get('kind')=='maintenance' and (not topics or 'maintenance' in topics or
             _AUDIT.search(question) and re.search('这|刚才|继续|上述',question)) and ('维护' in question or '维保' in question or _CONTINUE.search(question) or CONTINUE.search(question)):
@@ -272,12 +312,19 @@ async def audit(assistant,actor,turn,call,state):
 
 async def project_answer(assistant,actor,turn,bridge,state,request):
     async def call(query):
+        if turn.get('_force_refresh'):
+            query={**query,'refresh':True}
         return await bridge.acall('project_query',{'scopes':list(actor['scopes']),'query':query},
                                   getattr(request.state,'portal_context',None))
     action=state['action']
+    if action=='trace':
+        info=await call({'action':'trace','months':state['months'],'details':state.get('details',False),'reference':state.get('reference','')})
+        return reply(turn,info['lines'],{k:v for k,v in state.items() if k in ('kind','months','details','reference')},info['sources'])
     if action=='inquiry':
         from .lighthouse_investigate import investigate
         async def monthly(query):
+            if turn.get('_force_refresh'):
+                query={**query,'refresh':True}
             return await bridge.acall('monthly_progress', {**query,'scopes':list(actor['scopes'])},
                                       getattr(request.state,'portal_context',None))
         return await investigate(assistant,actor,turn,call,state,monthly)
@@ -519,7 +566,8 @@ async def table_answer(assistant,actor,turn,call,state):
             '不能准确表达的条件标注unsupported为true。不得按月份推断年份。',
             {'问题':question,'表':label(selected),'字段':meta['fields'],'前次分析':carry,'当前月':reporting_month('')})
         op=plan.get('op','list')
-        group,column=plan.get('group') or '',plan.get('column') or ''
+        from .lighthouse_insights import preferred_group
+        group,column=plan.get('group') or preferred_group(turn,meta['fields'],op),plan.get('column') or ''
         for pattern,mode in [('同比','yoy'),('环比','mom'),('趋势|逐月','trend'),('平均.{0,6}(?:时长|耗时|用时|时间)','duration'),
                              ('重复','repeat'),('排名|排行|前\\d+名','rank')]:
             if re.search(pattern,question):
@@ -576,9 +624,10 @@ async def table_answer(assistant,actor,turn,call,state):
               'top':min(int(top[1]),50) if top else 10}
         data=await call({'action':'rows','table_id':selected['table_id'],'fields':fields,'filters':filters,
                          'analysis':spec if op!='list' else {}, 'related':related,'attachments':attachments,
-                         'refs':refs,'refresh':question.startswith('重新核对')})
+                         'refs':refs,'refresh':turn.get('_force_refresh',question.startswith('重新核对'))})
         rows=data['items']
-        current={'kind':'table','table_id':selected['table_id'],'refs':[r[0] for r in rows][:5000],'filters':filters,
+        current={'kind':'table','table_id':selected['table_id'],
+                 'refs':[r[0] for r in rows] if len(rows) <= 5000 else [],'filters':filters,
                  'fields':fields,'op':op,'column':column,'group':group,'date':date,'end':end,'period':period,
                  'domain':selected.get('domain') or next(iter(sorted(domains(question))),'')}
         heading=meta['name']
@@ -591,7 +640,6 @@ async def table_answer(assistant,actor,turn,call,state):
             lines+=data['analysis']
         elif not rows:
             lines.append('当前授权范围与筛选条件下没有匹配记录。')
-            current={}
         elif op in OPS:
             lines.extend(analyze([dict(zip(fields,vs)) for _,vs in rows],op,group=group,metric=column,
                                  date=date,end=end,period=period,top=spec['top'])[:60])
@@ -613,7 +661,8 @@ async def table_answer(assistant,actor,turn,call,state):
             receipt=data['receipt']
             lines.append('数据截至 '+receipt['observed']+' · '+str(receipt['pages'])+' 页'+
                          (' · 使用有效缓存' if receipt['cached'] else ' · 来源表已读取'))
-        return reply(turn,lines,current,[meta['name']])
+        from .lighthouse_insights import table_stat
+        return dict(reply(turn,lines,current,[meta['name']]),_stats=[table_stat(data,op,group)])
     except AssistantError:
         raise
     except (KeyError,ValueError,IndexError,TypeError,TimeoutError,InvalidOperation):

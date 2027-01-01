@@ -86,6 +86,35 @@ class GatewayRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['protocol'], 4)
         self.assertEqual(attempts, ['hello','hello','models.list'])
 
+    async def test_repeated_pre_hello_stall_recycles_one_unready_child_within_original_budget(self):
+        # Advance only the runtime clock. No agent request, session or tool has been sent.
+        clock = [100.]
+        rpc, ports = [], []
+        class Stalled:
+            def __init__(self, url, token):
+                ports.append(url)
+            async def __aenter__(self):
+                if len(ports) < 5:
+                    clock[0] += 15
+                    raise GatewayError('HANDSHAKE_TIMEOUT')
+                return self
+            async def __aexit__(self, *args): pass
+            protocol = 4
+            async def request(self, method, params, **kwargs):
+                rpc.append((method, params))
+                return {}
+        fake_time = Mock(wraps=time)
+        fake_time.monotonic.side_effect = lambda: clock[0]
+        with patch.object(runtime_module, 'time', fake_time), patch.object(gateway_module, 'GatewayClient', Stalled), \
+                patch.object(runtime_module, 'free_port', side_effect=[19999, 20000]), \
+                patch.object(self.runtime, '_configured', AsyncMock()):
+            results = await asyncio.gather(self.acquire('one'), self.acquire('two'))
+        self.assertEqual(self.popen.call_count, 2)
+        self.assertEqual(self.processes[0].terminate_count, 1)
+        self.assertNotEqual(ports[-1], ports[0])
+        self.assertEqual(rpc, [('models.list', {'preparedOnly': True})])
+        self.assertTrue(all(item['process'] is self.processes[1] for item in results))
+
     async def test_one_bad_account_tool_policy_never_restarts_shared_gateway(self):
         runtime = self.runtime
         bad_agent = runtime_module.agent_id('bad')
@@ -170,6 +199,30 @@ class GatewayRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(recovered['process'], active['process'])
                 self.assertEqual(len(calls), 2)
                 self.popen.assert_called_once()
+
+    async def test_idle_connection_reset_does_not_lose_an_entire_health_window(self):
+        attempts, calls = [], []
+        class Flaky:
+            def __init__(self, url, token):
+                attempts.append(url)
+            async def __aenter__(self):
+                if len(attempts) == 1:
+                    raise GatewayError('DISCONNECTED')
+                return self
+            async def __aexit__(self, *args): pass
+            async def request(self, method, params, **kwargs):
+                calls.append(method)
+        with patch.object(self.runtime, '_ready', AsyncMock()), patch.object(self.runtime, '_configured', AsyncMock()):
+            active = await self.acquire('active')
+            gateway = self.runtime.gateway
+            gateway['health_checked_at'] = 0
+            with patch.object(gateway_module,'GatewayClient',Flaky):
+                await asyncio.gather(*(self.runtime._check_shared_health(active) for _ in range(6)))
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(calls, ['models.list'])
+        self.assertTrue(active['busy'])
+        self.assertEqual(self.processes[0].terminate_count, 0)
+        self.popen.assert_called_once()
 
     async def test_cancelled_health_waiter_does_not_cancel_other_accounts_probe(self):
         entered, release = asyncio.Event(), asyncio.Event()

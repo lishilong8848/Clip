@@ -1462,14 +1462,20 @@ class LearningService:
         if requested_shift:
             if requested_shift not in {'白', '夜'}:
                 raise LearningError('班次无效。')
-            from .learning_schedule import paper_shift, person_duties
-            def matches_shift(paper):
+            from .learning_schedule import paper_shift, person_duties, scheduled_paper
+            matching = []
+            for paper in papers:
                 roster = self._get('local', 'shift_roster:' + paper['date']) or {}
                 if roster.get('dated_source'):
                     learner = self._get('person', paper.get('person_id', ''))
-                    return paper_shift(paper, person_duties(roster, learner)) == requested_shift
-                return not paper.get('shift') or paper['shift'] == requested_shift
-            papers = [p for p in papers if matches_shift(p)]
+                    duties = person_duties(roster, learner)
+                    if paper_shift(paper, duties) == requested_shift:
+                        current = scheduled_paper(paper, duties)
+                        if not scope or current['scope'] == scope:
+                            matching.append(current)
+                elif not paper.get('shift') or paper['shift'] == requested_shift:
+                    matching.append(paper)
+            papers = matching
             if self._dated_roster:
                 explicit = {(p.get('person_id'), p['date'], p['scope']) for p in papers if p.get('shift') == requested_shift}
                 papers = [p for p in papers if p.get('shift') == requested_shift

@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -28,6 +29,15 @@ def timestamp(value):
 
 def formatted(seconds):
     return dt.datetime.fromtimestamp(seconds, ZONE).strftime(DATE)
+
+
+def event_group_text(text, sent):
+    """Only the Feishu group copy gets the original DingTalk creation time."""
+    if not sent:
+        return text
+    clock = dt.datetime.fromtimestamp(sent, ZONE).strftime('%H：%M')
+    body = re.sub(r'(?:\n（钉钉发送时间：\d{2}[:：]\d{2}）)+$', '', text.rstrip())
+    return f'{body}\n（钉钉发送时间：{clock}）'
 
 
 def command():

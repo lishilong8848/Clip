@@ -107,6 +107,8 @@ def _maintenance_plans(tables, actor, month, catalog):
         '计划维护年份','计划开始维护时间','计划结束维护时间','维护实施状态','维护总项','维护编号',
     ],'楼栋',{'计划维护月份':str(int(month[5:]))+'月'})
     states, details, pending_ids = [], [], []
+    overdue=[]
+    today=dt.datetime.now(TZ).date()
     for codes, row in rows:
         _, period = maintenance_plan_period({'raw_fields':row})
         year = text(row.get('计划维护年份')).rstrip('年')
@@ -127,10 +129,15 @@ def _maintenance_plans(tables, actor, month, catalog):
             title = re.sub(r'^EA118_C01机房', '', text(row.get('维护总项')))
             if title:
                 number = safe_text(text(row.get('维护编号')), limit=48)
+                due = _date(text(row.get('计划结束维护时间')))
+                if due and due.date()<today:
+                    overdue.append(number or safe_text(title,limit=48))
                 details.append(('110站 · ' if codes=={'110'} else '')+safe_text(title,limit=72)
                                + (' · '+number if number else ''))
     return _result(states,stamp,'维护计划',details, basis='按计划年月和维护实施状态',
-                   pending_ids=pending_ids,table_id=item['table_id'])
+                   pending_ids=pending_ids,table_id=item['table_id'],
+                   alerts=([f'有 {len(overdue)} 项已过计划结束日但状态未完成，需核对延期或漏同步。'
+                            +'、'.join(overdue[:3])] if overdue else []))
 
 
 def _exercise(tables, actor, month, catalog):

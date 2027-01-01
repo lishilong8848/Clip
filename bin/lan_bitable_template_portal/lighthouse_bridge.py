@@ -357,6 +357,20 @@ class PortalAuthority:
         return copy.deepcopy(result)
 
     async def dispatch(self, message):
+        from .assistant_tables import CHECKED_BASES, RECHECK
+        payload = message.get('payload') if isinstance(message, dict) else None
+        query = payload.get('query') if isinstance(payload, dict) else None
+        fresh = (isinstance(payload, dict) and payload.get('refresh') is True
+                 or isinstance(query, dict) and query.get('refresh') is True)
+        token = RECHECK.set(fresh)
+        checked = CHECKED_BASES.set(set() if fresh else None)
+        try:
+            return await self._dispatch(message)
+        finally:
+            CHECKED_BASES.reset(checked)
+            RECHECK.reset(token)
+
+    async def _dispatch(self, message):
         if not isinstance(message, dict) or message.get('instance') != self.client.instance or message.get('lease') != self.client.lease:
             raise AssistantError('原助手业务连接已失效。', 403)
         action, payload = message.get('action'), message.get('payload') or {}
@@ -386,7 +400,7 @@ class PortalAuthority:
                 raise AssistantError('请通过授权的原业务入口查询。', 403)
             scoped = self.narrowed(actor, payload.get('scopes'))
             if self.tables is None:
-                self.tables = AssistantTables(self.runtime.service,self.runtime.state_store)
+                self.tables = AssistantTables(self.runtime.service, self.runtime.state_store, watch_changes=True)
             query = payload.get('query')
             if not isinstance(query,dict) or context.get('feishu_topic'):
                 raise AssistantError('此入口仅支持个人业务查询。',403)
@@ -395,6 +409,15 @@ class PortalAuthority:
                 from .assistant_operations import catalog_info
                 result=await asyncio.to_thread(catalog_info,self.tables,scoped,str(query.get('question',''))[:600],descriptors)
             else:
+                if query.get('action')=='trace':
+                    from .module_access import engineer_professions
+                    if 'repair_management' in original_actor(actor).get('modules',()):
+                        try:
+                            profile=await asyncio.to_thread(self.runtime.auth_manager.account_profile, actor['id'])
+                        except (OSError,ValueError,RuntimeError,AttributeError):
+                            profile=None
+                        if profile:
+                            scoped={**scoped,'_parts_professions':engineer_professions(profile)}
                 result = await asyncio.to_thread(project_query,self.tables,self.runtime.state_store,scoped,
                                                  query,False)
                 if query.get('action')=='diagnose' and original_actor(actor).get('is_admin'):
@@ -415,7 +438,7 @@ class PortalAuthority:
             from .assistant_monthly_tables import reconcile_monthly
             from .assistant_tables import AssistantTables
             if self.tables is None:
-                self.tables = AssistantTables(self.runtime.service, self.runtime.state_store)
+                self.tables = AssistantTables(self.runtime.service, self.runtime.state_store, watch_changes=True)
             return await reconcile_monthly(self.tables, scoped, payload, result)
         if action == 'feishu_document':
             from openclaw_service.assistant.lighthouse_documents import read_document
@@ -435,7 +458,7 @@ class PortalAuthority:
                 raise AssistantError('当前账号尚未获授多维表导航与查询权限。', 403)
             if self.tables is None:
                 from .assistant_tables import AssistantTables
-                self.tables = AssistantTables(self.runtime.service, self.runtime.state_store)
+                self.tables = AssistantTables(self.runtime.service, self.runtime.state_store, watch_changes=True)
             scoped = self.narrowed(actor, payload.get('scopes', actor['scopes']))
             if action == 'table_catalog':
                 return await asyncio.to_thread(self.tables.catalog, payload.get('keyword', ''), payload.get('page', 1))

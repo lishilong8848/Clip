@@ -828,7 +828,10 @@ def claim(service, actor, payload):
         return claim_practice(service, actor, payload)
     if mode != 'daily':
         raise LearningError('学练类型无效。')
-    scope, self_person = service._claim_context(actor, payload)
+    # The client may request a duty building, but only a verified roster can select it.
+    dated = getattr(service, '_dated_roster', False) and bool(service._shift_roster_reader)
+    home, self_person = service._claim_context(actor, {**payload, 'scope': None} if dated else payload)
+    scope = home
     current = core.now()
     day = current.date()
     date = day.isoformat()
@@ -840,6 +843,8 @@ def claim(service, actor, payload):
     if not shift and service._shift_roster_reader:
         from .learning_schedule import current_daily_duty
         verified = current_daily_duty(service, self_person, current)
+        if dated and verified:
+            scope = verified['scope']
         if (not verified or verified['scope'] != scope
                 or 'date' in payload and requested != verified['date']):
             raise LearningError('当前没有可领取的本人当班题单，请核对排班。', 403)
@@ -876,24 +881,28 @@ def claim(service, actor, payload):
         learners = shift_learners(service, date, shift)
         if learners is None:
             raise LearningError('对应排班名单暂不可用，请稍后重试。', 503)
-        if not any(duty['scope'] == scope and learner['id'] == self_person['id'] for duty, learner in learners):
+        own = [duty for duty, learner in learners if learner['id'] == self_person['id']]
+        if len(own) != 1 or (not dated and own[0]['scope'] != home):
             raise LearningError('只能领取本人当前值班楼栋和排班日的题单。', 403)
+        scope = own[0]['scope']
+    if payload.get('scope') and payload['scope'] != scope:
+        raise LearningError('只能领取本人当前值班楼栋和排班日的题单。', 403)
     with service.transaction() as conn:
         if shift and not beginning <= core.now() < end:
             raise LearningError('对应班次已结束或尚未开始，不能领取该排班日题单。', 409)
-        learner = person(service, self_person['id'], scope=scope, active=True, conn=conn)
+        learner = person(service, self_person['id'], scope=home, active=True, conn=conn)
         identity = 'personal:' + date + ':' + learner['id']
         existing = service._get('paper', identity, conn)
         if shift and getattr(service, '_dated_roster', False):
-            from .learning_schedule import paper_shift, person_duties
+            from .learning_schedule import paper_shift, person_duties, scheduled_paper
             snapshot = service._get('local', 'shift_roster:' + date, conn) or {}
             if not snapshot.get('dated_source'):
                 raise LearningError('实际排班尚未核验，请稍后重试。', 503)
             duties = person_duties(snapshot, service._get('person', learner['id'], conn))
             if not any(d['scope'] == scope and d['shift'] == shift for d in duties):
                 raise LearningError('实际排班已变化，请重新打开当班学练。', 409)
-            papers = [p for p in service._documents('paper', person_id=learner['id'], start=date, end=date, conn=conn)
-                      if p.get('scope') == scope and p.get('mode') != 'practice']
+            papers = [scheduled_paper(p, duties) for p in service._documents(
+                'paper', person_id=learner['id'], start=date, end=date, conn=conn) if p.get('mode') != 'practice']
             matches = [p for p in papers if paper_shift(p, duties) == shift]
             matches = [p for p in matches if p.get('shift') == shift] or matches
             if len(matches) > 1:
@@ -1171,8 +1180,10 @@ def profile(service, actor, query, *, summary_only=False):
         activity = rows + practices_by_person.get(pid, [])
         latest_activity = max(activity, key=lambda r: r['submitted_at'], default={})
         progress = today_people.get(pid)
+        duty_scopes = sorted({t['scope'] for t in (progress or {}).get('tasks', []) if t.get('scope')})
         people_rows.append({'person_id': pid, 'name': p['name'], 'employee_no': p.get('employee_no', ''),
-            'scope': latest.get('scope') or latest_activity.get('scope') or '、'.join(p.get('scopes') or []), 'summary': summarize(rows, own, pid=pid), 'today': progress,
+            'scope': '、'.join(duty_scopes) or latest.get('scope') or latest_activity.get('scope') or '、'.join(p.get('scopes') or []),
+            'summary': summarize(rows, own, pid=pid), 'today': progress,
             'last_answered_at': max(latest_activity.get('submitted_at', ''),
                                     (progress or {}).get('last_answered_at', '') if start <= today <= end else '')})
     for code in SCOPES:

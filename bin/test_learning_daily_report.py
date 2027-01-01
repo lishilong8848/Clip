@@ -404,6 +404,101 @@ class DailyReportTests(unittest.TestCase):
                 self.assertEqual(content.count('全部已完成'), 1)
                 self.assertIn('已完成 0 人', content)
                 self.assertTrue('资料 / 名单待核对' in content or '发送失败 / 未送达' in content)
+                if report['unverified']:
+                    self.assertIn('不代表已派题或未完成', content)
+
+    def test_substitute_night_is_sent_claimed_and_counted_once_in_duty_building(self):
+        from lan_bitable_template_portal import learning_delivery_status as delivery, learning_shift_storage as shifts
+        from lan_bitable_template_portal.learning_schedule import current_daily_duty
+
+        self.delete('paper', 'paper:p1')
+        self.delete('notification', 'shift:' + DATE + ':白:ou_p1')
+        self.put('publication', {**self.service._get('publication', self.service._publication_key(DATE)), 'notify': True})
+        for bank, count in core.QUOTAS.items():
+            for i in range(count):
+                self.put('question', self.question(i + 100, bank, 'single' if bank in ('written', 'supplemental') else 'interview'))
+        self.directory['p1'].update(scopes=['B'], entry_date='2025-01-01')
+        person = self.put('person', {**self.service._get('person', 'p1'), 'scopes': ['B'],
+                                     'aliases': ['directory:p1']})
+        duty = {'name': person['name'], 'scope': 'A', 'home_scope': 'B', 'record_id': 'p1',
+                'shift': '夜', 'open_id': 'ou_p1', 'employee_linked': True}
+        self.service._dated_roster = True
+        self.service._login_people_reader = lambda: {'people': self.directory}
+        self.service._shift_roster_reader = lambda day: {'people': [duty] if day == DATE else [],
+            'source_date': day, 'dated_source': True, 'issues': []}
+        actor = {'id': 'ou_p1', 'person_id': 'p1', 'can_answer': True}
+        payload = {'date': DATE, 'shift': '夜', 'scope': 'A', 'person_id': 'p1'}
+        self.clock = dt.datetime.fromisoformat(DATE + 'T20:10:00+08:00')
+        with patch.object(self.service, '_send', return_value=(True, '', [
+                {'ok': True, 'open_id': 'ou_p1', 'message_id': 'om_1', 'sender_app_id': 'cli_current'}])) as sent:
+            self.service.send_notifications(self.clock)
+            self.clock = NOW.replace(hour=2)
+            self.service.send_notifications(self.clock)
+            self.assertEqual([call.args[0] for call in sent.call_args_list], ['ou_p1'])
+        with patch.object(delivery, 'current_directory', return_value=(self.directory, True, 'cli_current')):
+            night = delivery.report(self.service, self.clock)['shifts'][1]
+        self.assertEqual((night['expected'], night['sent'], night['issues']), (1, 1, []))
+        self.assertEqual(current_daily_duty(self.service, person, self.clock)['scope'], 'A')
+        self.assertEqual(self.service.profile(actor, {})['daily_tasks'][0]['scope'], 'A')
+        self.put('settings', {**self.service.settings(), 'id': 'main', 'timeout_reminder_enabled': True})
+        contexts, _ = engagement.repeated_reminders(self.service, self.clock)
+        self.assertEqual(list(contexts), ['unfinished:' + DATE + ':夜:A:p1'])
+        for bad in ({'scope': 'B'}, {'scope': 'C'}, {'person_id': 'someone_else'}):
+            with self.assertRaises(core.LearningError):
+                self.service.dispatch('paper.claim', {**payload, **bad}, actor, {})
+        paper = self.service.dispatch('paper.claim', payload, actor, {})
+        self.assertEqual((paper['scope'], len(paper['questions'])), ('A', 15))
+        self.assertEqual(self.service.dispatch('paper.claim', {}, actor, {})['id'], paper['id'])
+        self.assertEqual(self.service._get('person', 'p1')['scopes'], ['B'])
+        for i, q in enumerate(paper['questions']):
+            self.service.dispatch('paper.answer', {'id': paper['id'], 'version': i, 'person_id': 'p1',
+                'question_id': q['id'], 'operation_id': 'test-' + str(i),
+                **({'answer_text': '测试答复', 'self_rating': '部分掌握'} if q['type'] == 'interview'
+                   else {'option_ids': ['o0']})}, actor, {})
+        self.assertFalse(self.service._get('record', paper['id'])['late'])
+        self.assertFalse(engagement.repeated_reminders(self.service, self.clock)[0])
+        self.assertEqual(self.service.list_papers(actor, {**payload, 'mode': 'daily'})['total'], 1)
+        self.clock = NOW
+        report = self.report()
+        self.assertFalse(report['unverified'] + report['unfinished'] + report['failed'])
+        self.assertEqual([(r['scope'], r['shift'], r['answered']) for r in report['completed']], [('A', '夜', 15)])
+        state = shifts.Snapshot(shifts.snapshot(self.service), include_legacy=True)
+        groups, _ = state.groups()
+        owner = (DATE, '夜', 'p1')
+        result = state.summary(owner, groups[owner])
+        self.assertEqual((result['scopes'], result['status'], result['answered']), (['A'], '已完成', 15))
+        self.assertFalse(any(t for row in completion.project(self.service, DATE, scope='B', current=NOW)
+                             for t in row['tasks']))
+
+    def test_changed_duty_building_keeps_original_paper_answers_and_notification(self):
+        from lan_bitable_template_portal import learning_shift_storage as shifts
+        self.clock = dt.datetime.fromisoformat(DATE + 'T15:10:00+08:00')
+        self.put('paper', {**self.service._get('paper', 'paper:p1'), 'shortage': {}})
+        self.answer()
+        original = self.service._get('record', 'paper:p1')
+        self.service._dated_roster = True
+        self.service._login_people_reader = lambda: {'people': self.directory}
+        self.service._shift_roster_reader = lambda day: {'source_date': day, 'dated_source': True, 'people': [
+            {**self.roster[0], 'scope': 'C', 'home_scope': 'A', 'record_id': 'p1'}]}
+        actor = {'id': 'ou_p1', 'person_id': 'p1', 'can_answer': True}
+        payload = {'scope': 'C', 'date': DATE, 'shift': '白'}
+        with patch.object(self.service, '_send') as sent:
+            self.service.send_notifications(self.clock)
+            sent.assert_not_called()
+        claimed = self.service.dispatch('paper.claim', payload, actor, {})
+        self.assertEqual((claimed['id'], claimed['scope'], claimed['status']), ('paper:p1', 'C', 'completed'))
+        self.assertEqual(len(self.service._all('paper')), 1)
+        self.assertEqual(self.service.list_papers(actor, payload)['items'][0]['scope'], 'C')
+        self.assertEqual(self.service._get('record', 'paper:p1'), original)
+        self.assertEqual(self.service._get('paper', 'paper:p1')['scope'], 'A')
+        self.clock = NOW
+        report = self.report()
+        self.assertEqual([(r['scope'], r['answered']) for r in report['completed']], [('C', 2)])
+        self.assertFalse(report['unverified'] + report['unfinished'] + report['failed'])
+        state = shifts.Snapshot(shifts.snapshot(self.service), include_legacy=True)
+        groups, _ = state.groups()
+        owner = (DATE, '白', 'p1')
+        self.assertEqual(state.summary(owner, groups[owner])['scopes'], ['C'])
 
     def test_december_17_rollover_reconciles_actual_duties_and_keeps_answers(self):
         from lan_bitable_template_portal import learning_reminders as reminders, learning_shift_storage as shifts

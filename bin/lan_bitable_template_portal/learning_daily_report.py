@@ -75,7 +75,7 @@ def render_card(report, portal_url, *, compact=False):
             else:
                 lines.append('无当班学练任务')
         elements.append({'tag': 'div', 'text': {'tag': 'lark_md', 'content': '\n'.join(lines)}})
-    for key, title in (('failed', '发送失败 / 未送达'), ('unverified', '资料 / 名单待核对')):
+    for key, title in (('failed', '发送失败 / 未送达'), ('unverified', '资料 / 名单待核对（不代表已派题或未完成）')):
         rows = report.get(key, [])
         if rows:
             lines = [title]
@@ -131,7 +131,7 @@ def collect(service, date, current, conn, directory, app_id):
     from .learning_delivery_status import _delivery, confirmed_in_window
     from .learning_engagement import recipients
     from .learning_shift_storage import person_open_id
-    from .learning_schedule import paper_shift, windows
+    from .learning_schedule import paper_shift, roster_home, windows
     from .learning_reminders import excluded_long_day
     from .learning_onboarding import daily_eligibility
     from .personnel_source import signature_aliases
@@ -178,14 +178,14 @@ def collect(service, date, current, conn, directory, app_id):
             reason = '飞书账号未匹配到唯一的有效学练档案。'
         elif raw.get('person_id') not in (None, '', pid):
             reason = '排班快照与当前学练档案的人员标识不一致。'
-        elif person.get('name', '').strip() != row['name'] or person.get('scopes') != [row['scope']]:
+        elif person.get('name', '').strip() != row['name'] or person.get('scopes') != [roster_home(raw)]:
             reason = '学练档案与排班快照的姓名或楼栋不一致。'
         else:
             reason = ''
         if reason:
             result['unverified'].append({**row, 'reason': reason})
             continue
-        duties[pid, row['scope'], row['shift']] = {**row, 'open_id': oid, 'person_id': pid}
+        duties[pid, row['scope'], row['shift']] = {**matches[0], 'person_id': pid}
 
     # Sharing remains separate; autonomous answers are credited by their actual duty window.
     data = {kind: [] for kind in ('person', 'paper', 'record', completion.KIND,

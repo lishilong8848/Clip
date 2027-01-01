@@ -140,10 +140,21 @@ def filter_result(data,cmd,professions):
 def project_outbound(store, data):
     """One local follow-up projection per allocated line, never a second inventory write."""
     rows = data['items'] if 'items' in data else [data['item']]
-    receipts = {}
+    receipts, links = {}, {}
     for part in rows:
         for line in part.get('lines',[]):
-            outbound = (line.get('documents') or {}).get('outbound')
+            documents = line.get('documents') or {}
+            # Store only references returned by the authorized parts service. An
+            # empty/partial response is never evidence that a purchase was cancelled.
+            if (line.get('id') and part.get('repairId') and part.get('followupId')
+                    and (documents.get('purchase') or documents.get('inbound'))):
+                refs = {k:v for k,v in documents.items() if k in ('purchase','inbound')
+                        and isinstance(v,str) and RECORD.fullmatch(v)}
+                if refs:
+                    links[part['repairId']+':'+line['id']] = {
+                        **{k:part.get(k) for k in ('repairId','followupId','scope','specialty')},
+                        'lineId':line['id'],'documents':refs}
+            outbound = documents.get('outbound')
             if not (type(line.get('used')) is int and line['used']>0 and line['used']==line.get('quantity')
                     and isinstance(outbound,str) and RECORD.fullmatch(outbound)):
                 continue
@@ -153,6 +164,8 @@ def project_outbound(store, data):
             receipts[key]=receipt
     if receipts:
         store.put_documents(USAGE,receipts,only_missing=True)
+    if links:
+        store.put_documents('repair_part_links',links)
 
 
 def followup_usage(store, repair_id, records, scope, professions):

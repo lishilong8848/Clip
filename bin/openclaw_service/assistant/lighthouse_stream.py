@@ -123,7 +123,9 @@ def failure_detail(exc):
         return "model_service", "模型服务暂时异常，请稍后重试原消息。"
     if status in {400, 404, 422}:
         return "model_request", "模型接口不接受当前请求，请核对模型地址及工具调用支持。"
-    if name in {"UsageLimitExceeded", "UnexpectedModelBehavior", "ToolRetryError", "ToolFailedError", "ValidationError", "APIResponseValidationError"}:
+    if name == "UsageLimitExceeded":
+        return "model_protocol", "本轮已达到单次查证上限，仍未取得完整依据。请指定表名或缩小时间范围后继续核对。"
+    if name in {"UnexpectedModelBehavior", "ToolRetryError", "ToolFailedError", "ValidationError", "APIResponseValidationError"}:
         return "model_protocol", "模型未生成有效的查询或回答，本轮已停止；可重新提问或切换模型。"
     return "query_adapter", "查询处理遇到程序异常，已记录诊断编号；请重试原消息或联系管理员。"
 
@@ -314,7 +316,55 @@ class LighthouseStream:
             if continuation and domains(clean_question) and not domains(clean_question).intersection(
                     domains(previous.get('question',''))) and not re.search('这|其中|继续核对',clean_question):
                 continuation=False
+            # A metric switch keeps the last verified period and building filter, never its results.
+            # topic_turns is already filtered by account, permissions and execution lane.
+            monthly_followup = None
+            read_parent = previous
+            continuing_read = False
+            if previous and not any((files, selections, selected_commands,
+                    command_context, preview_file, private_request, clarification_reply, feedback_id,
+                    actor.get('_scheduled_task'))):
+                from .lighthouse_monthly import metric_followup
+                # Skip only retries of this exact question that failed during startup.
+                anchor = next((t for t in reversed(topic_turns) if t is not old and t.get('question')
+                               and not (t.get('status') == 'failed' and t['question'] == clean_question
+                                        and str(t.get('error_code')).startswith('startup_'))), None)
+                from .lighthouse_dialog import data_followup
+                monthly_followup = metric_followup(clean_question, anchor) if self.monthly_reader else None
+                continuing_read = data_followup(clean_question, anchor)
+                if monthly_followup or continuing_read:
+                    read_parent = anchor
+                    prior_scopes = anchor.get('scopes')
+                    continuation = True
+            if (not public_context and previous and (previous.get('_project_query') or {}).get('kind')=='trace'
+                    and not BREAK.search(clean_question)
+                    and (re.search(r'SJ\d{6}-\d+|20\d{6}-\d+',clean_question,re.I)
+                         or len(clean_question)<=16 and re.search('明细|详情|采购|出库|入库|跟进|备件|具体记录|库存|单号|月份|月呢',clean_question))):
+                continuation=True
             scopes=resolve_scopes(actor,question,prior_scopes if (refining or continuation) and not BREAK.search(clean_question) else None)
+            from .lighthouse_insights import defaults, CHECK, PREF, EXPLAIN
+            can_personalize = actor.get('_shared_business_queries') and not any((
+                public_context, topic_id, files, selections, selected_commands, command_context, preview_file,
+                private_request, clarification_reply, actor.get('_scheduled_task')))
+            prefs = defaults(self.store,actor)[1] if can_personalize else {}
+            default_scope = False
+            replay = None
+            if (can_personalize and self.monthly_reader and previous and previous.get('status')=='completed'
+                    and not previous.get('feishu_topic') and not previous.get('feedback_ack')
+                    and not previous.get('_private_request') and not previous.get('_research_mode')
+                    and (CHECK.fullmatch(clean_question) or EXPLAIN.fullmatch(clean_question))
+                    and not (previous.get('plan') or previous.get('submitted_file_ids') or previous.get('commands'))
+                    and (previous.get('_monthly_query') or (previous.get('_project_query') or {}).get('kind') in ('inquiry','table','trace'))
+                    and previous.get('scopes') and set(previous['scopes'])<=set(actor['scopes'])
+                    and (CHECK.fullmatch(clean_question) or not re.search(r'[A-EH]楼|110站|月份|\d月',clean_question))):
+                replay = previous
+                scopes = previous['scopes']
+            elif (prefs.get('scopes') and not continuation and not refining and not PREF.fullmatch(clean_question)
+                    and not re.search('楼|栋|110站|园区|全部|所有|全站',clean_question)):
+                from .lighthouse_queries import read_only_question
+                if read_only_question(clean_question) and re.search('查|多少|完成率|统计|汇总|趋势|排名|对比|同比|环比',clean_question):
+                    scopes = list(prefs['scopes'])
+                    default_scope = True
             previous_state=None
             if clean_question.rstrip('。！')=='继续上次查询' and not topic_id and actor.get('_shared_business_queries') and not files and not selections:
                 previous_state=resume(self.store,actor)
@@ -385,7 +435,8 @@ class LighthouseStream:
             turn = old or {"operation_id": operation, "at": time.time()}
             if old:
                 turn.setdefault("attempts", []).append({key: copy.deepcopy(old.get(key)) for key in ("run_id", "answer", "status", "error", "at")})
-            parent = previous if refining and not files and not clarification_reply and not public_context else None
+            parent = (read_parent if (refining or continuing_read) and not files and not clarification_reply
+                      and not public_context else None)
             # A scope refinement of an in-progress lookup may keep its built-in
             # guide. No attached file, private skill or executable action carries over.
             keep_guide = False
@@ -444,15 +495,18 @@ class LighthouseStream:
             from .lighthouse_model import LighthouseModel, native_work_question
             from .lighthouse_monthly import monthly_request
             monthly = monthly_request(turn) if self.monthly_reader and not actor.get('_scheduled_task') else None
+            if not monthly and monthly_followup and not any((files, selected_commands, command_context,
+                    turn.get('_private_request'), turn.get('_research_mode'), turn.get('_clarification_reply'))):
+                monthly = monthly_followup
             from .lighthouse_project import route
             project = None
             if not monthly and self.monthly_reader and not public_context and getattr(getattr(self.portal,'catalog',None),'bridge',None):
-                project = route(turn, previous, actor)
+                project = route(turn, read_parent, actor)
                 if project and project['action']=='monthly':
                     monthly=project.pop('metrics')
                 if project and project['action']=='feedback':
                     if previous_state:
-                        project={**previous_state,'action':'table'}
+                        project={**previous_state,'action':'trace' if previous_state.get('kind')=='trace' else 'table'}
                         if previous_state.get('kind')=='maintenance':
                             monthly={'metrics':['maintenance'],'month':previous_state['month']}
                     elif clean_question.rstrip('。！')=='重新核对' and previous and previous.get('_project_query'):
@@ -470,14 +524,34 @@ class LighthouseStream:
                 # Reuse only the reporting period and metric names. Resolve access
                 # again and read the current data for the newly selected building.
                 monthly = copy.deepcopy(parent['_monthly_query'])
-            skip_history = bool(monthly or project and project['action']!='table' or topic_id or (isinstance(self.engine, LighthouseModel) and native_work_question(
+            if can_personalize and PREF.fullmatch(clean_question):
+                project={'action':'preference'}
+                monthly=None
+            elif replay is not None and self.monthly_reader:
+                monthly=copy.deepcopy(replay.get('_monthly_query'))
+                if monthly:
+                    project=None
+                    if EXPLAIN.fullmatch(clean_question):
+                        monthly['by_building']=True
+                else:
+                    project=copy.deepcopy(replay['_project_query'])
+                    project['action']=project['kind']
+                    project.pop('follow_read',None)
+            if monthly and re.search('排名|排行|从高到低|由高到低',clean_question):
+                monthly={**monthly,'rank':True,'by_building':True}
+            if monthly and prefs.get('group')=='楼栋' and '不分' not in clean_question:
+                monthly={**monthly,'by_building':True}
+            skip_history = bool(monthly or project and project['action']!='table' and not project.get('follow_read')
+                                or topic_id or (isinstance(self.engine, LighthouseModel) and native_work_question(
                 {**actor, 'allowed_scopes': actor['scopes'], 'scopes': scopes}, turn)))
             run = {**observed, "owner": actor["id"], "conversation_id": state["id"], "operation_id": operation,
                    "execution_lane": execution_lane(actor),
                    "source_channel": turn['source_channel'], "feishu_topic": topic_id,
                    "scopes": scopes, "access_scopes": actor["scopes"], "access_modules": list(actor.get('modules', [])),
                    "status": "queued", "label": "等待处理", "events": [], "revision": 1, "_monthly": monthly, "_project":project,
-                   "answer": "", "process": [], "created_at": time.time(), "_turn": {**copy.deepcopy(turn),
+                   "answer": "", "process": [], "created_at": time.time(), "_check_parent": replay, "_turn": {**copy.deepcopy(turn),
+                       "_prefs":prefs, "_default_scope":default_scope, "_recheck":bool(replay),
+                       **({'_force_refresh':bool(CHECK.fullmatch(clean_question))} if replay else {}),
                        "_profile": {**profile, '_automatic_selection': not bool(state.get('model_id'))}},
                    "_history": [] if skip_history else copy.deepcopy([t for t in state["turns"] if t is not turn and not t.get('display_only')
                        and (t.get("answer") and t.get("status") == "completed"
@@ -629,13 +703,22 @@ class LighthouseStream:
                     from .lighthouse_project import project_answer
                     runtime_milestone(run, 'tool')
                     await emit('status', {'label':'正在核对授权记录与关联依据'})
-                    result=await project_answer(self.assistant,public_actor,run['_turn'],self.portal.catalog.bridge,project,request)
+                    if project['action']=='preference':
+                        from .lighthouse_insights import preference
+                        result={'answer':preference(self.store,actor,run['_turn']['question']),'sources':[]}
+                    else:
+                        query_turn=run['_turn']
+                        if run.get('_check_parent'):
+                            query_turn={**query_turn,'question':'重新核对','_prefs':{}}
+                        result=await project_answer(self.assistant,public_actor,query_turn,self.portal.catalog.bridge,project,request)
+                        if run.get('_check_parent') and not result:
+                            raise AssistantError('原查询条件无法完整复核，请重新指定范围。',409)
                 if monthly:
                     from .lighthouse_monthly import monthly_focus, monthly_reply
                     runtime_milestone(run, 'tool')
                     await emit('status', {'label': '正在核对月度计划和完成记录'})
                     try:
-                        data = await asyncio.wait_for(self.monthly_reader(monthly, run['scopes']),
+                        data = await asyncio.wait_for(self.monthly_reader({**monthly,'refresh':True} if run['_turn'].get('_force_refresh') else monthly, run['scopes']),
                                                       timeout=28)
                     except (TimeoutError, OSError) as exc:
                         raise AssistantError('本次月度数据读取超时，未将缺失数据计为零。', 503) from exc
@@ -661,6 +744,10 @@ class LighthouseStream:
                     raise AssistantError("登录权限已变化，请重新提问。", 403)
                 if actor.get('_feishu_topic'):
                     result['topic_access'] = copy.deepcopy(current.get('_topic_access', []))
+                if not actor.get('_feishu_topic') and (result.get('_stats') or run.get('_check_parent')):
+                    from .lighthouse_insights import enrich,record_check
+                    await asyncio.to_thread(record_check,self.store,actor,run,result)
+                    await asyncio.to_thread(enrich,getattr(self.portal,'files',None),public_actor,run,result)
                 if result.get('_project_query') and not result.get('_feedback_target') and (result.get('answer_review') or {}).get('reason')!='presentation_rejected':
                     from .lighthouse_dialog import remember
                     result['_project_query']['scopes']=list(run['scopes'])

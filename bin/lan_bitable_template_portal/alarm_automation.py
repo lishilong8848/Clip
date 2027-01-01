@@ -197,7 +197,7 @@ def pending_block_reason(store, row):
     if time.time() - auto['time'] > MAX_AGE:
         return '已超过七分钟，请人工核对。'
     current = store.get_document(AUTO, 'scope:'+auto['scope']) or {}
-    if (current.get('sampled_at',0) < time.time() - 60 or
+    if (current.get('collection_issue') or current.get('sampled_at',0) < time.time() - 60 or
             not any(s['key'] == auto['key'] and not s['is_recover'] and not s.get('recovery_mismatch')
                     for s in current.get('rows',[]))):
         return '该告警已恢复、已离开最新十条或采集超时，请人工核对。'
@@ -375,7 +375,7 @@ class AlarmAutomation:
             if not data:
                 continue
             records.extend(row for row in data['rows'] + data['history'] if row.get('event_id'))
-            result['samples'].append({k:data[k] for k in ('scope','sampled_at','rows')})
+            result['samples'].append({k:data[k] for k in ('scope','sampled_at','rows','collection_issue') if k in data})
             result['history'].extend(data['history'])
         statuses = self.store.alarm_event_statuses(row['event_id'] for row in records)
         for row in records:
@@ -408,13 +408,19 @@ class AlarmAutomation:
             revisions = {r['id']:rule_version(cfg,r,scope) for r in cfg['rules'] if scope in r['scopes']}
             state = dict(source=source,scope=scope,sampled_at=stamp,rows=[],versions=revisions,
                          nonces=[nonce,*previous.get('nonces',[])[:63]],history=previous.get('history',[]))
+            if payload.get('collection_issue')=='month_pending':
+                state.update(collection_issue='month_pending',versions=previous.get('versions',{}),
+                             rows=[dict(item,state='仅供核对',reason='上月历史告警，不触发通报') for item in rows])
+                self.store.put_document(AUTO,name,state)
+                return {'duplicate':False,'created':0}
             known = {item['key']:item for item in previous.get('rows',[]) + state['history']}
             created = 0
             # Oldest first so that the first raised occurrence owns the incident.
             for item in reversed(rows):
                 old = known.get(item['key'])
                 if old and (old.get('event_id') or (
-                        previous.get('versions') == revisions and all(old.get(k)==v for k,v in item.items()))):
+                        not previous.get('collection_issue') and previous.get('versions') == revisions
+                        and all(old.get(k)==v for k,v in item.items()))):
                     item = {**old, **item}
                 else:
                     created += self._process(item, cfg, previous, old, now)
@@ -494,6 +500,8 @@ class AlarmAutomation:
                 item = next((row for row in state.get('rows',[]) if row['key']==key),None)
                 if item is not None:
                     break
+            if state.get('collection_issue'):
+                raise ValueError('本月采集尚未就绪，上月历史告警仅供核对。')
             if item is None or state['sampled_at'] < now-60 or item['time'] > now:
                 raise ValueError('告警采样已过期，请刷新后选择最新告警。')
             if item['is_recover'] or item.get('recovery_mismatch'):

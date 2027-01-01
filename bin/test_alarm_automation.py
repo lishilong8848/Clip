@@ -79,6 +79,32 @@ class AlarmAutomationTests(unittest.TestCase):
     def ingest(self,*rows):
         return self.logic.ingest(self.snapshot(*rows),secrets.token_hex(16))['created']
 
+    def test_month_gap_does_not_dispatch_history_or_suppress_first_current_alarm(self):
+        self.enable()
+        self.ingest(self.row('before'))
+        packet=dict(self.snapshot(self.row('prior')),version=2,collection_issue='month_pending')
+        with patch.object(self.logic,'_process',side_effect=AssertionError('history forwarded')):
+            self.assertEqual(self.logic.ingest(packet,'history')['created'],0)
+        status=self.logic.status()['samples'][0]
+        self.assertEqual(status['collection_issue'],'month_pending')
+        self.assertEqual(status['rows'][0]['state'],'仅供核对')
+        for invalid in [dict(packet,version=1),dict(packet,collection_issue='unexpected')]:
+            with self.assertRaises(ValueError):
+                self.logic.ingest(invalid,secrets.token_hex(16))
+        self.assertEqual(self.ingest(self.row('after'),self.row('prior')),1)
+        self.assertNotIn('collection_issue',self.logic.status()['samples'][0])
+        self.assertEqual(self.ingest(self.row('after')),0)
+
+    def test_month_gap_blocks_manual_send(self):
+        self.observe()
+        self.logic.settings(dict(self.settings,auto_send=False,revision=aa.config(self.store)['revision']),'user')
+        packet=dict(self.snapshot(self.row('only')),version=2,collection_issue='month_pending')
+        self.logic.ingest(packet,'test')
+        row=self.logic.status()['samples'][0]['rows'][0]
+        with self.assertRaisesRegex(ValueError,'上月历史'):
+            self.logic.manual_send(dict(key=row['key'],preview=True,send_feishu=False,
+                                        revision=aa.config(self.store)['revision']),'user')
+
     def observe(self):
         current=aa.config(self.store)
         if not current['enabled']:

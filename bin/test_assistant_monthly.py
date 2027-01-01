@@ -212,6 +212,85 @@ class MonthlyTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(AssistantError):
             monthly_progress(self.host,self.actor,dict(self.query,metrics=['admin']))
 
+    def test_metric_ellipsis_keeps_period_but_not_prior_records(self):
+        from openclaw_service.assistant.lighthouse_monthly import metric_followup
+        from openclaw_service.assistant.lighthouse_dialog import follow_month
+        january = dt.datetime(2027, 1, 1, 11, 38, tzinfo=TZ)
+        first = monthly_request({'question': '上个月培训完成率多少'}, now=january)
+        self.assertEqual(first, {'month': '2026-12', 'metrics': ['training']})
+        previous = {'status': 'completed', '_monthly_query': {**first, 'by_building': True, 'refs': ['old']}}
+        for text, metrics in [('演练呢？', ['drill']), ('那应急演练完成率是多少呢', ['drill']),
+                              ('风险排查和维保呢', ['maintenance', 'risk']), ('那在岗培训呢', ['training']),
+                              ('那D楼呢？', ['training'])]:
+            self.assertEqual(follow_month(text, previous), {
+                'month': '2026-12', 'metrics': metrics, 'by_building': True}, text)
+        self.assertEqual(metric_followup('本月演练呢？', previous, now=january)['month'], '2027-01')
+        for text in ('演练同比和环比', '上月与本月演练对比', '演练通知发给主管', '完成演练',
+                     '演练计划怎么修改', '演练的记录明细', '维护关联的钉钉通告呢', '巡检呢', '换个问题，演练呢？'):
+            self.assertIsNone(metric_followup(text, previous), text)
+        for prior in (None, {'status':'completed'}, {**previous, 'status':'failed'}):
+            self.assertIsNone(metric_followup('演练呢？', prior))
+
+    async def test_monthly_metric_switch_read_again_on_both_channels_without_gateway(self):
+        from bin.test_lighthouse_stream import StreamTests
+        for channel in ('web', 'feishu:oc_fixture'):
+            stream = StreamTests()
+            await stream.asyncSetUp()
+            try:
+                stream.actor = dict(self.actor, channel=channel, modules=[*self.actor['modules'], 'daily'],
+                                    _shared_business_queries=True)
+                stream.runtime.slots = asyncio.Semaphore(0)
+                calls = []
+                async def read(query, scopes):
+                    calls.append((query['month'], query['metrics'], scopes))
+                    return {key: {'total': 5, 'done': len(calls), 'unknown': 0} for key in query['metrics']}
+                stream.runtime.monthly_reader = read
+                for text, metric, scopes in [
+                        ('2026年12月D楼培训完成率多少', 'training', ['D']),
+                        ('演练呢？', 'drill', ['D']), ('那E楼呢？', 'drill', ['E']),
+                        ('那风险排查呢？', 'risk', ['E']), ('维保呢', 'maintenance', ['E'])]:
+                    await stream.submit(text)
+                    await asyncio.wait_for(stream.finish(), 3)
+                    turn = (await stream.runtime.conversation(stream.actor))['turns'][-1]
+                    self.assertEqual(turn['status'], 'completed', turn.get('error'))
+                    self.assertEqual(calls[-1], ('2026-12', [metric], scopes))
+                    self.assertIn(f'已完成 {len(calls)}/5', turn['answer'])
+                    self.assertNotIn('_monthly_query', turn)
+                self.assertEqual(len(calls), 5)
+                self.assertEqual(stream.engine.calls, [])
+                with self.assertRaises(AssistantError):
+                    await stream.submit('那A楼演练呢？')
+                self.assertEqual(len(calls), 5)
+            finally:
+                await stream.asyncTearDown()
+                stream.doCleanups()
+
+    async def test_resend_identical_startup_failure_uses_last_completed_month(self):
+        from bin.test_lighthouse_stream import StreamTests
+        stream = StreamTests()
+        await stream.asyncSetUp()
+        try:
+            stream.actor = dict(self.actor, channel='feishu:oc_fixture', modules=[*self.actor['modules'], 'daily'])
+            read = AsyncMock(return_value={'drill': {'done': 1, 'total': 1, 'unknown': 0},
+                                           'training': {'done': 2, 'total': 2, 'unknown': 0}})
+            stream.runtime.monthly_reader = read
+            await stream.submit('2026年12月D楼培训完成率多少')
+            await stream.finish()
+            failure = AssistantError('连接校验未完成', 503, category='startup_handshake')
+            stream.engine.answer = AsyncMock(side_effect=failure)
+            stream.runtime.monthly_reader = None
+            await stream.submit('演练呢？')
+            await stream.finish()
+            stream.runtime.monthly_reader = read
+            await stream.submit('演练呢？')
+            await stream.finish()
+            self.assertEqual(stream.engine.answer.await_count, 1)
+            read.assert_awaited_with({'month': '2026-12', 'metrics': ['drill']}, ['D'])
+            self.assertEqual(read.await_count, 2)
+        finally:
+            await stream.asyncTearDown()
+            stream.doCleanups()
+
     async def test_stream_no_gateway_or_model_queue_on_both_channels(self):
         from bin.test_lighthouse_stream import StreamTests
         for channel in ('web', 'feishu:oc_fixture'):

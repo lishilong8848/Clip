@@ -230,13 +230,21 @@ def datetime_label(stamp):
     return dt.datetime.fromtimestamp(float(stamp),TZ).strftime('%m-%d %H:%M')
 
 
+def _version(tables, item):
+    if getattr(tables, 'watch_changes', False) is True:
+        return tables.revision(item)
+    get = getattr(getattr(tables,'service',None),'state_cache_version',None)
+    return get() if callable(get) else None
+
+
 def indexed_rows(tables,actor,item,fields,filters,refresh=False,refs=()):
     """Build an index over complete scoped pages. Never serve hidden rows out of a global index."""
     from .assistant_evidence import FLOORS
     query={'table_id':item['table_id'],'fields':fields,'complete':True,
            'filters':[dict(field_name=k,operator=op,value=[v]) for k,op,v in filters]}
-    version=getattr(tables.service,'state_cache_version',None)
-    revision=version() if callable(version) else None
+    from .assistant_tables import RECHECK
+    revision = _version(tables,item)
+    refresh = refresh or RECHECK.get() or (getattr(tables,'watch_changes',False) is True and revision is None)
     if not item.get('url'):
         raise AssistantError('来源目录缺少可核验的表地址，请重新读取。',409)
     key=(actor.get('id'),bool(actor.get('is_admin')),tuple(sorted(actor.get('scopes',()))),
@@ -255,7 +263,7 @@ def indexed_rows(tables,actor,item,fields,filters,refresh=False,refs=()):
     receipt=dict(observed=dt.datetime.fromtimestamp(stamp,TZ).strftime('%Y-%m-%d %H:%M:%S'),
         cached=bool(read.get('freshness',{}).get('cache_hit')),count=len(read['items']),
         pages=read.get('coverage',{}).get('pages_read',1))
-    if len(read['items'])*len(fields)<=24000:
+    if len(read['items'])*len(fields)<=24000 and revision == _version(tables,item):
         with tables.projection_lock:
             if len(tables.projections)>=12:
                 tables.projections.pop(next(iter(tables.projections)))
@@ -267,13 +275,14 @@ def period_counts(tables,actor,item,date,filters,refresh,observed,read):
     """Small per-actor projection. Only completed scans can populate it, never extend page TTL."""
     from .zhihang_data_sources import _date
     memo = getattr(tables,'month_counts',None)
+    from .assistant_tables import RECHECK
     def revision():
-        version=getattr(getattr(tables,'service',None),'state_cache_version',None)
-        return version() if callable(version) else None
+        return _version(tables,item)
     key=(actor.get('id'),bool(actor.get('is_admin')),tuple(sorted(actor.get('scopes',()))),
          tuple(sorted(actor.get('modules',()))),item.get('url'),item['table_id'],observed,date,
          json.dumps(filters,sort_keys=True,ensure_ascii=False))
     version=revision()
+    refresh = refresh or RECHECK.get() or (getattr(tables,'watch_changes',False) is True and version is None)
     if isinstance(memo,dict):
         with tables.projection_lock:
             cached=memo.get(key)
@@ -396,7 +405,7 @@ def scan(tables,store,actor,question):
         except Exception:
             return name,None,[],{},[]
     with ThreadPoolExecutor(max_workers=3) as pool:
-        checked=list(pool.map(one,sources[:12]))
+        checked=list(pool.map(one,sources))
     names=[]
     for title,counts,hits,receipt,records in checked:
         if counts is None:
@@ -425,9 +434,7 @@ def scan(tables,store,actor,question):
         lines.append('没有取得可核对的数据。')
     else:
         lines.append(f'本轮核对 {len(names)} 个来源或指标，单表最多列出3条线索，未核对的来源不作判断。')
-    if len(sources)>12:
-        lines.append('另有部分来源超出本轮体检范围。')
-    if not any(re.search('库存|采购',t['name']) for t in sources[:12]):
+    if not any(re.search('库存|采购',t['name']) for t in sources):
         lines.append('未找到已登记的库存或采购明细表，未核对库存与采购。')
     return dict(lines=lines,sources=names)
 

@@ -436,6 +436,7 @@ const forecast = computed(() => {
   if (!result.value.matched) return '无（未命中）';
   if (!samples.value.some(item => item.key === row.key)) return '无（历史样本仅供核对）';
   const sample = status.value?.samples.find(group => group.scope === row.scope);
+  if (sample?.collection_issue) return '无（上月历史记录仅供核对）';
   if (sampleExpired(sample?.sampled_at,now.value)) return '无（采集超时）';
   if (!rule.value?.scopes.includes(row.scope)) return '无（不在规则楼栋范围内）';
   return building(row.scope)+' → '+routeNames(row.scope)+(status.value?.auto_feishu ? ' · 飞书事件群' : '');

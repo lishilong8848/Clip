@@ -3,7 +3,7 @@ import json
 import re
 import time
 from upload_event_module.services import robot_webhook as bot
-from .dingtalk_connector import timestamp
+from .dingtalk_connector import event_group_text, timestamp
 from .dingtalk_inbox import NS as SETTINGS, RECALLS, allowed, digest, is_publisher, source_allowed
 from .event_notice_delivery import (
     NS, OPS, SCOPES, EventNoticeDelivery, alarm_feishu_destination,
@@ -151,7 +151,7 @@ def register_receipt(manager, row, op, source, documents):
     documents.update(manager._priority_documents(row, stamp))
 
 
-def update_feishu(receipt, old, new):
+def update_feishu(receipt, old, new, *, sent=None):
     """Only edit the same app's verified text message. Never resend after an uncertain edit."""
     mid = receipt.get('message_id', '')
     app = receipt.get('sender_app_id')
@@ -175,9 +175,11 @@ def update_feishu(receipt, old, new):
         return json.loads(item['body']['content'])['text']
 
     current = read()
+    new = event_group_text(new, sent)
     if current == new:
         return
-    if current != old or app != bot.current_app_credentials()[0]:
+    # Messages sent before the time footer was introduced still contain the raw notice.
+    if current not in (old, event_group_text(old, sent)) or app != bot.current_app_credentials()[0]:
         raise ValueError('原消息曾被其他人修改')
     result = bot._request_json('PUT', url, headers=headers, retries=0,
             json_payload={'msg_type': 'text', 'content': json.dumps({'text': new}, ensure_ascii=False)})
@@ -399,7 +401,7 @@ class DingEvents:
                         receipt.update(message_id=proof.get('message_id'), sender_app_id=proof.get('sender_app_id'))
                 baseline = (link.get('retry_edit') or {}).get(key, old)
                 try:
-                    update_feishu(receipt, baseline, new)
+                    update_feishu(receipt, baseline, new, sent=link['sent'])
                 except Exception:
                     retry[key]=baseline
             op['intent']['text'] = new

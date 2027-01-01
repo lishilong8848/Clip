@@ -7,7 +7,7 @@ import re
 import time
 
 from .lighthouse_ai import AssistantError, safe_text
-from .lighthouse_monthly import TZ, METRICS
+from .lighthouse_monthly import TZ, METRICS, metric_followup
 from .lighthouse_queries import read_filter
 
 DOMAINS = {
@@ -20,11 +20,30 @@ FLOOR=re.compile(r'(?<![A-Z0-9])(?:[A-EH][栋楼]|110站)|全园区|全部楼栋
 PERIOD=re.compile(r'上个月|上月|本月|这个月|当月|(?:20\d\d年)?(?:1[0-2]|0?[1-9])月')
 CONTINUE=re.compile(r'刚才|继续|上面|之前|这(?:[几两些项条个笔批]|[一二三四五六七八九十\d]+)|其中|对应|剩下|分别|再按|只看|换成|改看|再看|那.*呢|重查|重新核对|还有哪些|上个月|上月')
 BREAK=re.compile('重新开始|重新查询全部|换个问题|另一个问题|清空筛选|重新查全部')
-FLOOR_FIELDS={'楼栋','所属楼栋','机楼','所属机楼','楼宇','实施区域','变更楼栋','建筑名称','所属数据中心/楼栋-使用'}
+FLOOR_FIELDS={'楼栋','所属楼栋','机楼','机房楼','所属机楼','楼宇','实施区域','变更楼栋','建筑名称','所属数据中心/楼栋-使用'}
 ANALYTIC=re.compile('同比|环比|趋势|逐月|按月|排名|排行|重复|平均耗时|平均时长|平均用时|平均维修时间|平均处理时间|最多的|前[一二三四五六七八九十0-9]+名')
 FEEDBACK=re.compile(r'^(回答正确|回答不准确|数据遗漏|重新核对|补充依据|查看纠错|确认纠错|驳回纠错|继续上次查询|清除查询记忆)(?:[ ：:]+(.*))?[。！]?$')
 def domains(text):
     return {key for key,pattern in DOMAINS.items() if re.search(pattern,text)}
+
+
+def data_followup(question, previous):
+    """Only reuse a successful read in the current authorized conversation."""
+    from .lighthouse_queries import business_domains, query_refinement, read_only_question
+    from .lighthouse_ai import is_business_query
+    from .lighthouse_periods import TIME
+    if (not previous or previous.get('status') != 'completed' or len(question) > 240
+            or previous.get('submitted_file_ids',previous.get('file_ids'))
+            or any(previous.get(k) for k in ('plan', 'commands', '_private_request', 'clarification'))
+            or not (previous.get('_monthly_query') or previous.get('_project_query') or
+                    previous.get('sources') and (business_domains(previous.get('question',''))
+                                                 or is_business_query(previous.get('question',''))))
+            or BREAK.search(question) or not read_only_question(question)
+            or re.search('发布|提交|撤回|回退|写入|转发|推送|发群|发给|新建|新增|设置|提醒我|帮我完成', question)):
+        return False
+    return bool(query_refinement(question) or CONTINUE.search(question) or TIME.search(question)
+                or PERIOD.search(question) or FLOOR.search(question) or ANALYTIC.search(question)
+                or re.search(r'呢[?？。!！]*$|^(?:按|再按|分|各|分别|仅|那|改看|列出|展开|明细|详情|合计|总计|换成|去掉|不限)', question))
 
 
 def reporting_month(question, default=''):
@@ -45,13 +64,16 @@ def reporting_month(question, default=''):
 def follow_month(question, previous):
     if not previous or previous.get('status')!='completed':
         return None
+    short = metric_followup(question, previous)
+    if short:
+        return short
     old=previous.get('_monthly_query')
     if not old or re.search('通告|钉钉|台账|证据|漏同步|附件|关联|报告|明细表|多维表|原因|排名|同比|环比|趋势|巡检',question):
         return None
     topics=domains(question)
     if topics-set(METRICS) or not (CONTINUE.search(question) or read_filter(question) or FLOOR.search(question) or PERIOD.search(question)):
         return None
-    if not topics and not re.search('上月|上个月|这|其中|按楼|看看|哪些|完成|呢|楼|站|栋',question):
+    if not topics and not re.search('上月|上个月|这|其中|按楼|哪些|完成|楼|站|栋',question):
         return None
     metrics=[k for k in METRICS if k in topics] or old['metrics']
     if '按班组' in question and metrics!=['drill']:
@@ -94,7 +116,7 @@ def remember(store,actor,turn):
            for f in state.get('filters',[])):
         return
     # Shared across the same authenticated account only. No answers, raw rows, files or grants.
-    allowed=('kind','table_id','month','fields','filters','scopes','op','group','column','date','end','period','domain')
+    allowed=('kind','table_id','month','months','details','reference','fields','filters','scopes','op','group','column','date','end','period','domain')
     data={k:state[k] for k in allowed if k in state}
     store.put_document('lighthouse_ai',memory_key(actor),{'time':time.time(),'state':data})
 

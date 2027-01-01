@@ -493,15 +493,18 @@ class OpenClawRuntime:
                     started = time.monotonic()
                 deadline = started + self.startup_timeout
                 # A live cold process can spend most of its budget loading Node before binding.
-                # Only a confirmed port conflict warrants replacing it during this deadline.
+                # Only an unready child owned by this startup may be replaced. Never
+                # interrupt a live account or reset the overall cold-start budget.
                 listener_deadline = deadline
                 probe.pop('startup_stage', None)
+                probe.pop('stalled_before_hello', None)
                 startup_log('gateway_starting', pid=process.pid, port=port)
                 try:
                     await self._ready(probe, deadline, GatewayClient, GatewayError, listener_deadline)
                 except AssistantStartupError as exc:
                     if (attempt or self.closing or time.monotonic() >= deadline
-                            or exc.category not in {'port_unavailable', 'port_conflict'}):
+                            or (exc.category not in {'port_unavailable', 'port_conflict'}
+                                and not probe.get('stalled_before_hello'))):
                         raise
                     await asyncio.to_thread(self._terminate_startup_process, process)
                     if process.poll() is None:
@@ -590,8 +593,19 @@ class OpenClawRuntime:
             if gateway['process'].poll() is not None:
                 raise AssistantStartupError('共享网关已停止。', category='process_exited')
             async with asyncio.timeout(5):
-                async with GatewayClient('ws://127.0.0.1:' + str(gateway['port']), gateway['token']) as client:
-                    await client.request('models.list', {'preparedOnly': True}, timeout=3)
+                for attempt in range(2):
+                    connected = False
+                    try:
+                        async with GatewayClient('ws://127.0.0.1:' + str(gateway['port']), gateway['token']) as client:
+                            connected = True
+                            await client.request('models.list', {'preparedOnly': True}, timeout=3)
+                        break
+                    except (GatewayError, OSError, InvalidHandshake) as exc:
+                        if (connected or attempt or gateway.get('stopped') or self.closing
+                                or gateway['process'].poll() is not None or isinstance(exc, GatewayError)
+                                and exc.code not in {'UNAVAILABLE','DISCONNECTED','HANDSHAKE_TIMEOUT','TIMEOUT'}):
+                            raise
+                        await asyncio.sleep(.15)
             if gateway.get('stopped') or gateway['process'].poll() is not None:
                 raise AssistantStartupError('共享网关已失效。', category='process_exited')
         except asyncio.CancelledError:
@@ -700,6 +714,8 @@ class OpenClawRuntime:
         started = time.monotonic()
         last_phase = ''
         handshake_budget = 5.0
+        first_stall = None
+        authenticated = False
         catalog_probe = False
         listener_deadline = deadline if listener_deadline is None else listener_deadline
         while not self.closing and time.monotonic() < deadline:
@@ -722,7 +738,7 @@ class OpenClawRuntime:
                 remaining = max(.01, deadline - time.monotonic())
                 async with asyncio.timeout(min(handshake_budget, remaining)) as timer:
                     async with GatewayClient("ws://127.0.0.1:" + str(port), token) as client:
-                        catalog_probe = True
+                        catalog_probe = authenticated = True
                         timer.reschedule(asyncio.get_running_loop().time() + max(0., deadline - time.monotonic()))
                         listener_deadline = deadline
                         item["startup_stage"] = 'models_loading'
@@ -759,6 +775,16 @@ class OpenClawRuntime:
             if phase != 'port_unavailable':
                 handshake_budget = DEFAULT_HANDSHAKE_TIMEOUT
             item['startup_stage'] = phase
+            # A listener that repeatedly drops or stalls before hello never served a
+            # request. Reserve time for one fresh child, with a new port and token.
+            if not authenticated and phase in {'handshake_timeout', 'HANDSHAKE_TIMEOUT',
+                                                'TIMEOUT', 'DISCONNECTED', 'handshake_invalid'}:
+                now = time.monotonic()
+                if first_stall is None:
+                    first_stall = now
+                elif now - first_stall >= 45 and deadline - now >= 45:
+                    item['stalled_before_hello'] = True
+                    break
             if phase != last_phase:
                 startup_log('gateway_waiting_listener' if phase == 'port_unavailable' else 'gateway_starting',
                             last_stage=phase, elapsed_ms=round((time.monotonic() - started) * 1000))
@@ -770,7 +796,7 @@ class OpenClawRuntime:
             raise AssistantStartupError('助手服务正在关闭，原问题已保留。', 503)
         phase = item.get("startup_stage", "")
         code = ('startup_listener' if phase == 'port_unavailable' else
-                'startup_catalog' if catalog_probe else 'startup_handshake')
+                'startup_catalog' if authenticated else 'startup_handshake')
         error = AssistantStartupError(STARTUP_MESSAGES[code], 503, category=phase)
         error.code = code
         raise error

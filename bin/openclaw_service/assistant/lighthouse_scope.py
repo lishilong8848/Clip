@@ -5,7 +5,7 @@ import unicodedata
 from .lighthouse_ai import AssistantError, explicit_general_question
 from .lighthouse_sources import SCOPES, codes
 
-ALL = re.compile(r"(?<![A-Z0-9])ALL(?![A-Z0-9])|全部(?:楼栋|楼|范围)|所有楼栋|全楼|^\s*(?:看)?全部\s*$")
+ALL = re.compile(r"(?<![A-Z0-9])ALL(?![A-Z0-9])|全部(?:楼栋|楼|范围)|所有楼栋|各楼(?:栋)?|每栋楼|全楼|^\s*(?:看)?全部\s*$")
 CAMPUS = re.compile(r"(?<![A-Z0-9])(?:CAMPUS|ABCDE)(?![A-Z0-9])|园区(?!(?:维护|维修|变更)底表)")
 
 

@@ -147,6 +147,13 @@ class TableTests(unittest.TestCase):
         result = self.tables.read({'id': 'b', 'scopes': ['B']}, {'table_id': PERSONNEL_TABLE})
         self.assertEqual(result['items'], [])
 
+    def test_machine_room_floor_is_scoped_and_ambiguous_records_are_not_exposed(self):
+        self.fields = [('标题',1),('机房楼',1)]
+        self.records = [{'record_id':str(i),'fields':{'标题':'检查项','机房楼':v}}
+                        for i,v in enumerate(['A楼','B楼','A楼、B楼',''])]
+        result = self.tables.read({'id':'a','scopes':['A']}, {'table_id':'tblEquipment','fields':['标题']})
+        self.assertEqual([r['record_id'] for r in result['items']],['0'])
+
     def test_wiki_resolves_only_fixed_official_endpoint(self):
         self.tables.read(ADMIN, {'table_id': 'tblEquipment', 'metadata_only': True})
         self.assertEqual(len(self.calls), 2)

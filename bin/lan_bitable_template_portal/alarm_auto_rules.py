@@ -218,7 +218,10 @@ def render(r, tpl, row):
 
 
 def snapshot(payload, now):
-    if not isinstance(payload, dict) or type(payload.get('version')) is not int or payload['version'] != 1:
+    if not isinstance(payload, dict) or type(payload.get('version')) is not int:
+        raise ValueError('告警数据版本无效。')
+    historical = payload['version']==2 and payload.get('collection_issue')=='month_pending'
+    if not historical and (payload['version'] != 1 or 'collection_issue' in payload):
         raise ValueError('告警数据版本无效。')
     scope, source = payload.get('scope'), payload.get('source')
     if scope not in SCOPES or not isinstance(source, str) or not re.fullmatch('[a-zA-Z0-9_-]{1,48}', source):

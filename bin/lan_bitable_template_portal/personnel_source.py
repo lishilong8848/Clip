@@ -154,12 +154,13 @@ def dated_learning_roster(service, day):
         if isinstance(employee, dict) and 'value' in employee:
             employee = employee['value']
         user = MaintenancePortalService._signature_user_info(employee)
-        for scope in scopes:
-            staff[scope, name].append({'record_id': row['record_id'], 'name': name, 'scope': scope,
-                'open_id': user.get('open_id', ''), 'employee_linked': bool(employee),
-                'position': text(fields.get('岗位')), 'system_position': text(fields.get('体系岗位')),
-                'group': text(fields.get('班组')), 'account_nature': text(fields.get('账号性质'))})
-    people, issues = {}, []
+        staff[name].append((scopes, {
+            'record_id': row['record_id'], 'name': name,
+            'open_id': user.get('open_id', ''), 'employee_linked': bool(employee),
+            'position': text(fields.get('岗位')), 'system_position': text(fields.get('体系岗位')),
+            'group': text(fields.get('班组')), 'account_nature': text(fields.get('账号性质')),
+        }))
+    assignments, pending = defaultdict(dict), {}
     for row in rows:
         fields = row['fields']
         try:
@@ -177,16 +178,46 @@ def dated_learning_roster(service, day):
         if scope not in tuple('ABCDEH'):
             continue
         for name in set(re.split(r'[、，,；;\s/]+', text(fields.get('值班人员（实际）')))) - {''}:
-            candidates = staff[scope, name]
+            matches = staff.get(name, [])
+            local = [(homes, person) for homes, person in matches if scope in homes]
+            # Substitutes must have a unique active HR record and a personal link.
+            # The login directory will independently validate that record before dispatch.
+            candidates = local or matches
             if len(candidates) != 1:
-                issues.append({'name': name, 'scope': scope, 'shift': shift, 'duty_kind': shift,
-                               'reason': '实际排班人员未唯一匹配本楼人员信息。'})
+                pending[scope, shift, name] = '人员资料未能唯一核实，请核对排班。'
                 continue
-            person = candidates[0]
-            duty_kind = '长白' if kind == '长白' or (shift == '白' and person['group'] == '长白') else shift
-            if duty_kind == '长白' and person['position'] != '运维实习生':
+            homes, person = candidates[0]
+            long_day = kind == '长白' or person['group'] == '长白'
+            if long_day and person['position'] != '运维实习生':
+                if not person['position']:
+                    pending[scope, shift, name] = '长白班岗位缺失，请核对是否为运维实习生。'
                 continue
-            people[scope, shift, person['record_id']] = {**person, 'shift': shift, 'duty_kind': duty_kind}
+            if len(homes) != 1 or homes[0] not in tuple('ABCDEH') or (not local and not person['employee_linked']):
+                pending[scope, shift, name] = '人员归属楼栋或个人账号待核对。'
+                continue
+            # An explicit rotation takes precedence over an additional long-day entry.
+            choices = assignments[person['record_id'], shift]
+            duty = {**person, 'scope': scope, 'shift': shift, 'duty_kind': '长白' if long_day and shift == '白' else shift}
+            if not local:
+                duty['home_scope'] = homes[0]
+            if scope not in choices or not long_day:
+                choices[scope] = duty
+
+    # One assignment per employee, date and shift, independent of row order.
+    people = {}
+    for (rid, shift), choices in assignments.items():
+        rotation = [d for d in choices.values() if d['duty_kind'] != '长白']
+        duties = rotation or list(choices.values())
+        preferred = [d for d in duties if 'home_scope' not in d] or duties
+        if len(preferred) != 1:
+            duty = preferred[0]
+            pending[min(d['scope'] for d in preferred), shift, duty['name']] = (
+                '同班排在多个替班楼栋（' + '、'.join(sorted(d['scope'] for d in preferred)) + '），请核对实际值班楼栋。')
+            continue
+        duty = preferred[0]
+        people[duty['scope'], shift, rid] = duty
+    issues = [{'name': name, 'scope': scope, 'shift': shift, 'duty_kind': shift, 'reason': reason}
+              for (scope, shift, name), reason in pending.items()]
     if config.app_id != app_id:
         raise ValueError('Qt飞书应用已变化，请重新读取实际排班。')
     return {'date': day, 'source': SCHEDULE_TABLE_ID, 'observed_at': time.time(),

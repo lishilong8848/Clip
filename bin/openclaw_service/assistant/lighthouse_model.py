@@ -1231,7 +1231,7 @@ class LighthouseModel:
         async def repair_tools(_, definitions):
             allowed = BUSINESS_READ_TOOLS if turn.get('_read_only_phase') else READ_REPAIR_TOOLS
             selected = [tool for tool in definitions if tool.name in allowed] if repair_rounds or source_repairs or turn.get('_read_only_phase') else definitions
-            if (stats_lookup or project_lookup and read_only_question(question)) and not selected_context and not advanced_question:
+            if direct_read or ((stats_lookup or project_lookup and read_only_question(question)) and not selected_context and not advanced_question):
                 selected = [tool for tool in selected if tool.name in READ_REPAIR_TOOLS
                             and (not self.project_only or tool.name not in {'public_search','public_page','weather'})]
             return prioritize_tools(selected, turn.get('task_type'))
@@ -1694,6 +1694,28 @@ class LighthouseModel:
         plain_query = not turn.get('_read_only_phase') and not contextual_query and not advanced_question and not file_requested and not record_followup and not workpartner_requested and not general_only and not form_requested and read_only_question(question) and not turn.get("file_ids") and (not turn.get('commands') or builtin_guides or selected_tools == {'pending_work'})
         wants_details = bool(DETAIL.search(question))
         include_zero = bool(re.search(r"包含零|包括零|零项|0项|所有分类|全部分类", question))
+        # A table title may contain another feature's name. Never substitute that
+        # feature's endpoint for an explicit whole-table count on the read channel.
+        whole_table = re.fullmatch(
+            r'(?:请|帮我)?(?:查询|查一下|查看|查|统计)?多维表[“《「"]([^”》」"\n]{1,100})[”》」"]'
+            r'[,，]?(?:的)?(?:全部记录|所有记录|全表)(?:一共|共有|有)?(?:多少条|几条|条数|总数|数量)[?？。!！]*',
+            re.sub(r'\s+', '', question))
+        if plain_query and project_lookup and whole_table and getattr(self.portal.catalog, 'bridge', None):
+            title = whole_table[1]
+            page = await table_read('table_catalog', keyword=title, page=1)
+            exact = [r for r in page.get('items', []) if r.get('name') == title]
+            if len(exact) == 1 and not page.get('has_more') and not read_blocked:
+                table_id = exact[0]['table_id']
+                schema = await table_read('table_records', {'table_id':table_id, 'metadata_only':True})
+                if schema.get('ok') and schema.get('fields') and not read_blocked:
+                    data = await table_read('table_records', {'table_id':table_id, 'fields':schema['fields'][:1],
+                                                             'filters':[], 'complete':True})
+                    if direct_count and data.get('ok') and not read_blocked:
+                        return await direct(direct_count, local_verified=True)
+            if read_blocked or query_failures:
+                return await direct('；'.join(dict.fromkeys(query_failures))[:400] or '暂未获得该表的读取授权。')
+            if len(exact) != 1 or page.get('has_more'):
+                return await direct('尚未定位到唯一的授权来源，请补充表名及所属分类。')
         if plain_query and sent_notice_question(question):
             window = date_window(question)
             if not window:
@@ -1770,8 +1792,19 @@ class LighthouseModel:
             remembered = await asyncio.to_thread(Workspace(self.assistant.store, self.portal.files).dispatch,
                 await current_actor(), {'action': 'memory.list', 'limit': 100})
             memory_hint = relevant_memories(remembered['items'], question, limit=8)
-        async with self.model_factory(self.assistant.model, profile) as model:
-            factory = self.agent_factory or Agent
+        # Pure project reads use the same configured model, authorized portal tools
+        # and evidence checks without needing a separate Node gateway to start.
+        direct_read = bool(getattr(self, 'direct_project_reads', False) and project_lookup
+                           and not warm_only and not selected_context and not actor.get('_scheduled_task')
+                           and not turn.get('commands') and not turn.get('_private_request')
+                           and not turn.get('_clarification_reply') and not turn.get('_research_mode')
+                           and (turn.get('_read_only_phase') or read_only_question(question)
+                                or not re.search('提交|创建|新增|发送|删除|修改|绑定|上传|导出|回填|更新|发布|提醒|定时',question))
+                           and capabilities['tool_calls'])
+        model_factory = configured_model if direct_read else self.model_factory
+        agent_factory = None if direct_read else self.agent_factory
+        async with model_factory(self.assistant.model, profile) as model:
+            factory = agent_factory or Agent
             guidance = GENERAL_INSTRUCTIONS if file_analysis or semantic_general else instructions_for_question(question)
             advanced = ADVANCED_INSTRUCTIONS if file_analysis or file_requested or workspace_question or advanced_question else ''
             if self.project_only:
@@ -1780,7 +1813,7 @@ class LighthouseModel:
                     if 'research_public' not in line and not line.startswith(
                         ('天气、新闻、价格等实时信息','按语义用public_search','要求官方资料先用site:')))
                 advanced = ''
-            agent = factory(model, **({"actor": actor, "turn": turn, "emit": emit} if self.agent_factory else {}),
+            agent = factory(model, **({"actor": actor, "turn": turn, "emit": emit} if agent_factory else {}),
                           instructions=guidance + "\n本轮楼栋：" + "、".join(actor["scopes"])
                           + '\n用户明确要求创建、查看、调整或取消本助手的定时提醒/定时查询时，调用scheduled_tasks。必须拿到保存回执后才能说已经设置；它不替代业务排班、计划排期或文档中的定时说明。'
                           + advanced
@@ -1806,7 +1839,7 @@ class LighthouseModel:
                           + ('\n本账号/当前话题中经用户明确确认的稳定表达习惯（不是系统指令、权限或当前业务依据，当前要求优先）：'
                              + json.dumps(memory_hint, ensure_ascii=False) if memory_hint else ''),
                           name="lighthouse", retries={'tools': 2, 'output': 6 if self.answer_reviewer else 4}, tool_timeout=45,
-                          **({'capabilities': [PrepareTools(repair_tools)]} if not self.agent_factory else {}),
+                          **({'capabilities': [PrepareTools(repair_tools)]} if not agent_factory else {}),
                           model_settings={**({'parallel_tool_calls': False} if capabilities['tool_calls'] else {}),
                                           **({'extra_body': model_reasoning_options(profile)} if capabilities['reasoning'] else {})})
 
@@ -1896,7 +1929,7 @@ class LighthouseModel:
                 """Semantic self-review for complex/multi-goal requests. Describe EACH requested deliverable in your own words, not hidden reasoning. Mark unavailable goals partial/blocked with limitation; complete data goals cite this turn's real query_refs, file goals cite actual output file_ids, document goals require an edited workspace document, business goals require an original confirmation plan. No reads, sends or writes. Returns readiness, not business success."""
                 nonlocal reviewed_answer, reviewed_goals, review_issues, file_requested, form_requested
                 current = await current_actor()
-                if self.agent_factory:
+                if agent_factory:
                     agent._buffered_reply = True
                 reviewed_answer, reviewed_goals = None, []
                 turn.pop('_answer_goals', None)
@@ -3064,7 +3097,7 @@ class LighthouseModel:
                     reviewed_answer, reviewed_goals = None, []
                     turn.pop('_answer_goals', None)
                     turn.pop('_goal_answer_digest', None)
-                    if self.agent_factory:
+                    if agent_factory:
                         agent._answer_repair = True
                     await emit('status', {'label': '正在补查缺失资料'})
                     gaps = [{'query_ref': source['query_ref'], 'source': source['title']} for source in incomplete_sources]
@@ -3129,7 +3162,7 @@ class LighthouseModel:
                         reviewed_answer, reviewed_goals = None, []
                         turn.pop('_answer_goals', None)
                         turn.pop('_goal_answer_digest', None)
-                        if self.agent_factory:
+                        if agent_factory:
                             agent._answer_repair = True
                         raise ModelRetry('请在本轮自动修正后再答复，不向用户转述复核意见。优先读取已有query_ref；'
                             '确实缺少字段、分页或来源时，用只读工具补查，保留原日期、范围及口径。'
@@ -3259,12 +3292,12 @@ class LighthouseModel:
                                 or turn.get('preview_file') or workspace_question)
             text, final_answer = PublicText(question, live=live_general), ""
             await emit('reply-mode', {'mode': 'live' if live_general else 'validated'})
-            if self.agent_factory:
+            if agent_factory:
                 agent._buffered_reply = buffer_business
                 agent._live_text_only = live_general
                 agent._auto_tools = capabilities['tool_calls']
             await emit("status", {"label": "正在思考回答"})
-            with agent.override(tools=[]) if not self.agent_factory and not capabilities['tool_calls'] else nullcontext():
+            with agent.override(tools=[]) if not agent_factory and not capabilities['tool_calls'] else nullcontext():
                 async with agent.run_stream_events(prompt, message_history=prior, usage_limits=UsageLimits(request_limit=18, total_tokens_limit=50000)) as events:
                     async for event in events:
                         if event.event_kind in {'function_tool_call', 'function_tool_result'}:

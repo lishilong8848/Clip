@@ -568,7 +568,10 @@ class EventNoticeDelivery:
             if error:save(target,{'state':'pending','reason':'飞书事件群暂未就绪，后台将重试。'});return
         save(target,{'state':'posting','chat_id':chat_id})
         identity=str(uuid.uuid5(uuid.NAMESPACE_URL,'web-event:'+op['operation_id']+':feishu:'+chat_id+':'+str(target.get('attempt',0))))
-        ok,_,results=bot._deliver_many('text',{'text':op['intent']['text']},[chat_id],'chat_id',identity)
+        from .dingtalk_connector import event_group_text
+        sent = (op.get('ding_source') or {}).get('sent') or op.get('verified_group_time')
+        content = event_group_text(op['intent']['text'], sent)
+        ok,_,results=bot._deliver_many('text',{'text':content},[chat_id],'chat_id',identity)
         attempt=results[0] if results else {};state='sent' if ok else 'failed' if attempt.get('failure_kind') in ('not_sent','blocked','bot_unavailable') else 'uncertain'
         save(target,{'state':state,'chat_id':chat_id,'sent_at':time.time() if ok else None,
             'message_id':attempt.get('message_id'),'sender_app_id':attempt.get('sender_app_id'),

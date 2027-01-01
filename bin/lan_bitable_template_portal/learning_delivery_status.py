@@ -48,7 +48,7 @@ def _people(snapshot, shift):
             reason = '排班姓名或楼栋待核对'
         person = {'name': name, 'scope': scope, 'shift': shift,
                   'open_id': row.get('open_id') if isinstance(row.get('open_id'), str) else '',
-                  **({'record_id': row['record_id']} if row.get('record_id') else {})}
+                  **{k: row[k] for k in ('record_id', 'home_scope') if row.get(k)}}
         key = ('record', row['record_id'], scope) if row.get('record_id') else ('name', name, scope)
         if key in selected and selected[key]['open_id'] != person['open_id']:
             person['open_id'] = ''

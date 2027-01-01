@@ -47,7 +47,7 @@ export type AlarmStatus = AlarmConfig & {
   pairing?: AlarmPairing;
   bridge_ready: boolean; scopes: string[]; specialties: string[]; levels: string[]; sources: string[];
   robots: { id: string; name: string; scopes: string[] }[];
-  samples: { scope: string; sampled_at: number; rows: Omit<AlarmRecord, 'scope'>[] }[];
+  samples: { scope: string; sampled_at: number; collection_issue?: 'month_pending'; rows: Omit<AlarmRecord, 'scope'>[] }[];
   history: AlarmRecord[];
 };
 export const modes = { trial: '试运行', off: '停用', auto: '自动' };

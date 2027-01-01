@@ -90,7 +90,7 @@ def repeated_reminders(service, current):
     from .learning_completion import daily_progress
     from .learning_onboarding import daily_eligibility, directory_for_learning
     from .learning_personal import candidates
-    from .learning_schedule import publish_at, windows
+    from .learning_schedule import publish_at, roster_home, windows
 
     contexts, unavailable = {}, set()
     if not service._restored or not service.settings()['timeout_reminder_enabled']:
@@ -132,7 +132,7 @@ def repeated_reminders(service, current):
                 reserves = [service._get('reserve', rid, conn) for rid in publication.get('reserve_ids', [])]
                 available = candidates(service, conn)
                 for duty, person in learners:
-                    if (person.get('scopes') != [duty['scope']]
+                    if (person.get('scopes') != [roster_home(duty)]
                             or str(person.get('name') or '').strip() != duty['name']):
                         continue
                     task = progress.get((person['id'], duty['scope'], shift), {})

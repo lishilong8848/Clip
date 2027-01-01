@@ -827,6 +827,7 @@ class OpenClawToolAgent:
 
 
 class LighthouseOpenClaw(LighthouseModel):
+    direct_project_reads = True
     manages_context = True
     manages_runtime = True
     max_parallel = MAX_CONCURRENT_ACCOUNTS

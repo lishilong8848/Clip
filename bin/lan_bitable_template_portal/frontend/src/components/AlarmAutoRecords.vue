@@ -23,9 +23,10 @@ const filtered = computed(() => {
 });
 const notices = computed(()=>new Map(filtered.value.map(row=>[row.key,alarmNotice(row)])));
 const groups = computed(() => {
-  if (!props.live) return [{ title: '处理记录', sampled: 0, rows:filtered.value }];
+  if (!props.live) return [{ title: '处理记录', sampled: 0, historyOnly: false, rows:filtered.value }];
   return props.status.scopes.filter(code => !scope.value || scope.value === code).map(code => ({
     title: building(code), sampled: props.status.samples.find(group => group.scope === code)?.sampled_at,
+    historyOnly: props.status.samples.find(group => group.scope === code)?.collection_issue === 'month_pending',
     rows: filtered.value.filter(row => row.scope === code),
   })).filter(group=>group.rows.length || (!search.value && !recovery.value));
 });
@@ -54,10 +55,11 @@ const ruleNames = computed(() => new Map(props.status.rules.map(item => [item.id
     <section v-for="group in groups" :key="group.title" class="aa-pane" :aria-label="group.title">
       <header class="aa-row">
         <h3>{{ group.title }}</h3><small>{{ group.rows.length }} 条</small>
-        <small v-if="live">{{ group.sampled ? '采集于 '+alarmTime(group.sampled) : '暂未收到采样' }}</small>
+        <small v-if="live && group.historyOnly" class="aa-alert" role="status">本月告警表尚未就绪 · 上月记录仅供核对 · {{ alarmTime(group.sampled || 0) }} 查验</small>
+        <small v-else-if="live">{{ group.sampled ? '采集于 '+alarmTime(group.sampled) : '暂未收到采样' }}</small>
         <small v-if="live && sampleExpired(group.sampled,now)" class="aa-alert" role="status">采集超时 · 仅供核对</small>
       </header>
-      <p v-if="!group.rows.length && (!live || group.sampled)" class="aa-note">{{ live ? '本轮没有告警' : '暂无处理记录' }}</p>
+      <p v-if="!group.rows.length && (!live || group.sampled)" class="aa-note">{{ group.historyOnly ? '上月没有可显示的告警' : live ? '本轮没有告警' : '暂无处理记录' }}</p>
       <article v-for="row in group.rows" :key="row.key" class="aa-record">
         <div>
           <strong class="aa-level" :data-urgent="live && !recovered(row) && [1,2].includes(row.level ?? 0)">{{ live ? (alarmLevels[row.level ?? 0] || row.level) : building(row.scope) }}</strong>
@@ -84,7 +86,7 @@ const ruleNames = computed(() => new Map(props.status.rules.map(item => [item.id
           </button>
           <AlarmNoticeCopy :text="notices.get(row.key)!.text" @blocked="expanded=row.key" />
           <button v-if="isAlarmEventId(row.event_id)" type="button" @click="navigate(alarmEventUrl(row.scope,row.event_id))">打开原单</button>
-          <button v-if="live && status.enabled && status.bridge_ready && !status.auto_send && !row.event_id && !recovered(row) && !row.recovery_mismatch && !sampleExpired(group.sampled,now)"
+          <button v-if="live && !group.historyOnly && status.enabled && status.bridge_ready && !status.auto_send && !row.event_id && !recovered(row) && !row.recovery_mismatch && !sampleExpired(group.sampled,now)"
             type="button" class="aa-primary" :aria-expanded="manualKey===row.key" @click="emit('manual',row)">手动发送</button>
           <div class="aa-utilities">
             <button type="button" @click="emit('sample',row)">选作样本</button>

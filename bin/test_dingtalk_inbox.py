@@ -131,6 +131,7 @@ class InboxTests(unittest.TestCase):
         kind,content,recipients,mode,uid=self.delivery.call_args.args
         self.assertEqual((kind,recipients,mode),('text',['oc_test_duty'],'chat_id'))
         self.assertTrue(content['text'].startswith(text+'\n\n机器人自动转发'))
+        self.assertTrue(content['text'].endswith('（钉钉发送时间：'+m['createTime'][11:16].replace(':','：')+'）'))
         self.assertNotEqual(uid,self.dm.call_args.kwargs['message_uuid'])
 
     def test_ea118_dws_to_feishu_transport_offline(self):
@@ -1544,6 +1545,8 @@ class InboxTests(unittest.TestCase):
         self.manager.process_metadata()
         self.assertEqual(self.cloud[fields['response_time']],self.now*1000)
         self.delivery.assert_called_once()
+        self.assertEqual(self.delivery.call_args.args[1]['text'],events.event_group_text(msg['text'],self.now))
+        self.assertNotIn('钉钉发送时间',str(self.cloud))
         self.worker.process([msg])
         self.manager.process_messages()
         self.delivery.assert_called_once()
@@ -1555,6 +1558,7 @@ class InboxTests(unittest.TestCase):
             edit.assert_called_once()
             proof,old,new=edit.call_args.args
             self.assertEqual((proof['message_id'],old,new),('om_fixture',msg['text'],changed['text']))
+            self.assertEqual(edit.call_args.kwargs['sent'],self.now)
         self.manager.process_metadata()
         self.assertIn('已核验',self.cloud[fields['alarm_desc']])
         for n,action in enumerate(('更新','结束'),1):
@@ -2544,6 +2548,10 @@ class InboxTests(unittest.TestCase):
                 self.worker.process([edited])
                 self.assertEqual([c.args[0]['message_id'] for c in update.call_args_list],[receipts[i]]*2)
                 self.assertTrue(all(c.args[1]==text for c in update.call_args_list))
+                self.assertEqual([c.kwargs['sent'] for c in update.call_args_list],[self.now+i*60]*2)
+                suffix='（钉钉发送时间：'+original['createTime'][11:16].replace(':','：')+'）'
+                self.assertEqual(self.delivery.call_args.args[1]['text'],text+'\n'+suffix)
+                self.assertEqual(self.store.list_documents(delivery.NS)[0]['payload']['text'],edited['text'])
         self.create.assert_called_once()
         self.assertEqual(self.delivery.call_count,3)
         self.assertEqual(self.store.list_documents(delivery.NS)[0]['payload']['state'],'ended')
@@ -2757,6 +2765,30 @@ class InboxTests(unittest.TestCase):
             self.ctrl._current_session.return_value={'user':{'open_id':'other'}}
             self.assertEqual(client.get(routes.API+'/settings').status_code,403)
             client.close()
+
+    def test_group_footer_uses_original_beijing_time_on_edit_and_retry(self):
+        stamp=cli.timestamp('2027-01-01 00:04:53')
+        footer='\n（钉钉发送时间：00：04）'
+        self.assertEqual(cli.event_group_text('原文',None),'原文')
+        self.assertEqual(cli.event_group_text('原文'+footer,stamp),'原文'+footer)
+        proof={'message_id':'om_A','chat_id':'oc_A','sender_app_id':'app'}
+        for existing in ('原文','原文'+footer,'外部修改'+footer):
+            def read(t):
+                return {'code':0,'data':{'items':[{'message_id':'om_A','chat_id':'oc_A',
+                    'msg_type':'text','body':{'content':json.dumps({'text':t})}}]}}
+            with patch.object(events.bot,'current_app_credentials',return_value=('app','')), \
+                    patch.object(events.bot,'_get_tenant_access_token',return_value=('fixture','')), \
+                    patch.object(events.bot,'_request_json',side_effect=[
+                        read(existing),{'code':0},read('修订'+footer),read('修订'+footer)]) as req:
+                if existing.startswith('外部修改'):
+                    with self.assertRaises(ValueError):
+                        events.update_feishu(proof,'原文','修订',sent=stamp)
+                    self.assertEqual(req.call_count,1)
+                    continue
+                events.update_feishu(proof,'原文','修订',sent=stamp)
+                events.update_feishu(proof,'原文','修订',sent=stamp)
+                self.assertEqual([c.args[0] for c in req.call_args_list],['GET','PUT','GET','GET'])
+                self.assertEqual(json.loads(req.call_args_list[1].kwargs['json_payload']['content'])['text'],'修订'+footer)
 
     def test_feishu_in_place_verify_and_uncertain_retry(self):
         proof={'message_id':'om_A','chat_id':'oc_A','sender_app_id':'app'}

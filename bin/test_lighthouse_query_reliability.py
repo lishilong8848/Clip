@@ -121,6 +121,75 @@ class QueryContractTests(unittest.TestCase):
 
 
 class ModelRoutingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_direct_project_question_uses_only_authorized_read_tools_without_gateway(self):
+        from bin.test_lighthouse_stream import StreamTests
+        from openclaw_service.assistant.lighthouse_openclaw import LighthouseOpenClaw
+        from openclaw_service.assistant.lighthouse_review import READ_REPAIR_TOOLS
+        fixture = StreamTests()
+        await fixture.asyncSetUp()
+        fixture.portal.project_only = True
+        manager = AsyncMock()
+        manager.acquire.side_effect = AssertionError('data query reached gateway')
+        engine = LighthouseOpenClaw(fixture.portal,bridge_url=lambda:'http://127.0.0.1:1',manager=manager)
+        observed = []
+        async def respond(messages, info):
+            observed.append({tool.name for tool in info.function_tools})
+            yield {0:DeltaToolCall(name='ask_business_question',json_args=json.dumps(
+                {'question':'请指定查询的设备分类','options':['风机','水泵']}))}
+        @asynccontextmanager
+        async def configured(*_):
+            yield FunctionModel(stream_function=respond)
+        try:
+            with patch('openclaw_service.assistant.lighthouse_model.configured_model', configured):
+                for channel in ('web','feishu:oc_fixture'):
+                    actor = {**fixture.actor,'channel':channel}
+                    await engine._answer_candidate(actor,{'question':'查询设备质量指数，按故障类型统计数量',
+                        '_profile':fixture.model.profile()},[],fixture.request,AsyncMock(),AsyncMock(return_value=actor),{})
+            self.assertEqual(len(observed),2)
+            for names in observed:
+                self.assertIn('query',names)
+                self.assertFalse(names - READ_REPAIR_TOOLS)
+                self.assertFalse(names & {'public_search','public_page','weather','prepare_business'})
+            manager.acquire.assert_not_called()
+        finally:
+            await engine.close()
+            await fixture.asyncTearDown()
+            fixture.doCleanups()
+
+    async def test_exact_table_count_does_not_substitute_a_similarly_named_endpoint(self):
+        from bin.test_lighthouse_stream import StreamTests
+        from openclaw_service.assistant.lighthouse_openclaw import LighthouseOpenClaw
+        fixture = StreamTests()
+        await fixture.asyncSetUp()
+        fixture.portal.project_only = True
+        manager = AsyncMock()
+        engine = LighthouseOpenClaw(fixture.portal,bridge_url=lambda:'http://127.0.0.1:1',manager=manager)
+        actor = fixture.actor
+        async def execute():
+            return await engine._answer_candidate(actor,{'question':'请查询多维表“重保检查表”全部记录有多少条？',
+                '_profile':fixture.model.profile()},[],fixture.request,AsyncMock(),AsyncMock(return_value=actor),{})
+        try:
+            title = '重保检查表'
+            bridge = fixture.portal.catalog.bridge = AsyncMock()
+            found = {'items':[{'name':title,'table_id':'tblFixture'}],'has_more':False}
+            bridge.acall.side_effect = [found, {'name':title,'fields':['标题'],'metadata_only':True},
+                {'name':title,'complete':True,'items':[{'record_id':'one','fields':{'标题':'检查'}}]}]
+            result = await execute()
+            self.assertIn(title,result['answer'])
+            self.assertIn('1',result['answer'])
+            self.assertEqual([call.args[0] for call in bridge.acall.await_args_list],
+                             ['table_catalog','table_records','table_records'])
+            bridge.acall.reset_mock()
+            bridge.acall.side_effect = [found, {'confirmation_required':True,'message':'需要先确认读取'}]
+            denied = await execute()
+            self.assertIn('确认', denied['answer'])
+            self.assertEqual(bridge.acall.await_count,2)
+            manager.acquire.assert_not_called()
+        finally:
+            await engine.close()
+            await fixture.asyncTearDown()
+            fixture.doCleanups()
+
     async def test_typed_followup_controls_are_shared_across_channels(self):
         for channel in ('', 'feishu:oc_fixture'):
             for kind in ('date', 'time', 'datetime-local', 'number'):

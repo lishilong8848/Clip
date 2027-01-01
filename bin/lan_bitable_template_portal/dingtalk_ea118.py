@@ -6,7 +6,7 @@ import uuid
 
 from upload_event_module.services import robot_webhook as bot
 from . import portal_service
-from .dingtalk_connector import timestamp
+from .dingtalk_connector import event_group_text, timestamp
 from .dingtalk_inbox import RECALLS, digest, version
 
 LOG = logging.getLogger(__name__)
@@ -135,6 +135,7 @@ def _deliver(worker, msg, key, text, now, previous, *, group=False):
     try:
         if group:
             content=text+'\n\n机器人自动转发，影响与进度为预设文案，请以现场核实为准。'
+            content=event_group_text(content,timestamp(msg['createTime']))
             ok,_,results=bot._deliver_many('text',{'text':content},[recipient],kind,uid)
         else:
             ok,_,results=bot.send_text_to_open_ids(text,[recipient],message_uuid=uid)

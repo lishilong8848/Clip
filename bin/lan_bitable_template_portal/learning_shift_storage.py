@@ -301,7 +301,8 @@ class Snapshot:
             # assignment is derived from the verified roster.
             tasks = [copy.deepcopy(task) for task in self.daily_projection(date, current).get(pid, {}).get('tasks', [])
                      if task['source'] in {'roster', 'paper'} and task['shift'] == shift]
-            scopes.update(task['scope'] for task in tasks)
+            if tasks:
+                scopes = {task['scope'] for task in tasks}
         # Sharing answers can be committed before the background daily projection.
         # Build their state from the actual attempt rather than uploading a stale task.
         for task in completion._sharing_tasks(self._sharing_data, pid, date, current):
@@ -312,7 +313,8 @@ class Snapshot:
         completion.add_practice(tasks,
             [row['payload'] for (kind, _), row in self.documents.items()
              if kind == 'paper' and row['payload'].get('person_id') == pid],
-            {identity: row['payload'] for identity, row in self.records_by_person[pid]}, date, current)
+            {identity: row['payload'] for identity, row in self.records_by_person[pid]}, date, current,
+            self.duties(pid, date) if dated else ())
         for identity, row in self.records_by_person[pid]:
             paper = self.get('paper', identity)
             if paper.get('deleted_at'):

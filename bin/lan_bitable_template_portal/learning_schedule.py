@@ -17,8 +17,18 @@ def publish_at(day, shift, clock):
     return max(start, moment)
 
 
+def scheduled_paper(paper, duties):
+    """Credit a previously claimed shift paper to the corrected roster without rewriting it."""
+    if paper.get('mode') != 'practice' and paper.get('shift') in ('白', '夜'):
+        matches = [d for d in duties if d['shift'] == paper['shift']]
+        if len(matches) == 1 and matches[0].get('record_id') and matches[0]['scope'] != paper.get('scope'):
+            return {**paper, 'scope': matches[0]['scope']}
+    return paper
+
+
 def paper_shift(paper, duties):
     """Recover a legacy daily paper's shift only when it matches one actual duty."""
+    paper = scheduled_paper(paper, duties)
     shifts = {d['shift'] for d in duties if d['scope'] == paper.get('scope')}
     if paper.get('shift') in shifts:
         return paper['shift']
@@ -37,13 +47,18 @@ def paper_shift(paper, duties):
     return matches[0] if len(matches) == 1 else ''
 
 
+def roster_home(duty):
+    """Only dated roster rows anchored to an HR record can represent a substitute."""
+    return duty.get('home_scope', duty['scope']) if duty.get('record_id') else duty['scope']
+
+
 def person_duties(snapshot, person):
     if not person:
         return []
     logins = set(person.get('login_ids') or [])
     aliases = set(person.get('aliases') or [])
     return [d for d in snapshot.get('people', []) if d.get('shift') in {'白', '夜'}
-            and d.get('scope') in person.get('scopes', [])
+            and d.get('scope') and roster_home(d) in person.get('scopes', [])
             and (d.get('person_id') == person['id'] or d.get('open_id') in logins
                  or 'directory:' + str(d.get('record_id') or '') in aliases)]
 

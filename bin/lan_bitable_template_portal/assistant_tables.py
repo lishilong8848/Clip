@@ -1,4 +1,5 @@
 """On-demand Bitable reads, restricted to the administrator's navigation directory."""
+import contextvars
 import hashlib
 import json
 import re
@@ -10,10 +11,12 @@ from openclaw_service.assistant.lighthouse_ai import AssistantError, SECRET, SEN
 from openclaw_service.assistant.lighthouse_sources import SCOPES, query_terms
 from .link_directory import LinkDirectory, LinkRemote, plain
 
+RECHECK = contextvars.ContextVar('assistant_recheck', default=False)
+CHECKED_BASES = contextvars.ContextVar('assistant_checked_bases', default=None)
 NS = 'assistant_table_cache'
 from .personnel_source import TABLE_ID as PERSONNEL_TABLE, APP_TOKEN as PERSONNEL_BASE
 PERSONNEL_URL = f'https://vnet.feishu.cn/base/{PERSONNEL_BASE}?table={PERSONNEL_TABLE}'
-SCOPE_NAMES = {'楼栋', '所属楼栋', '机楼', '机楼/专业', '建筑名称', '楼宇', '所属机楼'}
+SCOPE_NAMES = {'楼栋', '所属楼栋', '机楼', '机房楼', '机楼/专业', '建筑名称', '楼宇', '所属机楼'}
 
 
 def field_allowed(name):
@@ -21,7 +24,10 @@ def field_allowed(name):
 
 
 class AssistantTables:
-    def __init__(self, service, store):
+    def __init__(self, service, store, *, watch_changes=False):
+        self.watch_changes = watch_changes
+        self._versions = {}
+        self._version_locks = [threading.Lock() for _ in range(16)]
         self.service, self.store = service, store
         self.directory = LinkDirectory(store, LinkRemote(service))
         self.locks = [threading.Lock() for _ in range(64)]
@@ -39,7 +45,7 @@ class AssistantTables:
             file.get('name'),sorted(terms)],ensure_ascii=False).encode()).hexdigest()
         with self.excerpt_locks[int(key[:2],16)%len(self.excerpt_locks)]:
             entry=self.excerpts.get(key)
-            if entry and time.monotonic()-entry[0]<300:
+            if not RECHECK.get() and entry and time.monotonic()-entry[0]<300:
                 return entry[1]
             value=extract(self,file,terms)
             if len(self.excerpts)>=32:
@@ -47,11 +53,39 @@ class AssistantTables:
             self.excerpts[key]=(time.monotonic(),value)
             return value
 
-    def cached(self, key, ttl, load, *, source_identity=None):
+    def revision(self, item, *, force=False):
+        """Check the upstream base on demand. A denied/unknown revision never validates an old result."""
+        version = getattr(self.service, 'state_cache_version', None)
+        local = version() if callable(version) else None
+        if not self.watch_changes:
+            return local
+        base = self.base(item)
+        with self._version_locks[hash(base) % len(self._version_locks)]:
+            stamp, remote = self._versions.get(base, (0, None))
+            checked = CHECKED_BASES.get()
+            refresh = RECHECK.get() and (checked is None or base not in checked)
+            if force or refresh or remote is None or time.monotonic() - stamp >= 5:
+                try:
+                    remote = self.request('GET', 'bitable/v1/apps/' + base)['app']['revision']
+                    if type(remote) is not int or remote < 0:
+                        raise ValueError()
+                except (AssistantError, KeyError, ValueError, TypeError, OSError, RuntimeError):
+                    self._versions.pop(base, None)
+                    return None
+                if checked is not None:
+                    checked.add(base)
+                self._versions[base] = time.monotonic(), remote
+        return f'{local}:{remote}'
+
+    def cached(self, key, ttl, load, *, source_identity=None, item=None):
         # Fixed lock stripes bound memory and coalesce identical concurrent reads.
+        # Resolving a wiki base may itself consult this cache. Do it outside the stripe.
+        version = getattr(self.service, 'state_cache_version', None)
+        revision = self.revision(item) if item is not None else (
+            version() if callable(version) and not key.startswith('base:') else None)
+        if item is not None and ((self.watch_changes and revision is None) or RECHECK.get()):
+            ttl = 0
         with self.locks[int(hashlib.sha256(key.encode()).hexdigest()[:8], 16) % len(self.locks)]:
-            version = getattr(self.service, 'state_cache_version', None)
-            revision = version() if callable(version) and not key.startswith('base:') else None
             old = self.store.get_document(NS, key)
             hit = bool(old and old.get('source_revision') == revision
                 and old.get('source_identity') == source_identity and 0 <= time.time() - old['observed_at'] < ttl)
@@ -163,7 +197,7 @@ class AssistantTables:
                     break
                 seen.add(cursor)
             raise AssistantError('字段分页不完整，未继续读取记录。', 503)
-        saved = self.cached('schema:' + item['table_id'], ttl, load, source_identity=[base, item['url'], 2])
+        saved = self.cached('schema:' + item['table_id'], ttl, load, source_identity=[base, item['url'], 2], item=item)
         return base, saved if receipt else saved['value']
 
     @staticmethod
@@ -186,8 +220,10 @@ class AssistantTables:
             # IDs/counts through the result or mistake a final short page for a full read.
             audit = {'ids':set(), 'totals':set(), 'duplicate':False}
             observed, expiries, cache_hits, revisions, totals = [], [], [], set(), set()
+            if refresh or RECHECK.get():
+                audit['refresh'] = True
             if extended:
-                audit['refresh']=refresh
+                audit['refresh']=refresh or RECHECK.get()
                 deadline=time.monotonic()+135
             for pages in range(1, 101 if extended else 21):
                 page = self.read(actor, current, scope_names=scope_names, _audit=audit)
@@ -209,6 +245,10 @@ class AssistantTables:
                     raise AssistantError('多维表分页游标未前进，未将部分数据当作完整结果。', 503)
                 cursors.add(cursor)
                 current['cursor'] = cursor
+            if self.watch_changes and pages > 1 and None not in revisions:
+                final_revision = self.revision(self.table(query['table_id']), force=True)
+                if final_revision not in revisions:
+                    raise AssistantError('分页期间数据版本变化，请重新核对，未采纳混合版本。', 409)
             complete = (not query.get('cursor') and not page['has_more'] and len(revisions) == 1
                 and not audit['duplicate'] and (not audit['totals'] or audit['totals']=={len(audit['ids'])})
                 and len(totals) <= 1 and (not totals or totals == {len(rows)})
@@ -292,7 +332,7 @@ class AssistantTables:
             return {**{k: data[k] for k in ('has_more', 'page_token', 'total') if k in data},
                 'items': [{'record_id': r['record_id'], 'fields': safe_data(
                     {k: v for k, v in (r.get('fields') or {}).items() if k in selected}, list_limit=100)} for r in data['items']]}
-        saved = self.cached(page_key(params), 0 if (_audit or {}).get('refresh') else 120, load, source_identity=base)
+        saved = self.cached(page_key(params), 0 if refresh or (_audit or {}).get('refresh') else 120, load, source_identity=base, item=item)
         data = saved['value']
         rows = data['items']
         if _audit is not None:
@@ -313,7 +353,8 @@ class AssistantTables:
             'total': None if scoped else data.get('total'), 'visible_page_count': len(rows),
             'complete': complete,
             'freshness': {key: saved[key] for key in ('cache_hit', 'age_seconds', 'expires_at')}
-                | {'local_cache_revision': saved['source_revision'], 'source_version': None},
+                | {'local_cache_revision': saved['source_revision'],
+                   'source_version': saved['source_revision'] if self.watch_changes else None},
             'coverage': {'complete': complete, 'scope': 'authorized_filtered_records', 'pages_read': 1,
                 'records_read': len(rows), 'started_from_first_page': not bool(cursor),
                 'history': 'unknown', 'atomic_snapshot': False},

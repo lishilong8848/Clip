@@ -7,7 +7,7 @@ from collections import Counter, defaultdict
 from contextlib import closing
 
 from . import learning as core
-from .learning_schedule import paper_shift, publish_at, windows
+from .learning_schedule import paper_shift, publish_at, roster_home, scheduled_paper, windows
 
 KIND = 'daily_progress'
 VERSION = 1
@@ -145,9 +145,10 @@ def _data(service, conn=None):
         return {kind: service._all(kind, conn) for kind in kinds}
 
 
-def add_practice(tasks, papers, records, date, current):
+def add_practice(tasks, papers, records, date, current, duties=()):
     """Credit each autonomous first answer to one matching duty; never alter its paper."""
     sources = set()
+    substitutes = {(d['scope'], d['shift']): roster_home(d) for d in duties if d.get('home_scope')}
     for task in tasks:
         previous = task.pop('practice_counts', {})
         for field in COUNTS:
@@ -173,7 +174,9 @@ def add_practice(tasks, papers, records, date, current):
             matches = []
             for task in tasks:
                 if (task['source'] not in {'paper', 'roster'} or task.get('uncertain') or task.get('cancelled')
-                        or not task.get('assigned') or task['scope'] != paper.get('scope') or task['shift'] not in {'白', '夜'}):
+                        or not task.get('assigned') or task['shift'] not in {'白', '夜'}
+                        or (task['scope'] != paper.get('scope') and
+                            substitutes.get((task['scope'], task['shift'])) != paper.get('scope'))):
                     continue
                 start, end = windows(date, task['shift'])
                 if start <= submitted < end:
@@ -317,7 +320,7 @@ def project(service, date, *, current=None, data=None, scope='', entry_directory
                 uncertain_scopes.add(duty.get('scope'))
                 continue
             pid = next(iter(candidates))
-            if duty.get('scope') not in people[pid].get('scopes', []):
+            if roster_home(duty) not in people[pid].get('scopes', []):
                 uncertain_scopes.add(duty.get('scope'))
                 continue
             if not any(d['scope'] == duty['scope'] and d['shift'] == duty['shift'] for d in planned[pid]):
@@ -333,11 +336,17 @@ def project(service, date, *, current=None, data=None, scope='', entry_directory
             daily_eligibility(duty, date, entry_directory)[0] == 'exempt' for duty in duties)
         if exempt:
             duties = []
-        daily = [p for p in person_papers if not actual_roster_missing and p.get('date') == date and p.get('mode') != 'practice'
-                 and not exempt and (not scope or p.get('scope') == scope)]
-        shifts = {duty['shift'] for duty in duties}
         dated = bool(roster and roster.get('dated_source'))
-        explicit = {(p.get('scope'), p.get('shift')) for p in daily + deleted_by_person[pid]
+        daily = [p for p in person_papers if not actual_roster_missing and p.get('date') == date
+                 and p.get('mode') != 'practice' and not exempt]
+        deleted = deleted_by_person[pid]
+        if dated:
+            daily = [scheduled_paper(p, planned[pid]) for p in daily]
+            deleted = [scheduled_paper(p, planned[pid]) for p in deleted]
+        if scope:
+            daily = [p for p in daily if p.get('scope') == scope]
+        shifts = {duty['shift'] for duty in duties}
+        explicit = {(p.get('scope'), p.get('shift')) for p in daily + deleted
                     if p.get('shift') in shifts}
         for paper in daily:
             shift = paper_shift(paper, duties) if dated else paper.get('shift') or (next(iter(shifts)) if len(shifts) == 1 else '')
@@ -357,7 +366,7 @@ def project(service, date, *, current=None, data=None, scope='', entry_directory
             if any(task['shift'] == duty['shift'] and task['scope'] == duty['scope'] for task in tasks):
                 continue
             if dated and any(p.get('scope') == duty['scope'] and paper_shift(p, duties) == duty['shift']
-                             for p in deleted_by_person[pid]):
+                             for p in deleted):
                 continue
             start, due = windows(date, duty['shift'])
             published = publish_at(date, duty['shift'], shift_times(service.settings())[duty['shift']])
@@ -380,7 +389,7 @@ def project(service, date, *, current=None, data=None, scope='', entry_directory
                         task['due_at'] = windows(date, task['shift'])[1].isoformat()
                     task['status'] = _status(task, current)
                     tasks.append(task)
-        practice_sources = add_practice(tasks, person_papers, records, date, current)
+        practice_sources = add_practice(tasks, person_papers, records, date, current, duties)
         tasks.extend(t for t in _sharing_tasks(data, pid, date, current) if not scope or t['scope'] == scope)
         activity = Counter()
         practice_questions = set()
@@ -403,7 +412,8 @@ def project(service, date, *, current=None, data=None, scope='', entry_directory
                     if index:
                         activity['review_count'] += 1
         complete_roster = bool(roster or old.get('roster_verified')) and not roster_read_failed and not actual_roster_missing
-        scopes = set(person.get('scopes') or []) | {t['scope'] for t in tasks if t.get('scope')}
+        scopes = {d['scope'] for d in planned[pid]} if dated and planned[pid] else set(person.get('scopes') or [])
+        scopes.update(t['scope'] for t in tasks if t.get('scope'))
         if scope and scope not in scopes:
             continue
         scopes = {scope} if scope else scopes

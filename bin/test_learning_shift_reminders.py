@@ -71,6 +71,24 @@ class ShiftReminderTests(TestCase):
         self.sender.assert_called_once()
         self.assertEqual(self.sender.call_args.args[0],'ou_external')
 
+    def test_substitute_failed_personal_delivery_alerts_duty_building_only_once(self):
+        day = '2026-10-10'
+        self.service._dated_roster = True
+        self.people['people']['external'].update(scopes=['B'], account_nature='无账号')
+        self.reader.return_value = {'source_date': day, 'dated_source': True, 'people': [
+            {'record_id': 'external', 'home_scope': 'B', 'name': '外部人员', 'open_id': 'ou_external',
+             'scope': 'A', 'shift': '白', 'employee_linked': True}]}
+        with self.service.transaction() as conn:
+            self.service._put('publication', self.service._publication_key(day), {'date': day}, conn, False)
+        self.sender.side_effect = lambda recipient, *args: (
+            (False, 'rejected', [{'open_id': recipient, 'ok': False, 'failure_kind': 'bot_unavailable'}])
+            if recipient == 'ou_external' else (True, '', []))
+        self.run_at(13)
+        self.service = self.make_service()
+        self.service._dated_roster = True
+        self.run_at(13)
+        self.assertEqual([c.args[0] for c in self.sender.call_args_list], ['ou_external', 'A'])
+
     def test_access_alerts_remain_separate_by_building_and_shift(self):
         self.people['people']['external']['account_nature']='非VNET'
         self.people['people']['night']['account_nature']='非VNET'

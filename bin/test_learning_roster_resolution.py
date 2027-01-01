@@ -62,6 +62,20 @@ class ResolveRosterTests(TestCase):
         self.assertEqual(resolved, [{'open_id': 'ou_z', 'shift': '白', 'scope': 'A', 'name': '张三'}])
         self.assertEqual(warnings, [])
 
+    def test_substitute_requires_unique_personal_identity_in_home_directory(self):
+        duty = {'record_id': 'recGuest', 'name': '替班甲', 'home_scope': 'B',
+                'open_id': 'ou_guest', 'scope': 'A', 'shift': '夜', 'employee_linked': True}
+        guest = hr_row('替班甲', 'B', 'ou_guest')
+        directory = {'recGuest': guest}
+        self.assertEqual(self.resolve([duty], directory), ([duty], []))
+        for changed, people in (
+                ({'record_id': ''}, directory), ({'record_id': 'missing'}, directory),
+                ({'home_scope': 'C'}, directory), ({'employee_linked': False}, directory),
+                ({}, {'recGuest': {**guest, 'inactive': True}}),
+                ({}, {'recGuest': {**guest, 'scopes': ['B', 'C']}}),
+                ({}, {**directory, 'other': hr_row('他人', 'A', 'ou_guest')})):
+            self.assertEqual(self.resolve([{**duty, **changed}], people)[0], [])
+
     def test_employee_link_cleared_never_uses_cached_account_or_namesake(self):
         person={'record_id':'recA','name':'张三','open_id':'ou_old','scope':'A','shift':'白','employee_linked':False}
         directory={'recA':hr_row('张三','A','ou_old'),'recB':hr_row('张三','A','ou_other')}

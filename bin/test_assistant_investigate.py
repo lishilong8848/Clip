@@ -142,6 +142,48 @@ class TestInquiry(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(route({'question':q,'feishu_topic':'external'},None,self.actor))
         self.assertIsNone(route({'question':q},None,{}))
 
+    async def test_directory_only_table_switch_keeps_window_not_other_table_filters_or_ids(self):
+        from openclaw_service.assistant.lighthouse_investigate import investigate
+        directory = [dict(table_id='x1', name='空压机校验台账', category='甲'),
+                     dict(table_id='x2', name='负载试验台账', category='乙')]
+        requests = []
+        async def read(query):
+            if query['action'] == 'directory':
+                return directory
+            if query['action'] == 'schema':
+                return {'fields': ['执行日期','机楼','试验状态'], 'date': '执行日期'}
+            self.assertEqual(query['action'], 'rows')
+            requests.append(query)
+            return {'items': [], 'total': 0, 'notes': []}
+        step = {'table_id':'x1','filters':[['校验状态','is','已完成']], 'group':'校验状态',
+                'op':'count','date':'校验时间','refs':['private-id'],'scopes':['D']}
+        previous = {'status':'completed','_project_query':{'kind':'table',**step,'period':'2026-12'}}
+        actor = {**self.actor,'scopes':['D']}
+        for question, month in [('那负载试验台账呢？','2026-12'),('11月呢？','2026-11')]:
+            turn = {'question':question}
+            state = route(turn, previous, actor)
+            self.assertEqual(state['action'], 'inquiry')
+            result = await investigate(None,actor,turn,read,state,AsyncMock())
+            self.assertEqual(requests[-1]['table_id'],'x2')
+            self.assertEqual(requests[-1]['analysis']['group'],'试验状态')
+            self.assertFalse(requests[-1].get('refs') or requests[-1]['filters'])
+            self.assertEqual(requests[-1]['verify']['date'],'执行日期')
+            self.assertEqual(requests[-1]['verify']['month'],month)
+            previous = {'status':'completed', **result}
+        directory.pop()
+        with self.assertRaises(AssistantError):
+            await investigate(None,actor,{'question':'11月呢？'},read,previous['_project_query'],AsyncMock())
+        self.assertEqual(len(requests),2)
+
+    def test_short_followup_never_inherits_a_write_or_unrelated_source(self):
+        from openclaw_service.assistant.lighthouse_dialog import data_followup
+        prev = {'status':'completed','_project_query':{'kind':'table','table_id':'x1'}}
+        self.assertTrue(data_followup('按专业分别统计',prev))
+        self.assertFalse(data_followup('按专业分别统计',{**prev,'plan':{'status':'pending'}}))
+        self.assertFalse(data_followup('那上个月呢？',{'status':'completed','question':'天气','sources':[{}]}))
+        for question in ('发布通知', '发给主管', '按之前的数据提交', '换个问题', '修改这三条记录'):
+            self.assertFalse(data_followup(question,prev))
+
     async def test_failure_isolation_verdict_filter_and_plan_boundaries(self):
         from openclaw_service.assistant.lighthouse_investigate import investigate
         seen=[]

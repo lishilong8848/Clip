@@ -259,7 +259,10 @@ def task_context(question, previous, actor, *, topic_id='', scopes=None):
     scopes = sorted(scopes if scopes is not None else actor.get('scopes', []))
     domains = business_domains(question)
     filters = read_filter(question)
-    continuing = bool(previous and task_followup(question) and not explicit_general_question(question)
+    from .lighthouse_dialog import data_followup
+    verified_read = data_followup(question, previous)
+    continuing = bool(previous and (task_followup(question) or verified_read)
+        and not explicit_general_question(question)
         and not previous.get('display_only') and not previous.get('_private_request')
         and previous.get('owner', actor['id']) == actor['id']
         and previous.get('execution_lane', '') == execution_lane(actor)
@@ -277,9 +280,12 @@ def task_context(question, previous, actor, *, topic_id='', scopes=None):
     contract = _saved_task_contract(previous, actor) if continuing else None
     base = (prior.get('query') or effective_question(previous)) if continuing else ''
     prior_domains = business_domains(base)
-    if not contract and (not prior_domains or domains and not domains <= prior_domains):
-        base = ''
-        continuing = False
+    if not contract and ((not prior_domains and not verified_read) or domains and not domains <= prior_domains):
+        # A local reader may not have a named domain. Preserve verified query
+        # conditions, never the old row references, when switching subjects.
+        dates = DATE_TOKEN.findall(base) if verified_read and not DATE_TOKEN.search(question) else []
+        base = '、'.join(dates[-2:])
+        continuing = bool(base)
     if base:
         from .lighthouse_agent import WRITE_INTENT
         editing = WRITE_INTENT.search(base) or re.search(
@@ -309,7 +315,8 @@ def task_context(question, previous, actor, *, topic_id='', scopes=None):
     if base and contract and not filters:
         result.update(previous_contract=contract, contract_lane=execution_lane(actor),
                       contract_query_key=hashlib.sha256(question.encode()).hexdigest())
-    if base and not filters and set(previous.get('scopes', [])) == set(scopes):
+    if (base and not filters and (not domains or domains <= prior_domains)
+            and set(previous.get('scopes', [])) == set(scopes)):
         # Stable identities explain a selection; status and editable values must be reread.
         from .lighthouse_model import evidence_summary
         rows = [row for group in evidence_summary(previous.get('sources') or []) for row in group.get('items', [])]
@@ -775,6 +782,8 @@ def reply_failure(detail, category='', question=''):
     category = str(category or '')
     if re.search(r'(?:原任务|操作|业务)(?:的)?(?:执行)?(?:结果|状态)尚未确认', detail):
         return '原任务结果尚未确认，已保留当前记录。请先查看原任务状态，不要重复提交。'
+    if category == 'model_protocol' and detail.startswith('本轮已达到单次查证上限'):
+        return '本轮已达到单次查证上限，仍未取得完整依据。请指定表名或缩小时间范围后继续核对。'
     if category == 'model_validation':
         return '本次回答未通过资料核验，暂时不能作为可靠结论。原问题已保留。'
     generic = re.search(r'未取得可靠业务依据|模型(?:运行|未|处理)|原回答|完整终答|可见回答|查询处理遇到程序异常', detail)

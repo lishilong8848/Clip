@@ -491,6 +491,12 @@ async function run(v2, browser) {
     await auto.click();await section.getByText('自动发送已关闭',{exact:true}).waitFor();
     assert.equal(await master.getAttribute('aria-checked'),'true');
     const selected=section.locator('.aa-record').filter({hasText:'隔离告警8'});
+    status.samples[1].collection_issue='month_pending';
+    await click('刷新');
+    await section.getByText(/本月告警表尚未就绪/).waitFor();
+    assert.equal(await button(selected,'手动发送').count(),0);
+    delete status.samples[1].collection_issue;
+    await click('刷新');
     await button(selected,'手动发送').click();
     const form=section.getByRole('form',{name:'手动首报'});
     await field(form,'事件等级').selectOption('I2');
